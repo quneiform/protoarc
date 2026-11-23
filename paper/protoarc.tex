@@ -45,6 +45,7 @@
 \usepackage{lmodern}
 \usepackage{microtype}
 \usepackage{booktabs}
+\usepackage{graphicx}
 \usepackage{amsmath,amssymb}
 \usepackage{tikz}
 \usetikzlibrary{positioning,arrows.meta,calc}
@@ -268,17 +269,19 @@ integration).
 \begin{table}[t]
 \centering
 \scriptsize
-\setlength{\tabcolsep}{3pt}
+\setlength{\tabcolsep}{2.5pt}
+\resizebox{\columnwidth}{!}{%
 \begin{tabular}{@{}llll@{}}
 \toprule
 \textbf{Experiment (\texttt{0e26598})} & \textbf{Baseline} & \textbf{\texttt{protoarc}} & \textbf{Result} \\
 \midrule
-Virtual net, 5,000 frontiers & 4.86\,GiB heap & 63.70\,MiB & \textbf{78.1$\times$ heap} \\
-Anvil analog, 1,000 snaps & Deep clone & Hot COW & \textbf{193.6$\times$ heap} \\
+Virtual net, 5k frontiers & 4.86\,GiB heap & 63.70\,MiB & \textbf{78.1$\times$ heap} \\
+Anvil analog, 1k snaps & Deep clone & Hot COW & \textbf{193.6$\times$ heap} \\
 Wide map, 500-edit batch & 78.77\,MiB alloc & 2.45\,MiB (4-ary) & \textbf{32.2$\times$ alloc} \\
-Integrated, 256 frontiers & \texttt{std\_compose} & Hot COW & \textbf{-112.8\,MiB (3.8\%)} \\
+Integrated, 256 frontiers & \texttt{std\_compose} & Hot COW & \textbf{$-$112.8\,MiB (3.8\%)} \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \caption{Standalone sharing vs.\ integrated runtime (`166` $\to$ `226`\,ops/s in the 256-frontier shared-history workload).}
 \label{tab:bench}
 \end{table}
