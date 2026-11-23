@@ -220,17 +220,23 @@ boundary for partial-information and redaction workloads.
 \& Decode
 Safety}{4. buffa Interop, mmap Slabs, \& Decode Safety}}\label{buffa-interop-mmap-slabs-decode-safety}
 
-\textbf{Descriptor-Guided Decoding.} \texttt{protoarc} v0.1 depends
-unconditionally on \texttt{buffa} and \texttt{buffa-reflect} (0.9.2).
-\texttt{ProtoArc::from\_wire} decodes bytes against a
-\texttt{MessageDescriptor} via \texttt{DynamicMessage} into
-\texttt{BTreeMap}-ordered \texttt{ProtoNode}s and sorted maps, so two
-wire-reordered encodings of the same message yield the same
+\textbf{Descriptor-Guided Decoding \& Encoding Schemes.}
+\texttt{protoarc} v0.1 depends unconditionally on \texttt{buffa} and
+\texttt{buffa-reflect} (0.9.2). \texttt{ProtoArc::from\_wire} decodes
+bytes against a \texttt{MessageDescriptor} via \texttt{DynamicMessage}
+into \texttt{BTreeMap}-ordered \texttt{ProtoNode}s and sorted maps, so
+two wire-reordered encodings of the same message yield the same
 \texttt{TreeHash}. A schemaless \texttt{from\_wire\_raw} helper
 preserves field order and value payloads when no descriptor is
 available, though re-encoding rebuilds tags and length prefixes (so
 non-minimal varints are normalized rather than preserved byte-for-byte)
-and wire order is not canonicalized.
+and wire order is not canonicalized. Because protobuf wire encoding is
+not unique, \texttt{protoarc} treats node identity as exact input bytes
+and separates pluggable encoding schemes (\texttt{Exact}, an 8-rule
+\texttt{Canonical} fixed-point scheme with opaque
+\texttt{bytes}/\texttt{Any.value}, \texttt{CosmosAdr027}, semver-ranged
+\texttt{Implementation} schemes, and caller-defined \texttt{Custom}
+schemes) from the core tree.
 
 \textbf{Frozen-Leaf \texttt{mmap} (\texttt{feature\ =\ "mmap"}).} Large
 immutable leaves can be appended into an 8-byte-aligned
