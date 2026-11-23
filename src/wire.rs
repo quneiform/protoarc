@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use buffa::unknown_fields::UnknownFieldData;
+use buffa_reflect::{DynamicMessage, MapKey as ReflectMapKey, MessageDescriptor, Value as ReflectValue};
 use thiserror::Error;
 
 use crate::node::{NodeRef, ProtoArc, ProtoNode};
-use crate::value::{FieldValue, Scalar, UnknownField, WireType};
+use crate::value::{FieldValue, MapKey, Scalar, UnknownField, WireType};
 
 /// Errors during protobuf wire decoding/encoding.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -19,6 +21,98 @@ pub enum WireError {
     UnsupportedWireType(u8),
     #[error("cannot encode cold node without hydration")]
     ColdNodeCannotEncode,
+    #[error("protobuf decode error: {0}")]
+    BuffaDecode(#[from] buffa::DecodeError),
+}
+
+/// Descriptor-guided protobuf wire decoding via `buffa-reflect`.
+///
+/// Decodes `bytes` against `desc` into structured `ProtoNode`s (known fields keyed by
+/// ascending field number, maps sorted by `MapKey`, unknown fields preserved). Because
+/// known fields are placed into canonical `BTreeMap` slots, two wire-reordered encodings
+/// of the same message decode to identical `ProtoNode`s and identical [`crate::TreeHash`]es.
+pub fn from_wire(desc: &MessageDescriptor, bytes: &[u8]) -> Result<ProtoArc, WireError> {
+    let msg = DynamicMessage::decode(desc.clone(), bytes)?;
+    let node = dynamic_to_node(&msg)?;
+    Ok(ProtoArc::from_node(Arc::new(node)))
+}
+
+fn dynamic_to_node(msg: &DynamicMessage) -> Result<ProtoNode, WireError> {
+    let mut fields = BTreeMap::new();
+    for (fd, val) in msg.fields() {
+        fields.insert(fd.number(), dynamic_value_to_field_value(val)?);
+    }
+
+    let mut unknown = Vec::new();
+    for (_field_num, set) in msg.unknown_fields() {
+        for u in set.iter() {
+            let (wire_type, raw_bytes): (WireType, Arc<[u8]>) = match &u.data {
+                UnknownFieldData::Varint(v) => {
+                    let mut buf = Vec::with_capacity(10);
+                    encode_varint(*v, &mut buf);
+                    (WireType::Varint, Arc::from(buf))
+                }
+                UnknownFieldData::Fixed64(v) => {
+                    (WireType::Fixed64, Arc::from(v.to_le_bytes().as_slice()))
+                }
+                UnknownFieldData::Fixed32(v) => {
+                    (WireType::Fixed32, Arc::from(v.to_le_bytes().as_slice()))
+                }
+                UnknownFieldData::LengthDelimited(data) => {
+                    (WireType::LengthDelimited, Arc::from(data.as_slice()))
+                }
+                UnknownFieldData::Group(_) => return Err(WireError::UnsupportedWireType(3)),
+            };
+            unknown.push(UnknownField {
+                field_number: u.number,
+                wire_type,
+                raw_bytes,
+            });
+        }
+    }
+
+    Ok(ProtoNode::new(fields, unknown))
+}
+
+fn dynamic_value_to_field_value(val: &ReflectValue) -> Result<FieldValue, WireError> {
+    match val {
+        ReflectValue::Bool(v) => Ok(FieldValue::Scalar(Scalar::Bool(*v))),
+        ReflectValue::I32(v) => Ok(FieldValue::Scalar(Scalar::Int32(*v))),
+        ReflectValue::I64(v) => Ok(FieldValue::Scalar(Scalar::Int64(*v))),
+        ReflectValue::U32(v) => Ok(FieldValue::Scalar(Scalar::Uint32(*v))),
+        ReflectValue::U64(v) => Ok(FieldValue::Scalar(Scalar::Uint64(*v))),
+        ReflectValue::F32(v) => Ok(FieldValue::Scalar(Scalar::Float(*v))),
+        ReflectValue::F64(v) => Ok(FieldValue::Scalar(Scalar::Double(*v))),
+        ReflectValue::EnumNumber(v) => Ok(FieldValue::Scalar(Scalar::Enum(*v))),
+        ReflectValue::String(s) => Ok(FieldValue::string(s.as_str())),
+        ReflectValue::Bytes(b) => Ok(FieldValue::bytes(b.as_ref())),
+        ReflectValue::Message(sub) => {
+            let child = dynamic_to_node(sub)?;
+            Ok(FieldValue::Message(NodeRef::hot(child)))
+        }
+        ReflectValue::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(dynamic_value_to_field_value(item)?);
+            }
+            Ok(FieldValue::repeated(out))
+        }
+        ReflectValue::Map(entries) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in entries {
+                let key = match k {
+                    ReflectMapKey::Bool(b) => MapKey::Bool(*b),
+                    ReflectMapKey::I32(i) => MapKey::Int(i64::from(*i)),
+                    ReflectMapKey::I64(i) => MapKey::Int(*i),
+                    ReflectMapKey::U32(u) => MapKey::Uint(u64::from(*u)),
+                    ReflectMapKey::U64(u) => MapKey::Uint(*u),
+                    ReflectMapKey::String(s) => MapKey::String(s.clone()),
+                };
+                out.insert(key, dynamic_value_to_field_value(v)?);
+            }
+            Ok(FieldValue::Map(out))
+        }
+    }
 }
 
 /// Encode a `ProtoArc` into standard protobuf wire bytes (known fields in ascending
@@ -29,8 +123,13 @@ pub fn to_wire(arc: &ProtoArc) -> Result<Vec<u8>, WireError> {
     Ok(out)
 }
 
-/// Decode raw protobuf wire bytes without a schema descriptor: every field is captured
+/// Decode raw protobuf wire bytes **without** a schema descriptor: every field is captured
 /// losslessly as an `UnknownField` in wire order so `to_wire` round-trips byte-for-byte.
+///
+/// **Note**: Because no schema descriptor is consulted, `from_wire_raw` does **not**
+/// canonicalize wire field ordering; two wire-reordered encodings of the same message will
+/// produce different [`crate::TreeHash`]es under `from_wire_raw`. Use [`from_wire`] (or
+/// [`ProtoArc::from_wire`]) for canonical descriptor-guided decoding.
 pub fn from_wire_raw(mut input: &[u8]) -> Result<ProtoArc, WireError> {
     let mut unknown = Vec::new();
     while !input.is_empty() {

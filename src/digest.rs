@@ -5,31 +5,86 @@ use sha2::{Digest as _, Sha256};
 
 use crate::value::{FieldValue, MapKey, Scalar, UnknownField};
 
-/// Canonical 32-byte SHA-256 content digest of a `ProtoNode` or leaf.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Digest(pub [u8; 32]);
+/// Hash algorithm tag identifying how a [`TreeHash`] was computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum HashAlgorithm {
+    /// SHA-256 (32-byte output).
+    Sha256 = 1,
+}
 
-impl Digest {
-    pub const ZERO: Self = Self([0u8; 32]);
+impl HashAlgorithm {
+    /// Decode a `HashAlgorithm` from its 1-byte discriminant.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Sha256),
+            _ => None,
+        }
+    }
 
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+    /// Short canonical lowercase name for display formatting.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+        }
     }
 }
 
-impl fmt::Debug for Digest {
+/// Algorithm-tagged 32-byte **structural tree hash** of a [`crate::ProtoNode`] or leaf.
+///
+/// A `TreeHash` commits to the decoded structural tree (field numbers, values, child
+/// `TreeHash`es, and preserved unknown fields) — it is **never** a hash of raw protobuf
+/// wire bytes. Two wire encodings of the same message with reordered fields decode via
+/// [`crate::ProtoArc::from_wire`] to identical `ProtoNode`s and therefore the exact same
+/// `TreeHash`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TreeHash {
+    algorithm: HashAlgorithm,
+    bytes: [u8; 32],
+}
+
+impl TreeHash {
+    /// All-zero SHA-256 sentinel hash.
+    pub const ZERO: Self = Self::sha256([0u8; 32]);
+
+    /// Construct a SHA-256 `TreeHash` from raw 32-byte digest output.
+    pub const fn sha256(bytes: [u8; 32]) -> Self {
+        Self {
+            algorithm: HashAlgorithm::Sha256,
+            bytes,
+        }
+    }
+
+    /// Construct a `TreeHash` with an explicit algorithm tag and 32-byte payload.
+    pub const fn new(algorithm: HashAlgorithm, bytes: [u8; 32]) -> Self {
+        Self { algorithm, bytes }
+    }
+
+    /// The hash algorithm used to compute this `TreeHash`.
+    pub const fn algorithm(&self) -> HashAlgorithm {
+        self.algorithm
+    }
+
+    /// The raw 32-byte hash output.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for TreeHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Digest(")?;
-        for b in &self.0[..6] {
+        write!(f, "TreeHash({}:", self.algorithm.as_str())?;
+        for b in &self.bytes[..6] {
             write!(f, "{b:02x}")?;
         }
         write!(f, "..)")
     }
 }
 
-impl fmt::Display for Digest {
+impl fmt::Display for TreeHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for b in &self.0 {
+        write!(f, "{}:", self.algorithm.as_str())?;
+        for b in &self.bytes {
             write!(f, "{b:02x}")?;
         }
         Ok(())
@@ -46,18 +101,20 @@ const TAG_REPEATED: u8 = 0x05;
 const TAG_MAP: u8 = 0x06;
 const TAG_UNKNOWN_SECTION: &[u8] = b"protoarc:v1:unknown";
 
-/// Compute the canonical SHA-256 tree digest of a `ProtoNode`.
+/// Compute the canonical SHA-256 structural [`TreeHash`] of a `ProtoNode`.
 ///
-/// Rules (SPEC.md §3):
-/// - Fields are hashed in ascending protobuf field-number order.
-/// - Default-valued scalars are omitted by invariant before hashing.
-/// - Message children contribute their 32-byte `Digest` (so `Hot` and `Cold` hash identically).
-/// - Map entries are hashed in canonical sorted `MapKey` order.
-/// - Unknown fields are hashed in a dedicated domain-separated section.
+/// 4-part domain-separated layout:
+/// 1. Domain tag (`b"protoarc:v1:message"`).
+/// 2. Field count (`u64` little-endian).
+/// 3. Fields in ascending protobuf field-number order (explicit presence: default scalar/empty
+///    values present in `fields` are hashed directly, distinct from absent fields).
+///    Message children contribute `(TAG_MESSAGE_REF, algorithm_tag, child_hash[32])`, so
+///    `NodeRef::Hot` and `NodeRef::Cold` produce the exact same parent `TreeHash`.
+/// 4. Optional unknown-field section (`b"protoarc:v1:unknown"`, count, raw entries).
 pub(crate) fn hash_node(
     fields: &BTreeMap<u32, FieldValue>,
     unknown: &[UnknownField],
-) -> Digest {
+) -> TreeHash {
     let mut h = Sha256::new();
     h.update(TAG_MESSAGE);
     h.update((fields.len() as u64).to_le_bytes());
@@ -81,7 +138,7 @@ pub(crate) fn hash_node(
     let out = h.finalize();
     let mut bytes = [0u8; 32];
     bytes.copy_from_slice(&out);
-    Digest(bytes)
+    TreeHash::sha256(bytes)
 }
 
 fn hash_field_value(h: &mut Sha256, value: &FieldValue) {
@@ -109,8 +166,9 @@ fn hash_field_value(h: &mut Sha256, value: &FieldValue) {
             h.update(b);
         }
         FieldValue::Message(node_ref) => {
-            h.update([TAG_MESSAGE_REF]);
-            h.update(node_ref.digest().as_bytes());
+            let child_hash = node_ref.tree_hash();
+            h.update([TAG_MESSAGE_REF, child_hash.algorithm() as u8]);
+            h.update(child_hash.as_bytes());
         }
         FieldValue::Repeated(items) => {
             h.update([TAG_REPEATED]);

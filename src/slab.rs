@@ -9,7 +9,7 @@ use memmap2::{Mmap, MmapOptions};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
-use crate::digest::Digest;
+use crate::digest::TreeHash;
 
 const ALIGNMENT: usize = 8;
 
@@ -35,7 +35,7 @@ pub enum SlabError {
 pub struct LeafRef {
     pub offset: usize,
     pub len: usize,
-    pub digest: Digest,
+    pub tree_hash: TreeHash,
 }
 
 /// Append-only builder that writes leaves at 8-byte-aligned offsets into a backing file
@@ -99,11 +99,11 @@ impl SlabBuilder {
         self.file.write_all(bytes)?;
         self.cursor += bytes.len();
 
-        let digest = sha256_bytes(bytes);
+        let tree_hash = sha256_bytes(bytes);
         Ok(LeafRef {
             offset,
             len: bytes.len(),
-            digest,
+            tree_hash,
         })
     }
 
@@ -210,7 +210,7 @@ impl SlabPin {
             slab: Arc::clone(self),
             offset: leaf_ref.offset,
             len: leaf_ref.len,
-            digest: leaf_ref.digest,
+            tree_hash: leaf_ref.tree_hash,
         })
     }
 
@@ -240,7 +240,7 @@ pub struct FrozenLeaf {
     slab: Arc<SlabPin>,
     offset: usize,
     len: usize,
-    digest: Digest,
+    tree_hash: TreeHash,
 }
 
 impl fmt::Debug for FrozenLeaf {
@@ -248,14 +248,14 @@ impl fmt::Debug for FrozenLeaf {
         f.debug_struct("FrozenLeaf")
             .field("offset", &self.offset)
             .field("len", &self.len)
-            .field("digest", &self.digest)
+            .field("tree_hash", &self.tree_hash)
             .finish()
     }
 }
 
 impl PartialEq for FrozenLeaf {
     fn eq(&self, other: &Self) -> bool {
-        self.digest == other.digest && self.as_bytes() == other.as_bytes()
+        self.tree_hash == other.tree_hash && self.as_bytes() == other.as_bytes()
     }
 }
 
@@ -278,13 +278,18 @@ impl FrozenLeaf {
         self.len == 0
     }
 
-    pub fn digest(&self) -> Digest {
-        self.digest
+    pub fn tree_hash(&self) -> TreeHash {
+        self.tree_hash
     }
 
     /// Zero-copy read-only byte slice borrowing directly from the `SlabPin`.
     pub fn as_bytes(&self) -> &[u8] {
         &self.slab.mmap[self.offset..self.offset + self.len]
+    }
+
+    /// Zero-copy `buffa::MessageView<'a>` borrowing directly from the read-only `SlabPin`.
+    pub fn as_buffa_view<'a, M: buffa::MessageView<'a>>(&'a self) -> Result<M, buffa::DecodeError> {
+        M::decode_view(self.as_bytes())
     }
 
     /// Zero-copy 8-byte-aligned `&[f64]` view if the leaf length is a multiple of 8
@@ -328,9 +333,9 @@ impl FrozenLeaf {
     }
 }
 
-fn sha256_bytes(bytes: &[u8]) -> Digest {
+fn sha256_bytes(bytes: &[u8]) -> TreeHash {
     let out = Sha256::digest(bytes);
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&out);
-    Digest(arr)
+    TreeHash::sha256(arr)
 }

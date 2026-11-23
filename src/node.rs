@@ -4,11 +4,12 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::diff::{EditOp, FieldDiff};
-use crate::digest::{Digest, hash_node};
+use crate::digest::{TreeHash, hash_node};
 use crate::path::{FieldMask, FieldPath, MaskDescent, PathStep, Subscript};
 use crate::proof::{FieldProof, prove_path};
 use crate::store::{BlockStore, DecodeOptions, dehydrate_node, load_node_with};
 use crate::value::{FieldValue, MapKey, UnknownField};
+use crate::wire::{WireError, from_wire};
 
 /// Errors returned by `ProtoArc` operations (`get`, `fork`, `hydrate_path`, `from_cold`, `prove`).
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -16,7 +17,7 @@ pub enum ArcError {
     #[error("empty field path")]
     EmptyPath,
     #[error("cannot descend into cold node {0} without hydration")]
-    ColdNode(Digest),
+    ColdNode(TreeHash),
     #[error("field {field_number} not found")]
     FieldNotFound { field_number: u32 },
     #[error("field {field_number} is not a message")]
@@ -30,9 +31,12 @@ pub enum ArcError {
     #[error("map key {key:?} not found")]
     MissingMapKey { key: MapKey },
     #[error("block {0} not found in store")]
-    MissingBlock(Digest),
+    MissingBlock(TreeHash),
     #[error("corrupt block: expected {expected}, got {actual}")]
-    CorruptBlock { expected: Digest, actual: Digest },
+    CorruptBlock {
+        expected: TreeHash,
+        actual: TreeHash,
+    },
     #[error("failed to decode block: {0}")]
     DecodeBlock(String),
 }
@@ -41,7 +45,7 @@ pub enum ArcError {
 #[derive(Debug, Clone)]
 pub enum NodeRef {
     Hot(Arc<ProtoNode>),
-    Cold(Digest),
+    Cold(TreeHash),
 }
 
 impl NodeRef {
@@ -49,10 +53,10 @@ impl NodeRef {
         Self::Hot(Arc::new(node))
     }
 
-    pub fn digest(&self) -> Digest {
+    pub fn tree_hash(&self) -> TreeHash {
         match self {
-            Self::Hot(n) => n.digest(),
-            Self::Cold(d) => *d,
+            Self::Hot(n) => n.tree_hash(),
+            Self::Cold(h) => *h,
         }
     }
 
@@ -71,22 +75,26 @@ impl NodeRef {
         }
     }
 
-    /// Collapse a `Hot` node into a `Cold(Digest)` commitment.
+    /// Collapse a `Hot` node into a `Cold(TreeHash)` commitment.
     pub fn dehydrate(&self) -> Self {
-        Self::Cold(self.digest())
+        Self::Cold(self.tree_hash())
     }
 }
 
 impl PartialEq for NodeRef {
     fn eq(&self, other: &Self) -> bool {
-        self.ptr_eq(other) || self.digest() == other.digest()
+        self.ptr_eq(other) || self.tree_hash() == other.tree_hash()
     }
 }
 
 /// Immutable, canonically hashed protobuf message node.
+///
+/// Field presence is explicit (aligned with Protobuf Edition 2023 / `proto3 optional`):
+/// default scalar or empty values (`0`, `false`, `""`, `b""`) stored in `fields` are
+/// preserved and hashed distinctly from absent fields.
 #[derive(Debug, Clone)]
 pub struct ProtoNode {
-    digest: Digest,
+    tree_hash: TreeHash,
     fields: BTreeMap<u32, FieldValue>,
     unknown: Vec<UnknownField>,
 }
@@ -96,19 +104,21 @@ impl ProtoNode {
         Self::new(BTreeMap::new(), Vec::new())
     }
 
-    /// Construct a canonical `ProtoNode`, omitting proto3-default values before hashing.
-    pub fn new(mut fields: BTreeMap<u32, FieldValue>, unknown: Vec<UnknownField>) -> Self {
-        fields.retain(|_, v| !v.is_proto3_default());
-        let digest = hash_node(&fields, &unknown);
+    /// Construct a `ProtoNode`, preserving all explicitly present fields (including
+    /// default values such as `0`, `false`, `""`, `b""`) and computing its structural
+    /// [`TreeHash`].
+    pub fn new(fields: BTreeMap<u32, FieldValue>, unknown: Vec<UnknownField>) -> Self {
+        let tree_hash = hash_node(&fields, &unknown);
         Self {
-            digest,
+            tree_hash,
             fields,
             unknown,
         }
     }
 
-    pub fn digest(&self) -> Digest {
-        self.digest
+    /// Structural [`TreeHash`] of this node (never a raw wire-bytes hash).
+    pub fn tree_hash(&self) -> TreeHash {
+        self.tree_hash
     }
 
     pub fn fields(&self) -> &BTreeMap<u32, FieldValue> {
@@ -138,7 +148,7 @@ impl Default for ProtoArc {
 
 impl PartialEq for ProtoArc {
     fn eq(&self, other: &Self) -> bool {
-        self.ptr_eq(other) || self.digest() == other.digest()
+        self.ptr_eq(other) || self.tree_hash() == other.tree_hash()
     }
 }
 
@@ -159,12 +169,25 @@ impl ProtoArc {
         Self { root: node }
     }
 
+    /// Descriptor-guided protobuf wire decoding via `buffa-reflect`.
+    ///
+    /// Decodes `bytes` against `desc` into structured `ProtoNode`s so two wire-reordered
+    /// encodings of the same message produce identical `ProtoNode`s and identical
+    /// [`TreeHash`]es.
+    pub fn from_wire(
+        desc: &buffa_reflect::MessageDescriptor,
+        bytes: &[u8],
+    ) -> Result<Self, WireError> {
+        from_wire(desc, bytes)
+    }
+
     pub fn root(&self) -> &Arc<ProtoNode> {
         &self.root
     }
 
-    pub fn digest(&self) -> Digest {
-        self.root.digest()
+    /// Structural [`TreeHash`] of the root node (never a raw wire-bytes hash).
+    pub fn tree_hash(&self) -> TreeHash {
+        self.root.tree_hash()
     }
 
     /// `O(1)` pointer equality check between two `ProtoArc` roots.
@@ -197,28 +220,28 @@ impl ProtoArc {
     }
 
     /// Returns a pruned `ProtoArc` retaining only paths in `mask`.
-    /// Untouched child messages are collapsed to `NodeRef::Cold(Digest)` so the
-    /// projected tree preserves the exact canonical root digest of sub-message commitments.
+    /// Untouched child messages are collapsed to `NodeRef::Cold(TreeHash)` so the
+    /// projected tree preserves the exact structural `TreeHash` of sub-message commitments.
     pub fn project(&self, mask: &FieldMask) -> Self {
         Self {
             root: project_node(&self.root, mask),
         }
     }
 
-    /// Persist all reachable `Hot` nodes into `store` and return the canonical root `Digest`.
-    pub fn dehydrate(&self, store: &impl BlockStore) -> Digest {
+    /// Persist all reachable `Hot` nodes into `store` and return the structural root [`TreeHash`].
+    pub fn dehydrate(&self, store: &impl BlockStore) -> TreeHash {
         dehydrate_node(&self.root, store)
     }
 
     /// Load a root `ProtoNode` from `store` with default (untrusted) options, leaving child
-    /// message references `Cold(Digest)`.
-    pub fn from_cold(root: Digest, store: &impl BlockStore) -> Result<Self, ArcError> {
+    /// message references `Cold(TreeHash)`.
+    pub fn from_cold(root: TreeHash, store: &impl BlockStore) -> Result<Self, ArcError> {
         Self::from_cold_with(root, store, &DecodeOptions::untrusted())
     }
 
     /// Load a root `ProtoNode` from `store` using explicit `DecodeOptions`.
     pub fn from_cold_with(
-        root: Digest,
+        root: TreeHash,
         store: &impl BlockStore,
         opts: &DecodeOptions,
     ) -> Result<Self, ArcError> {
@@ -228,7 +251,7 @@ impl ProtoArc {
         })
     }
 
-    /// Hydrate only the `Cold(Digest)` nodes along `path` from `store` using default
+    /// Hydrate only the `Cold(TreeHash)` nodes along `path` from `store` using default
     /// (untrusted) options, keeping untouched sibling sub-messages `Cold`.
     pub fn hydrate_path(
         &self,
@@ -238,7 +261,7 @@ impl ProtoArc {
         self.hydrate_path_with(path, store, &DecodeOptions::untrusted())
     }
 
-    /// Hydrate only the `Cold(Digest)` nodes along `path` from `store` using explicit
+    /// Hydrate only the `Cold(TreeHash)` nodes along `path` from `store` using explicit
     /// `DecodeOptions` (e.g. `DecodeOptions::trusted()` for trusted local stores).
     pub fn hydrate_path_with(
         &self,
@@ -317,10 +340,10 @@ fn apply_steps(
     if tail.is_empty() {
         match &head.subscript {
             None => match op {
-                EditOp::Set(v) if !v.is_proto3_default() => {
+                EditOp::Set(v) => {
                     fields.insert(head.field_number, v.clone());
                 }
-                EditOp::Set(_) | EditOp::Remove => {
+                EditOp::Remove => {
                     fields.remove(&head.field_number);
                 }
             },
@@ -463,9 +486,9 @@ fn project_node(node: &Arc<ProtoNode>, mask: &FieldMask) -> Arc<ProtoNode> {
                 }
             },
             MaskDescent::None => {
-                // Collapse untouched sub-messages into Cold(Digest) commitments so
+                // Collapse untouched sub-messages into Cold(TreeHash) commitments so
                 // parent hash invariants stay inspectable; keep non-message fields omitted
-                // only when pruning strictly, or retain Cold(Digest) for messages.
+                // only when pruning strictly, or retain Cold(TreeHash) for messages.
                 if let FieldValue::Message(nref) = value {
                     fields.insert(field_number, FieldValue::Message(nref.dehydrate()));
                 }

@@ -2,6 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use buffa::Message as _;
+use buffa_descriptor::generated::descriptor::{
+    FieldDescriptorProto, FieldDescriptorProtoView, field_descriptor_proto,
+};
 use protoarc::{
     FieldPath, FieldValue, MemStore, NodeRef, ProtoArc, ProtoNode, SlabBuilder, SlabPin, to_wire,
     verify_proof,
@@ -58,7 +62,7 @@ fn slab_pin_8_byte_alignment_and_zero_copy_slices() {
 }
 
 #[test]
-fn frozen_bytes_and_inline_bytes_produce_identical_canonical_digest() {
+fn frozen_bytes_and_inline_bytes_produce_identical_tree_hash() {
     let payload: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
     let frozen = SlabPin::freeze_bytes(&payload).expect("freeze_bytes succeeds");
     assert_eq!(frozen.as_bytes(), payload.as_slice());
@@ -85,26 +89,62 @@ fn frozen_bytes_and_inline_bytes_produce_identical_canonical_digest() {
     let arc_inline = ProtoArc::new(root_inline, vec![]);
     let arc_frozen = ProtoArc::new(root_frozen, vec![]);
 
-    // Canonical digests and ProtoArc equality must be identical.
-    assert_eq!(arc_inline.digest(), arc_frozen.digest());
+    // Structural tree hashes and ProtoArc equality must be identical.
+    assert_eq!(arc_inline.tree_hash(), arc_frozen.tree_hash());
     assert_eq!(arc_inline, arc_frozen);
 
     // Wire encoding must also be byte-for-byte identical.
     assert_eq!(to_wire(&arc_inline).unwrap(), to_wire(&arc_frozen).unwrap());
 
-    // Dehydrating the frozen tree and hydrating it back preserves exact digest.
+    // Dehydrating the frozen tree and hydrating it back preserves exact tree hash.
     let store = MemStore::new();
     let root = arc_frozen.dehydrate(&store);
-    assert_eq!(root, arc_inline.digest());
+    assert_eq!(root, arc_inline.tree_hash());
     let rehydrated = ProtoArc::from_cold(root, &store)
         .unwrap()
         .hydrate_path(&FieldPath::fields(&[2, 1]), &store)
         .unwrap();
-    assert_eq!(rehydrated.digest(), arc_inline.digest());
+    assert_eq!(rehydrated.tree_hash(), arc_inline.tree_hash());
 
-    // Merkle inclusion proof generated from the frozen tree verifies against inline root digest.
+    // Merkle inclusion proof generated from the frozen tree verifies against inline root hash.
     let proof = arc_frozen.prove(&FieldPath::fields(&[2, 1])).unwrap();
-    assert!(verify_proof(arc_inline.digest(), &proof));
+    assert!(verify_proof(arc_inline.tree_hash(), &proof));
+}
+
+#[test]
+fn frozen_leaf_as_buffa_view_borrows_zero_copy_from_slab_pin() {
+    let msg = FieldDescriptorProto {
+        name: Some("zero_copy_field_name".to_owned()),
+        number: Some(42),
+        label: Some(field_descriptor_proto::Label::LABEL_OPTIONAL),
+        r#type: Some(field_descriptor_proto::Type::TYPE_STRING),
+        json_name: Some("zeroCopyFieldName".to_owned()),
+        ..Default::default()
+    };
+    let encoded = msg.encode_to_vec();
+
+    let frozen = SlabPin::freeze_bytes(&encoded).expect("freeze encoded message");
+    let view: FieldDescriptorProtoView<'_> = frozen
+        .as_buffa_view()
+        .expect("as_buffa_view decodes zero-copy");
+
+    assert_eq!(view.name, Some("zero_copy_field_name"));
+    assert_eq!(view.number, Some(42));
+    assert_eq!(view.json_name, Some("zeroCopyFieldName"));
+
+    // Verify true zero-copy borrowing: `&str` slices point directly inside the mmap range.
+    let slab_start = frozen.as_bytes().as_ptr() as usize;
+    let slab_end = slab_start + frozen.len();
+    let name_ptr = view.name.unwrap().as_ptr() as usize;
+    let json_ptr = view.json_name.unwrap().as_ptr() as usize;
+    assert!(
+        (slab_start..slab_end).contains(&name_ptr),
+        "view.name must borrow directly from SlabPin mmap"
+    );
+    assert!(
+        (slab_start..slab_end).contains(&json_ptr),
+        "view.json_name must borrow directly from SlabPin mmap"
+    );
 }
 
 #[test]

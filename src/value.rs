@@ -140,18 +140,4 @@ impl FieldValue {
     pub fn repeated(items: Vec<FieldValue>) -> Self {
         Self::Repeated(Arc::from(items))
     }
-
-    /// Returns `true` if this value should be omitted under proto3 canonical default rules.
-    pub fn is_proto3_default(&self) -> bool {
-        match self {
-            Self::Scalar(s) => s.is_default(),
-            Self::Bytes(b) => b.is_empty(),
-            #[cfg(feature = "mmap")]
-            Self::FrozenBytes(leaf) => leaf.is_empty(),
-            Self::String(s) => s.is_empty(),
-            Self::Message(_) => false,
-            Self::Repeated(items) => items.is_empty(),
-            Self::Map(entries) => entries.is_empty(),
-        }
-    }
 }

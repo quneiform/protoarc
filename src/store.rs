@@ -1,20 +1,20 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
-use crate::digest::Digest;
+use crate::digest::{HashAlgorithm, TreeHash};
 use crate::node::{ArcError, NodeRef, ProtoNode};
 use crate::value::{FieldValue, MapKey, Scalar, UnknownField, WireType};
 
 /// Content-addressed block storage for dehydrated `ProtoNode`s.
 pub trait BlockStore {
-    fn get(&self, digest: &Digest) -> Option<Arc<[u8]>>;
-    fn put(&self, digest: Digest, bytes: Arc<[u8]>);
+    fn get(&self, hash: &TreeHash) -> Option<Arc<[u8]>>;
+    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>);
 }
 
-/// Thread-safe in-memory `BlockStore` backed by `RwLock<HashMap<Digest, Arc<[u8]>>>`.
+/// Thread-safe in-memory `BlockStore` backed by `RwLock<HashMap<TreeHash, Arc<[u8]>>>`.
 #[derive(Debug, Default)]
 pub struct MemStore {
-    blocks: RwLock<HashMap<Digest, Arc<[u8]>>>,
+    blocks: RwLock<HashMap<TreeHash, Arc<[u8]>>>,
 }
 
 impl MemStore {
@@ -30,33 +30,33 @@ impl MemStore {
         self.len() == 0
     }
 
-    pub fn contains(&self, digest: &Digest) -> bool {
+    pub fn contains(&self, hash: &TreeHash) -> bool {
         self.blocks
             .read()
             .expect("MemStore lock poisoned")
-            .contains_key(digest)
+            .contains_key(hash)
     }
 }
 
 impl BlockStore for MemStore {
-    fn get(&self, digest: &Digest) -> Option<Arc<[u8]>> {
+    fn get(&self, hash: &TreeHash) -> Option<Arc<[u8]>> {
         self.blocks
             .read()
             .expect("MemStore lock poisoned")
-            .get(digest)
+            .get(hash)
             .cloned()
     }
 
-    fn put(&self, digest: Digest, bytes: Arc<[u8]>) {
+    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) {
         self.blocks
             .write()
             .expect("MemStore lock poisoned")
-            .insert(digest, bytes);
+            .insert(hash, bytes);
     }
 }
 
-// Binary block format magic + version tag.
-const BLOCK_MAGIC: &[u8; 4] = b"PAB1";
+// Binary block format magic + version tag (v2: algorithm-tagged TreeHash).
+const BLOCK_MAGIC: &[u8; 4] = b"PAB2";
 
 const VAL_SCALAR: u8 = 0x01;
 const VAL_BYTES: u8 = 0x02;
@@ -90,10 +90,10 @@ pub const DEFAULT_MAX_DECODE_DEPTH: usize = 64;
 pub struct DecodeOptions {
     /// Maximum nested collection/value recursion depth (`None` disables the depth cap).
     pub max_depth: Option<usize>,
-    /// Verify the decoded node's hash against the requested `Digest` when loading from a
-    /// `BlockStore`. Set `true` for untrusted inputs; set `false` only for trusted local
-    /// stores (e.g. to measure trusted vs. untrusted hydration cost).
-    pub verify_digest: bool,
+    /// Verify the decoded node's structural [`TreeHash`] against the requested hash when
+    /// loading from a `BlockStore`. Set `true` for untrusted inputs; set `false` only for
+    /// trusted local stores (e.g. to measure trusted vs. untrusted hydration cost).
+    pub verify_hash: bool,
 }
 
 impl Default for DecodeOptions {
@@ -103,20 +103,20 @@ impl Default for DecodeOptions {
 }
 
 impl DecodeOptions {
-    /// Safe defaults for untrusted inputs (`max_depth = Some(64)`, `verify_digest = true`).
+    /// Safe defaults for untrusted inputs (`max_depth = Some(64)`, `verify_hash = true`).
     pub const fn untrusted() -> Self {
         Self {
             max_depth: Some(DEFAULT_MAX_DECODE_DEPTH),
-            verify_digest: true,
+            verify_hash: true,
         }
     }
 
-    /// Fast path for trusted local stores (`max_depth = Some(64)`, `verify_digest = false`).
+    /// Fast path for trusted local stores (`max_depth = Some(64)`, `verify_hash = false`).
     /// Length-vs-buffer bounds remain strictly enforced.
     pub const fn trusted() -> Self {
         Self {
             max_depth: Some(DEFAULT_MAX_DECODE_DEPTH),
-            verify_digest: false,
+            verify_hash: false,
         }
     }
 
@@ -127,11 +127,11 @@ impl DecodeOptions {
     }
 }
 
-/// Persist `node` and all reachable `Hot` descendants into `store`, returning `node.digest()`.
-pub(crate) fn dehydrate_node(node: &ProtoNode, store: &impl BlockStore) -> Digest {
-    let digest = node.digest();
-    if store.get(&digest).is_some() {
-        return digest;
+/// Persist `node` and all reachable `Hot` descendants into `store`, returning `node.tree_hash()`.
+pub(crate) fn dehydrate_node(node: &ProtoNode, store: &impl BlockStore) -> TreeHash {
+    let hash = node.tree_hash();
+    if store.get(&hash).is_some() {
+        return hash;
     }
 
     for value in node.fields().values() {
@@ -139,8 +139,8 @@ pub(crate) fn dehydrate_node(node: &ProtoNode, store: &impl BlockStore) -> Diges
     }
 
     let bytes = encode_node_block(node);
-    store.put(digest, Arc::from(bytes));
-    digest
+    store.put(hash, Arc::from(bytes));
+    hash
 }
 
 fn dehydrate_value(value: &FieldValue, store: &impl BlockStore) {
@@ -169,22 +169,23 @@ fn dehydrate_value(value: &FieldValue, store: &impl BlockStore) {
 
 /// Load a single `ProtoNode` from `store` using explicit `DecodeOptions`.
 pub(crate) fn load_node_with(
-    digest: Digest,
+    hash: TreeHash,
     store: &impl BlockStore,
     opts: &DecodeOptions,
 ) -> Result<ProtoNode, ArcError> {
-    let bytes = store.get(&digest).ok_or(ArcError::MissingBlock(digest))?;
+    let bytes = store.get(&hash).ok_or(ArcError::MissingBlock(hash))?;
     let node = decode_node_block_with(&bytes, opts)?;
-    if opts.verify_digest && node.digest() != digest {
+    if opts.verify_hash && node.tree_hash() != hash {
         return Err(ArcError::CorruptBlock {
-            expected: digest,
-            actual: node.digest(),
+            expected: hash,
+            actual: node.tree_hash(),
         });
     }
     Ok(node)
 }
 
-/// Encode a `ProtoNode` into deterministic block bytes (child messages encoded as 32-byte `Digest`s).
+/// Encode a `ProtoNode` into deterministic block bytes (child messages encoded as
+/// algorithm-tagged [`TreeHash`]es).
 pub fn encode_node_block(node: &ProtoNode) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(BLOCK_MAGIC);
@@ -277,8 +278,10 @@ fn encode_value(value: &FieldValue, out: &mut Vec<u8>) {
             write_bytes(out, s.as_bytes());
         }
         FieldValue::Message(nref) => {
+            let h = nref.tree_hash();
             out.push(VAL_MESSAGE);
-            out.extend_from_slice(nref.digest().as_bytes());
+            out.push(h.algorithm() as u8);
+            out.extend_from_slice(h.as_bytes());
         }
         FieldValue::Repeated(items) => {
             out.push(VAL_REPEATED);
@@ -321,10 +324,13 @@ fn decode_value(
             Ok(FieldValue::string(s))
         }
         VAL_MESSAGE => {
+            let alg_raw = read_u8(input)?;
+            let alg = HashAlgorithm::from_u8(alg_raw)
+                .ok_or_else(|| ArcError::DecodeBlock(format!("unknown hash algorithm {alg_raw}")))?;
             let raw = take_exact(input, 32)?;
             let mut arr = [0u8; 32];
             arr.copy_from_slice(raw);
-            Ok(FieldValue::Message(NodeRef::Cold(Digest(arr))))
+            Ok(FieldValue::Message(NodeRef::Cold(TreeHash::new(alg, arr))))
         }
         VAL_REPEATED => {
             let count = read_usize(input)?;

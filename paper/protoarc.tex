@@ -1,0 +1,304 @@
+% Options for packages loaded elsewhere
+\PassOptionsToPackage{unicode}{hyperref}
+\PassOptionsToPackage{hyphens}{url}
+\documentclass[
+  twocolumn,
+  10pt]{article}
+\usepackage{xcolor}
+\usepackage[margin=0.62in,columnsep=0.24in]{geometry}
+\usepackage{amsmath,amssymb}
+\setcounter{secnumdepth}{-\maxdimen} % remove section numbering
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+  \usepackage[utf8]{inputenc}
+  \usepackage{textcomp} % provide euro and other symbols
+\else % if luatex or xetex
+  \usepackage{unicode-math} % this also loads fontspec
+  \defaultfontfeatures{Scale=MatchLowercase}
+  \defaultfontfeatures[\rmfamily]{Ligatures=TeX,Scale=1}
+\fi
+\usepackage{lmodern}
+\ifPDFTeX\else
+  % xetex/luatex font selection
+\fi
+% Use upquote if available, for straight quotes in verbatim environments
+\IfFileExists{upquote.sty}{\usepackage{upquote}}{}
+\IfFileExists{microtype.sty}{% use microtype if available
+  \usepackage[]{microtype}
+  \UseMicrotypeSet[protrusion]{basicmath} % disable protrusion for tt fonts
+}{}
+\makeatletter
+\@ifundefined{KOMAClassName}{% if non-KOMA class
+  \IfFileExists{parskip.sty}{%
+    \usepackage{parskip}
+  }{% else
+    \setlength{\parindent}{0pt}
+    \setlength{\parskip}{6pt plus 2pt minus 1pt}}
+}{% if KOMA class
+  \KOMAoptions{parskip=half}}
+\makeatother
+\setlength{\emergencystretch}{3em} % prevent overfull lines
+\providecommand{\tightlist}{%
+  \setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}{-1.6ex \@plus -0.5ex \@minus -0.2ex}{0.7ex \@plus 0.2ex}{\normalfont\normalsize\bfseries}}
+\makeatother
+\setlength{\parskip}{2pt}
+\setlength{\parindent}{0.9em}
+\pagestyle{empty}
+\sloppy
+\usepackage{bookmark}
+\IfFileExists{xurl.sty}{\usepackage{xurl}}{} % add URL line breaks if available
+\urlstyle{same}
+% fallback for those not using the hyperref driver hyperxmp:
+\makeatletter
+\@ifundefined{xmpquote}{\newcommand{\xmpquote}[1]{#1}}{}
+\makeatother
+\hypersetup{
+  pdfauthor={Quneiform Systems},
+  hidelinks,
+  pdfcreator={LaTeX via pandoc}}
+
+\title{\textbf{protoarc: Immutable Copy-on-Write Protobuf Trees with Structural Merkle Hashing}}
+\author{Quneiform Systems}
+\date{v0.1 Technical Note}
+
+\begin{document}
+\maketitle
+\begin{abstract}
+Streaming state manifolds that evaluate standing derivations,
+speculative previews, and multi-frontier histories over structured
+Protocol Buffer values suffer severe memory and CPU overhead when every
+field edit clones or re-serializes entire messages. We present
+\texttt{protoarc}, a standalone Rust crate implementing immutable,
+structurally shared, content-addressed protobuf trees
+(\texttt{ProtoArc}). Each \texttt{ProtoNode} preserves explicit field
+presence (aligned with Protobuf Edition\textasciitilde2023), carries an
+algorithm-tagged 4-part structural \texttt{TreeHash}, and supports
+\texttt{NodeRef::Hot}/\texttt{Cold} commitments with identical parent
+hashes. Native 4-ary Merkle bucketing provides \(O(\log_4 N)\)
+copy-on-write forks and inclusion proofs for wide collections. Always-on
+\texttt{buffa-reflect} integration canonicalizes wire-reordered inputs,
+while an optional read-only \texttt{mmap} slab (\texttt{SlabPin})
+enables zero-copy \texttt{buffa::MessageView} reads. Standalone
+benchmarks across 5,000 forked trees show 14\(\times\)--193\(\times\)
+heap reduction and 32\(\times\) less node churn with 4-ary buckets;
+contrasting in-situ Frontier measurements reveal that retained posit
+logs dominate whole-process RAM unless offloaded, clarifying the
+architectural boundary between state trees and log storage.
+\end{abstract}
+
+\section{1. Introduction \& Motivation}\label{introduction-motivation}
+
+Multi-frontier streaming manifolds maintain many concurrent, branching
+views of structured domain state---such as CAD/IFC assemblies, 3D
+scenes, and financial deployments---where each frontier advances by
+admitting typed diffs (\emph{posits}) and evaluating standing
+derivations or speculative previews. When domain objects are represented
+as standard mutable Protocol Buffer structs or opaque serialized byte
+buffers, branching a frontier or applying a single-field edit forces
+\(O(|M|)\) message cloning, full re-serialization, and \(O(|M|)\)
+equality checks across untouched subtrees.
+
+\texttt{protoarc} addresses this gap by modeling each protobuf message
+as an \textbf{immutable, structurally shared, content-addressed field
+tree} (\texttt{ProtoArc}). Applying a targeted diff via
+\texttt{fork(prior,\ diff)} copies only the \(O(\text{depth})\) spine
+along edited paths while sharing untouched siblings by \texttt{Arc}
+pointer in memory and by 32-byte structural \texttt{TreeHash} in a
+\texttt{BlockStore}. Subtree equality reduces to \(O(1)\)
+\texttt{Arc::ptr\_eq} (hot) or \texttt{TreeHash} comparison (cold).
+Critically, \texttt{protoarc} is a pure synchronous state-value layer:
+it performs no network I/O, no cross-object orchestration, and does not
+replace an ordered posit journal.
+
+\section{2. Data Model}\label{data-model}
+
+A \texttt{ProtoArc} wraps an
+\texttt{Arc\textless{}ProtoNode\textgreater{}} root. Each
+\texttt{ProtoNode} stores: (1) its eagerly computed algorithm-tagged
+\texttt{TreeHash}, (2) a
+\texttt{BTreeMap\textless{}u32,\ FieldValue\textgreater{}} keyed by
+ascending protobuf field number, and (3) a
+\texttt{Vec\textless{}UnknownField\textgreater{}} preserving
+unrecognized wire tags for lossless round-trips. Child messages are held
+through \texttt{NodeRef}:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{\texttt{NodeRef::Hot(Arc\textless{}ProtoNode\textgreater{})}}:
+  in-memory structurally shared child (\(O(1)\) clone and
+  \texttt{ptr\_eq}).
+\item
+  \textbf{\texttt{NodeRef::Cold(TreeHash)}}: dehydrated commitment to a
+  node in a \texttt{BlockStore}, hydrated lazily via
+  \texttt{hydrate\_path}.
+\end{itemize}
+
+\textbf{Explicit Field Presence.} Aligned with Protobuf
+Edition\textasciitilde2023 and \texttt{proto3\ optional},
+\texttt{ProtoNode} preserves explicitly set default values
+(\texttt{Scalar::Int32(0)}, \texttt{Scalar::Bool(false)}, \texttt{""},
+\texttt{b""}) in \texttt{fields}, keeping \texttt{EditOp::Set(0)}
+strictly distinct from \texttt{EditOp::Remove} in both \texttt{get()}
+and \texttt{TreeHash}.
+
+\textbf{Paths, Masks, and COW \texttt{fork}.} Addressing uses numbered
+\texttt{FieldPath}s (\texttt{Vec\textless{}PathStep\textgreater{}}, each
+carrying a \texttt{field\_number} and optional \texttt{Subscript::Index}
+or \texttt{Subscript::Key}), matching \texttt{buf.validate.FieldPath}
+without string parsing. \texttt{FieldDiff::intersects} tests overlap
+against a \texttt{FieldMask} in \(O(|\text{diff}| \cdot |\text{mask}|)\)
+without traversing the tree. \texttt{ProtoArc::fork} clones only the
+\(O(\text{depth})\) nodes along modified paths; untouched child messages
+keep identical \texttt{Arc} pointers. \texttt{ProtoArc::project} prunes
+unselected fields and collapses untouched sub-messages to
+\texttt{NodeRef::Cold(TreeHash)}.
+
+\section{\texorpdfstring{3. 4-Tuple Merkle Encoding \& \(O(\log_4 N)\)
+Collections}{3. 4-Tuple Merkle Encoding \& O(\textbackslash log\_4 N) Collections}}\label{tuple-merkle-encoding-olog_4-n-collections}
+
+Standard protobuf wire encoding is non-canonical: field order, map entry
+order, and varint representations vary across encoders.
+\texttt{protoarc} therefore defines \texttt{TreeHash} as an
+algorithm-tagged pair (\texttt{HashAlgorithm::Sha256\ =\ 1},
+\texttt{{[}u8;\ 32{]}}) computing a \textbf{structural tree hash} over
+the decoded \texttt{ProtoNode}, never a hash of raw wire bytes.
+
+\textbf{4-Part Node Hash.} Each \texttt{ProtoNode} hashes a
+domain-separated 4-part sequence: \{\small \[
+\begin{aligned}
+\mathrm{TreeHash}(N) &= \mathrm{SHA256}\big(\,
+  \text{1.\ } \texttt{"protoarc:v1:message"}, \\
+&\quad \text{2.\ } |N.\text{fields}|_{\text{le64}},\;
+  \text{3.\ } [(f_{\text{le32}}, \text{tag}_8, \mathrm{enc}(v))]_{f \in \text{asc}}, \\
+&\quad \text{4.\ } \mathrm{opt}(\texttt{"protoarc:v1:unknown"}, |U|_{\text{le64}}, U)\big).
+\end{aligned}
+\] \} Kind tags separate scalars (\texttt{0x01}), bytes /
+\texttt{FrozenBytes} (\texttt{0x02}), strings (\texttt{0x03}), message
+refs (\texttt{0x04}), repeated lists (\texttt{0x05}), and maps
+(\texttt{0x06}, sorted by canonical \texttt{MapKey}). A
+\texttt{FieldValue::Message} contributes
+\texttt{(0x04,\ alg,\ child\_hash{[}32{]})}, guaranteeing
+\textbf{\texttt{Hot}/\texttt{Cold} hash invariance}: dehydrating any
+subtree to \texttt{NodeRef::Cold} leaves every ancestor
+\texttt{TreeHash} bit-for-bit unchanged.
+
+\textbf{4-Tuple Inclusion Proof.} \texttt{ProtoArc::prove} emits a
+self-contained \texttt{FieldProof} whose per-level \texttt{ProofStep} is
+a 4-tuple of \texttt{step} (\texttt{PathStep}),
+\texttt{sibling\_fields}, \texttt{collection\_siblings}, and
+\texttt{unknown}, with all sibling child messages dehydrated to
+\texttt{Cold(TreeHash)}. \texttt{verify\_proof} reconstructs each
+\texttt{ProtoNode} bottom-up from the leaf value and checks equality
+with \texttt{root}, rejecting any tampered value, index, sibling, or
+path.
+
+\textbf{4-Ary Merkle Collections.} Rehashing a flat \texttt{Repeated}
+field on a single-element edit costs \(O(N)\).
+\texttt{merkle\_collection} provides \texttt{build\_4ary\_merkle\_tree}
+and \texttt{merkle\_4ary\_path}, grouping leaf \texttt{ProtoNode}s into
+balanced 4-ary internal \texttt{ProtoNode} buckets using field numbers
+\texttt{1..=4}. Editing one leaf among \(N\) elements clones and
+rehashes only \(\lceil \log_4 N \rceil + 1\) nodes (e.g., 5 nodes for
+\(N=256\)), shares the 3 untouched sibling subtrees at every level by
+\texttt{Arc::ptr\_eq}, and produces \(O(\log_4 N)\) \texttt{FieldProof}s
+with at most 3 sibling hashes per level.
+
+\section{\texorpdfstring{4. \texttt{buffa} Interop, Frozen-Leaf
+\texttt{mmap}, \&
+Safety}{4. buffa Interop, Frozen-Leaf mmap, \& Safety}}\label{buffa-interop-frozen-leaf-mmap-safety}
+
+\textbf{Descriptor-Guided Decoding.} \texttt{protoarc} depends
+unconditionally on \texttt{buffa} and \texttt{buffa-reflect} (v0.9.2).
+\texttt{ProtoArc::from\_wire} decodes wire payloads against a
+\texttt{MessageDescriptor} via \texttt{DynamicMessage} into canonical
+\texttt{BTreeMap}-ordered \texttt{ProtoNode}s and sorted maps.
+Consequently, two wire-reordered encodings of the same protobuf message
+decode to identical \texttt{ProtoNode}s and identical
+\texttt{TreeHash}es. A schemaless \texttt{from\_wire\_raw} helper
+remains available for byte-exact unknown-field round-trips when no
+descriptor is present, explicitly documented as non-canonicalizing.
+
+\textbf{Frozen-Leaf \texttt{mmap} (\texttt{feature\ =\ "mmap"}).} Large
+immutable payloads (dense vectors, pre-encoded sub-messages) can be
+appended into an 8-byte-aligned \texttt{SlabBuilder} and sealed into an
+immutable read-only (\texttt{PROT\_READ}) \texttt{SlabPin}.
+\texttt{FrozenLeaf} handles borrow directly from the mapping for
+zero-copy \texttt{\&{[}u8{]}}, \texttt{\&{[}f64{]}}, and
+\texttt{\&{[}u64{]}} slices, and expose
+\texttt{FrozenLeaf::as\_buffa\_view} for zero-copy
+\texttt{buffa::MessageView\textless{}\textquotesingle{}a\textgreater{}}
+decoding whose \texttt{\&str}/\texttt{\&{[}u8{]}} fields point directly
+inside the \texttt{SlabPin} pages. \texttt{FieldValue::FrozenBytes}
+hashes identically to inline \texttt{FieldValue::Bytes}.
+
+\textbf{Decode Safety (\texttt{DecodeOptions}).} Block decoding
+(\texttt{decode\_node\_block\_with}, \texttt{from\_cold\_with},
+\texttt{hydrate\_path\_with}) enforces length-vs-buffer bounds
+unconditionally in all modes so malformed element counts can never
+trigger OOM allocations. Recursion is bounded by \texttt{max\_depth}
+(default \texttt{Some(64)}). \texttt{DecodeOptions::untrusted()}
+(default) verifies every loaded block's \texttt{TreeHash} against its
+requested key; \texttt{DecodeOptions::trusted()} skips hash
+recomputation on trusted local stores while retaining all structural
+bounds checks.
+
+\section{5. Preliminary Evaluation \&
+Lessons}\label{preliminary-evaluation-lessons}
+
+We evaluated \texttt{protoarc} in two settings: (1) standalone
+microbenchmarks over 5,000 forked trees with targeted single-field
+diffs, and (2) an in-situ multi-frontier runtime prototype integrating
+\texttt{ProtoArc} as the per-frontier materialized state tree.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Workload} & \textbf{Baseline} & \textbf{\texttt{protoarc}} & \textbf{Outcome} \\
+\midrule
+5,000 forked trees & Full clone & COW tree & \textbf{14$\times$--193$\times$ heap} \\
+Wide list edits & Flat list & 4-ary tree & \textbf{32$\times$ less churn} \\
+In-situ Frontier & Full state & COW + log & Log-dominated \\
+\bottomrule
+\end{tabular}
+\caption{Standalone COW sharing vs.\ in-situ Frontier RSS.}
+\end{table}
+
+In standalone workloads, structural sharing reduces live heap footprint
+across 5,000 forked snapshots by \textbf{14\(\times\) to 193\(\times\)}
+depending on message width and nesting depth, and replacing flat
+repeated collections with 4-ary Merkle buckets cuts per-edit node churn
+by \textbf{32\(\times\)}.
+
+In the in-situ Frontier prototype, however, whole-process resident
+memory remained dominated by \textbf{retained in-memory posit logs}
+rather than the materialized state trees themselves. This negative-space
+result clarifies an important architectural boundary: \texttt{protoarc}
+eliminates redundant state-tree duplication across concurrent frontiers,
+but realizing end-to-end RAM savings requires pairing \texttt{ProtoArc}
+with cold/offloaded log storage (\texttt{BlockStore} or append-only disk
+segments) rather than pinning full posit histories in heap memory.
+
+\section{6. Conclusion}\label{conclusion}
+
+\texttt{protoarc} v0.1 delivers a compact, self-contained Rust
+foundation for immutable COW protobuf trees with algorithm-tagged
+structural \texttt{TreeHash}es, explicit presence, descriptor-guided
+\texttt{buffa} canonicalization, native \(O(\log_4 N)\) 4-ary Merkle
+collections, verifiable 4-tuple inclusion proofs, and optional zero-copy
+\texttt{mmap} slabs. Future work targets a \texttt{no\_std\ +\ alloc}
+proof verifier and OS-level \texttt{memfd} sealing for cross-process
+slab sharing.
+
+\end{document}

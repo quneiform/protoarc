@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::digest::{Digest, hash_node};
+use crate::digest::{TreeHash, hash_node};
 use crate::node::{ArcError, NodeRef, ProtoNode};
 use crate::path::{FieldPath, PathStep, Subscript};
 use crate::value::{FieldValue, MapKey, UnknownField};
@@ -24,7 +24,7 @@ pub enum CollectionSiblings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProofStep {
     pub step: PathStep,
-    /// All sibling fields in this `ProtoNode`, with child messages collapsed to `Cold(Digest)`.
+    /// All sibling fields in this `ProtoNode`, with child messages collapsed to `Cold(TreeHash)`.
     pub sibling_fields: BTreeMap<u32, FieldValue>,
     /// Sibling collection elements when `step.subscript` selects into a `Repeated` or `Map` field.
     pub collection_siblings: CollectionSiblings,
@@ -32,11 +32,11 @@ pub struct ProofStep {
     pub unknown: Vec<UnknownField>,
 }
 
-/// Self-contained Merkle inclusion proof for a single field value at `path` under a root `Digest`.
+/// Self-contained Merkle inclusion proof for a single field value at `path` under a root [`TreeHash`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldProof {
     pub path: FieldPath,
-    /// Proven value at `path` (with any child messages collapsed to `Cold(Digest)`).
+    /// Proven value at `path` (with any child messages collapsed to `Cold(TreeHash)`).
     pub value: FieldValue,
     /// Proof steps ordered from the root `ProtoNode` down to the parent of `value`.
     pub steps: Vec<ProofStep>,
@@ -138,9 +138,9 @@ pub(crate) fn prove_path(root: &ProtoNode, path: &FieldPath) -> Result<FieldProo
     }
 }
 
-/// Verify a `FieldProof` against an expected canonical root `Digest` using the exact
+/// Verify a `FieldProof` against an expected structural root [`TreeHash`] using the exact
 /// domain-separated SHA-256 rules in `digest::hash_node`.
-pub fn verify_proof(root: Digest, proof: &FieldProof) -> bool {
+pub fn verify_proof(root: TreeHash, proof: &FieldProof) -> bool {
     if proof.steps.is_empty() || proof.path.steps().len() != proof.steps.len() {
         return false;
     }
@@ -157,17 +157,9 @@ pub fn verify_proof(root: Digest, proof: &FieldProof) -> bool {
         if pstep.sibling_fields.contains_key(&pstep.step.field_number) {
             return false;
         }
-        if pstep.sibling_fields.values().any(FieldValue::is_proto3_default) {
-            return false;
-        }
 
         let reconstructed = match (&pstep.step.subscript, &pstep.collection_siblings) {
-            (None, CollectionSiblings::None) => {
-                if current.is_proto3_default() {
-                    return false;
-                }
-                current
-            }
+            (None, CollectionSiblings::None) => current,
             (Some(Subscript::Index(idx)), CollectionSiblings::Repeated { prefix, suffix }) => {
                 if prefix.len() != *idx {
                     return false;
@@ -191,11 +183,11 @@ pub fn verify_proof(root: Digest, proof: &FieldProof) -> bool {
 
         let mut fields = pstep.sibling_fields.clone();
         fields.insert(pstep.step.field_number, reconstructed);
-        let node_digest = hash_node(&fields, &pstep.unknown);
-        current = FieldValue::Message(NodeRef::Cold(node_digest));
+        let node_hash = hash_node(&fields, &pstep.unknown);
+        current = FieldValue::Message(NodeRef::Cold(node_hash));
     }
 
-    matches!(current, FieldValue::Message(NodeRef::Cold(d)) if d == root)
+    matches!(current, FieldValue::Message(NodeRef::Cold(h)) if h == root)
 }
 
 /// Dehydrate any `Hot` message references (and copy any mmap-backed `FrozenBytes`)
