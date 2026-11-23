@@ -6,15 +6,19 @@ use thiserror::Error;
 use crate::diff::{EditOp, FieldDiff};
 use crate::digest::{Digest, hash_node};
 use crate::path::{FieldMask, FieldPath, MaskDescent, PathStep, Subscript};
+use crate::proof::{FieldProof, prove_path};
+use crate::store::{BlockStore, dehydrate_node, load_node};
 use crate::value::{FieldValue, MapKey, UnknownField};
 
-/// Errors returned by `ProtoArc::get` or `ProtoArc::fork`.
+/// Errors returned by `ProtoArc` operations (`get`, `fork`, `hydrate_path`, `from_cold`, `prove`).
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ArcError {
     #[error("empty field path")]
     EmptyPath,
     #[error("cannot descend into cold node {0} without hydration")]
     ColdNode(Digest),
+    #[error("field {field_number} not found")]
+    FieldNotFound { field_number: u32 },
     #[error("field {field_number} is not a message")]
     NotAMessage { field_number: u32 },
     #[error("field {field_number} is not a repeated collection")]
@@ -25,6 +29,12 @@ pub enum ArcError {
     IndexOutOfBounds { index: usize, len: usize },
     #[error("map key {key:?} not found")]
     MissingMapKey { key: MapKey },
+    #[error("block {0} not found in store")]
+    MissingBlock(Digest),
+    #[error("corrupt block: expected {expected}, got {actual}")]
+    CorruptBlock { expected: Digest, actual: Digest },
+    #[error("failed to decode block: {0}")]
+    DecodeBlock(String),
 }
 
 /// Reference to a child `ProtoNode`: either in-memory (`Hot`) or content-addressed (`Cold`).
@@ -193,6 +203,38 @@ impl ProtoArc {
         Self {
             root: project_node(&self.root, mask),
         }
+    }
+
+    /// Persist all reachable `Hot` nodes into `store` and return the canonical root `Digest`.
+    pub fn dehydrate(&self, store: &impl BlockStore) -> Digest {
+        dehydrate_node(&self.root, store)
+    }
+
+    /// Load a root `ProtoNode` from `store` with all child message references left `Cold(Digest)`.
+    pub fn from_cold(root: Digest, store: &impl BlockStore) -> Result<Self, ArcError> {
+        let node = load_node(root, store)?;
+        Ok(Self {
+            root: Arc::new(node),
+        })
+    }
+
+    /// Hydrate only the `Cold(Digest)` nodes along `path` from `store`, keeping untouched
+    /// sibling sub-messages `Cold` and preserving the exact canonical root `Digest`.
+    pub fn hydrate_path(
+        &self,
+        path: &FieldPath,
+        store: &impl BlockStore,
+    ) -> Result<Self, ArcError> {
+        if path.is_empty() {
+            return Err(ArcError::EmptyPath);
+        }
+        let root = hydrate_node_path(&self.root, path.steps(), store)?;
+        Ok(Self { root })
+    }
+
+    /// Construct a self-contained Merkle inclusion proof for the field value at `path`.
+    pub fn prove(&self, path: &FieldPath) -> Result<FieldProof, ArcError> {
+        prove_path(&self.root, path)
     }
 }
 
@@ -410,4 +452,87 @@ fn project_node(node: &Arc<ProtoNode>, mask: &FieldMask) -> Arc<ProtoNode> {
         }
     }
     Arc::new(ProtoNode::new(fields, node.unknown.clone()))
+}
+
+fn hydrate_node_path(
+    node: &Arc<ProtoNode>,
+    steps: &[PathStep],
+    store: &impl BlockStore,
+) -> Result<Arc<ProtoNode>, ArcError> {
+    let (head, tail) = steps.split_first().ok_or(ArcError::EmptyPath)?;
+    let Some(val) = node.fields.get(&head.field_number) else {
+        return Ok(Arc::clone(node));
+    };
+
+    let mut fields = node.fields.clone();
+    match &head.subscript {
+        None => {
+            let hydrated = hydrate_value(val, head.field_number, tail, store)?;
+            fields.insert(head.field_number, hydrated);
+        }
+        Some(Subscript::Index(idx)) => {
+            let FieldValue::Repeated(items) = val else {
+                return Err(ArcError::NotRepeated {
+                    field_number: head.field_number,
+                });
+            };
+            let Some(item) = items.get(*idx) else {
+                return Ok(Arc::clone(node));
+            };
+            let hydrated_item = hydrate_value(item, head.field_number, tail, store)?;
+            let mut vec = items.to_vec();
+            vec[*idx] = hydrated_item;
+            fields.insert(head.field_number, FieldValue::repeated(vec));
+        }
+        Some(Subscript::Key(k)) => {
+            let FieldValue::Map(entries) = val else {
+                return Err(ArcError::NotAMap {
+                    field_number: head.field_number,
+                });
+            };
+            let Some(item) = entries.get(k) else {
+                return Ok(Arc::clone(node));
+            };
+            let hydrated_item = hydrate_value(item, head.field_number, tail, store)?;
+            let mut map = entries.clone();
+            map.insert(k.clone(), hydrated_item);
+            fields.insert(head.field_number, FieldValue::Map(map));
+        }
+    }
+
+    Ok(Arc::new(ProtoNode::new(fields, node.unknown.clone())))
+}
+
+fn hydrate_value(
+    val: &FieldValue,
+    field_number: u32,
+    tail: &[PathStep],
+    store: &impl BlockStore,
+) -> Result<FieldValue, ArcError> {
+    match val {
+        FieldValue::Message(NodeRef::Cold(d)) => {
+            let loaded = Arc::new(load_node(*d, store)?);
+            let child = if tail.is_empty() {
+                loaded
+            } else {
+                hydrate_node_path(&loaded, tail, store)?
+            };
+            Ok(FieldValue::Message(NodeRef::Hot(child)))
+        }
+        FieldValue::Message(NodeRef::Hot(child)) => {
+            let updated = if tail.is_empty() {
+                Arc::clone(child)
+            } else {
+                hydrate_node_path(child, tail, store)?
+            };
+            Ok(FieldValue::Message(NodeRef::Hot(updated)))
+        }
+        other => {
+            if tail.is_empty() {
+                Ok(other.clone())
+            } else {
+                Err(ArcError::NotAMessage { field_number })
+            }
+        }
+    }
 }

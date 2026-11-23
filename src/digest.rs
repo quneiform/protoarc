@@ -95,6 +95,13 @@ fn hash_field_value(h: &mut Sha256, value: &FieldValue) {
             h.update((b.len() as u64).to_le_bytes());
             h.update(b.as_ref());
         }
+        #[cfg(feature = "mmap")]
+        FieldValue::FrozenBytes(leaf) => {
+            let b = leaf.as_bytes();
+            h.update([TAG_BYTES]);
+            h.update((b.len() as u64).to_le_bytes());
+            h.update(b);
+        }
         FieldValue::String(s) => {
             h.update([TAG_STRING]);
             let b = s.as_bytes();

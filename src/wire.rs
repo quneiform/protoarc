@@ -107,6 +107,13 @@ fn encode_field(field_number: u32, value: &FieldValue, out: &mut Vec<u8>) -> Res
             encode_varint(b.len() as u64, out);
             out.extend_from_slice(b);
         }
+        #[cfg(feature = "mmap")]
+        FieldValue::FrozenBytes(leaf) => {
+            let b = leaf.as_bytes();
+            encode_tag(field_number, WireType::LengthDelimited, out);
+            encode_varint(b.len() as u64, out);
+            out.extend_from_slice(b);
+        }
         FieldValue::String(s) => {
             encode_tag(field_number, WireType::LengthDelimited, out);
             let b = s.as_bytes();

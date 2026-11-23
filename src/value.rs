@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::node::NodeRef;
+#[cfg(feature = "mmap")]
+use crate::slab::FrozenLeaf;
 
 /// Protobuf scalar value.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,6 +120,8 @@ pub struct UnknownField {
 pub enum FieldValue {
     Scalar(Scalar),
     Bytes(Arc<[u8]>),
+    #[cfg(feature = "mmap")]
+    FrozenBytes(FrozenLeaf),
     String(Arc<str>),
     Message(NodeRef),
     Repeated(Arc<[FieldValue]>),
@@ -142,6 +146,8 @@ impl FieldValue {
         match self {
             Self::Scalar(s) => s.is_default(),
             Self::Bytes(b) => b.is_empty(),
+            #[cfg(feature = "mmap")]
+            Self::FrozenBytes(leaf) => leaf.is_empty(),
             Self::String(s) => s.is_empty(),
             Self::Message(_) => false,
             Self::Repeated(items) => items.is_empty(),
