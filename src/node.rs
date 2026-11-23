@@ -7,9 +7,10 @@ use crate::diff::{EditOp, FieldDiff};
 use crate::digest::{TreeHash, hash_node};
 use crate::path::{FieldMask, FieldPath, MaskDescent, PathStep, Subscript};
 use crate::proof::{FieldProof, prove_path};
+use crate::scheme::EncodingScheme;
 use crate::store::{BlockStore, DecodeOptions, dehydrate_node, load_node_with};
 use crate::value::{FieldValue, MapKey, UnknownField};
-use crate::wire::{WireError, from_wire};
+use crate::wire::{WireError, from_wire, from_wire_with_scheme};
 
 /// Errors returned by `ProtoArc` operations (`get`, `fork`, `hydrate_path`, `from_cold`, `prove`).
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -179,6 +180,16 @@ impl ProtoArc {
         bytes: &[u8],
     ) -> Result<Self, WireError> {
         from_wire(desc, bytes)
+    }
+
+    /// Verify `bytes` against `scheme` for `desc`, then decode into a [`ProtoArc`] via
+    /// [`Self::from_wire`].
+    pub fn from_wire_with_scheme(
+        scheme: &dyn EncodingScheme,
+        desc: &buffa_reflect::MessageDescriptor,
+        bytes: &[u8],
+    ) -> Result<Self, WireError> {
+        from_wire_with_scheme(scheme, desc, bytes)
     }
 
     pub fn root(&self) -> &Arc<ProtoNode> {

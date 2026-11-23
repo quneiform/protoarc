@@ -6,6 +6,7 @@ use buffa_reflect::{DynamicMessage, MapKey as ReflectMapKey, MessageDescriptor, 
 use thiserror::Error;
 
 use crate::node::{NodeRef, ProtoArc, ProtoNode};
+use crate::scheme::{EncodingScheme, SchemeError};
 use crate::value::{FieldValue, MapKey, Scalar, UnknownField, WireType};
 
 /// Errors during protobuf wire decoding/encoding.
@@ -23,6 +24,8 @@ pub enum WireError {
     ColdNodeCannotEncode,
     #[error("protobuf decode error: {0}")]
     BuffaDecode(#[from] buffa::DecodeError),
+    #[error("encoding scheme check failed: {0}")]
+    Scheme(#[from] SchemeError),
 }
 
 /// Descriptor-guided protobuf wire decoding via `buffa-reflect`.
@@ -35,6 +38,17 @@ pub fn from_wire(desc: &MessageDescriptor, bytes: &[u8]) -> Result<ProtoArc, Wir
     let msg = DynamicMessage::decode(desc.clone(), bytes)?;
     let node = dynamic_to_node(&msg)?;
     Ok(ProtoArc::from_node(Arc::new(node)))
+}
+
+/// Verify `bytes` against `scheme` for `desc`, then decode into a [`ProtoArc`] via
+/// [`from_wire`].
+pub fn from_wire_with_scheme(
+    scheme: &dyn EncodingScheme,
+    desc: &MessageDescriptor,
+    bytes: &[u8],
+) -> Result<ProtoArc, WireError> {
+    scheme.check(desc, bytes)?;
+    from_wire(desc, bytes)
 }
 
 fn dynamic_to_node(msg: &DynamicMessage) -> Result<ProtoNode, WireError> {
