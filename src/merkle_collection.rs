@@ -1,31 +1,160 @@
-//! Native 4-ary Merkle collection trees built out of standard [`ProtoNode`] buckets.
+//! Native 4-ary Merkle collection trees built out of domain-separated [`ProtoNode`] buckets.
 //!
-//! Grouping `N` leaf [`ProtoNode`]s into balanced 4-ary internal `ProtoNode` buckets
-//! (using protobuf field numbers `1..=4`) yields `O(log_4 N)` copy-on-write `fork`
-//! node allocation and `O(log_4 N)` [`crate::FieldProof`] witnesses with zero extra
-//! node types.
+//! Grouping `N` leaf [`ProtoNode`]s into balanced 4-ary internal bucket `ProtoNode`s
+//! (`NodeKind::Bucket`, using field numbers `1..=4`) yields `O(log_4 N)` copy-on-write
+//! `fork` node allocation and `O(log_4 N)` [`crate::CollectionProof`] witnesses.
+//!
+//! [`MerkleCollection`] wraps `{ root, len }` so its root [`TreeHash`] commits to both the
+//! leaf count and the domain-separated bucket tree, preventing collisions between `[]` vs
+//! `[empty]` and between trees of different heights (e.g. 5 leaves vs 2 buckets).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::node::{NodeRef, ProtoArc, ProtoNode};
+use crate::diff::{EditOp, FieldDiff, FieldEdit};
+use crate::digest::{TreeHash, hash_collection_root};
+use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode};
 use crate::path::{FieldPath, PathStep};
+use crate::proof::CollectionProof;
 use crate::value::FieldValue;
 
 /// Arity (branching factor) of each internal Merkle bucket node.
 pub const MERKLE_ARITY: usize = 4;
 
-/// Build a balanced 4-ary Merkle tree over `leaves`, using protobuf field numbers
-/// `1..=4` on internal bucket [`ProtoNode`]s.
+/// A fixed-length balanced 4-ary Merkle collection of [`ProtoNode`] leaves.
 ///
-/// - If `leaves` is empty, returns [`ProtoArc::empty()`].
-/// - If `leaves.len() == 1`, returns that single leaf as the root [`ProtoArc`].
-/// - For `N > 1`, builds `ceil(log_4 N)` levels of 4-ary bucket nodes bottom-up so
-///   editing a single leaf via [`ProtoArc::fork`] clones only `O(log_4 N)` nodes and
-///   shares all untouched sibling subtrees by `Arc` pointer.
-pub fn build_4ary_merkle_tree(leaves: Vec<ProtoNode>) -> ProtoArc {
-    if leaves.is_empty() {
-        return ProtoArc::empty();
+/// Its [`Self::tree_hash`] commits to `(protoarc:v2:collection, len, inner_root_hash)` and
+/// all internal bucket nodes use domain tag `protoarc:v2:bucket`, distinct from leaf
+/// `protoarc:v2:message` nodes.
+#[derive(Debug, Clone)]
+pub struct MerkleCollection {
+    root: Option<ProtoArc>,
+    len: usize,
+}
+
+impl PartialEq for MerkleCollection {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.tree_hash() == other.tree_hash()
+    }
+}
+
+impl Eq for MerkleCollection {}
+
+impl MerkleCollection {
+    /// Construct an empty `MerkleCollection` (`len == 0`).
+    pub fn empty() -> Self {
+        Self { root: None, len: 0 }
+    }
+
+    /// Build a balanced 4-ary Merkle collection over `leaves`.
+    pub fn from_leaves(leaves: Vec<ProtoNode>) -> Self {
+        build_4ary_merkle_tree(leaves)
+    }
+
+    /// Number of leaves in this collection.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if the collection has no leaves.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The underlying 4-ary bucket [`ProtoArc`], or `None` when empty.
+    pub fn root(&self) -> Option<&ProtoArc> {
+        self.root.as_ref()
+    }
+
+    /// Domain-separated collection root [`TreeHash`] committing to both `len` and the
+    /// inner tree root hash.
+    pub fn tree_hash(&self) -> TreeHash {
+        hash_collection_root(self.len, self.root.as_ref().map(ProtoArc::tree_hash))
+    }
+
+    /// Compute the validated [`FieldPath`] addressing `leaf_tail` inside leaf `index`.
+    pub fn path(&self, index: usize, leaf_tail: &[PathStep]) -> Result<FieldPath, ArcError> {
+        merkle_4ary_path(self.len, index, leaf_tail)
+    }
+
+    /// Read the field value at `leaf_tail` inside leaf `index`.
+    pub fn get(
+        &self,
+        index: usize,
+        leaf_tail: &[PathStep],
+    ) -> Result<Option<&FieldValue>, ArcError> {
+        let path = self.path(index, leaf_tail)?;
+        let Some(root) = &self.root else {
+            return Err(ArcError::IndexOutOfBounds { index, len: 0 });
+        };
+        root.get(&path)
+    }
+
+    /// Copy-on-write fork applying a single edit at `leaf_tail` inside leaf `index`.
+    pub fn fork_leaf(
+        &self,
+        index: usize,
+        leaf_tail: &[PathStep],
+        op: EditOp,
+    ) -> Result<Self, ArcError> {
+        let path = self.path(index, leaf_tail)?;
+        let Some(root) = &self.root else {
+            return Err(ArcError::IndexOutOfBounds { index, len: 0 });
+        };
+        let next_root = root.fork(&FieldDiff::new(vec![FieldEdit { path, op }]))?;
+        Ok(Self {
+            root: Some(next_root),
+            len: self.len,
+        })
+    }
+
+    /// Copy-on-write fork applying a batch of `(index, leaf_tail, op)` edits in one pass.
+    pub fn fork_batch(&self, edits: &[(usize, &[PathStep], EditOp)]) -> Result<Self, ArcError> {
+        if edits.is_empty() {
+            return Ok(self.clone());
+        }
+        let Some(root) = &self.root else {
+            return Err(ArcError::IndexOutOfBounds {
+                index: edits[0].0,
+                len: 0,
+            });
+        };
+        let mut diff = FieldDiff::default();
+        for (idx, tail, op) in edits {
+            let path = self.path(*idx, tail)?;
+            diff.push(FieldEdit {
+                path,
+                op: op.clone(),
+            });
+        }
+        let next_root = root.fork(&diff)?;
+        Ok(Self {
+            root: Some(next_root),
+            len: self.len,
+        })
+    }
+
+    /// Construct a self-contained [`CollectionProof`] for `leaf_tail` inside leaf `index`.
+    pub fn prove(&self, index: usize, leaf_tail: &[PathStep]) -> Result<CollectionProof, ArcError> {
+        let path = self.path(index, leaf_tail)?;
+        let Some(root) = &self.root else {
+            return Err(ArcError::IndexOutOfBounds { index, len: 0 });
+        };
+        let proof = root.prove(&path)?;
+        Ok(CollectionProof {
+            len: self.len,
+            root_hash: root.tree_hash(),
+            proof,
+        })
+    }
+}
+
+/// Build a balanced 4-ary Merkle collection over `leaves`, using domain-separated
+/// `NodeKind::Bucket` internal [`ProtoNode`]s with field numbers `1..=4`.
+pub fn build_4ary_merkle_tree(leaves: Vec<ProtoNode>) -> MerkleCollection {
+    let len = leaves.len();
+    if len == 0 {
+        return MerkleCollection::empty();
     }
 
     let mut level: Vec<Arc<ProtoNode>> = leaves.into_iter().map(Arc::new).collect();
@@ -46,20 +175,32 @@ pub fn build_4ary_merkle_tree(leaves: Vec<ProtoNode>) -> ProtoArc {
             if fields.is_empty() {
                 break;
             }
-            next.push(Arc::new(ProtoNode::new(fields, Vec::new())));
+            next.push(Arc::new(ProtoNode::new_bucket(fields)));
         }
         level = next;
     }
 
-    ProtoArc::from_node(level.pop().expect("non-empty level"))
+    MerkleCollection {
+        root: Some(ProtoArc::from_node(level.pop().expect("non-empty level"))),
+        len,
+    }
 }
 
 /// Compute the [`FieldPath`] addressing `leaf_tail` inside leaf `index` of a 4-ary
-/// Merkle tree constructed with [`build_4ary_merkle_tree`] over `total_leaves` leaves.
+/// Merkle collection over `total_leaves` leaves.
 ///
-/// Each internal bucket level adds one plain field-number step in `1..=4`, followed
-/// by `leaf_tail`.
-pub fn merkle_4ary_path(total_leaves: usize, index: usize, leaf_tail: &[PathStep]) -> FieldPath {
+/// Returns `Err(ArcError::IndexOutOfBounds)` if `index >= total_leaves`.
+pub fn merkle_4ary_path(
+    total_leaves: usize,
+    index: usize,
+    leaf_tail: &[PathStep],
+) -> Result<FieldPath, ArcError> {
+    if index >= total_leaves {
+        return Err(ArcError::IndexOutOfBounds {
+            index,
+            len: total_leaves,
+        });
+    }
     let height = merkle_4ary_height(total_leaves);
     let mut steps = Vec::with_capacity(height + leaf_tail.len());
 
@@ -70,7 +211,7 @@ pub fn merkle_4ary_path(total_leaves: usize, index: usize, leaf_tail: &[PathStep
     }
 
     steps.extend_from_slice(leaf_tail);
-    FieldPath::new(steps)
+    Ok(FieldPath::new(steps))
 }
 
 /// Number of internal 4-ary bucket levels for a tree with `total_leaves` leaves.

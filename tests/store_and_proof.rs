@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use protoarc::{
     ArcError, BlockStore, CollectionSiblings, FieldPath, FieldValue, MapKey, MemStore, NodeRef,
-    PathStep, ProtoArc, ProtoNode, Scalar, TreeHash, UnknownField, WireType, verify_proof,
+    PathStep, ProofValue, ProtoArc, ProtoNode, Scalar, TreeHash, UnknownField, WireType,
+    verify_proof,
 };
 
 fn build_deep_tree() -> ProtoArc {
@@ -63,7 +64,7 @@ fn build_deep_tree() -> ProtoArc {
             FieldValue::Message(NodeRef::hot(ProtoNode::new(line1, vec![]))),
         ]),
     );
-    root.insert(5, FieldValue::Map(accounts));
+    root.insert(5, FieldValue::map(accounts));
 
     let unknown = vec![UnknownField {
         field_number: 999,
@@ -79,7 +80,7 @@ fn dehydrate_from_cold_and_hydrate_path_preserves_tree_hash_and_keeps_siblings_c
     let original = build_deep_tree();
     let store = MemStore::new();
 
-    let root_hash = original.dehydrate(&store);
+    let root_hash = original.dehydrate(&store).unwrap();
     assert_eq!(root_hash, original.tree_hash());
     // Root + shipping + address + billing + line0 + line1 + acct_primary + acct_backup = 8 nodes.
     assert_eq!(store.len(), 8);
@@ -112,8 +113,7 @@ fn dehydrate_from_cold_and_hydrate_path_preserves_tree_hash_and_keeps_siblings_c
     );
 
     // Untouched sibling `billing` (field 3) must remain Cold.
-    let FieldValue::Message(billing_ref) =
-        hydrated.get(&FieldPath::fields(&[3])).unwrap().unwrap()
+    let FieldValue::Message(billing_ref) = hydrated.get(&FieldPath::fields(&[3])).unwrap().unwrap()
     else {
         panic!("expected billing message");
     };
@@ -169,9 +169,9 @@ fn from_cold_and_hydrate_path_detect_missing_and_corrupt_blocks() {
 
     // Store a valid node under the wrong tree hash key -> CorruptBlock.
     let tree = build_deep_tree();
-    let real_root = tree.dehydrate(&store);
-    let real_bytes = store.get(&real_root).unwrap();
-    store.put(missing, real_bytes);
+    let real_root = tree.dehydrate(&store).unwrap();
+    let real_bytes = store.get(&real_root).unwrap().unwrap();
+    store.put(missing, real_bytes).unwrap();
     assert!(matches!(
         ProtoArc::from_cold(missing, &store),
         Err(ArcError::CorruptBlock { expected, actual })
@@ -235,7 +235,7 @@ fn field_proof_rejects_tampering_and_wrong_root() {
     let mut bad_sibling = valid.clone();
     bad_sibling.steps[0]
         .sibling_fields
-        .insert(1, FieldValue::string("ORD-TAMPERED"));
+        .insert(1, ProofValue::from(FieldValue::string("ORD-TAMPERED")));
     assert!(!verify_proof(root, &bad_sibling));
 
     // Tampered repeated index in collection_siblings.
@@ -261,7 +261,7 @@ fn field_proof_rejects_tampering_and_wrong_root() {
 fn prove_requires_hydrated_path_and_succeeds_after_hydrate_path() {
     let tree = build_deep_tree();
     let store = MemStore::new();
-    let root = tree.dehydrate(&store);
+    let root = tree.dehydrate(&store).unwrap();
 
     let cold = ProtoArc::from_cold(root, &store).unwrap();
     let zip_path = FieldPath::fields(&[2, 1, 2]);
@@ -282,70 +282,76 @@ fn prove_requires_hydrated_path_and_succeeds_after_hydrate_path() {
 }
 
 #[test]
-fn decode_node_block_rejects_huge_lengths_and_deep_nesting() {
+fn decode_node_block_rejects_huge_lengths_and_nested_collections() {
     use protoarc::store::decode_node_block;
 
     // 1. Huge field_count without backing bytes must return DecodeBlock, not panic/OOM.
     let mut bad_fields = Vec::new();
-    bad_fields.extend_from_slice(b"PAB2");
+    bad_fields.extend_from_slice(b"PAB3");
+    bad_fields.push(0); // NodeKind::Message
     bad_fields.extend_from_slice(&u64::MAX.to_le_bytes());
     let err = decode_node_block(&bad_fields).unwrap_err();
     assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("field count")));
 
     // 2. Huge unknown_count must return DecodeBlock, not panic/OOM.
     let mut bad_unknown = Vec::new();
-    bad_unknown.extend_from_slice(b"PAB2");
+    bad_unknown.extend_from_slice(b"PAB3");
+    bad_unknown.push(0); // NodeKind::Message
     bad_unknown.extend_from_slice(&0u64.to_le_bytes());
     bad_unknown.extend_from_slice(&u64::MAX.to_le_bytes());
     let err = decode_node_block(&bad_unknown).unwrap_err();
     assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("unknown count")));
 
-    // 3. Deeply nested Repeated values exceeding DEFAULT_MAX_DECODE_DEPTH must return DecodeBlock.
-    let mut deep = Vec::new();
-    deep.extend_from_slice(b"PAB2");
-    deep.extend_from_slice(&1u64.to_le_bytes()); // 1 field
-    deep.extend_from_slice(&1u32.to_le_bytes()); // field_number = 1
-    for _ in 0..80 {
-        deep.push(0x05); // VAL_REPEATED
-        deep.extend_from_slice(&1u64.to_le_bytes()); // 1 item
-    }
-    deep.push(0x02); // VAL_BYTES
-    deep.extend_from_slice(&0u64.to_le_bytes());
-    deep.extend_from_slice(&0u64.to_le_bytes()); // 0 unknown
-    let err = decode_node_block(&deep).unwrap_err();
-    assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("nesting depth")));
+    // 3. Nested Repeated values (lists inside lists) are invalid protobuf shapes and rejected.
+    let mut nested_list = Vec::new();
+    nested_list.extend_from_slice(b"PAB3");
+    nested_list.push(0); // NodeKind::Message
+    nested_list.extend_from_slice(&1u64.to_le_bytes()); // 1 field
+    nested_list.extend_from_slice(&1u32.to_le_bytes()); // field_number = 1
+    nested_list.push(0x05); // VAL_REPEATED
+    nested_list.extend_from_slice(&1u64.to_le_bytes());
+    nested_list.push(0x05); // nested VAL_REPEATED
+    nested_list.extend_from_slice(&1u64.to_le_bytes());
+    nested_list.push(0x02); // VAL_BYTES
+    nested_list.extend_from_slice(&0u64.to_le_bytes());
+    nested_list.extend_from_slice(&0u64.to_le_bytes()); // 0 unknown
+    let err = decode_node_block(&nested_list).unwrap_err();
+    assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("nested collections")));
 }
 
 #[test]
 fn decode_options_controls_max_depth_and_trusted_vs_untrusted_while_always_checking_lengths() {
     use protoarc::{DecodeOptions, decode_node_block_with};
 
-    // Build a block nested 5 levels deep.
-    let mut nested = Vec::new();
-    nested.extend_from_slice(b"PAB2");
-    nested.extend_from_slice(&1u64.to_le_bytes());
-    nested.extend_from_slice(&1u32.to_le_bytes());
-    for _ in 0..5 {
-        nested.push(0x05); // VAL_REPEATED
-        nested.extend_from_slice(&1u64.to_le_bytes());
-    }
-    nested.push(0x02); // VAL_BYTES
-    nested.extend_from_slice(&0u64.to_le_bytes());
-    nested.extend_from_slice(&0u64.to_le_bytes());
+    // Build a valid block with a repeated field (depth 0 = repeated, depth 1 = element).
+    let mut rep_block = Vec::new();
+    rep_block.extend_from_slice(b"PAB3");
+    rep_block.push(0); // NodeKind::Message
+    rep_block.extend_from_slice(&1u64.to_le_bytes());
+    rep_block.extend_from_slice(&1u32.to_le_bytes());
+    rep_block.push(0x05); // VAL_REPEATED
+    rep_block.extend_from_slice(&1u64.to_le_bytes());
+    rep_block.push(0x02); // VAL_BYTES
+    rep_block.extend_from_slice(&0u64.to_le_bytes());
+    rep_block.extend_from_slice(&0u64.to_le_bytes());
 
-    // Fails when max_depth is tightened to 4, succeeds at 6.
+    // Fails when max_depth is tightened to 1, succeeds at 2.
     assert!(matches!(
-        decode_node_block_with(&nested, &DecodeOptions::untrusted().with_max_depth(Some(4))),
+        decode_node_block_with(&rep_block, &DecodeOptions::untrusted().with_max_depth(Some(1))),
         Err(ArcError::DecodeBlock(msg)) if msg.contains("nesting depth")
     ));
     assert!(
-        decode_node_block_with(&nested, &DecodeOptions::untrusted().with_max_depth(Some(6)))
-            .is_ok()
+        decode_node_block_with(
+            &rep_block,
+            &DecodeOptions::untrusted().with_max_depth(Some(2))
+        )
+        .is_ok()
     );
 
     // Even in trusted mode, length-vs-buffer validation is ALWAYS enforced.
     let mut bad_len = Vec::new();
-    bad_len.extend_from_slice(b"PAB2");
+    bad_len.extend_from_slice(b"PAB3");
+    bad_len.push(0); // NodeKind::Message
     bad_len.extend_from_slice(&u64::MAX.to_le_bytes());
     assert!(matches!(
         decode_node_block_with(&bad_len, &DecodeOptions::trusted()),
@@ -356,11 +362,16 @@ fn decode_options_controls_max_depth_and_trusted_vs_untrusted_while_always_check
     let store = MemStore::new();
     let empty_bytes = protoarc::encode_node_block(&ProtoNode::empty());
     let wrong_key = TreeHash::sha256([0xAB; 32]);
-    store.put(wrong_key, std::sync::Arc::from(empty_bytes));
+    store
+        .put(wrong_key, std::sync::Arc::from(empty_bytes))
+        .unwrap();
 
     assert!(matches!(
         ProtoArc::from_cold_with(wrong_key, &store, &DecodeOptions::untrusted()),
         Err(ArcError::CorruptBlock { .. })
     ));
-    assert!(ProtoArc::from_cold_with(wrong_key, &store, &DecodeOptions::trusted()).is_ok());
+    let trusted_arc =
+        ProtoArc::from_cold_with(wrong_key, &store, &DecodeOptions::trusted()).unwrap();
+    // Trusted mode skips hashing and preserves the requested hash.
+    assert_eq!(trusted_arc.tree_hash(), wrong_key);
 }

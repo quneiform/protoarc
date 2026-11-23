@@ -7,9 +7,9 @@ use buffa_descriptor::generated::descriptor::{
 };
 use buffa_reflect::DescriptorPool;
 use protoarc::{
-    ArcError, FieldDiff, FieldEdit, FieldMask, FieldPath, FieldValue, HashAlgorithm, MapKey,
-    NodeRef, PathStep, ProtoArc, ProtoNode, Scalar, build_4ary_merkle_tree, from_wire_raw,
-    merkle_4ary_path, to_wire, verify_proof,
+    ArcError, EditOp, FieldDiff, FieldEdit, FieldMask, FieldPath, FieldValue, HashAlgorithm,
+    MapKey, NodeRef, PathStep, ProtoArc, ProtoNode, Scalar, build_4ary_merkle_tree, from_wire_raw,
+    merkle_4ary_path, to_wire_raw, verify_collection_proof, verify_proof,
 };
 
 fn build_order() -> ProtoArc {
@@ -42,7 +42,7 @@ fn build_order() -> ProtoArc {
         3,
         FieldValue::Message(NodeRef::hot(ProtoNode::new(shipping, vec![]))),
     );
-    root.insert(4, FieldValue::Map(meta));
+    root.insert(4, FieldValue::map(meta));
 
     ProtoArc::new(root, vec![])
 }
@@ -73,7 +73,8 @@ fn fork_shares_untouched_siblings_by_arc_ptr() {
     );
 
     // Untouched sibling sub-message `shipping` (field 3) is literally the exact same Arc pointer.
-    let FieldValue::Message(base_ship) = base.get(&FieldPath::fields(&[3])).unwrap().unwrap() else {
+    let FieldValue::Message(base_ship) = base.get(&FieldPath::fields(&[3])).unwrap().unwrap()
+    else {
         panic!("expected shipping message");
     };
     let FieldValue::Message(fork_ship) = forked.get(&FieldPath::fields(&[3])).unwrap().unwrap()
@@ -135,7 +136,10 @@ fn explicit_default_presence_is_preserved_and_distinct_from_remove() {
         with_defaults.get(&p2).unwrap(),
         Some(&FieldValue::Scalar(Scalar::Bool(false)))
     );
-    assert_eq!(with_defaults.get(&p3).unwrap(), Some(&FieldValue::string("")));
+    assert_eq!(
+        with_defaults.get(&p3).unwrap(),
+        Some(&FieldValue::string(""))
+    );
     assert_eq!(
         with_defaults.get(&p4).unwrap(),
         Some(&FieldValue::bytes([]))
@@ -229,13 +233,21 @@ fn map_key_edit_and_removal() {
 
 #[test]
 fn wire_roundtrip_preserves_exact_bytes() {
-    let base = build_order();
-    let wire_bytes = to_wire(&base).expect("encode succeeds");
-    assert!(!wire_bytes.is_empty());
+    // Raw unknown-only wire bytes round-trip cleanly through from_wire_raw / to_wire_raw.
+    let wire_bytes = vec![
+        0x08, 0x2a, // field 1 varint 42
+        0x12, 0x05, b'h', b'e', b'l', b'l', b'o', // field 2 string "hello"
+        0x1d, 0x01, 0x02, 0x03, 0x04, // field 3 fixed32
+        0x21, 1, 2, 3, 4, 5, 6, 7, 8, // field 4 fixed64
+    ];
 
     let raw = from_wire_raw(&wire_bytes).expect("decode raw succeeds");
-    let re_encoded = to_wire(&raw).expect("re-encode succeeds");
+    let re_encoded = to_wire_raw(&raw).expect("re-encode succeeds");
     assert_eq!(wire_bytes, re_encoded);
+
+    // Calling to_wire_raw on a schema-decoded node with known fields is rejected.
+    let base = build_order();
+    assert!(to_wire_raw(&base).is_err());
 }
 
 fn build_sample_descriptor_pool() -> DescriptorPool {
@@ -400,44 +412,52 @@ fn merkle_4ary_tree_256_leaves_forks_in_o_log4_n_and_verifies_proofs() {
         .collect();
 
     let tree = build_4ary_merkle_tree(leaves);
+    assert_eq!(tree.len(), N);
 
     // Verify random access across all 256 leaves.
     for i in [0, 1, 3, 4, 63, 64, 137, 255] {
-        let p = merkle_4ary_path(N, i, &[PathStep::field(1)]);
-        assert_eq!(p.steps().len(), 5, "log_4(256) = 4 bucket steps + 1 leaf step");
+        let p = merkle_4ary_path(N, i, &[PathStep::field(1)]).unwrap();
         assert_eq!(
-            tree.get(&p).unwrap(),
+            p.steps().len(),
+            5,
+            "log_4(256) = 4 bucket steps + 1 leaf step"
+        );
+        assert_eq!(
+            tree.get(i, &[PathStep::field(1)]).unwrap(),
             Some(&FieldValue::Scalar(Scalar::Uint64(i as u64)))
         );
     }
 
     // Fork only leaf 137 (in top-level bucket 3, since 137 / 64 == 2 -> field 3).
     let target_idx = 137;
-    let target_path = merkle_4ary_path(N, target_idx, &[PathStep::field(1)]);
     let forked = tree
-        .fork(&FieldDiff::new(vec![FieldEdit::set(
-            target_path.clone(),
-            FieldValue::Scalar(Scalar::Uint64(999_999)),
-        )]))
+        .fork_leaf(
+            target_idx,
+            &[PathStep::field(1)],
+            EditOp::Set(FieldValue::Scalar(Scalar::Uint64(999_999))),
+        )
         .expect("fork succeeds");
 
     assert_ne!(tree.tree_hash(), forked.tree_hash());
     assert_eq!(
-        forked.get(&target_path).unwrap(),
+        forked.get(target_idx, &[PathStep::field(1)]).unwrap(),
         Some(&FieldValue::Scalar(Scalar::Uint64(999_999)))
     );
     assert_eq!(
-        tree.get(&target_path).unwrap(),
+        tree.get(target_idx, &[PathStep::field(1)]).unwrap(),
         Some(&FieldValue::Scalar(Scalar::Uint64(target_idx as u64)))
     );
+
+    let base_root = tree.root().unwrap();
+    let fork_root = forked.root().unwrap();
 
     // Untouched top-level sibling buckets (fields 1, 2, 4) share exact Arc pointers!
     for untouched_top in [1u32, 2, 4] {
         let p = FieldPath::fields(&[untouched_top]);
-        let FieldValue::Message(base_b) = tree.get(&p).unwrap().unwrap() else {
+        let FieldValue::Message(base_b) = base_root.get(&p).unwrap().unwrap() else {
             panic!("expected bucket node");
         };
-        let FieldValue::Message(fork_b) = forked.get(&p).unwrap().unwrap() else {
+        let FieldValue::Message(fork_b) = fork_root.get(&p).unwrap().unwrap() else {
             panic!("expected bucket node");
         };
         assert!(
@@ -448,10 +468,10 @@ fn merkle_4ary_tree_256_leaves_forks_in_o_log4_n_and_verifies_proofs() {
 
     // The edited top-level bucket (field 3) is cloned, while its untouched child buckets are shared.
     let edited_top = FieldPath::fields(&[3]);
-    let FieldValue::Message(base_top3) = tree.get(&edited_top).unwrap().unwrap() else {
+    let FieldValue::Message(base_top3) = base_root.get(&edited_top).unwrap().unwrap() else {
         panic!("expected bucket 3");
     };
-    let FieldValue::Message(fork_top3) = forked.get(&edited_top).unwrap().unwrap() else {
+    let FieldValue::Message(fork_top3) = fork_root.get(&edited_top).unwrap().unwrap() else {
         panic!("expected bucket 3");
     };
     assert!(!base_top3.ptr_eq(fork_top3));
@@ -460,21 +480,26 @@ fn merkle_4ary_tree_256_leaves_forks_in_o_log4_n_and_verifies_proofs() {
     // so children 2, 3, 4 of bucket 3 must be shared by Arc::ptr_eq.
     for untouched_lvl2 in [2u32, 3, 4] {
         let p = FieldPath::fields(&[3, untouched_lvl2]);
-        let FieldValue::Message(base_c) = tree.get(&p).unwrap().unwrap() else {
+        let FieldValue::Message(base_c) = base_root.get(&p).unwrap().unwrap() else {
             panic!("expected lvl2 bucket");
         };
-        let FieldValue::Message(fork_c) = forked.get(&p).unwrap().unwrap() else {
+        let FieldValue::Message(fork_c) = fork_root.get(&p).unwrap().unwrap() else {
             panic!("expected lvl2 bucket");
         };
         assert!(base_c.ptr_eq(fork_c));
     }
 
     // Merkle inclusion proof for the forked leaf has O(log_4 N) = 5 steps and verifies cleanly.
-    let proof = forked.prove(&target_path).expect("prove succeeds");
-    assert_eq!(proof.steps.len(), 5);
-    assert_eq!(proof.value, FieldValue::Scalar(Scalar::Uint64(999_999)));
-    assert!(verify_proof(forked.tree_hash(), &proof));
-    assert!(!verify_proof(tree.tree_hash(), &proof));
+    let cproof = forked
+        .prove(target_idx, &[PathStep::field(1)])
+        .expect("prove succeeds");
+    assert_eq!(cproof.proof.steps.len(), 5);
+    assert_eq!(
+        cproof.proof.value,
+        FieldValue::Scalar(Scalar::Uint64(999_999))
+    );
+    assert!(verify_collection_proof(forked.tree_hash(), &cproof));
+    assert!(!verify_collection_proof(tree.tree_hash(), &cproof));
 
     // Also verify non-power-of-4 size (17 leaves).
     let odd_leaves: Vec<ProtoNode> = (0..17)
@@ -486,12 +511,11 @@ fn merkle_4ary_tree_256_leaves_forks_in_o_log4_n_and_verifies_proofs() {
         .collect();
     let odd_tree = build_4ary_merkle_tree(odd_leaves);
     for i in 0..17 {
-        let p = merkle_4ary_path(17, i, &[PathStep::field(1)]);
         assert_eq!(
-            odd_tree.get(&p).unwrap(),
+            odd_tree.get(i, &[PathStep::field(1)]).unwrap(),
             Some(&FieldValue::Scalar(Scalar::Int32(i as i32)))
         );
-        let proof = odd_tree.prove(&p).unwrap();
-        assert!(verify_proof(odd_tree.tree_hash(), &proof));
+        let cproof = odd_tree.prove(i, &[PathStep::field(1)]).unwrap();
+        assert!(verify_collection_proof(odd_tree.tree_hash(), &cproof));
     }
 }

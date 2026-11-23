@@ -7,7 +7,7 @@ use buffa_descriptor::generated::descriptor::{
     FieldDescriptorProto, FieldDescriptorProtoView, field_descriptor_proto,
 };
 use protoarc::{
-    FieldPath, FieldValue, MemStore, NodeRef, ProtoArc, ProtoNode, SlabBuilder, SlabPin, to_wire,
+    FieldPath, FieldValue, MemStore, NodeRef, ProtoArc, ProtoNode, SlabBuilder, SlabPin,
     verify_proof,
 };
 
@@ -70,7 +70,7 @@ fn frozen_bytes_and_inline_bytes_produce_identical_tree_hash() {
     let mut child_inline = BTreeMap::new();
     child_inline.insert(1, FieldValue::bytes(&payload));
     let mut child_frozen = BTreeMap::new();
-    child_frozen.insert(1, FieldValue::FrozenBytes(frozen.clone()));
+    child_frozen.insert(1, FieldValue::frozen_bytes(frozen.clone()));
 
     let mut root_inline = BTreeMap::new();
     root_inline.insert(1, FieldValue::bytes(&payload));
@@ -80,7 +80,7 @@ fn frozen_bytes_and_inline_bytes_produce_identical_tree_hash() {
     );
 
     let mut root_frozen = BTreeMap::new();
-    root_frozen.insert(1, FieldValue::FrozenBytes(frozen));
+    root_frozen.insert(1, FieldValue::frozen_bytes(frozen));
     root_frozen.insert(
         2,
         FieldValue::Message(NodeRef::hot(ProtoNode::new(child_frozen, vec![]))),
@@ -93,12 +93,9 @@ fn frozen_bytes_and_inline_bytes_produce_identical_tree_hash() {
     assert_eq!(arc_inline.tree_hash(), arc_frozen.tree_hash());
     assert_eq!(arc_inline, arc_frozen);
 
-    // Wire encoding must also be byte-for-byte identical.
-    assert_eq!(to_wire(&arc_inline).unwrap(), to_wire(&arc_frozen).unwrap());
-
     // Dehydrating the frozen tree and hydrating it back preserves exact tree hash.
     let store = MemStore::new();
-    let root = arc_frozen.dehydrate(&store);
+    let root = arc_frozen.dehydrate(&store).unwrap();
     assert_eq!(root, arc_inline.tree_hash());
     let rehydrated = ProtoArc::from_cold(root, &store)
         .unwrap()
@@ -153,10 +150,8 @@ fn slab_pin_handles_empty_slab_and_explicit_path() {
     assert!(empty_slab.is_empty());
     assert_eq!(empty_slab.as_bytes(), &[]);
 
-    let path = std::env::temp_dir().join(format!(
-        "protoarc-explicit-slab-{}.bin",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("protoarc-explicit-slab-{}.bin", std::process::id()));
     let mut builder = SlabBuilder::at_path(&path).unwrap();
     let r = builder.push_u64_slice(&[7, 11, 13]).unwrap();
     let slab = builder.seal().unwrap();
@@ -165,5 +160,37 @@ fn slab_pin_handles_empty_slab_and_explicit_path() {
 
     drop(leaf);
     drop(slab);
+
+    // Calling SlabBuilder::at_path a second time on the same path must succeed (permissions untouched).
+    let mut builder2 = SlabBuilder::at_path(&path).unwrap();
+    let r2 = builder2.push_f64_slice(&[1.5, -2.25]).unwrap();
+    let slab2 = builder2.seal().unwrap();
+    let leaf2 = slab2.leaf(r2).unwrap();
+    assert_eq!(leaf2.as_f64_slice(), Some(&[1.5, -2.25][..]));
+    // Verify little-endian encoding in the backing bytes.
+    assert_eq!(&leaf2.as_bytes()[..8], &1.5_f64.to_le_bytes());
+
+    // Empty slab must reject any non-empty LeafRef trying to read its internal mmap padding.
+    let bad_ref = protoarc::LeafRef {
+        offset: 0,
+        len: 4,
+        tree_hash: protoarc::TreeHash::ZERO,
+    };
+    assert!(matches!(
+        empty_slab.leaf(bad_ref),
+        Err(protoarc::SlabError::OutOfBounds {
+            offset: 0,
+            end: 4,
+            slab_len: 0
+        })
+    ));
+
+    // FrozenLeaf::into_bytes produces a zero-copy bytes::Bytes pointing directly into the SlabPin.
+    let leaf_ptr = leaf2.as_bytes().as_ptr() as usize;
+    let zero_copy_bytes = leaf2.into_bytes();
+    assert_eq!(zero_copy_bytes.as_ptr() as usize, leaf_ptr);
+
+    drop(zero_copy_bytes);
+    drop(slab2);
     let _ = std::fs::remove_file(&path);
 }

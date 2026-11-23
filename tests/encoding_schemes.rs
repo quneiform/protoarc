@@ -6,10 +6,12 @@ use buffa_descriptor::generated::descriptor::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet, MessageOptions,
     OneofDescriptorProto, field_descriptor_proto,
 };
-use buffa_reflect::{DescriptorPool, DynamicMessage, MapKey as ReflectMapKey, MessageDescriptor, Value};
+use buffa_reflect::{
+    DescriptorPool, DynamicMessage, MapKey as ReflectMapKey, MessageDescriptor, Value,
+};
 use protoarc::{
-    CanonicalScheme, CosmosAdr027Scheme, EncodingScheme, ExactScheme, ProtoArc, SchemeError,
-    WireError,
+    CanonicalScheme, CosmosAdr027Scheme, EncodingScheme, ExactScheme, ProtoArc, ProtoNode,
+    SchemeError, WireError,
 };
 use sha2::{Digest, Sha256};
 
@@ -99,7 +101,13 @@ fn build_vector_pool() -> DescriptorPool {
 
     let uuid = DescriptorProto {
         name: Some("Uuid".into()),
-        field: vec![field("value", 1, Label::LABEL_OPTIONAL, Type::TYPE_BYTES, None)],
+        field: vec![field(
+            "value",
+            1,
+            Label::LABEL_OPTIONAL,
+            Type::TYPE_BYTES,
+            None,
+        )],
         ..Default::default()
     };
 
@@ -281,18 +289,8 @@ fn build_vector_pool() -> DescriptorPool {
         package: Some("qune.core".into()),
         syntax: Some("editions".into()),
         message_type: vec![
-            uuid,
-            author_ref,
-            thing_ref,
-            target,
-            schema_ref,
-            element,
-            path,
-            field_path,
-            value_msg,
-            edit,
-            diff,
-            posit,
+            uuid, author_ref, thing_ref, target, schema_ref, element, path, field_path, value_msg,
+            edit, diff, posit,
         ],
         ..Default::default()
     };
@@ -355,7 +353,13 @@ fn build_rules_pool() -> DescriptorPool {
     let any_msg = DescriptorProto {
         name: Some("Any".into()),
         field: vec![
-            field("type_url", 1, Label::LABEL_OPTIONAL, Type::TYPE_STRING, None),
+            field(
+                "type_url",
+                1,
+                Label::LABEL_OPTIONAL,
+                Type::TYPE_STRING,
+                None,
+            ),
             field("value", 2, Label::LABEL_OPTIONAL, Type::TYPE_BYTES, None),
         ],
         ..Default::default()
@@ -365,9 +369,21 @@ fn build_rules_pool() -> DescriptorPool {
     opt_int.oneof_index = Some(1);
     opt_int.proto3_optional = Some(true);
 
-    let mut choice_a = field("choice_a", 10, Label::LABEL_OPTIONAL, Type::TYPE_INT32, None);
+    let mut choice_a = field(
+        "choice_a",
+        10,
+        Label::LABEL_OPTIONAL,
+        Type::TYPE_INT32,
+        None,
+    );
     choice_a.oneof_index = Some(0);
-    let mut choice_b = field("choice_b", 11, Label::LABEL_OPTIONAL, Type::TYPE_STRING, None);
+    let mut choice_b = field(
+        "choice_b",
+        11,
+        Label::LABEL_OPTIONAL,
+        Type::TYPE_STRING,
+        None,
+    );
     choice_b.oneof_index = Some(0);
 
     let int_map_entry = map_entry_desc("IntMapEntry", Type::TYPE_INT64, Type::TYPE_STRING, None);
@@ -544,7 +560,9 @@ fn vectors_v1_through_v6_canonical_and_exact() {
     );
 
     ExactScheme.check(&checked_desc, &v4_noncanon).unwrap();
-    let err_v4 = CanonicalScheme.check(&checked_desc, &v4_noncanon).unwrap_err();
+    let err_v4 = CanonicalScheme
+        .check(&checked_desc, &v4_noncanon)
+        .unwrap_err();
     assert!(
         matches!(err_v4, SchemeError::NonCanonical { rule: 5, .. }),
         "expected rule 5 for V4 non-canonical, got {err_v4:?}"
@@ -582,7 +600,9 @@ fn vectors_v1_through_v6_canonical_and_exact() {
     ));
     assert!(matches!(
         ProtoArc::from_wire_with_scheme(&CanonicalScheme, &posit_desc, &v5),
-        Err(WireError::Scheme(SchemeError::UnknownField { field_number: 9 }))
+        Err(WireError::Scheme(SchemeError::UnknownField {
+            field_number: 9
+        }))
     ));
 }
 
@@ -630,7 +650,12 @@ fn exact_scheme_rejects_malformed_wire_and_allows_unknown() {
 
     // Varint overflow (11 continuation bytes).
     assert!(matches!(
-        ExactScheme.check(&desc, &[0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]),
+        ExactScheme.check(
+            &desc,
+            &[
+                0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01
+            ]
+        ),
         Err(SchemeError::MalformedWire(_))
     ));
 
@@ -697,7 +722,9 @@ fn canonical_rule_2_minimal_varints_and_negative_int32() {
     let encoded = CanonicalScheme.encode(&desc, &msg).unwrap();
     assert_eq!(
         encoded,
-        vec![0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+        vec![
+            0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01
+        ]
     );
     CanonicalScheme.check(&desc, &encoded).unwrap();
 
@@ -712,7 +739,9 @@ fn canonical_rule_2_minimal_varints_and_negative_int32() {
 fn canonical_rule_3_packed_repeated_and_empty_omitted() {
     let pool = build_rules_pool();
     let p3_desc = pool.get_message_by_name("test.Proto3Msg").unwrap();
-    let ed_desc = pool.get_message_by_name("test.ed2023.Edition2023Msg").unwrap();
+    let ed_desc = pool
+        .get_message_by_name("test.ed2023.Edition2023Msg")
+        .unwrap();
 
     // Packed repeated int32 (field 4 = [1, 2, 3]) -> tag 0x22, len 3, 01 02 03.
     let packed = [0x22, 0x03, 0x01, 0x02, 0x03];
@@ -741,14 +770,21 @@ fn canonical_rule_3_packed_repeated_and_empty_omitted() {
     // Empty list in DynamicMessage is omitted on encode.
     let mut empty_list_msg = DynamicMessage::new(p3_desc.clone());
     empty_list_msg.set_field_by_name("nums", Value::List(vec![]));
-    assert!(CanonicalScheme.encode(&p3_desc, &empty_list_msg).unwrap().is_empty());
+    assert!(
+        CanonicalScheme
+            .encode(&p3_desc, &empty_list_msg)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
 fn canonical_rule_4_explicit_vs_implicit_presence_and_empty_submessage() {
     let pool = build_rules_pool();
     let p3_desc = pool.get_message_by_name("test.Proto3Msg").unwrap();
-    let ed_desc = pool.get_message_by_name("test.ed2023.Edition2023Msg").unwrap();
+    let ed_desc = pool
+        .get_message_by_name("test.ed2023.Edition2023Msg")
+        .unwrap();
     let sub_desc = pool.get_message_by_name("test.Sub").unwrap();
 
     // Proto3 implicit presence: `a = 0` on wire (`08 00`) is non-canonical (rule 4).
@@ -761,13 +797,19 @@ fn canonical_rule_4_explicit_vs_implicit_presence_and_empty_submessage() {
     CanonicalScheme.check(&p3_desc, &[0x48, 0x00]).unwrap();
     let mut p3_opt = DynamicMessage::new(p3_desc.clone());
     p3_opt.set_field_by_name("opt_int", Value::I32(0));
-    assert_eq!(CanonicalScheme.encode(&p3_desc, &p3_opt).unwrap(), vec![0x48, 0x00]);
+    assert_eq!(
+        CanonicalScheme.encode(&p3_desc, &p3_opt).unwrap(),
+        vec![0x48, 0x00]
+    );
 
     // Edition 2023 scalar `major = 0` has explicit presence: `08 00` IS canonical.
     CanonicalScheme.check(&ed_desc, &[0x08, 0x00]).unwrap();
     let mut ed_zero = DynamicMessage::new(ed_desc.clone());
     ed_zero.set_field_by_name("major", Value::I32(0));
-    assert_eq!(CanonicalScheme.encode(&ed_desc, &ed_zero).unwrap(), vec![0x08, 0x00]);
+    assert_eq!(
+        CanonicalScheme.encode(&ed_desc, &ed_zero).unwrap(),
+        vec![0x08, 0x00]
+    );
 
     // Empty set sub-message `sub = {}` (field 6) is written as tag + 0 length (`32 00`).
     CanonicalScheme.check(&p3_desc, &[0x32, 0x00]).unwrap();
@@ -859,12 +901,21 @@ fn canonical_rule_6_oneof_rule_7_utf8_rule_8_opaque_bytes() {
     // are written verbatim without decoding or canonicalizing contents.
     let non_canonical_inner = from_hex(V2_HEX);
     let mut any_msg = DynamicMessage::new(any_desc);
-    any_msg.set_field_by_name("type_url", Value::String("type.googleapis.com/qune.core.Posit".into()));
-    any_msg.set_field_by_name("value", Value::Bytes(Bytes::from(non_canonical_inner.clone())));
+    any_msg.set_field_by_name(
+        "type_url",
+        Value::String("type.googleapis.com/qune.core.Posit".into()),
+    );
+    any_msg.set_field_by_name(
+        "value",
+        Value::Bytes(Bytes::from(non_canonical_inner.clone())),
+    );
 
     let mut outer = DynamicMessage::new(desc.clone());
     outer.set_field_by_name("any_val", Value::Message(any_msg));
-    outer.set_field_by_name("raw", Value::Bytes(Bytes::from(non_canonical_inner.clone())));
+    outer.set_field_by_name(
+        "raw",
+        Value::Bytes(Bytes::from(non_canonical_inner.clone())),
+    );
 
     let encoded = CanonicalScheme.encode(&desc, &outer).unwrap();
     CanonicalScheme.check(&desc, &encoded).unwrap();
@@ -899,18 +950,14 @@ fn canonical_rejects_unknown_fields_at_nested_depths_and_map_entries() {
 }
 
 #[test]
-fn cosmos_adr027_scheme_rules_and_map_default_omission() {
+fn cosmos_adr027_scheme_rules_and_rejects_maps() {
     let pool = build_rules_pool();
     let desc = pool.get_message_by_name("test.Proto3Msg").unwrap();
 
-    // Non-default fields encode identically to CanonicalScheme.
+    // Non-default non-map fields encode identically to CanonicalScheme.
     let mut msg = DynamicMessage::new(desc.clone());
     msg.set_field_by_name("a", Value::I32(42));
     msg.set_field_by_name("nums", Value::List(vec![Value::I32(1), Value::I32(2)]));
-    let mut m = HashMap::new();
-    m.insert(ReflectMapKey::I64(2), Value::String("b".into()));
-    m.insert(ReflectMapKey::I64(1), Value::String("a".into()));
-    msg.set_field_by_name("int_map", Value::Map(m));
 
     let adr_bytes = CosmosAdr027Scheme.encode(&desc, &msg).unwrap();
     CosmosAdr027Scheme.check(&desc, &adr_bytes).unwrap();
@@ -928,19 +975,25 @@ fn cosmos_adr027_scheme_rules_and_map_default_omission() {
         Err(SchemeError::UnknownField { field_number: 99 })
     );
 
-    // ADR-027 omits default key/value inside map entries (proto3 semantics), whereas
-    // CanonicalScheme Rule 5 writes both key (1) and value (2).
-    let mut default_entry_msg = DynamicMessage::new(desc.clone());
-    let mut dm = HashMap::new();
-    dm.insert(ReflectMapKey::I64(0), Value::String(String::new()));
-    default_entry_msg.set_field_by_name("int_map", Value::Map(dm));
+    // ADR-027: "Implementations must reject documents containing maps as invalid input."
+    let mut map_msg = DynamicMessage::new(desc.clone());
+    let mut m = HashMap::new();
+    m.insert(ReflectMapKey::I64(1), Value::String("a".into()));
+    map_msg.set_field_by_name("int_map", Value::Map(m));
 
-    let adr_default_entry = CosmosAdr027Scheme.encode(&desc, &default_entry_msg).unwrap();
-    assert_eq!(adr_default_entry, vec![0x62, 0x00]);
-    CosmosAdr027Scheme.check(&desc, &adr_default_entry).unwrap();
     assert!(matches!(
-        CanonicalScheme.check(&desc, &adr_default_entry),
-        Err(SchemeError::NonCanonical { rule: 5, .. })
+        CosmosAdr027Scheme.encode(&desc, &map_msg),
+        Err(SchemeError::Unsupported(_))
+    ));
+    let canonical_map_bytes = CanonicalScheme.encode(&desc, &map_msg).unwrap();
+    assert!(matches!(
+        CosmosAdr027Scheme.check(&desc, &canonical_map_bytes),
+        Err(SchemeError::Unsupported(_))
+    ));
+    let map_arc = ProtoArc::from_wire(&desc, &canonical_map_bytes).unwrap();
+    assert!(matches!(
+        CosmosAdr027Scheme.encode_node(&desc, map_arc.root()),
+        Err(SchemeError::Unsupported(_))
     ));
 }
 
@@ -975,6 +1028,22 @@ impl EncodingScheme for MaxLenCanonicalScheme {
         msg: &DynamicMessage,
     ) -> Result<Vec<u8>, SchemeError> {
         let out = CanonicalScheme.encode(desc, msg)?;
+        if out.len() > self.max_bytes {
+            return Err(SchemeError::Unsupported(format!(
+                "encoded {} bytes exceeds custom limit {}",
+                out.len(),
+                self.max_bytes
+            )));
+        }
+        Ok(out)
+    }
+
+    fn encode_node(
+        &self,
+        desc: &MessageDescriptor,
+        node: &ProtoNode,
+    ) -> Result<Vec<u8>, SchemeError> {
+        let out = CanonicalScheme.encode_node(desc, node)?;
         if out.len() > self.max_bytes {
             return Err(SchemeError::Unsupported(format!(
                 "encoded {} bytes exceeds custom limit {}",

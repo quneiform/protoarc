@@ -2,6 +2,7 @@ use crate::value::MapKey;
 
 /// Element selector on a repeated or map field, aligned 1-to-1 with
 /// `buf.validate.FieldPathElement.subscript`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Subscript {
     Index(usize),

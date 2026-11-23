@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use crate::node::NodeRef;
 #[cfg(feature = "mmap")]
 use crate::slab::FrozenLeaf;
 
 /// Protobuf scalar value.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Scalar {
     Bool(bool),
@@ -19,7 +22,10 @@ pub enum Scalar {
 }
 
 impl Scalar {
-    /// Returns `true` if this scalar equals its proto3 default value.
+    /// Returns `true` if this scalar equals its canonical implicit-presence default value.
+    ///
+    /// For `Float` and `Double`, only all-bits-zero (`+0.0`) is the default; `-0.0` and
+    /// NaN bit patterns are non-default values.
     pub fn is_default(&self) -> bool {
         match *self {
             Self::Bool(v) => !v,
@@ -27,14 +33,15 @@ impl Scalar {
             Self::Int64(v) => v == 0,
             Self::Uint32(v) => v == 0,
             Self::Uint64(v) => v == 0,
-            Self::Float(v) => v == 0.0,
-            Self::Double(v) => v == 0.0,
+            Self::Float(v) => v.to_bits() == 0,
+            Self::Double(v) => v.to_bits() == 0,
             Self::Enum(v) => v == 0,
         }
     }
 }
 
 /// Canonical protobuf map key (ordered deterministically for canonical hashing).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MapKey {
     Bool(bool),
@@ -86,6 +93,7 @@ impl From<String> for MapKey {
 }
 
 /// Protobuf wire type (for unknown-field preservation and wire encoding).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum WireType {
@@ -107,7 +115,7 @@ impl WireType {
     }
 }
 
-/// Preserved unknown field in wire order for faithful `from_wire` / `to_wire` round-trips.
+/// Preserved unknown field in wire order for faithful raw wire round-trips.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownField {
     pub field_number: u32,
@@ -116,21 +124,30 @@ pub struct UnknownField {
 }
 
 /// A field value stored inside a `ProtoNode`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldValue {
     Scalar(Scalar),
-    Bytes(Arc<[u8]>),
-    #[cfg(feature = "mmap")]
-    FrozenBytes(FrozenLeaf),
+    Bytes(Bytes),
     String(Arc<str>),
     Message(NodeRef),
     Repeated(Arc<[FieldValue]>),
-    Map(BTreeMap<MapKey, FieldValue>),
+    Map(Arc<BTreeMap<MapKey, FieldValue>>),
 }
 
 impl FieldValue {
     pub fn bytes(b: impl AsRef<[u8]>) -> Self {
-        Self::Bytes(Arc::from(b.as_ref()))
+        Self::Bytes(Bytes::copy_from_slice(b.as_ref()))
+    }
+
+    pub fn from_bytes(b: Bytes) -> Self {
+        Self::Bytes(b)
+    }
+
+    /// Construct a zero-copy `FieldValue::Bytes` backed by a read-only `mmap` [`FrozenLeaf`].
+    #[cfg(feature = "mmap")]
+    pub fn frozen_bytes(leaf: FrozenLeaf) -> Self {
+        Self::Bytes(leaf.into_bytes())
     }
 
     pub fn string(s: impl AsRef<str>) -> Self {
@@ -139,5 +156,16 @@ impl FieldValue {
 
     pub fn repeated(items: Vec<FieldValue>) -> Self {
         Self::Repeated(Arc::from(items))
+    }
+
+    pub fn map(entries: BTreeMap<MapKey, FieldValue>) -> Self {
+        Self::Map(Arc::new(entries))
+    }
+}
+
+#[cfg(feature = "mmap")]
+impl From<FrozenLeaf> for FieldValue {
+    fn from(leaf: FrozenLeaf) -> Self {
+        Self::frozen_bytes(leaf)
     }
 }

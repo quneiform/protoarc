@@ -167,20 +167,24 @@ optional \texttt{Subscript::Index} or \texttt{Subscript::Key}, matching
 and \texttt{project(mask)} (collapsing untouched child messages to
 \texttt{Cold}).
 
-\textbf{What Scales with Depth.} A single edit via
-\texttt{fork(prior,\ diff)} rebuilds one \texttt{ProtoNode} per level
-along the edited path. Each rebuilt node clones its \texttt{BTreeMap} of
-fields and recomputes its \texttt{TreeHash}, so wide ancestors and large
-inline fields still incur proportional work at that node. An ordinary
-protobuf \texttt{repeated} field stays flat
+\textbf{What Scales with Depth.} A \texttt{ProtoArc::fork(diff)} call
+batches all edits in \texttt{diff} so each touched node along the edited
+paths is rebuilt and hashed once per fork. Each rebuilt node clones its
+\texttt{BTreeMap} of fields (sharing
+\texttt{Arc\textless{}BTreeMap\textless{}..\textgreater{}\textgreater{}}
+maps and untouched \texttt{Arc} subtrees in \(O(1)\)) and reuses cached
+leaf digests for untouched \texttt{bytes}/\texttt{string} fields. An
+ordinary protobuf \texttt{repeated} field stays flat
 (\texttt{Arc\textless{}{[}FieldValue{]}\textgreater{}}), so editing one
 element rehashes the whole list. To bound internal node width for wide
 collections, \texttt{merkle\_collection} provides an \textbf{explicitly
-constructed} 4-ary representation (\texttt{build\_4ary\_merkle\_tree}
-and \texttt{merkle\_4ary\_path}) using field numbers \texttt{1..=4},
-limiting per-edit rebuilds to \(\lceil \log_4 N \rceil + 1\) narrow
-nodes while sharing the three untouched sibling buckets at every level
-by \texttt{Arc::ptr\_eq}.
+constructed} 4-ary \texttt{MerkleCollection}
+(\texttt{build\_4ary\_merkle\_tree} and bounds-checked
+\texttt{merkle\_4ary\_path}) wrapping \texttt{\{\ root,\ len\ \}} over
+domain-separated bucket nodes (\texttt{1..=4}), limiting per-edit
+rebuilds to \(\lceil \log_4 N \rceil + 1\) narrow nodes while sharing
+the three untouched sibling buckets at every level by
+\texttt{Arc::ptr\_eq}.
 
 \section{\texorpdfstring{3. \texttt{TreeHash} and What a Field Proof
 Reveals}{3. TreeHash and What a Field Proof Reveals}}\label{treehash-and-what-a-field-proof-reveals}
@@ -188,34 +192,38 @@ Reveals}{3. TreeHash and What a Field Proof Reveals}}\label{treehash-and-what-a-
 \textbf{What \texttt{TreeHash} Identifies.} \texttt{TreeHash} is an
 algorithm-tagged pair (\texttt{HashAlgorithm::Sha256\ =\ 1},
 \texttt{{[}u8;\ 32{]}}) committing strictly to the \textbf{decoded field
-tree}: \{\small \[
+tree} (with exact IEEE-754 float bits): \{\small \[
 \begin{aligned}
 \mathrm{TreeHash}(N) &= \mathrm{SHA256}\big(\,
-  \text{1.\ } \texttt{"protoarc:v1:message"}, \\
+  \text{1.\ } \texttt{"protoarc:v2:message"}, \\
 &\quad \text{2.\ } |N.\text{fields}|_{\text{le64}},\;
   \text{3.\ } [(f_{\text{le32}}, \text{tag}_8, \mathrm{enc}(v))]_{f \in \text{asc}}, \\
-&\quad \text{4.\ } \mathrm{opt}(\texttt{"protoarc:v1:unknown"}, |U|_{\text{le64}}, U)\big).
+&\quad \text{4.\ } \mathrm{opt}(\texttt{"protoarc:v2:unknown"}, |U|_{\text{le64}}, U)\big).
 \end{aligned}
 \] \} A child \texttt{FieldValue::Message} contributes
 \texttt{(0x04,\ alg,\ child\_hash{[}32{]})}, guaranteeing
 \textbf{\texttt{Hot}/\texttt{Cold} invariance}: replacing any child
 \texttt{Arc} with \texttt{Cold(TreeHash)} leaves every ancestor hash
-identical. Crucially, the hash input contains \textbf{no descriptor
-identity}: two distinct message schemas with identical field numbers and
-represented values produce the same root. A verifier confirming
-\emph{``this wall's finish is cedar''} therefore requires the triple
+identical. Every \texttt{bytes} and \texttt{string} leaf enters its
+parent hash by its 32-byte domain-separated SHA-256
+(\texttt{protoarc:v2:bytes} / \texttt{protoarc:v2:string}), so editing a
+scalar beside a large leaf never re-reads the leaf. Crucially, the hash
+input contains \textbf{no descriptor identity}: two distinct message
+schemas with identical field numbers and represented values produce the
+same root. A verifier confirming \emph{``this wall's finish is cedar''}
+therefore requires the triple
 \texttt{(expected\_root,\ field\_path,\ schema)}.
 
 \textbf{What a Field Proof Reveals.} \texttt{ProtoArc::prove} emits a
 self-contained \texttt{FieldProof} that \texttt{verify\_proof} checks
-bottom-up against the root \texttt{TreeHash}. At each level, a sibling
-\emph{message} appears in the witness as a single 32-byte
-\texttt{Cold(TreeHash)}, whereas an inline sibling \emph{scalar} or
-\emph{byte string} appears as its raw value. Four-way message buckets
+bottom-up against the root \texttt{TreeHash}. At each level, sibling
+\emph{messages}, \emph{byte strings}, and \emph{strings} appear in the
+witness only as 32-byte digests (\texttt{ProofValue}), whereas an inline
+sibling \emph{scalar} appears as its raw value. Four-way message buckets
 bound both proof size and disclosure to at most three hashes per
-internal level; by contrast, a proof over an arbitrary flat message can
-be larger and discloses neighboring inline fields---an important
-boundary for partial-information and redaction workloads.
+internal level; by contrast, a proof over an arbitrary flat message
+discloses neighboring inline scalars---an important boundary for
+partial-information and redaction workloads.
 
 \section{\texorpdfstring{4. \texttt{buffa} Interop, \texttt{mmap} Slabs,
 \& Decode
@@ -224,40 +232,45 @@ Safety}{4. buffa Interop, mmap Slabs, \& Decode Safety}}\label{buffa-interop-mma
 \textbf{Descriptor-Guided Decoding \& Encoding Schemes.}
 \texttt{protoarc} v0.1 depends unconditionally on \texttt{buffa} and
 \texttt{buffa-reflect} (0.9.2). \texttt{ProtoArc::from\_wire} decodes
-bytes against a \texttt{MessageDescriptor} via \texttt{DynamicMessage}
-into \texttt{BTreeMap}-ordered \texttt{ProtoNode}s and sorted maps, so
-two wire-reordered encodings of the same message yield the same
-\texttt{TreeHash}. A schemaless \texttt{from\_wire\_raw} helper
-preserves field order and value payloads when no descriptor is
-available, though re-encoding rebuilds tags and length prefixes (so
-non-minimal varints are normalized rather than preserved byte-for-byte)
-and wire order is not canonicalized. Because protobuf wire encoding is
-not unique, \texttt{protoarc} treats node identity as exact input bytes
-and separates pluggable encoding schemes (\texttt{Exact}, an 8-rule
-\texttt{Canonical} fixed-point scheme with opaque
-\texttt{bytes}/\texttt{Any.value}, \texttt{CosmosAdr027}, semver-ranged
-\texttt{Implementation} schemes, and caller-defined \texttt{Custom}
-schemes) from the core tree.
+bytes in a single descriptor-guided pass into \texttt{BTreeMap}-ordered
+\texttt{ProtoNode}s (dropping implicit-presence defaults and empty
+lists/maps, merging repeated singular sub-messages, and rejecting
+unknown fields in map entries), so two wire-reordered encodings of the
+same message yield the same \texttt{TreeHash}. A schemaless
+\texttt{from\_wire\_raw}/\texttt{to\_wire\_raw} pair handles
+unknown-only raw round-trips without canonicalizing wire order. Because
+protobuf wire encoding is not unique, \texttt{protoarc} separates
+pluggable \texttt{EncodingScheme}s (\texttt{Exact}, an 8-rule
+\texttt{Canonical} fixed-point scheme with exact-bit float handling and
+opaque \texttt{bytes}/\texttt{Any.value}, \texttt{CosmosAdr027}
+rejecting maps per ADR-027, and caller-defined schemes) with
+\texttt{check}, \texttt{encode}, and \texttt{encode\_node} over
+\texttt{ProtoNode\ +\ MessageDescriptor}.
 
 \textbf{Frozen-Leaf \texttt{mmap} (\texttt{feature\ =\ "mmap"}).} Large
 immutable leaves can be appended into an 8-byte-aligned
-\texttt{SlabBuilder} and mapped read-only (\texttt{PROT\_READ}) as a
-\texttt{SlabPin}. \texttt{FrozenLeaf} borrows zero-copy
-\texttt{\&{[}u8{]}}, \texttt{\&{[}f64{]}}, and \texttt{\&{[}u64{]}}
-slices, supports \texttt{as\_buffa\_view} for zero-copy
+\texttt{SlabBuilder} (little-endian numeric slices) and mapped read-only
+(\texttt{PROT\_READ}) as a \texttt{SlabPin}. \texttt{FrozenLeaf} borrows
+zero-copy \texttt{\&{[}u8{]}}, \texttt{\&{[}f64{]}}, and
+\texttt{\&{[}u64{]}} slices, supports \texttt{as\_buffa\_view} for
+zero-copy
 \texttt{buffa::MessageView\textless{}\textquotesingle{}a\textgreater{}}
-reads, and hashes identically to inline \texttt{FieldValue::Bytes}.
-(\texttt{SlabBuilder::new} unlinks its temp file on Unix; OS-level
-\texttt{F\_SEAL\_WRITE} sealing is not yet applied.)
+reads, and converts zero-copy into unified
+\texttt{FieldValue::Bytes(bytes::Bytes)} via
+\texttt{Bytes::from\_owner}. (\texttt{SlabBuilder::new} unlinks its temp
+file on Unix; OS-level \texttt{F\_SEAL\_WRITE} sealing is not yet
+applied.)
 
-\textbf{\texttt{DecodeOptions}.} Block decoding
-(\texttt{decode\_node\_block\_with}, \texttt{from\_cold\_with},
+\textbf{\texttt{DecodeOptions}.} Fallible, object-safe
+\texttt{BlockStore} decoding (\texttt{PAB3} blocks via
+\texttt{decode\_node\_block\_with}, \texttt{from\_cold\_with},
 \texttt{hydrate\_path\_with}) \textbf{always} validates counts against
-remaining buffer length before allocating. Recursion depth is
+remaining buffer length, enforces strictly ascending field numbers and
+map keys, and rejects nested collections. Recursion depth is
 configurable via \texttt{max\_depth} (default \texttt{Some(64)}).
 \texttt{DecodeOptions::untrusted()} (default) verifies every loaded
-block's \texttt{TreeHash}; \texttt{DecodeOptions::trusted()} skips hash
-checks on trusted local stores while keeping all length bounds enforced.
+block's \texttt{TreeHash}; \texttt{DecodeOptions::trusted()} skips
+SHA-256 hashing and constructs nodes with the requested hash directly.
 
 \section{5. Preliminary Evaluation \& Next
 Baseline}\label{preliminary-evaluation-next-baseline}
