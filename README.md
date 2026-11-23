@@ -47,6 +47,15 @@ ProofStep = (
 ### 3. Wide Collections (4-Ary Merkle Buckets)
 For wide collections (e.g. 500+ elements), grouping leaves into 4-ary internal `ProtoNode` buckets (field numbers `1..=4` holding 4 child `NodeRef`s) gives `O(log_4 N)` copy-on-write rehash and proof size instead of rehashing a flat collection. Native chunked Merkle `Repeated` / `Map` support is planned directly inside `protoarc`.
 
+## Decode Safety & Trusted vs. Untrusted Modes
+
+Block decoding (`decode_node_block_with`, `ProtoArc::from_cold_with`, `ProtoArc::hydrate_path_with`) is configured via `DecodeOptions`:
+
+- **Length-vs-buffer bounds are always enforced** in every mode so malformed counts can never trigger an out-of-bounds allocation panic.
+- **`max_depth: Option<usize>`** (default `Some(DEFAULT_MAX_DECODE_DEPTH)` = `Some(64)`): configurable cap on nested collection/value recursion (`DecodeOptions::with_max_depth(Some(n))` or `None`).
+- **`DecodeOptions::untrusted()`** *(default)*: `max_depth = Some(64)`, `verify_digest = true` (verifies decoded node hash against the requested block hash on every `BlockStore` load).
+- **`DecodeOptions::trusted()`**: `max_depth = Some(64)`, `verify_digest = false` (skips block-hash verification on trusted local stores while keeping length-vs-buffer validation active, enabling direct measurement of trusted vs. untrusted hydration cost).
+
 ## Implemented vs. Planned
 
 | Feature | Status |

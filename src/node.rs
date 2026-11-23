@@ -7,7 +7,7 @@ use crate::diff::{EditOp, FieldDiff};
 use crate::digest::{Digest, hash_node};
 use crate::path::{FieldMask, FieldPath, MaskDescent, PathStep, Subscript};
 use crate::proof::{FieldProof, prove_path};
-use crate::store::{BlockStore, dehydrate_node, load_node};
+use crate::store::{BlockStore, DecodeOptions, dehydrate_node, load_node_with};
 use crate::value::{FieldValue, MapKey, UnknownField};
 
 /// Errors returned by `ProtoArc` operations (`get`, `fork`, `hydrate_path`, `from_cold`, `prove`).
@@ -210,25 +210,46 @@ impl ProtoArc {
         dehydrate_node(&self.root, store)
     }
 
-    /// Load a root `ProtoNode` from `store` with all child message references left `Cold(Digest)`.
+    /// Load a root `ProtoNode` from `store` with default (untrusted) options, leaving child
+    /// message references `Cold(Digest)`.
     pub fn from_cold(root: Digest, store: &impl BlockStore) -> Result<Self, ArcError> {
-        let node = load_node(root, store)?;
+        Self::from_cold_with(root, store, &DecodeOptions::untrusted())
+    }
+
+    /// Load a root `ProtoNode` from `store` using explicit `DecodeOptions`.
+    pub fn from_cold_with(
+        root: Digest,
+        store: &impl BlockStore,
+        opts: &DecodeOptions,
+    ) -> Result<Self, ArcError> {
+        let node = load_node_with(root, store, opts)?;
         Ok(Self {
             root: Arc::new(node),
         })
     }
 
-    /// Hydrate only the `Cold(Digest)` nodes along `path` from `store`, keeping untouched
-    /// sibling sub-messages `Cold` and preserving the exact canonical root `Digest`.
+    /// Hydrate only the `Cold(Digest)` nodes along `path` from `store` using default
+    /// (untrusted) options, keeping untouched sibling sub-messages `Cold`.
     pub fn hydrate_path(
         &self,
         path: &FieldPath,
         store: &impl BlockStore,
     ) -> Result<Self, ArcError> {
+        self.hydrate_path_with(path, store, &DecodeOptions::untrusted())
+    }
+
+    /// Hydrate only the `Cold(Digest)` nodes along `path` from `store` using explicit
+    /// `DecodeOptions` (e.g. `DecodeOptions::trusted()` for trusted local stores).
+    pub fn hydrate_path_with(
+        &self,
+        path: &FieldPath,
+        store: &impl BlockStore,
+        opts: &DecodeOptions,
+    ) -> Result<Self, ArcError> {
         if path.is_empty() {
             return Err(ArcError::EmptyPath);
         }
-        let root = hydrate_node_path(&self.root, path.steps(), store)?;
+        let root = hydrate_node_path(&self.root, path.steps(), store, opts)?;
         Ok(Self { root })
     }
 
@@ -458,6 +479,7 @@ fn hydrate_node_path(
     node: &Arc<ProtoNode>,
     steps: &[PathStep],
     store: &impl BlockStore,
+    opts: &DecodeOptions,
 ) -> Result<Arc<ProtoNode>, ArcError> {
     let (head, tail) = steps.split_first().ok_or(ArcError::EmptyPath)?;
     let Some(val) = node.fields.get(&head.field_number) else {
@@ -467,7 +489,7 @@ fn hydrate_node_path(
     let mut fields = node.fields.clone();
     match &head.subscript {
         None => {
-            let hydrated = hydrate_value(val, head.field_number, tail, store)?;
+            let hydrated = hydrate_value(val, head.field_number, tail, store, opts)?;
             fields.insert(head.field_number, hydrated);
         }
         Some(Subscript::Index(idx)) => {
@@ -479,7 +501,7 @@ fn hydrate_node_path(
             let Some(item) = items.get(*idx) else {
                 return Ok(Arc::clone(node));
             };
-            let hydrated_item = hydrate_value(item, head.field_number, tail, store)?;
+            let hydrated_item = hydrate_value(item, head.field_number, tail, store, opts)?;
             let mut vec = items.to_vec();
             vec[*idx] = hydrated_item;
             fields.insert(head.field_number, FieldValue::repeated(vec));
@@ -493,7 +515,7 @@ fn hydrate_node_path(
             let Some(item) = entries.get(k) else {
                 return Ok(Arc::clone(node));
             };
-            let hydrated_item = hydrate_value(item, head.field_number, tail, store)?;
+            let hydrated_item = hydrate_value(item, head.field_number, tail, store, opts)?;
             let mut map = entries.clone();
             map.insert(k.clone(), hydrated_item);
             fields.insert(head.field_number, FieldValue::Map(map));
@@ -508,14 +530,15 @@ fn hydrate_value(
     field_number: u32,
     tail: &[PathStep],
     store: &impl BlockStore,
+    opts: &DecodeOptions,
 ) -> Result<FieldValue, ArcError> {
     match val {
         FieldValue::Message(NodeRef::Cold(d)) => {
-            let loaded = Arc::new(load_node(*d, store)?);
+            let loaded = Arc::new(load_node_with(*d, store, opts)?);
             let child = if tail.is_empty() {
                 loaded
             } else {
-                hydrate_node_path(&loaded, tail, store)?
+                hydrate_node_path(&loaded, tail, store, opts)?
             };
             Ok(FieldValue::Message(NodeRef::Hot(child)))
         }
@@ -523,7 +546,7 @@ fn hydrate_value(
             let updated = if tail.is_empty() {
                 Arc::clone(child)
             } else {
-                hydrate_node_path(child, tail, store)?
+                hydrate_node_path(child, tail, store, opts)?
             };
             Ok(FieldValue::Message(NodeRef::Hot(updated)))
         }

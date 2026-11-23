@@ -78,7 +78,54 @@ const KEY_BOOL: u8 = 0x01;
 const KEY_INT: u8 = 0x02;
 const KEY_UINT: u8 = 0x03;
 const KEY_STRING: u8 = 0x04;
-const MAX_DECODE_DEPTH: usize = 64;
+
+/// Default maximum nesting depth for `decode_node_block` / `DecodeOptions::untrusted`.
+pub const DEFAULT_MAX_DECODE_DEPTH: usize = 64;
+
+/// Configuration for block decoding and `BlockStore` hydration.
+///
+/// Length-vs-buffer bounds are **always** enforced regardless of options so malformed
+/// inputs can never trigger an out-of-bounds allocation panic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeOptions {
+    /// Maximum nested collection/value recursion depth (`None` disables the depth cap).
+    pub max_depth: Option<usize>,
+    /// Verify the decoded node's hash against the requested `Digest` when loading from a
+    /// `BlockStore`. Set `true` for untrusted inputs; set `false` only for trusted local
+    /// stores (e.g. to measure trusted vs. untrusted hydration cost).
+    pub verify_digest: bool,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self::untrusted()
+    }
+}
+
+impl DecodeOptions {
+    /// Safe defaults for untrusted inputs (`max_depth = Some(64)`, `verify_digest = true`).
+    pub const fn untrusted() -> Self {
+        Self {
+            max_depth: Some(DEFAULT_MAX_DECODE_DEPTH),
+            verify_digest: true,
+        }
+    }
+
+    /// Fast path for trusted local stores (`max_depth = Some(64)`, `verify_digest = false`).
+    /// Length-vs-buffer bounds remain strictly enforced.
+    pub const fn trusted() -> Self {
+        Self {
+            max_depth: Some(DEFAULT_MAX_DECODE_DEPTH),
+            verify_digest: false,
+        }
+    }
+
+    /// Override the maximum nesting depth (`None` = unbounded).
+    pub const fn with_max_depth(mut self, max_depth: Option<usize>) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+}
 
 /// Persist `node` and all reachable `Hot` descendants into `store`, returning `node.digest()`.
 pub(crate) fn dehydrate_node(node: &ProtoNode, store: &impl BlockStore) -> Digest {
@@ -120,11 +167,15 @@ fn dehydrate_value(value: &FieldValue, store: &impl BlockStore) {
     }
 }
 
-/// Load a single `ProtoNode` from `store`, keeping all child `Message` references `Cold(Digest)`.
-pub(crate) fn load_node(digest: Digest, store: &impl BlockStore) -> Result<ProtoNode, ArcError> {
+/// Load a single `ProtoNode` from `store` using explicit `DecodeOptions`.
+pub(crate) fn load_node_with(
+    digest: Digest,
+    store: &impl BlockStore,
+    opts: &DecodeOptions,
+) -> Result<ProtoNode, ArcError> {
     let bytes = store.get(&digest).ok_or(ArcError::MissingBlock(digest))?;
-    let node = decode_node_block(&bytes)?;
-    if node.digest() != digest {
+    let node = decode_node_block_with(&bytes, opts)?;
+    if opts.verify_digest && node.digest() != digest {
         return Err(ArcError::CorruptBlock {
             expected: digest,
             actual: node.digest(),
@@ -151,8 +202,14 @@ pub fn encode_node_block(node: &ProtoNode) -> Vec<u8> {
     out
 }
 
-/// Decode a `ProtoNode` from block bytes produced by `encode_node_block`.
-pub fn decode_node_block(mut input: &[u8]) -> Result<ProtoNode, ArcError> {
+/// Decode a `ProtoNode` from block bytes using safe untrusted defaults (`DecodeOptions::untrusted()`).
+pub fn decode_node_block(input: &[u8]) -> Result<ProtoNode, ArcError> {
+    decode_node_block_with(input, &DecodeOptions::untrusted())
+}
+
+/// Decode a `ProtoNode` from block bytes using explicit `DecodeOptions`.
+/// Length-vs-buffer bounds are always checked regardless of `opts`.
+pub fn decode_node_block_with(mut input: &[u8], opts: &DecodeOptions) -> Result<ProtoNode, ArcError> {
     let magic = take_exact(&mut input, 4)?;
     if magic != BLOCK_MAGIC {
         return Err(ArcError::DecodeBlock("invalid block magic".into()));
@@ -168,7 +225,7 @@ pub fn decode_node_block(mut input: &[u8]) -> Result<ProtoNode, ArcError> {
     let mut fields = BTreeMap::new();
     for _ in 0..field_count {
         let field_number = read_u32(&mut input)?;
-        let value = decode_value(&mut input, 0)?;
+        let value = decode_value(&mut input, 0, opts.max_depth)?;
         fields.insert(field_number, value);
     }
 
@@ -241,10 +298,16 @@ fn encode_value(value: &FieldValue, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_value(input: &mut &[u8], depth: usize) -> Result<FieldValue, ArcError> {
-    if depth >= MAX_DECODE_DEPTH {
+fn decode_value(
+    input: &mut &[u8],
+    depth: usize,
+    max_depth: Option<usize>,
+) -> Result<FieldValue, ArcError> {
+    if let Some(limit) = max_depth
+        && depth >= limit
+    {
         return Err(ArcError::DecodeBlock(format!(
-            "nesting depth exceeded limit ({MAX_DECODE_DEPTH})"
+            "nesting depth exceeded limit ({limit})"
         )));
     }
     let tag = read_u8(input)?;
@@ -273,7 +336,7 @@ fn decode_value(input: &mut &[u8], depth: usize) -> Result<FieldValue, ArcError>
             }
             let mut items = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
-                items.push(decode_value(input, depth + 1)?);
+                items.push(decode_value(input, depth + 1, max_depth)?);
             }
             Ok(FieldValue::repeated(items))
         }
@@ -288,7 +351,7 @@ fn decode_value(input: &mut &[u8], depth: usize) -> Result<FieldValue, ArcError>
             let mut entries = BTreeMap::new();
             for _ in 0..count {
                 let k = decode_map_key(input)?;
-                let v = decode_value(input, depth + 1)?;
+                let v = decode_value(input, depth + 1, max_depth)?;
                 entries.insert(k, v);
             }
             Ok(FieldValue::Map(entries))

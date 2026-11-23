@@ -287,22 +287,22 @@ fn decode_node_block_rejects_huge_lengths_and_deep_nesting() {
 
     // 1. Huge field_count without backing bytes must return DecodeBlock, not panic/OOM.
     let mut bad_fields = Vec::new();
-    bad_fields.extend_from_slice(b"PARC");
+    bad_fields.extend_from_slice(b"PAB1");
     bad_fields.extend_from_slice(&u64::MAX.to_le_bytes());
     let err = decode_node_block(&bad_fields).unwrap_err();
-    assert!(matches!(err, ArcError::DecodeBlock(_)));
+    assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("field count")));
 
     // 2. Huge unknown_count must return DecodeBlock, not panic/OOM.
     let mut bad_unknown = Vec::new();
-    bad_unknown.extend_from_slice(b"PARC");
+    bad_unknown.extend_from_slice(b"PAB1");
     bad_unknown.extend_from_slice(&0u64.to_le_bytes());
     bad_unknown.extend_from_slice(&u64::MAX.to_le_bytes());
     let err = decode_node_block(&bad_unknown).unwrap_err();
-    assert!(matches!(err, ArcError::DecodeBlock(_)));
+    assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("unknown count")));
 
-    // 3. Deeply nested Repeated values exceeding MAX_DECODE_DEPTH must return DecodeBlock.
+    // 3. Deeply nested Repeated values exceeding DEFAULT_MAX_DECODE_DEPTH must return DecodeBlock.
     let mut deep = Vec::new();
-    deep.extend_from_slice(b"PARC");
+    deep.extend_from_slice(b"PAB1");
     deep.extend_from_slice(&1u64.to_le_bytes()); // 1 field
     deep.extend_from_slice(&1u32.to_le_bytes()); // field_number = 1
     for _ in 0..80 {
@@ -313,5 +313,54 @@ fn decode_node_block_rejects_huge_lengths_and_deep_nesting() {
     deep.extend_from_slice(&0u64.to_le_bytes());
     deep.extend_from_slice(&0u64.to_le_bytes()); // 0 unknown
     let err = decode_node_block(&deep).unwrap_err();
-    assert!(matches!(err, ArcError::DecodeBlock(_)));
+    assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("nesting depth")));
+}
+
+#[test]
+fn decode_options_controls_max_depth_and_trusted_vs_untrusted_while_always_checking_lengths() {
+    use protoarc::{DecodeOptions, decode_node_block_with};
+
+    // Build a block nested 5 levels deep.
+    let mut nested = Vec::new();
+    nested.extend_from_slice(b"PAB1");
+    nested.extend_from_slice(&1u64.to_le_bytes());
+    nested.extend_from_slice(&1u32.to_le_bytes());
+    for _ in 0..5 {
+        nested.push(0x05); // VAL_REPEATED
+        nested.extend_from_slice(&1u64.to_le_bytes());
+    }
+    nested.push(0x02); // VAL_BYTES
+    nested.extend_from_slice(&0u64.to_le_bytes());
+    nested.extend_from_slice(&0u64.to_le_bytes());
+
+    // Fails when max_depth is tightened to 4, succeeds at 6.
+    assert!(matches!(
+        decode_node_block_with(&nested, &DecodeOptions::untrusted().with_max_depth(Some(4))),
+        Err(ArcError::DecodeBlock(msg)) if msg.contains("nesting depth")
+    ));
+    assert!(
+        decode_node_block_with(&nested, &DecodeOptions::untrusted().with_max_depth(Some(6)))
+            .is_ok()
+    );
+
+    // Even in trusted mode, length-vs-buffer validation is ALWAYS enforced.
+    let mut bad_len = Vec::new();
+    bad_len.extend_from_slice(b"PAB1");
+    bad_len.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert!(matches!(
+        decode_node_block_with(&bad_len, &DecodeOptions::trusted()),
+        Err(ArcError::DecodeBlock(msg)) if msg.contains("field count")
+    ));
+
+    // Trusted vs untrusted BlockStore verification check.
+    let store = MemStore::new();
+    let empty_bytes = protoarc::encode_node_block(&ProtoNode::empty());
+    let wrong_key = Digest([0xAB; 32]);
+    store.put(wrong_key, std::sync::Arc::from(empty_bytes));
+
+    assert!(matches!(
+        ProtoArc::from_cold_with(wrong_key, &store, &DecodeOptions::untrusted()),
+        Err(ArcError::CorruptBlock { .. })
+    ));
+    assert!(ProtoArc::from_cold_with(wrong_key, &store, &DecodeOptions::trusted()).is_ok());
 }
