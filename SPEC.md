@@ -1,6 +1,6 @@
 # `protoarc` Specification (v0.1 Draft)
 
-Status: **Proposed** (aligned with Qune 0.5 / architecture rev 10–11; independent crate with zero dependency on `qune`).
+Status: **v0.1 in progress** (aligned with Qune 0.5 / architecture rev 12; independent crate with zero dependency on `qune`).
 
 ---
 
@@ -70,7 +70,7 @@ Standard protobuf wire encoding is not canonical. `protoarc` defines a single de
 
 ## 4. `FieldMask`, Diffs, and CEL Integration
 
-- **Field paths**: Identified by protobuf field-number path (aligning with Qune 0.5 `A7`) with descriptor-based name resolution (`a.b.c` <-> `[1, 4, 2]`).
+- **Field paths**: Identified by protobuf field-number path with optional repeated index or typed map key per step (aligning 1-to-1 with Qune 0.5 `A7` / `buf.validate.FieldPath`), giving `O(depth)` lookup without string parsing.
 - **`FieldMask` intersection**: Given a binding's static `FieldMask` (extracted from a CEL pattern or reading declaration) and a `FieldDiff`, `diff.intersects(mask)` runs in `O(|diff|)` without walking untouched subtrees.
 - **Masked projection**: `arc.project(mask)` returns a pruned `ProtoArc` (or witness block set) containing only the paths in `mask`, with untouched siblings collapsed to `Cold(Digest)` commitments.
 - **Synchronous CEL evaluation**: CEL expressions evaluate synchronously over `ProtoArc` using runtime descriptors (`buffa` + `protox`), touching only masked fields.
