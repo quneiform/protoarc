@@ -280,3 +280,38 @@ fn prove_requires_hydrated_path_and_succeeds_after_hydrate_path() {
     let proof = hydrated.prove(&zip_path).unwrap();
     assert!(verify_proof(root, &proof));
 }
+
+#[test]
+fn decode_node_block_rejects_huge_lengths_and_deep_nesting() {
+    use protoarc::store::decode_node_block;
+
+    // 1. Huge field_count without backing bytes must return DecodeBlock, not panic/OOM.
+    let mut bad_fields = Vec::new();
+    bad_fields.extend_from_slice(b"PARC");
+    bad_fields.extend_from_slice(&u64::MAX.to_le_bytes());
+    let err = decode_node_block(&bad_fields).unwrap_err();
+    assert!(matches!(err, ArcError::DecodeBlock(_)));
+
+    // 2. Huge unknown_count must return DecodeBlock, not panic/OOM.
+    let mut bad_unknown = Vec::new();
+    bad_unknown.extend_from_slice(b"PARC");
+    bad_unknown.extend_from_slice(&0u64.to_le_bytes());
+    bad_unknown.extend_from_slice(&u64::MAX.to_le_bytes());
+    let err = decode_node_block(&bad_unknown).unwrap_err();
+    assert!(matches!(err, ArcError::DecodeBlock(_)));
+
+    // 3. Deeply nested Repeated values exceeding MAX_DECODE_DEPTH must return DecodeBlock.
+    let mut deep = Vec::new();
+    deep.extend_from_slice(b"PARC");
+    deep.extend_from_slice(&1u64.to_le_bytes()); // 1 field
+    deep.extend_from_slice(&1u32.to_le_bytes()); // field_number = 1
+    for _ in 0..80 {
+        deep.push(0x05); // VAL_REPEATED
+        deep.extend_from_slice(&1u64.to_le_bytes()); // 1 item
+    }
+    deep.push(0x02); // VAL_BYTES
+    deep.extend_from_slice(&0u64.to_le_bytes());
+    deep.extend_from_slice(&0u64.to_le_bytes()); // 0 unknown
+    let err = decode_node_block(&deep).unwrap_err();
+    assert!(matches!(err, ArcError::DecodeBlock(_)));
+}

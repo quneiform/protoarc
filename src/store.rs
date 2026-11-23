@@ -78,6 +78,7 @@ const KEY_BOOL: u8 = 0x01;
 const KEY_INT: u8 = 0x02;
 const KEY_UINT: u8 = 0x03;
 const KEY_STRING: u8 = 0x04;
+const MAX_DECODE_DEPTH: usize = 64;
 
 /// Persist `node` and all reachable `Hot` descendants into `store`, returning `node.digest()`.
 pub(crate) fn dehydrate_node(node: &ProtoNode, store: &impl BlockStore) -> Digest {
@@ -158,15 +159,27 @@ pub fn decode_node_block(mut input: &[u8]) -> Result<ProtoNode, ArcError> {
     }
 
     let field_count = read_usize(&mut input)?;
+    if field_count > input.len() {
+        return Err(ArcError::DecodeBlock(format!(
+            "field count {field_count} exceeds remaining bytes {}",
+            input.len()
+        )));
+    }
     let mut fields = BTreeMap::new();
     for _ in 0..field_count {
         let field_number = read_u32(&mut input)?;
-        let value = decode_value(&mut input)?;
+        let value = decode_value(&mut input, 0)?;
         fields.insert(field_number, value);
     }
 
     let unknown_count = read_usize(&mut input)?;
-    let mut unknown = Vec::with_capacity(unknown_count);
+    if unknown_count > input.len() {
+        return Err(ArcError::DecodeBlock(format!(
+            "unknown count {unknown_count} exceeds remaining bytes {}",
+            input.len()
+        )));
+    }
+    let mut unknown = Vec::with_capacity(unknown_count.min(1024));
     for _ in 0..unknown_count {
         let field_number = read_u32(&mut input)?;
         let wt_raw = read_u8(&mut input)?;
@@ -228,7 +241,12 @@ fn encode_value(value: &FieldValue, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_value(input: &mut &[u8]) -> Result<FieldValue, ArcError> {
+fn decode_value(input: &mut &[u8], depth: usize) -> Result<FieldValue, ArcError> {
+    if depth >= MAX_DECODE_DEPTH {
+        return Err(ArcError::DecodeBlock(format!(
+            "nesting depth exceeded limit ({MAX_DECODE_DEPTH})"
+        )));
+    }
     let tag = read_u8(input)?;
     match tag {
         VAL_SCALAR => Ok(FieldValue::Scalar(decode_scalar(input)?)),
@@ -247,18 +265,30 @@ fn decode_value(input: &mut &[u8]) -> Result<FieldValue, ArcError> {
         }
         VAL_REPEATED => {
             let count = read_usize(input)?;
-            let mut items = Vec::with_capacity(count);
+            if count > input.len() {
+                return Err(ArcError::DecodeBlock(format!(
+                    "repeated count {count} exceeds remaining bytes {}",
+                    input.len()
+                )));
+            }
+            let mut items = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
-                items.push(decode_value(input)?);
+                items.push(decode_value(input, depth + 1)?);
             }
             Ok(FieldValue::repeated(items))
         }
         VAL_MAP => {
             let count = read_usize(input)?;
+            if count > input.len() {
+                return Err(ArcError::DecodeBlock(format!(
+                    "map count {count} exceeds remaining bytes {}",
+                    input.len()
+                )));
+            }
             let mut entries = BTreeMap::new();
             for _ in 0..count {
                 let k = decode_map_key(input)?;
-                let v = decode_value(input)?;
+                let v = decode_value(input, depth + 1)?;
                 entries.insert(k, v);
             }
             Ok(FieldValue::Map(entries))

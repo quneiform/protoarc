@@ -143,9 +143,13 @@ impl SlabBuilder {
             let _ = self.file.set_permissions(perms);
         }
 
-        // SAFETY: The backing file is exclusively created by this `SlabBuilder`, marked
-        // read-only, and its writable `File` descriptor is dropped immediately after
-        // creating the read-only `PROT_READ` mapping. No process mutates or truncates it.
+        // SAFETY: `memmap2::MmapOptions::map` requires that the backing file is not mutated
+        // or truncated while the mapping is live.
+        // - For `SlabBuilder::new()` on Unix, the file was created with `O_EXCL` and unlinked
+        //   immediately, marked read-only, and its sole writable fd is dropped below.
+        // - Note: OS-level file sealing (`F_SEAL_WRITE | F_SEAL_SHRINK` via Linux `memfd`) is
+        //   not yet applied; for `SlabBuilder::at_path`, the caller is responsible for
+        //   ensuring no external process mutates or truncates the backing path while live.
         let mmap = unsafe { MmapOptions::new().map(&self.file)? };
         drop(self.file);
 
