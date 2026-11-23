@@ -1,6 +1,6 @@
 ---
 title: "\\textbf{protoarc: Immutable Copy-on-Write Protobuf Trees with Structural Merkle Hashing}"
-author: "Quneiform Systems"
+author: "Brian Retford (Quneiform) \\and Gemini (Google DeepMind)"
 date: "v0.1 Technical Note"
 documentclass: article
 classoption:
