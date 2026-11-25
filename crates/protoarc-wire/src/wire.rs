@@ -858,11 +858,11 @@ fn scan_wire_slices<'a>(
                         list.push(payload);
                     }
                     Kind::Message(sub_desc) => {
+                        let (payload, payload_offset) =
+                            read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
                         if depth + 1 > MAX_WIRE_DEPTH {
                             return Err(WireError::MaxDepthExceeded(MAX_WIRE_DEPTH));
                         }
-                        let (payload, payload_offset) =
-                            read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
                         let entry = fields.entry(field_number).or_insert_with(|| {
                             ScannedField::RepeatedMessage {
                                 desc: sub_desc.clone(),
@@ -904,6 +904,9 @@ fn scan_wire_slices<'a>(
                 Kind::Message(sub_desc) => {
                     let (payload, payload_offset) =
                         read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
+                    if depth + 1 > MAX_WIRE_DEPTH {
+                        return Err(WireError::MaxDepthExceeded(MAX_WIRE_DEPTH));
+                    }
                     match fields.get_mut(&field_number) {
                         Some(ScannedField::Message {
                             slices: existing, ..
@@ -1164,6 +1167,9 @@ fn scan_map_entry<'a>(
                 Kind::Message(_) => {
                     let (sub_payload, sub_offset) =
                         read_length_delimited(&mut cursor, payload, payload_offset, strict)?;
+                    if depth + 1 > MAX_WIRE_DEPTH {
+                        return Err(WireError::MaxDepthExceeded(MAX_WIRE_DEPTH));
+                    }
                     val_msg_slices.push((sub_payload, sub_offset));
                 }
                 Kind::String => {

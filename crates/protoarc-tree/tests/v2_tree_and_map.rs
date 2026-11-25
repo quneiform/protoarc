@@ -1145,3 +1145,123 @@ fn t2_f02_05_direct_proto_node_view_under_alt_alg_rejects_sha256_child_hash() {
         encode_node_block(&parent)
     );
 }
+
+#[cfg(feature = "mmap")]
+#[test]
+fn mmap_slab_push_bytes_with_honors_custom_chunk_config_for_sha256_and_custom_alg() {
+    use protoarc_tree::{NodeKind, SlabBuilder};
+
+    let sha = Sha256Alg::new();
+    let alt2 = RuleHasherAlg::<AltTestHasher>::new();
+
+    // Case 1: 256 < payload.len() <= cfg_large.inline_bytes_threshold (300 <= 512)
+    // Must hash inline under cfg_large instead of chunking under provisional 256.
+    let cfg_large = ChunkTreeConfig::new(512, 64, 2).unwrap();
+    let payload_large = vec![0xABu8; 300];
+    let mut builder = SlabBuilder::new().unwrap();
+    let ref_sha_large = builder
+        .push_bytes_with(&payload_large, &sha, &cfg_large)
+        .unwrap();
+    let ref_alt_large = builder
+        .push_bytes_with(&payload_large, &alt2, &cfg_large)
+        .unwrap();
+    let slab = builder.seal().unwrap();
+    let frozen_sha_large = slab.leaf(ref_sha_large).unwrap();
+    let frozen_alt_large = slab.leaf(ref_alt_large).unwrap();
+
+    assert_eq!(
+        frozen_sha_large.tree_hash(),
+        protoarc_rule::hash_bytes_leaf(&payload_large, &cfg_large).unwrap()
+    );
+    assert_ne!(
+        frozen_sha_large.tree_hash(),
+        protoarc_tree::hash_bytes_leaf(&payload_large)
+    );
+    assert_eq!(
+        frozen_alt_large.tree_hash(),
+        TreeHash::with_algorithm_id(
+            AltTestHasher::ALGORITHM_ID,
+            protoarc_rule::hash_bytes_value::<AltTestHasher>(&payload_large, &cfg_large).unwrap(),
+        )
+    );
+
+    let hot_large = ProtoNode::with_chunk_config(
+        NodeKind::Message,
+        BTreeMap::from([(1, FieldValue::bytes(&payload_large))]),
+        vec![],
+        cfg_large,
+    )
+    .unwrap();
+    let frozen_bytes_large = ProtoNode::with_chunk_config(
+        NodeKind::Message,
+        BTreeMap::from([(1, FieldValue::frozen_bytes(frozen_sha_large.clone()))]),
+        vec![],
+        cfg_large,
+    )
+    .unwrap();
+    assert_eq!(
+        frozen_bytes_large.hash_for(&sha).unwrap(),
+        hot_large.hash_for(&sha).unwrap()
+    );
+    assert_eq!(
+        frozen_bytes_large.hash_for(&alt2).unwrap(),
+        hot_large.hash_for(&alt2).unwrap()
+    );
+
+    // Case 2: cfg_small.inline_bytes_threshold < payload.len() < 256 (16 < 40 < 256)
+    // Must chunk-tree hash under cfg_small instead of inlining under provisional 256.
+    let cfg_small = ChunkTreeConfig::new(16, 7, 3).unwrap();
+    let payload_small = vec![0xCDu8; 40];
+    let mut builder_small = SlabBuilder::new().unwrap();
+    let ref_sha_small = builder_small
+        .push_bytes_with(&payload_small, &sha, &cfg_small)
+        .unwrap();
+    let ref_alt_small = builder_small
+        .push_bytes_with(&payload_small, &alt2, &cfg_small)
+        .unwrap();
+    let slab_small = builder_small.seal().unwrap();
+    let frozen_sha_small = slab_small.leaf(ref_sha_small).unwrap();
+    let frozen_alt_small = slab_small.leaf(ref_alt_small).unwrap();
+
+    assert_eq!(
+        frozen_sha_small.tree_hash(),
+        protoarc_rule::hash_bytes_leaf(&payload_small, &cfg_small).unwrap()
+    );
+    assert_ne!(
+        frozen_sha_small.tree_hash(),
+        protoarc_tree::hash_bytes_leaf(&payload_small)
+    );
+    assert_eq!(
+        frozen_alt_small.tree_hash(),
+        protoarc_rule::hash_bytes_chunk_tree_dyn(&alt2, &payload_small, &cfg_small).unwrap()
+    );
+
+    let hot_small = ProtoNode::with_chunk_config(
+        NodeKind::Message,
+        BTreeMap::from([(1, FieldValue::bytes(&payload_small))]),
+        vec![],
+        cfg_small,
+    )
+    .unwrap();
+    let cold_small = ProtoNode::with_chunk_config(
+        NodeKind::Message,
+        BTreeMap::from([(
+            1,
+            FieldValue::ColdBytes(
+                ColdRef::multi([frozen_sha_small.tree_hash(), frozen_alt_small.tree_hash()])
+                    .unwrap(),
+            ),
+        )]),
+        vec![],
+        cfg_small,
+    )
+    .unwrap();
+    assert_eq!(
+        cold_small.hash_for(&sha).unwrap(),
+        hot_small.hash_for(&sha).unwrap()
+    );
+    assert_eq!(
+        cold_small.hash_for(&alt2).unwrap(),
+        hot_small.hash_for(&alt2).unwrap()
+    );
+}
