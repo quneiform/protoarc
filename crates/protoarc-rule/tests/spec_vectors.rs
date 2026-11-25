@@ -1439,3 +1439,312 @@ fn keyed_map_update_witness_depth64_multi_leaf_sibling_stays_uncollapsed() {
         Err(RuleError::WitnessMismatch)
     );
 }
+
+#[derive(Clone)]
+struct TreeHashTestHasher<H>(H);
+
+impl<H: RuleHasher<Digest = [u8; 32]>> RuleHasher for TreeHashTestHasher<H> {
+    type Digest = TreeHash;
+    const ALGORITHM_ID: AlgorithmId = H::ALGORITHM_ID;
+
+    fn new() -> Self {
+        Self(H::new())
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    fn finalize(self) -> TreeHash {
+        TreeHash::with_algorithm_id(H::ALGORITHM_ID, self.0.finalize())
+    }
+}
+
+#[derive(Clone)]
+enum ThVal {
+    Scalar(Scalar),
+    BytesDigest(TreeHash),
+    StringDigest(TreeHash),
+    MessageDigest(TreeHash),
+    MessageNode(ThNode),
+    Repeated(Vec<ThVal>),
+    Map(BTreeMap<MapKey, ThVal>),
+}
+
+#[derive(Clone)]
+struct ThNode {
+    kind: NodeKind,
+    fields: BTreeMap<u32, ThVal>,
+}
+
+struct ThRepeated<'a>(&'a [ThVal]);
+struct ThMap<'a>(&'a BTreeMap<MapKey, ThVal>);
+
+impl NodeView<TreeHash> for ThNode {
+    fn kind(&self) -> NodeKind {
+        self.kind
+    }
+    fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+    fn visit_fields<V: FieldVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for (&n, v) in &self.fields {
+            match v {
+                ThVal::Scalar(s) => visitor.visit_scalar(n, *s)?,
+                ThVal::BytesDigest(d) => visitor.visit_bytes_digest(n, *d)?,
+                ThVal::StringDigest(d) => visitor.visit_string_digest(n, *d)?,
+                ThVal::MessageDigest(d) => visitor.visit_message_digest(n, *d)?,
+                ThVal::MessageNode(child) => visitor.visit_message_node(n, child)?,
+                ThVal::Repeated(items) => visitor.visit_repeated(n, &ThRepeated(items))?,
+                ThVal::Map(entries) => visitor.visit_map(n, &ThMap(entries))?,
+            }
+        }
+        Ok(())
+    }
+    fn unknown_count(&self) -> usize {
+        0
+    }
+    fn visit_unknown<V: UnknownVisitor>(&self, _visitor: &mut V) -> Result<(), V::Error> {
+        Ok(())
+    }
+}
+
+impl RepeatedView<TreeHash> for ThRepeated<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn visit_items<V: ValueVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for v in self.0 {
+            match v {
+                ThVal::Scalar(s) => visitor.visit_scalar(*s)?,
+                ThVal::BytesDigest(d) => visitor.visit_bytes_digest(*d)?,
+                ThVal::StringDigest(d) => visitor.visit_string_digest(*d)?,
+                ThVal::MessageDigest(d) => visitor.visit_message_digest(*d)?,
+                ThVal::MessageNode(child) => visitor.visit_message_node(child)?,
+                ThVal::Repeated(_) | ThVal::Map(_) => {
+                    return Err(RuleError::NestedCollection.into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl MapView<TreeHash> for ThMap<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn visit_entries<V: MapEntryVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for (k, v) in self.0 {
+            visitor.begin_entry(k.as_ref())?;
+            match v {
+                ThVal::Scalar(s) => visitor.visit_scalar(*s)?,
+                ThVal::BytesDigest(d) => visitor.visit_bytes_digest(*d)?,
+                ThVal::StringDigest(d) => visitor.visit_string_digest(*d)?,
+                ThVal::MessageDigest(d) => visitor.visit_message_digest(*d)?,
+                ThVal::MessageNode(child) => visitor.visit_message_node(child)?,
+                ThVal::Repeated(_) | ThVal::Map(_) => {
+                    return Err(RuleError::NestedCollection.into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn t2_f02_05_rejects_mismatched_child_tree_hash_algorithm_and_accepts_matching() {
+    use protoarc_rule::{HasherAlg, encode_node_block_with};
+
+    let cfg = ChunkTreeConfig::new(8, 4, 2).unwrap();
+    let sha = Sha256Alg::new();
+    let alt = RuleHasherAlg::<AltTestHasher>::new();
+    let alg2 = AlgorithmId::from_u8(2).unwrap();
+
+    let h_sha = TreeHash::sha256([0x11; 32]);
+    let h_alt = TreeHash::with_algorithm_id(alg2, [0x22; 32]);
+
+    let make_cases = |digest: TreeHash| -> Vec<ThNode> {
+        let mut cases = Vec::new();
+        // Singular Message / BytesTree / StringTree
+        for val in [
+            ThVal::MessageDigest(digest),
+            ThVal::BytesDigest(digest),
+            ThVal::StringDigest(digest),
+        ] {
+            cases.push(ThNode {
+                kind: NodeKind::Message,
+                fields: BTreeMap::from([(1, val)]),
+            });
+        }
+        // Repeated element
+        for val in [
+            ThVal::MessageDigest(digest),
+            ThVal::BytesDigest(digest),
+            ThVal::StringDigest(digest),
+        ] {
+            cases.push(ThNode {
+                kind: NodeKind::Message,
+                fields: BTreeMap::from([(
+                    1,
+                    ThVal::Repeated(vec![ThVal::Scalar(Scalar::Int32(1)), val]),
+                )]),
+            });
+        }
+        // Map value
+        for val in [
+            ThVal::MessageDigest(digest),
+            ThVal::BytesDigest(digest),
+            ThVal::StringDigest(digest),
+        ] {
+            cases.push(ThNode {
+                kind: NodeKind::Message,
+                fields: BTreeMap::from([(
+                    1,
+                    ThVal::Map(BTreeMap::from([
+                        (MapKey::from("a"), ThVal::Scalar(Scalar::Int32(1))),
+                        (MapKey::from("b"), val),
+                    ])),
+                )]),
+            });
+        }
+        // Nested child node containing a mismatched digest
+        cases.push(ThNode {
+            kind: NodeKind::Message,
+            fields: BTreeMap::from([(
+                1,
+                ThVal::MessageNode(ThNode {
+                    kind: NodeKind::Message,
+                    fields: BTreeMap::from([(2, ThVal::MessageDigest(digest))]),
+                }),
+            )]),
+        });
+        cases
+    };
+
+    // Active root = SHA-256 (1): h_alt (2) MUST be rejected; h_sha (1) MUST succeed.
+    for node in make_cases(h_alt) {
+        assert_eq!(
+            hash_node::<TreeHashTestHasher<Sha256Hasher>>(&node, &cfg),
+            Err(RuleError::InvalidAlgorithmId(2))
+        );
+        let mut sink = VecSink::default();
+        assert_eq!(
+            write_node_body::<TreeHashTestHasher<Sha256Hasher>>(&node, &cfg, &mut sink),
+            Err(RuleError::InvalidAlgorithmId(2))
+        );
+        assert_eq!(
+            hash_node_dyn(&sha, &cfg, &node),
+            Err(RuleError::InvalidAlgorithmId(2))
+        );
+        assert_eq!(
+            encode_node_block(&node, &cfg),
+            Err(RuleError::InvalidAlgorithmId(2))
+        );
+        assert_eq!(
+            encode_node_block_with(&sha, &node, &cfg),
+            Err(RuleError::InvalidAlgorithmId(2))
+        );
+    }
+
+    for node in make_cases(h_sha) {
+        let h_static = hash_node::<TreeHashTestHasher<Sha256Hasher>>(&node, &cfg).unwrap();
+        let h_dyn = hash_node_dyn(&sha, &cfg, &node).unwrap();
+        assert_eq!(h_static, h_dyn);
+        let b1 = encode_node_block(&node, &cfg).unwrap();
+        let b2 = encode_node_block_with(&sha, &node, &cfg).unwrap();
+        assert_eq!(b1, b2);
+        let mut sink = VecSink::default();
+        write_node_body::<TreeHashTestHasher<Sha256Hasher>>(&node, &cfg, &mut sink).unwrap();
+        assert_eq!(&b1[4..], sink.0.as_slice());
+    }
+
+    // Active root = Alt (2): h_sha (1) MUST be rejected; h_alt (2) MUST succeed.
+    for node in make_cases(h_sha) {
+        assert_eq!(
+            hash_node::<TreeHashTestHasher<AltTestHasher>>(&node, &cfg),
+            Err(RuleError::InvalidAlgorithmId(1))
+        );
+        let mut sink = VecSink::default();
+        assert_eq!(
+            write_node_body::<TreeHashTestHasher<AltTestHasher>>(&node, &cfg, &mut sink),
+            Err(RuleError::InvalidAlgorithmId(1))
+        );
+        assert_eq!(
+            hash_node_dyn(&alt, &cfg, &node),
+            Err(RuleError::InvalidAlgorithmId(1))
+        );
+        assert_eq!(
+            encode_node_block_with(&alt, &node, &cfg),
+            Err(RuleError::InvalidAlgorithmId(1))
+        );
+    }
+
+    for node in make_cases(h_alt) {
+        let h_static = hash_node::<TreeHashTestHasher<AltTestHasher>>(&node, &cfg).unwrap();
+        let h_dyn = hash_node_dyn(&alt, &cfg, &node).unwrap();
+        assert_eq!(h_static, h_dyn);
+        let block = encode_node_block_with(&alt, &node, &cfg).unwrap();
+        let mut sink = VecSink::default();
+        write_node_body::<TreeHashTestHasher<AltTestHasher>>(&node, &cfg, &mut sink).unwrap();
+        assert_eq!(&block[4..], sink.0.as_slice());
+    }
+
+    // Collection root helpers must also reject mismatched inner TreeHash algorithms.
+    assert_eq!(
+        hash_collection_root(1, Some(h_alt)),
+        Err(RuleError::InvalidAlgorithmId(2))
+    );
+    assert_eq!(
+        alt.hash_collection_root(1, Some(h_sha)),
+        Err(RuleError::InvalidAlgorithmId(1))
+    );
+    assert!(alt.hash_collection_root(1, Some(h_alt)).is_ok());
+
+    // SHA-256 proof/witness wrappers reject non-SHA-256 TreeHash.
+    let bad_proof = FieldProof {
+        path: FieldPath::fields(&[1]),
+        value: ProofValue::Scalar(Scalar::Int32(1)),
+        steps: vec![ProofStep {
+            kind: NodeKind::Message,
+            step: PathStep::field(1),
+            sibling_fields: BTreeMap::from([(2, ProofValue::MessageDigest(h_alt))]),
+            collection_siblings: CollectionSiblings::None,
+            unknown: Vec::new(),
+        }],
+    };
+    assert!(!verify_proof(h_sha, &bad_proof, &cfg));
+    assert!(!verify_proof(
+        h_alt,
+        &FieldProof {
+            path: FieldPath::fields(&[1]),
+            value: ProofValue::Scalar(Scalar::Int32(1)),
+            steps: vec![ProofStep {
+                kind: NodeKind::Message,
+                step: PathStep::field(1),
+                sibling_fields: BTreeMap::new(),
+                collection_siblings: CollectionSiblings::None,
+                unknown: Vec::new(),
+            }],
+        },
+        &cfg
+    ));
+    let bad_witness = UpdateWitness {
+        path: FieldPath::fields(&[1]),
+        op: WitnessOp::Set {
+            old: Some(ProofValue::MessageDigest(h_alt)),
+            new: ProofValue::MessageDigest(h_sha),
+        },
+        steps: vec![ProofStep {
+            kind: NodeKind::Message,
+            step: PathStep::field(1),
+            sibling_fields: BTreeMap::new(),
+            collection_siblings: CollectionSiblings::None,
+            unknown: Vec::new(),
+        }],
+    };
+    assert_eq!(
+        verify_and_update_root_sha256(h_sha, &bad_witness, &cfg),
+        Err(RuleError::InvalidAlgorithmId(2))
+    );
+}

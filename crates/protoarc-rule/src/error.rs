@@ -12,7 +12,7 @@ pub enum RuleError {
     InvalidMagic,
     /// Unknown `NodeKind` tag byte.
     InvalidNodeKind(u8),
-    /// Unknown `HashAlgorithm` / zero `AlgorithmId`.
+    /// Unknown `HashAlgorithm`, zero `AlgorithmId`, or mismatched child `AlgorithmId`.
     InvalidAlgorithmId(u8),
     /// Unknown `FieldKindTag` byte.
     InvalidFieldKindTag(u8),

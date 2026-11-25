@@ -1091,3 +1091,57 @@ fn r4_keyed_map_witness_3_to_2_with_1_slot_internal_slots_sibling() {
         Err(RuleError::WitnessMismatch)
     );
 }
+
+#[test]
+fn t2_f02_05_direct_proto_node_view_under_alt_alg_rejects_sha256_child_hash() {
+    let sha = Sha256Alg::new();
+    let alt2 = RuleHasherAlg::<AltTestHasher>::new();
+    let cfg = protoarc_tree::provisional_chunk_config();
+
+    let leaf = ProtoNode::new(
+        BTreeMap::from([(1, FieldValue::Scalar(Scalar::Int32(42)))]),
+        vec![],
+    );
+    let parent = ProtoNode::new(
+        BTreeMap::from([
+            (1, FieldValue::Message(NodeRef::hot(leaf.clone()))),
+            (
+                2,
+                FieldValue::repeated(vec![FieldValue::Message(NodeRef::hot(leaf.clone()))]),
+            ),
+            (
+                3,
+                FieldValue::map(BTreeMap::from([(
+                    MapKey::from("k"),
+                    FieldValue::Message(NodeRef::hot(leaf)),
+                )])),
+            ),
+        ]),
+        vec![],
+    );
+
+    // ProtoNode::hash_for and protoarc_tree::encode_node_block_with resolve children under alt2.
+    assert!(parent.hash_for(&alt2).is_ok());
+    assert!(encode_node_block_with(&alt2, &parent).is_ok());
+
+    // Calling protoarc_rule::{hash_node_dyn, encode_node_block_with} directly on ProtoNode's
+    // SHA-256 NodeView<TreeHash> impl under alt2 MUST reject the SHA-256 child TreeHash!
+    assert_eq!(
+        protoarc_rule::hash_node_dyn(&alt2, &cfg, &parent),
+        Err(RuleError::InvalidAlgorithmId(1))
+    );
+    assert_eq!(
+        protoarc_rule::encode_node_block_with(&alt2, &parent, &cfg),
+        Err(RuleError::InvalidAlgorithmId(1))
+    );
+
+    // Matching SHA-256 succeeds.
+    assert_eq!(
+        protoarc_rule::hash_node_dyn(&sha, &cfg, &parent).unwrap(),
+        parent.try_tree_hash().unwrap()
+    );
+    assert_eq!(
+        protoarc_rule::encode_node_block_with(&sha, &parent, &cfg).unwrap(),
+        encode_node_block(&parent)
+    );
+}

@@ -5,7 +5,7 @@ use crate::codec::{hash_node, write_map_key};
 use crate::error::RuleError;
 use crate::hasher::{HasherSink, RuleHasher, Sha256Hasher};
 use crate::types::{
-    FieldPath, MapKey, NodeKind, PathStep, Scalar, Subscript, TreeHash, UnknownField,
+    AlgorithmId, FieldPath, MapKey, NodeKind, PathStep, Scalar, Subscript, TreeHash, UnknownField,
 };
 use crate::view::{
     FieldVisitor, MapEntryVisitor, MapView, NodeView, RepeatedView, UnknownVisitor, ValueVisitor,
@@ -389,12 +389,25 @@ fn has_uniform_map_keys<D>(entries: &BTreeMap<MapKey, ProofValue<D>>) -> bool {
 
 /// Verify a SHA-256 [`FieldProof`] against an expected structural root [`TreeHash`].
 pub fn verify_proof(root: TreeHash, proof: &FieldProof<TreeHash>, cfg: &ChunkTreeConfig) -> bool {
+    let Ok(root_bytes) = sha256_bytes(root) else {
+        return false;
+    };
+    let (Ok(value), Ok(steps)) = (
+        try_convert_proof_value(&proof.value),
+        proof
+            .steps
+            .iter()
+            .map(try_convert_proof_step)
+            .collect::<Result<Vec<_>, _>>(),
+    ) else {
+        return false;
+    };
     let converted = FieldProof {
         path: proof.path.clone(),
-        value: convert_proof_value(&proof.value),
-        steps: proof.steps.iter().map(convert_proof_step).collect(),
+        value,
+        steps,
     };
-    verify_proof_with::<Sha256Hasher>(*root.as_bytes(), &converted, cfg)
+    verify_proof_with::<Sha256Hasher>(root_bytes, &converted, cfg)
 }
 
 /// Verify a [`FieldProof`] against an expected structural root under any [`RuleHasher`].
@@ -468,16 +481,33 @@ pub fn verify_collection_proof(
     proof: &CollectionProof<TreeHash>,
     cfg: &ChunkTreeConfig,
 ) -> bool {
+    let Ok(col_bytes) = sha256_bytes(collection_root) else {
+        return false;
+    };
+    let Ok(root_bytes) = sha256_bytes(proof.root_hash) else {
+        return false;
+    };
+    let (Ok(value), Ok(steps)) = (
+        try_convert_proof_value(&proof.proof.value),
+        proof
+            .proof
+            .steps
+            .iter()
+            .map(try_convert_proof_step)
+            .collect::<Result<Vec<_>, _>>(),
+    ) else {
+        return false;
+    };
     let converted = CollectionProof {
         len: proof.len,
-        root_hash: *proof.root_hash.as_bytes(),
+        root_hash: root_bytes,
         proof: FieldProof {
             path: proof.proof.path.clone(),
-            value: convert_proof_value(&proof.proof.value),
-            steps: proof.proof.steps.iter().map(convert_proof_step).collect(),
+            value,
+            steps,
         },
     };
-    verify_collection_proof_with::<Sha256Hasher>(*collection_root.as_bytes(), &converted, cfg)
+    verify_collection_proof_with::<Sha256Hasher>(col_bytes, &converted, cfg)
 }
 
 /// Verify a [`CollectionProof`] against an expected collection root under any [`RuleHasher`].
@@ -509,6 +539,9 @@ pub fn verify_map_field_absence(
     proof: &MapFieldAbsenceProof<TreeHash>,
     cfg: &ChunkTreeConfig,
 ) -> bool {
+    let Ok(root_bytes) = sha256_bytes(root) else {
+        return false;
+    };
     let converted = match proof {
         MapFieldAbsenceProof::FieldAbsent {
             parent_path,
@@ -516,32 +549,58 @@ pub fn verify_map_field_absence(
             sibling_fields,
             unknown,
             parent_steps,
-        } => MapFieldAbsenceProof::FieldAbsent {
-            parent_path: parent_path.clone(),
-            field_number: *field_number,
-            sibling_fields: sibling_fields
+        } => {
+            let Ok(sibs) = sibling_fields
                 .iter()
-                .map(|(k, v)| (*k, convert_proof_value(v)))
-                .collect(),
-            unknown: unknown.clone(),
-            parent_steps: parent_steps.iter().map(convert_proof_step).collect(),
-        },
+                .map(|(k, v)| Ok((*k, try_convert_proof_value(v)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()
+            else {
+                return false;
+            };
+            let Ok(steps) = parent_steps
+                .iter()
+                .map(try_convert_proof_step)
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return false;
+            };
+            MapFieldAbsenceProof::FieldAbsent {
+                parent_path: parent_path.clone(),
+                field_number: *field_number,
+                sibling_fields: sibs,
+                unknown: unknown.clone(),
+                parent_steps: steps,
+            }
+        }
         MapFieldAbsenceProof::EntryAbsent {
             path_to_map,
             target_key,
             entries,
             steps,
-        } => MapFieldAbsenceProof::EntryAbsent {
-            path_to_map: path_to_map.clone(),
-            target_key: target_key.clone(),
-            entries: entries
+        } => {
+            let Ok(ents) = entries
                 .iter()
-                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
-                .collect(),
-            steps: steps.iter().map(convert_proof_step).collect(),
-        },
+                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()
+            else {
+                return false;
+            };
+            let Ok(steps) = steps
+                .iter()
+                .map(try_convert_proof_step)
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return false;
+            };
+            MapFieldAbsenceProof::EntryAbsent {
+                path_to_map: path_to_map.clone(),
+                target_key: target_key.clone(),
+                entries: ents,
+                steps,
+            }
+        }
     };
-    verify_map_field_absence_with::<Sha256Hasher>(*root.as_bytes(), &converted, cfg)
+    verify_map_field_absence_with::<Sha256Hasher>(root_bytes, &converted, cfg)
 }
 
 /// Verify absence of a key in a protobuf `map<K, V>` field under any [`RuleHasher`].
@@ -637,19 +696,36 @@ pub fn verify_keyed_map_inclusion(
     proof: &KeyedMapInclusionProof<TreeHash>,
     cfg: &ChunkTreeConfig,
 ) -> bool {
-    let converted = KeyedMapInclusionProof {
-        key: proof.key.clone(),
-        value: convert_proof_value(&proof.value),
-        sibling_entries: proof
+    let Ok(root_bytes) = sha256_bytes(root) else {
+        return false;
+    };
+    let Ok(inner_bytes) = sha256_bytes(proof.inner_root) else {
+        return false;
+    };
+    let (Ok(value), Ok(sibling_entries), Ok(steps)) = (
+        try_convert_proof_value(&proof.value),
+        proof
             .sibling_entries
             .iter()
-            .map(|(k, v)| (k.clone(), convert_proof_value(v)))
-            .collect(),
-        steps: proof.steps.iter().map(convert_km_step).collect(),
-        len: proof.len,
-        inner_root: *proof.inner_root.as_bytes(),
+            .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+            .collect::<Result<BTreeMap<_, _>, RuleError>>(),
+        proof
+            .steps
+            .iter()
+            .map(try_convert_km_step)
+            .collect::<Result<Vec<_>, _>>(),
+    ) else {
+        return false;
     };
-    verify_keyed_map_inclusion_with::<Sha256Hasher>(*root.as_bytes(), &converted, cfg)
+    let converted = KeyedMapInclusionProof {
+        key: proof.key.clone(),
+        value,
+        sibling_entries,
+        steps,
+        len: proof.len,
+        inner_root: inner_bytes,
+    };
+    verify_keyed_map_inclusion_with::<Sha256Hasher>(root_bytes, &converted, cfg)
 }
 
 /// Verify a provisional `MerkleMap` inclusion proof under any [`RuleHasher`].
@@ -700,6 +776,9 @@ pub fn verify_keyed_map_absence(
     proof: &KeyedMapAbsenceProof<TreeHash>,
     cfg: &ChunkTreeConfig,
 ) -> bool {
+    let Ok(root_bytes) = sha256_bytes(root) else {
+        return false;
+    };
     let converted = match proof {
         KeyedMapAbsenceProof::Empty => KeyedMapAbsenceProof::Empty,
         KeyedMapAbsenceProof::EmptySlot {
@@ -707,30 +786,58 @@ pub fn verify_keyed_map_absence(
             steps,
             len,
             inner_root,
-        } => KeyedMapAbsenceProof::EmptySlot {
-            key: key.clone(),
-            steps: steps.iter().map(convert_km_step).collect(),
-            len: *len,
-            inner_root: *inner_root.as_bytes(),
-        },
+        } => {
+            let Ok(inner_bytes) = sha256_bytes(*inner_root) else {
+                return false;
+            };
+            let Ok(steps) = steps
+                .iter()
+                .map(try_convert_km_step)
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return false;
+            };
+            KeyedMapAbsenceProof::EmptySlot {
+                key: key.clone(),
+                steps,
+                len: *len,
+                inner_root: inner_bytes,
+            }
+        }
         KeyedMapAbsenceProof::LeafMismatch {
             key,
             leaf_entries,
             steps,
             len,
             inner_root,
-        } => KeyedMapAbsenceProof::LeafMismatch {
-            key: key.clone(),
-            leaf_entries: leaf_entries
+        } => {
+            let Ok(inner_bytes) = sha256_bytes(*inner_root) else {
+                return false;
+            };
+            let Ok(leaf_entries) = leaf_entries
                 .iter()
-                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
-                .collect(),
-            steps: steps.iter().map(convert_km_step).collect(),
-            len: *len,
-            inner_root: *inner_root.as_bytes(),
-        },
+                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()
+            else {
+                return false;
+            };
+            let Ok(steps) = steps
+                .iter()
+                .map(try_convert_km_step)
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return false;
+            };
+            KeyedMapAbsenceProof::LeafMismatch {
+                key: key.clone(),
+                leaf_entries,
+                steps,
+                len: *len,
+                inner_root: inner_bytes,
+            }
+        }
     };
-    verify_keyed_map_absence_with::<Sha256Hasher>(*root.as_bytes(), &converted, cfg)
+    verify_keyed_map_absence_with::<Sha256Hasher>(root_bytes, &converted, cfg)
 }
 
 /// Verify a provisional `MerkleMap` absence proof under any [`RuleHasher`].
@@ -869,23 +976,28 @@ pub fn verify_and_update_root_sha256(
     witness: &UpdateWitness<TreeHash>,
     cfg: &ChunkTreeConfig,
 ) -> Result<TreeHash, RuleError> {
+    let old_root_bytes = sha256_bytes(old_root)?;
     let converted = UpdateWitness {
         path: witness.path.clone(),
         op: match &witness.op {
             WitnessOp::Set { old, new } => WitnessOp::Set {
-                old: old.as_ref().map(convert_proof_value),
-                new: convert_proof_value(new),
+                old: old.as_ref().map(try_convert_proof_value).transpose()?,
+                new: try_convert_proof_value(new)?,
             },
             WitnessOp::Insert { new } => WitnessOp::Insert {
-                new: convert_proof_value(new),
+                new: try_convert_proof_value(new)?,
             },
             WitnessOp::Remove { old } => WitnessOp::Remove {
-                old: convert_proof_value(old),
+                old: try_convert_proof_value(old)?,
             },
         },
-        steps: witness.steps.iter().map(convert_proof_step).collect(),
+        steps: witness
+            .steps
+            .iter()
+            .map(try_convert_proof_step)
+            .collect::<Result<Vec<_>, _>>()?,
     };
-    let next = verify_and_update_root::<Sha256Hasher>(*old_root.as_bytes(), &converted, cfg)?;
+    let next = verify_and_update_root::<Sha256Hasher>(old_root_bytes, &converted, cfg)?;
     Ok(TreeHash::sha256(next))
 }
 
@@ -1068,8 +1180,9 @@ pub fn verify_and_update_batch_sha256(
     witness: &WitnessNode<TreeHash>,
     cfg: &ChunkTreeConfig,
 ) -> Result<TreeHash, RuleError> {
-    let converted = convert_witness_node(witness);
-    let next = verify_and_update_batch::<Sha256Hasher>(*old_root.as_bytes(), &converted, cfg)?;
+    let old_root_bytes = sha256_bytes(old_root)?;
+    let converted = try_convert_witness_node(witness)?;
+    let next = verify_and_update_batch::<Sha256Hasher>(old_root_bytes, &converted, cfg)?;
     Ok(TreeHash::sha256(next))
 }
 
@@ -1255,21 +1368,38 @@ pub fn verify_and_update_keyed_map_sha256(
     witness: &KeyedMapUpdateWitness<TreeHash>,
     cfg: &ChunkTreeConfig,
 ) -> Result<TreeHash, RuleError> {
+    let old_root_bytes = sha256_bytes(old_root)?;
     let converted = KeyedMapUpdateWitness {
         key: witness.key.clone(),
-        old_value: witness.old_value.as_ref().map(convert_proof_value),
-        new_value: witness.new_value.as_ref().map(convert_proof_value),
+        old_value: witness
+            .old_value
+            .as_ref()
+            .map(try_convert_proof_value)
+            .transpose()?,
+        new_value: witness
+            .new_value
+            .as_ref()
+            .map(try_convert_proof_value)
+            .transpose()?,
         sibling_entries: witness
             .sibling_entries
             .iter()
-            .map(|(k, v)| (k.clone(), convert_proof_value(v)))
-            .collect(),
-        steps: witness.steps.iter().map(convert_km_step).collect(),
+            .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+            .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+        steps: witness
+            .steps
+            .iter()
+            .map(try_convert_km_step)
+            .collect::<Result<Vec<_>, _>>()?,
         old_len: witness.old_len,
-        old_inner_root: witness.old_inner_root.map(|h| *h.as_bytes()),
-        sibling_proof: witness.sibling_proof.as_ref().map(convert_km_sibling_proof),
+        old_inner_root: witness.old_inner_root.map(sha256_bytes).transpose()?,
+        sibling_proof: witness
+            .sibling_proof
+            .as_ref()
+            .map(try_convert_km_sibling_proof)
+            .transpose()?,
     };
-    let next = verify_and_update_keyed_map::<Sha256Hasher>(*old_root.as_bytes(), &converted, cfg)?;
+    let next = verify_and_update_keyed_map::<Sha256Hasher>(old_root_bytes, &converted, cfg)?;
     Ok(TreeHash::sha256(next))
 }
 
@@ -1572,164 +1702,197 @@ where
 
 // ── TreeHash -> [u8; 32] conversion helpers for SHA-256 wrappers ───────────
 
-fn convert_proof_value(v: &ProofValue<TreeHash>) -> ProofValue<[u8; 32]> {
+#[inline]
+fn sha256_bytes(h: TreeHash) -> Result<[u8; 32], RuleError> {
+    if h.algorithm_id() != AlgorithmId::SHA256 {
+        return Err(RuleError::InvalidAlgorithmId(h.algorithm_id().as_u8()));
+    }
+    Ok(*h.as_bytes())
+}
+
+fn try_convert_proof_value(v: &ProofValue<TreeHash>) -> Result<ProofValue<[u8; 32]>, RuleError> {
     match v {
-        ProofValue::Scalar(s) => ProofValue::Scalar(*s),
-        ProofValue::BytesInline(b) => ProofValue::BytesInline(b.clone()),
-        ProofValue::BytesDigest(d) => ProofValue::BytesDigest(*d.as_bytes()),
-        ProofValue::StringInline(s) => ProofValue::StringInline(s.clone()),
-        ProofValue::StringDigest(d) => ProofValue::StringDigest(*d.as_bytes()),
-        ProofValue::MessageDigest(d) => ProofValue::MessageDigest(*d.as_bytes()),
-        ProofValue::Repeated(items) => {
-            ProofValue::Repeated(items.iter().map(convert_proof_value).collect())
-        }
-        ProofValue::Map(entries) => ProofValue::Map(
+        ProofValue::Scalar(s) => Ok(ProofValue::Scalar(*s)),
+        ProofValue::BytesInline(b) => Ok(ProofValue::BytesInline(b.clone())),
+        ProofValue::BytesDigest(d) => Ok(ProofValue::BytesDigest(sha256_bytes(*d)?)),
+        ProofValue::StringInline(s) => Ok(ProofValue::StringInline(s.clone())),
+        ProofValue::StringDigest(d) => Ok(ProofValue::StringDigest(sha256_bytes(*d)?)),
+        ProofValue::MessageDigest(d) => Ok(ProofValue::MessageDigest(sha256_bytes(*d)?)),
+        ProofValue::Repeated(items) => Ok(ProofValue::Repeated(
+            items
+                .iter()
+                .map(try_convert_proof_value)
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        ProofValue::Map(entries) => Ok(ProofValue::Map(
             entries
                 .iter()
-                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
-                .collect(),
-        ),
+                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+        )),
     }
 }
 
-fn convert_proof_step(s: &ProofStep<TreeHash>) -> ProofStep<[u8; 32]> {
-    ProofStep {
+fn try_convert_proof_step(s: &ProofStep<TreeHash>) -> Result<ProofStep<[u8; 32]>, RuleError> {
+    Ok(ProofStep {
         kind: s.kind,
         step: s.step.clone(),
         sibling_fields: s
             .sibling_fields
             .iter()
-            .map(|(k, v)| (*k, convert_proof_value(v)))
-            .collect(),
+            .map(|(k, v)| Ok((*k, try_convert_proof_value(v)?)))
+            .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
         collection_siblings: match &s.collection_siblings {
             CollectionSiblings::None => CollectionSiblings::None,
             CollectionSiblings::Repeated { prefix, suffix } => CollectionSiblings::Repeated {
-                prefix: prefix.iter().map(convert_proof_value).collect(),
-                suffix: suffix.iter().map(convert_proof_value).collect(),
+                prefix: prefix
+                    .iter()
+                    .map(try_convert_proof_value)
+                    .collect::<Result<Vec<_>, _>>()?,
+                suffix: suffix
+                    .iter()
+                    .map(try_convert_proof_value)
+                    .collect::<Result<Vec<_>, _>>()?,
             },
             CollectionSiblings::Map { entries } => CollectionSiblings::Map {
                 entries: entries
                     .iter()
-                    .map(|(k, v)| (k.clone(), convert_proof_value(v)))
-                    .collect(),
+                    .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                    .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
             },
         },
         unknown: s.unknown.clone(),
-    }
+    })
 }
 
-fn convert_km_step(s: &KeyedMapStep<TreeHash>) -> KeyedMapStep<[u8; 32]> {
-    KeyedMapStep {
+fn try_convert_km_step(s: &KeyedMapStep<TreeHash>) -> Result<KeyedMapStep<[u8; 32]>, RuleError> {
+    Ok(KeyedMapStep {
         nibble: s.nibble,
         sibling_slots: s
             .sibling_slots
             .iter()
-            .map(|(k, v)| (*k, convert_proof_value(v)))
-            .collect(),
-    }
+            .map(|(k, v)| Ok((*k, try_convert_proof_value(v)?)))
+            .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+    })
 }
 
-fn convert_km_sibling_proof(p: &KeyedMapSiblingProof<TreeHash>) -> KeyedMapSiblingProof<[u8; 32]> {
+fn try_convert_km_sibling_proof(
+    p: &KeyedMapSiblingProof<TreeHash>,
+) -> Result<KeyedMapSiblingProof<[u8; 32]>, RuleError> {
     match p {
-        KeyedMapSiblingProof::SingleLeaf(m) => KeyedMapSiblingProof::SingleLeaf(
+        KeyedMapSiblingProof::SingleLeaf(m) => Ok(KeyedMapSiblingProof::SingleLeaf(
             m.iter()
-                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
-                .collect(),
-        ),
-        KeyedMapSiblingProof::InternalSlots(slots) => KeyedMapSiblingProof::InternalSlots(
-            slots.iter().map(|(&s, d)| (s, *d.as_bytes())).collect(),
-        ),
-        KeyedMapSiblingProof::MultiLeaf(m) => KeyedMapSiblingProof::MultiLeaf(
+                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+        )),
+        KeyedMapSiblingProof::InternalSlots(slots) => Ok(KeyedMapSiblingProof::InternalSlots(
+            slots
+                .iter()
+                .map(|(&s, d)| Ok((s, sha256_bytes(*d)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+        )),
+        KeyedMapSiblingProof::MultiLeaf(m) => Ok(KeyedMapSiblingProof::MultiLeaf(
             m.iter()
-                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
-                .collect(),
-        ),
+                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+        )),
     }
 }
 
-fn convert_witness_node(n: &WitnessNode<TreeHash>) -> WitnessNode<[u8; 32]> {
-    WitnessNode {
+fn try_convert_witness_node(n: &WitnessNode<TreeHash>) -> Result<WitnessNode<[u8; 32]>, RuleError> {
+    Ok(WitnessNode {
         kind: n.kind,
         untouched_fields: n
             .untouched_fields
             .iter()
-            .map(|(k, v)| (*k, convert_proof_value(v)))
-            .collect(),
+            .map(|(k, v)| Ok((*k, try_convert_proof_value(v)?)))
+            .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
         edited_fields: n
             .edited_fields
             .iter()
-            .map(|(k, ed)| (*k, convert_witness_field_edit(ed)))
-            .collect(),
+            .map(|(k, ed)| Ok((*k, try_convert_witness_field_edit(ed)?)))
+            .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
         unknown: n.unknown.clone(),
-    }
+    })
 }
 
-fn convert_witness_field_edit(ed: &WitnessFieldEdit<TreeHash>) -> WitnessFieldEdit<[u8; 32]> {
+fn try_convert_witness_field_edit(
+    ed: &WitnessFieldEdit<TreeHash>,
+) -> Result<WitnessFieldEdit<[u8; 32]>, RuleError> {
     match ed {
-        WitnessFieldEdit::Leaf { old, new } => WitnessFieldEdit::Leaf {
-            old: old.as_ref().map(convert_proof_value),
-            new: new.as_ref().map(convert_proof_value),
-        },
-        WitnessFieldEdit::Descend(n) => WitnessFieldEdit::Descend(convert_witness_node(n)),
+        WitnessFieldEdit::Leaf { old, new } => Ok(WitnessFieldEdit::Leaf {
+            old: old.as_ref().map(try_convert_proof_value).transpose()?,
+            new: new.as_ref().map(try_convert_proof_value).transpose()?,
+        }),
+        WitnessFieldEdit::Descend(n) => Ok(WitnessFieldEdit::Descend(try_convert_witness_node(n)?)),
         WitnessFieldEdit::Repeated {
             old_len,
             untouched,
             edits,
-        } => WitnessFieldEdit::Repeated {
+        } => Ok(WitnessFieldEdit::Repeated {
             old_len: *old_len,
             untouched: untouched
                 .iter()
-                .map(|(k, v)| (*k, convert_proof_value(v)))
-                .collect(),
-            edits: edits.iter().map(convert_witness_elem_edit).collect(),
-        },
-        WitnessFieldEdit::Map { untouched, edits } => WitnessFieldEdit::Map {
-            untouched: untouched
-                .iter()
-                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
-                .collect(),
+                .map(|(k, v)| Ok((*k, try_convert_proof_value(v)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
             edits: edits
                 .iter()
-                .map(|(k, v)| (k.clone(), convert_witness_map_edit(v)))
-                .collect(),
-        },
+                .map(try_convert_witness_elem_edit)
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+        WitnessFieldEdit::Map { untouched, edits } => Ok(WitnessFieldEdit::Map {
+            untouched: untouched
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+            edits: edits
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), try_convert_witness_map_edit(v)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+        }),
     }
 }
 
-fn convert_witness_elem_edit(ed: &WitnessElementEdit<TreeHash>) -> WitnessElementEdit<[u8; 32]> {
+fn try_convert_witness_elem_edit(
+    ed: &WitnessElementEdit<TreeHash>,
+) -> Result<WitnessElementEdit<[u8; 32]>, RuleError> {
     match ed {
-        WitnessElementEdit::Replace { index, old, new } => WitnessElementEdit::Replace {
+        WitnessElementEdit::Replace { index, old, new } => Ok(WitnessElementEdit::Replace {
             index: *index,
-            old: convert_proof_value(old),
-            new: convert_proof_value(new),
-        },
-        WitnessElementEdit::Descend { index, node } => WitnessElementEdit::Descend {
+            old: try_convert_proof_value(old)?,
+            new: try_convert_proof_value(new)?,
+        }),
+        WitnessElementEdit::Descend { index, node } => Ok(WitnessElementEdit::Descend {
             index: *index,
-            node: convert_witness_node(node),
-        },
-        WitnessElementEdit::Remove { index, old } => WitnessElementEdit::Remove {
+            node: try_convert_witness_node(node)?,
+        }),
+        WitnessElementEdit::Remove { index, old } => Ok(WitnessElementEdit::Remove {
             index: *index,
-            old: convert_proof_value(old),
-        },
-        WitnessElementEdit::InsertAfter { after_index, new } => WitnessElementEdit::InsertAfter {
-            after_index: *after_index,
-            new: convert_proof_value(new),
-        },
+            old: try_convert_proof_value(old)?,
+        }),
+        WitnessElementEdit::InsertAfter { after_index, new } => {
+            Ok(WitnessElementEdit::InsertAfter {
+                after_index: *after_index,
+                new: try_convert_proof_value(new)?,
+            })
+        }
     }
 }
 
-fn convert_witness_map_edit(ed: &WitnessMapEdit<TreeHash>) -> WitnessMapEdit<[u8; 32]> {
+fn try_convert_witness_map_edit(
+    ed: &WitnessMapEdit<TreeHash>,
+) -> Result<WitnessMapEdit<[u8; 32]>, RuleError> {
     match ed {
-        WitnessMapEdit::Insert { new } => WitnessMapEdit::Insert {
-            new: convert_proof_value(new),
-        },
-        WitnessMapEdit::Replace { old, new } => WitnessMapEdit::Replace {
-            old: convert_proof_value(old),
-            new: convert_proof_value(new),
-        },
-        WitnessMapEdit::Descend(n) => WitnessMapEdit::Descend(convert_witness_node(n)),
-        WitnessMapEdit::Remove { old } => WitnessMapEdit::Remove {
-            old: convert_proof_value(old),
-        },
+        WitnessMapEdit::Insert { new } => Ok(WitnessMapEdit::Insert {
+            new: try_convert_proof_value(new)?,
+        }),
+        WitnessMapEdit::Replace { old, new } => Ok(WitnessMapEdit::Replace {
+            old: try_convert_proof_value(old)?,
+            new: try_convert_proof_value(new)?,
+        }),
+        WitnessMapEdit::Descend(n) => Ok(WitnessMapEdit::Descend(try_convert_witness_node(n)?)),
+        WitnessMapEdit::Remove { old } => Ok(WitnessMapEdit::Remove {
+            old: try_convert_proof_value(old)?,
+        }),
     }
 }

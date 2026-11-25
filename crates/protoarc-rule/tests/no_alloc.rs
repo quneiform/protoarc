@@ -2,7 +2,7 @@
 
 use protoarc_rule::{
     AlgorithmId, ChunkTreeConfig, FieldVisitor, MapKeyRef, MapView, NodeKind, NodeView,
-    RepeatedView, RuleError, RuleHasher, Scalar, Sha256Hasher, SliceSink, UnknownVisitor,
+    RepeatedView, RuleError, RuleHasher, Scalar, Sha256Hasher, SliceSink, TreeHash, UnknownVisitor,
     hash_bytes_value, hash_collection_root_with, hash_node, verify_stored_block_sha256,
     write_node_body,
 };
@@ -234,4 +234,191 @@ fn no_alloc_string_map_64_byte_prefix_boundary() {
         hash_node::<Sha256Hasher>(&StringMapNode(&[(k65, 1), (k64, 2)]), &cfg),
         Err(RuleError::NonAscendingMapKey)
     );
+}
+
+#[derive(Clone)]
+struct Sha256TreeHasher(Sha256Hasher);
+
+impl RuleHasher for Sha256TreeHasher {
+    type Digest = TreeHash;
+    const ALGORITHM_ID: AlgorithmId = AlgorithmId::SHA256;
+
+    fn new() -> Self {
+        Self(Sha256Hasher::new())
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    fn finalize(self) -> TreeHash {
+        TreeHash::sha256(self.0.finalize())
+    }
+}
+
+#[derive(Clone)]
+struct AltTreeHasher(Sha256Hasher);
+
+impl RuleHasher for AltTreeHasher {
+    type Digest = TreeHash;
+    const ALGORITHM_ID: AlgorithmId = match AlgorithmId::from_u8(2) {
+        Ok(id) => id,
+        Err(_) => unreachable!(),
+    };
+
+    fn new() -> Self {
+        let mut h = Sha256Hasher::new();
+        h.update(b"no-alloc-alt-2:");
+        Self(h)
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    fn finalize(self) -> TreeHash {
+        TreeHash::with_algorithm_id(Self::ALGORITHM_ID, self.0.finalize())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DigestSlotKind {
+    Message,
+    Bytes,
+    String,
+}
+
+#[derive(Clone, Copy)]
+enum NoAllocShape {
+    Singular(DigestSlotKind, TreeHash),
+    Repeated(DigestSlotKind, TreeHash),
+    Map(DigestSlotKind, TreeHash),
+}
+
+struct NoAllocRepeatedDigest(DigestSlotKind, TreeHash);
+impl RepeatedView<TreeHash> for NoAllocRepeatedDigest {
+    fn len(&self) -> usize {
+        1
+    }
+    fn visit_items<V: protoarc_rule::ValueVisitor<TreeHash>>(
+        &self,
+        visitor: &mut V,
+    ) -> Result<(), V::Error> {
+        match self.0 {
+            DigestSlotKind::Message => visitor.visit_message_digest(self.1),
+            DigestSlotKind::Bytes => visitor.visit_bytes_digest(self.1),
+            DigestSlotKind::String => visitor.visit_string_digest(self.1),
+        }
+    }
+}
+
+struct NoAllocMapDigest(DigestSlotKind, TreeHash);
+impl MapView<TreeHash> for NoAllocMapDigest {
+    fn len(&self) -> usize {
+        1
+    }
+    fn visit_entries<V: protoarc_rule::MapEntryVisitor<TreeHash>>(
+        &self,
+        visitor: &mut V,
+    ) -> Result<(), V::Error> {
+        visitor.begin_entry(MapKeyRef::Uint(1))?;
+        match self.0 {
+            DigestSlotKind::Message => visitor.visit_message_digest(self.1),
+            DigestSlotKind::Bytes => visitor.visit_bytes_digest(self.1),
+            DigestSlotKind::String => visitor.visit_string_digest(self.1),
+        }
+    }
+}
+
+impl NodeView<TreeHash> for NoAllocShape {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Message
+    }
+    fn field_count(&self) -> usize {
+        1
+    }
+    fn visit_fields<V: FieldVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        match *self {
+            Self::Singular(DigestSlotKind::Message, h) => visitor.visit_message_digest(1, h),
+            Self::Singular(DigestSlotKind::Bytes, h) => visitor.visit_bytes_digest(1, h),
+            Self::Singular(DigestSlotKind::String, h) => visitor.visit_string_digest(1, h),
+            Self::Repeated(k, h) => visitor.visit_repeated(1, &NoAllocRepeatedDigest(k, h)),
+            Self::Map(k, h) => visitor.visit_map(1, &NoAllocMapDigest(k, h)),
+        }
+    }
+    fn unknown_count(&self) -> usize {
+        0
+    }
+    fn visit_unknown<V: UnknownVisitor>(&self, _visitor: &mut V) -> Result<(), V::Error> {
+        Ok(())
+    }
+}
+
+#[test]
+fn no_alloc_rejects_mismatched_child_tree_hash_in_hash_node_and_write_node_body() {
+    let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
+    let sha_child = TreeHash::sha256([0xAA; 32]);
+    let alt_child = TreeHash::with_algorithm_id(AlgorithmId::from_u8(2).unwrap(), [0xBB; 32]);
+
+    for kind in [
+        DigestSlotKind::Message,
+        DigestSlotKind::Bytes,
+        DigestSlotKind::String,
+    ] {
+        for make_bad_sha in [
+            NoAllocShape::Singular(kind, alt_child),
+            NoAllocShape::Repeated(kind, alt_child),
+            NoAllocShape::Map(kind, alt_child),
+        ] {
+            assert_eq!(
+                hash_node::<Sha256TreeHasher>(&make_bad_sha, &cfg),
+                Err(RuleError::InvalidAlgorithmId(2))
+            );
+            let mut buf = [0u8; 128];
+            let mut sink = SliceSink::new(&mut buf);
+            assert_eq!(
+                write_node_body::<Sha256TreeHasher>(&make_bad_sha, &cfg, &mut sink),
+                Err(RuleError::InvalidAlgorithmId(2))
+            );
+        }
+
+        for make_good_sha in [
+            NoAllocShape::Singular(kind, sha_child),
+            NoAllocShape::Repeated(kind, sha_child),
+            NoAllocShape::Map(kind, sha_child),
+        ] {
+            assert!(hash_node::<Sha256TreeHasher>(&make_good_sha, &cfg).is_ok());
+            let mut buf = [0u8; 128];
+            let mut sink = SliceSink::new(&mut buf);
+            assert!(write_node_body::<Sha256TreeHasher>(&make_good_sha, &cfg, &mut sink).is_ok());
+        }
+
+        for make_bad_alt in [
+            NoAllocShape::Singular(kind, sha_child),
+            NoAllocShape::Repeated(kind, sha_child),
+            NoAllocShape::Map(kind, sha_child),
+        ] {
+            assert_eq!(
+                hash_node::<AltTreeHasher>(&make_bad_alt, &cfg),
+                Err(RuleError::InvalidAlgorithmId(1))
+            );
+            let mut buf = [0u8; 128];
+            let mut sink = SliceSink::new(&mut buf);
+            assert_eq!(
+                write_node_body::<AltTreeHasher>(&make_bad_alt, &cfg, &mut sink),
+                Err(RuleError::InvalidAlgorithmId(1))
+            );
+        }
+
+        for make_good_alt in [
+            NoAllocShape::Singular(kind, alt_child),
+            NoAllocShape::Repeated(kind, alt_child),
+            NoAllocShape::Map(kind, alt_child),
+        ] {
+            assert!(hash_node::<AltTreeHasher>(&make_good_alt, &cfg).is_ok());
+            let mut buf = [0u8; 128];
+            let mut sink = SliceSink::new(&mut buf);
+            assert!(write_node_body::<AltTreeHasher>(&make_good_alt, &cfg, &mut sink).is_ok());
+        }
+    }
 }

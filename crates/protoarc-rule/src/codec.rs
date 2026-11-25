@@ -6,7 +6,9 @@ use crate::error::RuleError;
 #[cfg(feature = "alloc")]
 use crate::hasher::Sha256Alg;
 use crate::hasher::{HasherAlg, HasherSink, RuleHasher, Sha256Hasher};
-use crate::types::{FieldKindTag, MapKeyRef, MapKeyTag, NodeKind, Scalar, TreeHash, WireType};
+use crate::types::{
+    AlgorithmId, FieldKindTag, MapKeyRef, MapKeyTag, NodeKind, Scalar, TreeHash, WireType,
+};
 #[cfg(feature = "alloc")]
 use crate::types::{MapKey, UnknownField};
 use crate::varint::{is_valid_wire_varint, write_varint_u32, write_varint_u64};
@@ -28,6 +30,7 @@ type ChildHashFn<'a, D> =
     &'a dyn Fn(&dyn NodeViewBridge<D>, &ChunkTreeConfig) -> Result<D, RuleError>;
 
 struct BodyCallbacks<'a, D> {
+    expected_alg: AlgorithmId,
     hash_bytes_tree: BytesHashFn<'a, D>,
     hash_string_tree: StringHashFn<'a, D>,
     hash_child_node: ChildHashFn<'a, D>,
@@ -42,6 +45,7 @@ pub fn hash_node<H: RuleHasher>(
     let mut sink = HasherSink::<H>::new();
     sink.write(node.kind().domain_tag())?;
     let cbs = BodyCallbacks {
+        expected_alg: H::ALGORITHM_ID,
         hash_bytes_tree: &|bytes, c| hash_chunk_tree::<H>(bytes, c, false),
         hash_string_tree: &|s, c| hash_chunk_tree::<H>(s.as_bytes(), c, true),
         hash_child_node: &|child, c| hash_child_generic::<H>(child, c),
@@ -57,6 +61,7 @@ fn hash_child_generic<H: RuleHasher>(
     let mut sink = HasherSink::<H>::new();
     sink.write(child.kind().domain_tag())?;
     let cbs = BodyCallbacks {
+        expected_alg: H::ALGORITHM_ID,
         hash_bytes_tree: &|bytes, c| hash_chunk_tree::<H>(bytes, c, false),
         hash_string_tree: &|s, c| hash_chunk_tree::<H>(s.as_bytes(), c, true),
         hash_child_node: &|grandchild, c| hash_child_generic::<H>(grandchild, c),
@@ -75,6 +80,7 @@ pub fn hash_node_dyn(
     cfg.validate()?;
     let mut sink = VecSink(Vec::new());
     let cbs = BodyCallbacks {
+        expected_alg: alg.algorithm_id(),
         hash_bytes_tree: &|bytes, c| crate::chunk::hash_bytes_chunk_tree_dyn(alg, bytes, c),
         hash_string_tree: &|s, c| crate::chunk::hash_string_chunk_tree_dyn(alg, s, c),
         hash_child_node: &|child, c| hash_child_alg(alg, c, child),
@@ -91,6 +97,7 @@ fn hash_child_alg(
 ) -> Result<TreeHash, RuleError> {
     let mut sink = VecSink(Vec::new());
     let cbs = BodyCallbacks {
+        expected_alg: alg.algorithm_id(),
         hash_bytes_tree: &|bytes, c| crate::chunk::hash_bytes_chunk_tree_dyn(alg, bytes, c),
         hash_string_tree: &|s, c| crate::chunk::hash_string_chunk_tree_dyn(alg, s, c),
         hash_child_node: &|grandchild, c| hash_child_alg(alg, c, grandchild),
@@ -108,6 +115,7 @@ pub fn write_node_body<H: RuleHasher>(
 ) -> Result<(), RuleError> {
     cfg.validate()?;
     let cbs = BodyCallbacks {
+        expected_alg: H::ALGORITHM_ID,
         hash_bytes_tree: &|bytes, c| hash_chunk_tree::<H>(bytes, c, false),
         hash_string_tree: &|s, c| hash_chunk_tree::<H>(s.as_bytes(), c, true),
         hash_child_node: &|child, c| hash_child_generic::<H>(child, c),
@@ -136,6 +144,7 @@ pub fn encode_node_block_with(
     let mut sink = VecSink(Vec::new());
     sink.write(node.kind().block_magic())?;
     let cbs = BodyCallbacks {
+        expected_alg: alg.algorithm_id(),
         hash_bytes_tree: &|bytes, c| crate::chunk::hash_bytes_chunk_tree_dyn(alg, bytes, c),
         hash_string_tree: &|s, c| crate::chunk::hash_string_chunk_tree_dyn(alg, s, c),
         hash_child_node: &|child, c| hash_child_alg(alg, c, child),
@@ -195,13 +204,38 @@ where
 
 pub(crate) trait DigestBytes: Copy {
     fn as_digest_bytes(&self) -> &[u8];
+    fn algorithm_id(&self) -> Option<AlgorithmId>;
 }
 
-impl<T: AsRef<[u8]> + Copy> DigestBytes for T {
+impl<T: AsRef<[u8]> + Copy + 'static> DigestBytes for T {
     #[inline]
     fn as_digest_bytes(&self) -> &[u8] {
         self.as_ref()
     }
+
+    #[inline]
+    fn algorithm_id(&self) -> Option<AlgorithmId> {
+        (self as &dyn core::any::Any)
+            .downcast_ref::<TreeHash>()
+            .map(TreeHash::algorithm_id)
+    }
+}
+
+#[inline]
+fn validate_digest<D: DigestBytes>(digest: D, expected_alg: AlgorithmId) -> Result<(), RuleError> {
+    if let Some(got) = digest.algorithm_id()
+        && got != expected_alg
+    {
+        return Err(RuleError::InvalidAlgorithmId(got.as_u8()));
+    }
+    let bytes = digest.as_digest_bytes();
+    if bytes.len() != 32 {
+        return Err(RuleError::InvalidDigestLength {
+            expected: 32,
+            got: bytes.len(),
+        });
+    }
+    Ok(())
 }
 
 impl AsRef<[u8]> for TreeHash {
@@ -343,6 +377,7 @@ impl<D: DigestBytes> FieldVisitor<D> for BodyFieldEncoder<'_, '_, D> {
 
     fn visit_bytes_digest(&mut self, field_number: u32, digest: D) -> Result<(), RuleError> {
         self.check_field_number(field_number)?;
+        validate_digest(digest, self.cbs.expected_alg)?;
         self.sink.write(&[FieldKindTag::BytesTree as u8])?;
         self.sink.write(digest.as_digest_bytes())
     }
@@ -354,12 +389,14 @@ impl<D: DigestBytes> FieldVisitor<D> for BodyFieldEncoder<'_, '_, D> {
 
     fn visit_string_digest(&mut self, field_number: u32, digest: D) -> Result<(), RuleError> {
         self.check_field_number(field_number)?;
+        validate_digest(digest, self.cbs.expected_alg)?;
         self.sink.write(&[FieldKindTag::StringTree as u8])?;
         self.sink.write(digest.as_digest_bytes())
     }
 
     fn visit_message_digest(&mut self, field_number: u32, digest: D) -> Result<(), RuleError> {
         self.check_field_number(field_number)?;
+        validate_digest(digest, self.cbs.expected_alg)?;
         self.sink.write(&[FieldKindTag::Message as u8])?;
         self.sink.write(digest.as_digest_bytes())
     }
@@ -371,6 +408,7 @@ impl<D: DigestBytes> FieldVisitor<D> for BodyFieldEncoder<'_, '_, D> {
     ) -> Result<(), RuleError> {
         self.check_field_number(field_number)?;
         let digest = (self.cbs.hash_child_node)(child, self.cfg)?;
+        validate_digest(digest, self.cbs.expected_alg)?;
         self.sink.write(&[FieldKindTag::Message as u8])?;
         self.sink.write(digest.as_digest_bytes())
     }
@@ -461,6 +499,7 @@ impl<D: DigestBytes> ValueVisitor<D> for BodyValueEncoder<'_, '_, D> {
     }
 
     fn visit_bytes_digest(&mut self, digest: D) -> Result<(), RuleError> {
+        validate_digest(digest, self.cbs.expected_alg)?;
         self.seen += 1;
         self.sink.write(&[FieldKindTag::BytesTree as u8])?;
         self.sink.write(digest.as_digest_bytes())
@@ -472,12 +511,14 @@ impl<D: DigestBytes> ValueVisitor<D> for BodyValueEncoder<'_, '_, D> {
     }
 
     fn visit_string_digest(&mut self, digest: D) -> Result<(), RuleError> {
+        validate_digest(digest, self.cbs.expected_alg)?;
         self.seen += 1;
         self.sink.write(&[FieldKindTag::StringTree as u8])?;
         self.sink.write(digest.as_digest_bytes())
     }
 
     fn visit_message_digest(&mut self, digest: D) -> Result<(), RuleError> {
+        validate_digest(digest, self.cbs.expected_alg)?;
         self.seen += 1;
         self.sink.write(&[FieldKindTag::Message as u8])?;
         self.sink.write(digest.as_digest_bytes())
@@ -486,6 +527,7 @@ impl<D: DigestBytes> ValueVisitor<D> for BodyValueEncoder<'_, '_, D> {
     fn visit_message_node<N: NodeView<D>>(&mut self, child: &N) -> Result<(), RuleError> {
         self.seen += 1;
         let digest = (self.cbs.hash_child_node)(child, self.cfg)?;
+        validate_digest(digest, self.cbs.expected_alg)?;
         self.sink.write(&[FieldKindTag::Message as u8])?;
         self.sink.write(digest.as_digest_bytes())
     }

@@ -13,7 +13,7 @@ use crate::view::ByteSink;
 
 /// Streaming hasher interface parameterized into `protoarc-rule`.
 pub trait RuleHasher: Clone {
-    type Digest: AsRef<[u8]> + Copy + Eq + core::fmt::Debug;
+    type Digest: AsRef<[u8]> + Copy + Eq + core::fmt::Debug + 'static;
     const ALGORITHM_ID: AlgorithmId;
 
     fn new() -> Self;
@@ -141,6 +141,9 @@ pub trait HasherAlg: Send + Sync {
         match (len, inner_root) {
             (0, None) => Ok(self.hash_parts(&[TAG_COLLECTION, &len_buf[..len_len]])),
             (n, Some(root)) if n > 0 => {
+                if root.algorithm_id() != self.algorithm_id() {
+                    return Err(RuleError::InvalidAlgorithmId(root.algorithm_id().as_u8()));
+                }
                 Ok(self.hash_parts(&[TAG_COLLECTION, &len_buf[..len_len], root.as_bytes()]))
             }
             _ => Err(RuleError::InvalidCollectionRoot),

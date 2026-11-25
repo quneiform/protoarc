@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use crate::error::RuleError;
 use crate::hasher::{HasherAlg, RuleHasher, Sha256Hasher, encode_varint_stack};
-use crate::types::TreeHash;
+use crate::types::{AlgorithmId, TreeHash};
 
 /// Literal domain-separation tags (fed to the hasher only; never stored in `PAB3` or on the wire).
 pub const TAG_MESSAGE: &[u8] = b"protoarc:v2:message";
@@ -139,6 +139,11 @@ pub fn hash_collection_root_with<H: RuleHasher>(
     match (len, inner_root) {
         (0, None) => Ok(h.finalize()),
         (n, Some(root)) if n > 0 => {
+            if let Some(th) = (&root as &dyn core::any::Any).downcast_ref::<TreeHash>()
+                && th.algorithm_id() != H::ALGORITHM_ID
+            {
+                return Err(RuleError::InvalidAlgorithmId(th.algorithm_id().as_u8()));
+            }
             h.update(root.as_ref());
             Ok(h.finalize())
         }
@@ -151,6 +156,11 @@ pub fn hash_collection_root(
     len: usize,
     root_hash: Option<TreeHash>,
 ) -> Result<TreeHash, RuleError> {
+    if let Some(h) = root_hash
+        && h.algorithm_id() != AlgorithmId::SHA256
+    {
+        return Err(RuleError::InvalidAlgorithmId(h.algorithm_id().as_u8()));
+    }
     let inner = root_hash.map(|h| *h.as_bytes());
     let digest = hash_collection_root_with::<Sha256Hasher>(len, inner)?;
     Ok(TreeHash::sha256(digest))
