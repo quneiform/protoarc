@@ -1,0 +1,15 @@
+[package]
+name = "protoarc-rule"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "no_std structural tree-hash rules, proof/witness verification, and spec vectors for protoarc"
+
+[features]
+default = ["alloc"]
+alloc = []
+
+[dependencies]
+sha2.workspace = true

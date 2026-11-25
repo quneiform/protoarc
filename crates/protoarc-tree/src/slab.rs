@@ -5,17 +5,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bytes::Bytes;
 use memmap2::{Mmap, MmapOptions};
-use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
-use crate::digest::Digest;
+use protoarc_rule::{ChunkTreeConfig, HasherAlg, Sha256Alg, TreeHash, hash_bytes_chunk_tree_dyn};
+
+use crate::digest::{hash_bytes_leaf, provisional_chunk_config};
 
 const ALIGNMENT: usize = 8;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned when building, sealing, or indexing a frozen-leaf `SlabPin`.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum SlabError {
     #[error("slab I/O error: {0}")]
@@ -28,6 +31,8 @@ pub enum SlabError {
     },
     #[error("leaf offset {offset} is not {ALIGNMENT}-byte aligned")]
     UnalignedOffset { offset: usize },
+    #[error("invalid chunk configuration: {0}")]
+    Rule(#[from] protoarc_rule::RuleError),
 }
 
 /// Lightweight handle returned by `SlabBuilder` before sealing into a `SlabPin`.
@@ -35,7 +40,7 @@ pub enum SlabError {
 pub struct LeafRef {
     pub offset: usize,
     pub len: usize,
-    pub digest: Digest,
+    pub tree_hash: TreeHash,
 }
 
 /// Append-only builder that writes leaves at 8-byte-aligned offsets into a backing file
@@ -43,12 +48,11 @@ pub struct LeafRef {
 pub struct SlabBuilder {
     file: File,
     cursor: usize,
+    is_temp: bool,
 }
 
 impl SlabBuilder {
     /// Create a new builder backed by a temporary file in the OS temp directory.
-    /// On Unix systems the file is unlinked immediately after creation so the OS
-    /// reclaims its storage automatically once all `SlabPin` handles drop.
     pub fn new() -> Result<Self, SlabError> {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
@@ -66,7 +70,11 @@ impl SlabBuilder {
                     {
                         let _ = std::fs::remove_file(&path);
                     }
-                    return Ok(Self { file, cursor: 0 });
+                    return Ok(Self {
+                        file,
+                        cursor: 0,
+                        is_temp: true,
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(SlabError::Io(e)),
@@ -82,11 +90,27 @@ impl SlabBuilder {
             .create(true)
             .truncate(true)
             .open(path)?;
-        Ok(Self { file, cursor: 0 })
+        Ok(Self {
+            file,
+            cursor: 0,
+            is_temp: false,
+        })
     }
 
-    /// Append a byte slice at the next 8-byte-aligned offset and return its `LeafRef`.
+    /// Append a byte slice at the next 8-byte-aligned offset and return its `LeafRef`
+    /// hashed under SHA-256 and [`provisional_chunk_config`].
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<LeafRef, SlabError> {
+        self.push_bytes_with(bytes, &Sha256Alg::new(), &provisional_chunk_config())
+    }
+
+    /// Append a byte slice at the next 8-byte-aligned offset, hashing under `alg` and `cfg`.
+    pub fn push_bytes_with(
+        &mut self,
+        bytes: &[u8],
+        alg: &dyn HasherAlg,
+        cfg: &ChunkTreeConfig,
+    ) -> Result<LeafRef, SlabError> {
+        cfg.validate()?;
         let rem = self.cursor % ALIGNMENT;
         if rem != 0 {
             let pad = ALIGNMENT - rem;
@@ -99,45 +123,67 @@ impl SlabBuilder {
         self.file.write_all(bytes)?;
         self.cursor += bytes.len();
 
-        let digest = sha256_bytes(bytes);
+        let tree_hash = if bytes.len() <= cfg.inline_bytes_threshold {
+            if alg.algorithm_id() == protoarc_rule::AlgorithmId::SHA256 {
+                hash_bytes_leaf(bytes)
+            } else {
+                let mut len_buf = [0u8; 10];
+                let mut n = 0usize;
+                let mut v = bytes.len() as u64;
+                loop {
+                    let b = (v & 0x7f) as u8;
+                    v >>= 7;
+                    if v == 0 {
+                        len_buf[n] = b;
+                        n += 1;
+                        break;
+                    }
+                    len_buf[n] = b | 0x80;
+                    n += 1;
+                }
+                alg.hash_parts(&[protoarc_rule::TAG_BYTES_ROOT, &len_buf[..n], bytes])
+            }
+        } else {
+            hash_bytes_chunk_tree_dyn(alg, bytes, cfg)?
+        };
+
         Ok(LeafRef {
             offset,
             len: bytes.len(),
-            digest,
+            tree_hash,
         })
     }
 
-    /// Append an `f64` slice in native-endian representation at an 8-byte-aligned offset.
+    /// Append an `f64` slice in little-endian representation at an 8-byte-aligned offset.
     pub fn push_f64_slice(&mut self, values: &[f64]) -> Result<LeafRef, SlabError> {
         let mut buf = Vec::with_capacity(std::mem::size_of_val(values));
         for &v in values {
-            buf.extend_from_slice(&v.to_ne_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
         }
         self.push_bytes(&buf)
     }
 
-    /// Append a `u64` slice in native-endian representation at an 8-byte-aligned offset.
+    /// Append a `u64` slice in little-endian representation at an 8-byte-aligned offset.
     pub fn push_u64_slice(&mut self, values: &[u64]) -> Result<LeafRef, SlabError> {
         let mut buf = Vec::with_capacity(std::mem::size_of_val(values));
         for &v in values {
-            buf.extend_from_slice(&v.to_ne_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
         }
         self.push_bytes(&buf)
     }
 
     /// Seal the slab into an immutable, read-only (`PROT_READ`) `SlabPin`.
-    /// The writable file descriptor is closed upon sealing.
     pub fn seal(mut self) -> Result<Arc<SlabPin>, SlabError> {
         let logical_len = self.cursor;
         if self.cursor == 0 {
-            // Ensure the backing file is non-empty so `mmap` succeeds on all platforms.
             let zeros = [0u8; ALIGNMENT];
             self.file.write_all(&zeros)?;
         }
         self.file.flush()?;
 
-        // Mark backing inode read-only before closing the writable descriptor.
-        if let Ok(meta) = self.file.metadata() {
+        if self.is_temp
+            && let Ok(meta) = self.file.metadata()
+        {
             let mut perms = meta.permissions();
             perms.set_readonly(true);
             let _ = self.file.set_permissions(perms);
@@ -145,18 +191,10 @@ impl SlabBuilder {
 
         // SAFETY: `memmap2::MmapOptions::map` requires that the backing file is not mutated
         // or truncated while the mapping is live.
-        // - For `SlabBuilder::new()` on Unix, the file was created with `O_EXCL` and unlinked
-        //   immediately, marked read-only, and its sole writable fd is dropped below.
-        // - Note: OS-level file sealing (`F_SEAL_WRITE | F_SEAL_SHRINK` via Linux `memfd`) is
-        //   not yet applied; for `SlabBuilder::at_path`, the caller is responsible for
-        //   ensuring no external process mutates or truncates the backing path while live.
         let mmap = unsafe { MmapOptions::new().map(&self.file)? };
         drop(self.file);
 
-        Ok(Arc::new(SlabPin {
-            mmap,
-            logical_len,
-        }))
+        Ok(Arc::new(SlabPin { mmap, logical_len }))
     }
 }
 
@@ -197,24 +235,23 @@ impl SlabPin {
             .ok_or(SlabError::OutOfBounds {
                 offset: leaf_ref.offset,
                 end: usize::MAX,
-                slab_len: self.mmap.len(),
+                slab_len: self.logical_len,
             })?;
-        if end > self.mmap.len() {
+        if end > self.logical_len {
             return Err(SlabError::OutOfBounds {
                 offset: leaf_ref.offset,
                 end,
-                slab_len: self.mmap.len(),
+                slab_len: self.logical_len,
             });
         }
         Ok(FrozenLeaf {
             slab: Arc::clone(self),
             offset: leaf_ref.offset,
             len: leaf_ref.len,
-            digest: leaf_ref.digest,
+            tree_hash: leaf_ref.tree_hash,
         })
     }
 
-    /// Logical byte length written to the slab prior to sealing.
     pub fn len(&self) -> usize {
         self.logical_len
     }
@@ -223,12 +260,10 @@ impl SlabPin {
         self.logical_len == 0
     }
 
-    /// Base pointer of the read-only memory mapping (page-aligned, hence 8-byte aligned).
     pub fn as_ptr(&self) -> *const u8 {
         self.mmap.as_ptr()
     }
 
-    /// View the entire logical slab as a read-only byte slice.
     pub fn as_bytes(&self) -> &[u8] {
         &self.mmap[..self.logical_len]
     }
@@ -240,7 +275,7 @@ pub struct FrozenLeaf {
     slab: Arc<SlabPin>,
     offset: usize,
     len: usize,
-    digest: Digest,
+    tree_hash: TreeHash,
 }
 
 impl fmt::Debug for FrozenLeaf {
@@ -248,18 +283,30 @@ impl fmt::Debug for FrozenLeaf {
         f.debug_struct("FrozenLeaf")
             .field("offset", &self.offset)
             .field("len", &self.len)
-            .field("digest", &self.digest)
+            .field("tree_hash", &self.tree_hash)
             .finish()
     }
 }
 
 impl PartialEq for FrozenLeaf {
     fn eq(&self, other: &Self) -> bool {
-        self.digest == other.digest && self.as_bytes() == other.as_bytes()
+        self.tree_hash == other.tree_hash && self.as_bytes() == other.as_bytes()
     }
 }
 
 impl Eq for FrozenLeaf {}
+
+impl AsRef<[u8]> for FrozenLeaf {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl From<FrozenLeaf> for Bytes {
+    fn from(leaf: FrozenLeaf) -> Self {
+        leaf.into_bytes()
+    }
+}
 
 impl FrozenLeaf {
     pub fn slab(&self) -> &Arc<SlabPin> {
@@ -278,8 +325,14 @@ impl FrozenLeaf {
         self.len == 0
     }
 
-    pub fn digest(&self) -> Digest {
-        self.digest
+    /// Domain-separated [`TreeHash`] of this leaf.
+    pub fn tree_hash(&self) -> TreeHash {
+        self.tree_hash
+    }
+
+    /// Convert this leaf into a zero-copy [`bytes::Bytes`] backed by its [`SlabPin`].
+    pub fn into_bytes(self) -> Bytes {
+        Bytes::from_owner(self)
     }
 
     /// Zero-copy read-only byte slice borrowing directly from the `SlabPin`.
@@ -287,50 +340,53 @@ impl FrozenLeaf {
         &self.slab.mmap[self.offset..self.offset + self.len]
     }
 
-    /// Zero-copy 8-byte-aligned `&[f64]` view if the leaf length is a multiple of 8
-    /// and the underlying address is properly aligned.
+    /// Zero-copy 8-byte-aligned `&[f64]` view if aligned and host is little-endian.
     pub fn as_f64_slice(&self) -> Option<&[f64]> {
-        let bytes = self.as_bytes();
-        if !bytes.len().is_multiple_of(std::mem::size_of::<f64>()) {
+        #[cfg(not(target_endian = "little"))]
+        {
             return None;
         }
-        if bytes.is_empty() {
-            return Some(&[]);
+        #[cfg(target_endian = "little")]
+        {
+            let bytes = self.as_bytes();
+            if !bytes.len().is_multiple_of(std::mem::size_of::<f64>()) {
+                return None;
+            }
+            if bytes.is_empty() {
+                return Some(&[]);
+            }
+            if bytes.as_ptr().align_offset(std::mem::align_of::<f64>()) != 0 {
+                return None;
+            }
+            let count = bytes.len() / std::mem::size_of::<f64>();
+            // SAFETY: `bytes` borrows from immutable `PROT_READ` `Mmap` alive for `'_`,
+            // pointer alignment and multiple length were verified, and every 8-byte pattern is valid `f64`.
+            Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f64>(), count) })
         }
-        if bytes.as_ptr().align_offset(std::mem::align_of::<f64>()) != 0 {
-            return None;
-        }
-        let count = bytes.len() / std::mem::size_of::<f64>();
-        // SAFETY: `bytes` borrows from immutable `PROT_READ` `Mmap` alive for `'_`,
-        // pointer alignment to `align_of::<f64>()` and exact multiple length were verified,
-        // and every 8-byte bit pattern is a valid `f64`.
-        Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f64>(), count) })
     }
 
-    /// Zero-copy 8-byte-aligned `&[u64]` view if the leaf length is a multiple of 8
-    /// and the underlying address is properly aligned.
+    /// Zero-copy 8-byte-aligned `&[u64]` view if aligned and host is little-endian.
     pub fn as_u64_slice(&self) -> Option<&[u64]> {
-        let bytes = self.as_bytes();
-        if !bytes.len().is_multiple_of(std::mem::size_of::<u64>()) {
+        #[cfg(not(target_endian = "little"))]
+        {
             return None;
         }
-        if bytes.is_empty() {
-            return Some(&[]);
+        #[cfg(target_endian = "little")]
+        {
+            let bytes = self.as_bytes();
+            if !bytes.len().is_multiple_of(std::mem::size_of::<u64>()) {
+                return None;
+            }
+            if bytes.is_empty() {
+                return Some(&[]);
+            }
+            if bytes.as_ptr().align_offset(std::mem::align_of::<u64>()) != 0 {
+                return None;
+            }
+            let count = bytes.len() / std::mem::size_of::<u64>();
+            // SAFETY: `bytes` borrows from immutable `PROT_READ` `Mmap` alive for `'_`,
+            // pointer alignment and multiple length were verified, and every 8-byte pattern is valid `u64`.
+            Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>(), count) })
         }
-        if bytes.as_ptr().align_offset(std::mem::align_of::<u64>()) != 0 {
-            return None;
-        }
-        let count = bytes.len() / std::mem::size_of::<u64>();
-        // SAFETY: `bytes` borrows from immutable `PROT_READ` `Mmap` alive for `'_`,
-        // pointer alignment to `align_of::<u64>()` and exact multiple length were verified,
-        // and every 8-byte bit pattern is a valid `u64`.
-        Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>(), count) })
     }
-}
-
-fn sha256_bytes(bytes: &[u8]) -> Digest {
-    let out = Sha256::digest(bytes);
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&out);
-    Digest(arr)
 }

@@ -1,0 +1,82 @@
+//! `protoarc-wire` — Descriptor-guided protobuf wire decoding, encoding schemes,
+//! one-pass raw-bytes v2 rooting, and `buffa` `MessageView` extensions.
+
+pub mod scheme;
+pub mod wire;
+
+use buffa_reflect::MessageDescriptor;
+use protoarc_tree::ProtoArc;
+
+pub use scheme::{
+    CanonicalScheme, CosmosAdr027Scheme, EncodingScheme, ExactScheme, ImplementationScheme,
+    PackageSemVer, PackageVersionRange, SchemeError,
+};
+pub use wire::{
+    WireError, from_wire, from_wire_raw, from_wire_with_scheme, root_from_wire,
+    root_from_wire_with, root_from_wire_with_scheme, roots_from_wire, to_wire_raw,
+    to_wire_with_scheme,
+};
+
+/// Extension methods adding `buffa` descriptor-guided wire decode/encode onto [`ProtoArc`].
+pub trait ProtoArcWireExt: Sized {
+    fn from_wire(desc: &MessageDescriptor, bytes: &[u8]) -> Result<Self, WireError>;
+
+    fn from_wire_with_scheme(
+        scheme: &dyn EncodingScheme,
+        desc: &MessageDescriptor,
+        bytes: &[u8],
+    ) -> Result<Self, WireError>;
+
+    fn to_wire_with_scheme(
+        &self,
+        scheme: &dyn EncodingScheme,
+        desc: &MessageDescriptor,
+    ) -> Result<Vec<u8>, WireError>;
+
+    fn from_wire_raw(bytes: &[u8]) -> Result<Self, WireError>;
+
+    fn to_wire_raw(&self) -> Result<Vec<u8>, WireError>;
+}
+
+impl ProtoArcWireExt for ProtoArc {
+    fn from_wire(desc: &MessageDescriptor, bytes: &[u8]) -> Result<Self, WireError> {
+        from_wire(desc, bytes)
+    }
+
+    fn from_wire_with_scheme(
+        scheme: &dyn EncodingScheme,
+        desc: &MessageDescriptor,
+        bytes: &[u8],
+    ) -> Result<Self, WireError> {
+        from_wire_with_scheme(scheme, desc, bytes)
+    }
+
+    fn to_wire_with_scheme(
+        &self,
+        scheme: &dyn EncodingScheme,
+        desc: &MessageDescriptor,
+    ) -> Result<Vec<u8>, WireError> {
+        to_wire_with_scheme(scheme, desc, self)
+    }
+
+    fn from_wire_raw(bytes: &[u8]) -> Result<Self, WireError> {
+        from_wire_raw(bytes)
+    }
+
+    fn to_wire_raw(&self) -> Result<Vec<u8>, WireError> {
+        to_wire_raw(self)
+    }
+}
+
+/// Extension trait adding zero-copy `buffa::MessageView` decoding onto [`protoarc_tree::FrozenLeaf`].
+#[cfg(feature = "mmap")]
+pub trait FrozenLeafExt {
+    fn as_buffa_view<'a, M: buffa::MessageView<'a>>(&'a self) -> Result<M, buffa::DecodeError>;
+}
+
+#[cfg(feature = "mmap")]
+impl FrozenLeafExt for protoarc_tree::FrozenLeaf {
+    fn as_buffa_view<'a, M: buffa::MessageView<'a>>(&'a self) -> Result<M, buffa::DecodeError> {
+        M::decode_view(self.as_bytes())
+    }
+}

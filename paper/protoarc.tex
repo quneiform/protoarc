@@ -1,0 +1,326 @@
+% Options for packages loaded elsewhere
+\PassOptionsToPackage{unicode}{hyperref}
+\PassOptionsToPackage{hyphens}{url}
+\documentclass[
+  twocolumn,
+  10pt]{article}
+\usepackage{xcolor}
+\usepackage[margin=0.58in,columnsep=0.24in]{geometry}
+\usepackage{amsmath,amssymb}
+\setcounter{secnumdepth}{-\maxdimen} % remove section numbering
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+  \usepackage[utf8]{inputenc}
+  \usepackage{textcomp} % provide euro and other symbols
+\else % if luatex or xetex
+  \usepackage{unicode-math} % this also loads fontspec
+  \defaultfontfeatures{Scale=MatchLowercase}
+  \defaultfontfeatures[\rmfamily]{Ligatures=TeX,Scale=1}
+\fi
+\usepackage{lmodern}
+\ifPDFTeX\else
+  % xetex/luatex font selection
+\fi
+% Use upquote if available, for straight quotes in verbatim environments
+\IfFileExists{upquote.sty}{\usepackage{upquote}}{}
+\IfFileExists{microtype.sty}{% use microtype if available
+  \usepackage[]{microtype}
+  \UseMicrotypeSet[protrusion]{basicmath} % disable protrusion for tt fonts
+}{}
+\makeatletter
+\@ifundefined{KOMAClassName}{% if non-KOMA class
+  \IfFileExists{parskip.sty}{%
+    \usepackage{parskip}
+  }{% else
+    \setlength{\parindent}{0pt}
+    \setlength{\parskip}{6pt plus 2pt minus 1pt}}
+}{% if KOMA class
+  \KOMAoptions{parskip=half}}
+\makeatother
+\setlength{\emergencystretch}{3em} % prevent overfull lines
+\providecommand{\tightlist}{%
+  \setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}{-1.4ex \@plus -0.4ex \@minus -0.2ex}{0.55ex \@plus 0.2ex}{\normalfont\normalsize\bfseries}}
+\makeatother
+\setlength{\parskip}{1.8pt}
+\setlength{\parindent}{0.9em}
+\pagestyle{empty}
+\sloppy
+\usepackage{bookmark}
+\IfFileExists{xurl.sty}{\usepackage{xurl}}{} % add URL line breaks if available
+\urlstyle{same}
+% fallback for those not using the hyperref driver hyperxmp:
+\makeatletter
+\@ifundefined{xmpquote}{\newcommand{\xmpquote}[1]{#1}}{}
+\makeatother
+\hypersetup{
+  pdfauthor={Brian Retford (Quneiform) \textbackslash and Gemini (Google DeepMind)},
+  hidelinks,
+  pdfcreator={LaTeX via pandoc}}
+
+\title{\textbf{ProtoArc: Sharing and Verifying Versioned Protobuf Messages}}
+\author{Brian Retford (Quneiform) \textbackslash and Gemini (Google
+DeepMind)}
+\date{v0.1 Technical Note}
+
+\begin{document}
+\maketitle
+\begin{abstract}
+When an application retains prior versions of structured Protocol Buffer
+messages and deep-clones them to derive new versions, small field edits
+duplicate unchanged subtrees in memory. We present \texttt{protoarc}, a
+standalone Rust crate representing a protobuf message as an immutable
+field tree (\texttt{ProtoArc}) whose unchanged child messages are shared
+by \texttt{Arc} pointer across live versions and can later be replaced
+by their 32-byte structural \texttt{TreeHash} without changing any
+ancestor's root hash. That single invariant unifies copy-on-write
+branching, cold block-store dehydration, and Merkle field-inclusion
+proofs. Measured at revision \texttt{0e26598} (prior to always-on
+\texttt{buffa} integration), \texttt{protoarc} reduced live heap across
+5,000 virtual-network frontiers from 4.86,GiB to 63.70,MiB
+(78.1\(\times\)); in an integrated 256-frontier runtime retaining full
+posit logs in memory, live heap fell by 112.8,MiB (3.8\%) while
+throughput rose from 166 to 226,ops/s, isolating how much state-tree
+sharing survives until log history is offloaded.
+\end{abstract}
+
+\section{1. Introduction}\label{introduction}
+
+Two architectural studies share a building model. One study changes the
+finish on a single wall from plaster to cedar. Both versions must remain
+readable, and both still reference the same geometry. \texttt{protoarc}
+builds a new root for the edited study and shares the unchanged geometry
+subtree by \texttt{Arc} pointer; either study can later replace that
+subtree with its \texttt{TreeHash} and retain the exact same root hash
+it had before (Figure\textasciitilde{}\ref{fig:cow}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=4.5mm and 7mm,
+  box/.style={draw, rounded corners=2pt, font=\scriptsize\ttfamily, inner sep=2.5pt, align=center},
+  hot/.style={-{Stealth[length=4pt]}, thick},
+  cold/.style={-{Stealth[length=4pt]}, dashed, thick}
+]
+  \node[box] (r1) {Study A\\root $h_A$};
+  \node[box, right=14mm of r1] (r2) {Study B\\root $h_B$};
+  \node[box, below left=6mm and -2mm of r1] (w1) {Wall\\plaster};
+  \node[box, below=6mm of $(r1)!0.5!(r2)$] (geo) {Geometry\\(shared \texttt{Arc}, $h_G$)};
+  \node[box, below right=6mm and -2mm of r2] (w2) {Wall\\cedar};
+  \draw[hot] (r1) -- (w1);
+  \draw[hot] (r1) -- node[left, font=\tiny] {\texttt{Hot}} (geo);
+  \draw[cold] (r2) -- node[right, font=\tiny] {\texttt{Cold($h_G$)}} (geo);
+  \draw[hot] (r2) -- (w2);
+\end{tikzpicture}
+\caption{Study B edits one wall finish while sharing the unchanged geometry subtree. Dehydrating \texttt{Hot(Arc)} to \texttt{Cold($h_G$)} leaves $h_B$ bit-for-bit identical.}
+\label{fig:cow}
+\end{figure}
+
+This cost arises whenever an application keeps prior versions of
+protobuf messages---for collaborative studies, speculative previews, or
+multi-frontier state---and deep-clones messages to produce new ones.
+\texttt{protoarc} isolates state-tree sharing into a pure synchronous
+Rust library: no network I/O, no cross-object orchestration, and no
+journal replacement.
+
+\section{2. Data Model \& What Scales with
+Depth}\label{data-model-what-scales-with-depth}
+
+A \texttt{ProtoArc} wraps an
+\texttt{Arc\textless{}ProtoNode\textgreater{}} root. Each
+\texttt{ProtoNode} stores its algorithm-tagged \texttt{TreeHash}, a
+\texttt{BTreeMap\textless{}u32,\ FieldValue\textgreater{}} keyed by
+ascending protobuf field number, and a
+\texttt{Vec\textless{}UnknownField\textgreater{}} preserving
+unrecognized tags. Child messages are stored via \texttt{NodeRef}:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{\texttt{NodeRef::Hot(Arc\textless{}ProtoNode\textgreater{})}}:
+  in-memory shared child (\(O(1)\) clone and \texttt{Arc::ptr\_eq}).
+\item
+  \textbf{\texttt{NodeRef::Cold(TreeHash)}}: commitment to a node in a
+  \texttt{BlockStore}, hydrated selectively along a \texttt{FieldPath}
+  via \texttt{hydrate\_path}.
+\end{itemize}
+
+\textbf{Explicit Presence \& Paths.} Aligned with Protobuf
+Edition\textasciitilde2023 and \texttt{proto3\ optional},
+\texttt{ProtoNode} keeps explicitly set default values (\texttt{0},
+\texttt{false}, \texttt{""}, \texttt{b""}) in \texttt{fields}, so
+\texttt{EditOp::Set(0)} remains distinct from \texttt{EditOp::Remove}.
+Addressing uses numbered \texttt{FieldPath}s (\texttt{field\_number} +
+optional \texttt{Subscript::Index} or \texttt{Subscript::Key}, matching
+\texttt{buf.validate.FieldPath}), supporting
+\(O(|\text{diff}| \cdot |\text{mask}|)\) \texttt{FieldMask} intersection
+and \texttt{project(mask)} (collapsing untouched child messages to
+\texttt{Cold}).
+
+\textbf{What Scales with Depth.} A \texttt{ProtoArc::fork(diff)} call
+batches all edits in \texttt{diff} so each touched node along the edited
+paths is rebuilt and hashed once per fork. Each rebuilt node clones its
+\texttt{BTreeMap} of fields (sharing
+\texttt{Arc\textless{}BTreeMap\textless{}..\textgreater{}\textgreater{}}
+maps and untouched \texttt{Arc} subtrees in \(O(1)\)) and reuses cached
+leaf digests for untouched \texttt{bytes}/\texttt{string} fields. An
+ordinary protobuf \texttt{repeated} field stays flat
+(\texttt{Arc\textless{}{[}FieldValue{]}\textgreater{}}), so editing one
+element rehashes the whole list. To bound internal node width for wide
+collections, \texttt{merkle\_collection} provides an \textbf{explicitly
+constructed} 4-ary \texttt{MerkleCollection}
+(\texttt{build\_4ary\_merkle\_tree} and bounds-checked
+\texttt{merkle\_4ary\_path}) wrapping \texttt{\{\ root,\ len\ \}} over
+domain-separated bucket nodes (\texttt{1..=4}), limiting per-edit
+rebuilds to \(\lceil \log_4 N \rceil + 1\) narrow nodes while sharing
+the three untouched sibling buckets at every level by
+\texttt{Arc::ptr\_eq}.
+
+\section{\texorpdfstring{3. \texttt{TreeHash} and What a Field Proof
+Reveals}{3. TreeHash and What a Field Proof Reveals}}\label{treehash-and-what-a-field-proof-reveals}
+
+\textbf{What \texttt{TreeHash} Identifies.} \texttt{TreeHash} is an
+algorithm-tagged pair (\texttt{HashAlgorithm::Sha256\ =\ 1},
+\texttt{{[}u8;\ 32{]}}) committing strictly to the \textbf{decoded field
+tree} (with exact IEEE-754 float bits): \{\small \[
+\begin{aligned}
+\mathrm{TreeHash}(N) &= \mathrm{SHA256}\big(\,
+  \text{1.\ } \texttt{"protoarc:v2:message"}, \\
+&\quad \text{2.\ } |N.\text{fields}|_{\text{le64}},\;
+  \text{3.\ } [(f_{\text{le32}}, \text{tag}_8, \mathrm{enc}(v))]_{f \in \text{asc}}, \\
+&\quad \text{4.\ } \mathrm{opt}(\texttt{"protoarc:v2:unknown"}, |U|_{\text{le64}}, U)\big).
+\end{aligned}
+\] \} A child \texttt{FieldValue::Message} contributes
+\texttt{(0x04,\ alg,\ child\_hash{[}32{]})}, guaranteeing
+\textbf{\texttt{Hot}/\texttt{Cold} invariance}: replacing any child
+\texttt{Arc} with \texttt{Cold(TreeHash)} leaves every ancestor hash
+identical. Every \texttt{bytes} and \texttt{string} leaf enters its
+parent hash by its 32-byte domain-separated SHA-256
+(\texttt{protoarc:v2:bytes} / \texttt{protoarc:v2:string}), so editing a
+scalar beside a large leaf never re-reads the leaf. Crucially, the hash
+input contains \textbf{no descriptor identity}: two distinct message
+schemas with identical field numbers and represented values produce the
+same root. A verifier confirming \emph{``this wall's finish is cedar''}
+therefore requires the triple
+\texttt{(expected\_root,\ field\_path,\ schema)}.
+
+\textbf{What a Field Proof Reveals.} \texttt{ProtoArc::prove} emits a
+self-contained \texttt{FieldProof} that \texttt{verify\_proof} checks
+bottom-up against the root \texttt{TreeHash}. At each level, sibling
+\emph{messages}, \emph{byte strings}, and \emph{strings} appear in the
+witness only as 32-byte digests (\texttt{ProofValue}), whereas an inline
+sibling \emph{scalar} appears as its raw value. Four-way message buckets
+bound both proof size and disclosure to at most three hashes per
+internal level; by contrast, a proof over an arbitrary flat message
+discloses neighboring inline scalars---an important boundary for
+partial-information and redaction workloads.
+
+\section{\texorpdfstring{4. \texttt{buffa} Interop, \texttt{mmap} Slabs,
+\& Decode
+Safety}{4. buffa Interop, mmap Slabs, \& Decode Safety}}\label{buffa-interop-mmap-slabs-decode-safety}
+
+\textbf{Descriptor-Guided Decoding \& Encoding Schemes.}
+\texttt{protoarc} v0.1 depends unconditionally on \texttt{buffa} and
+\texttt{buffa-reflect} (0.9.2). \texttt{ProtoArc::from\_wire} decodes
+bytes in a single descriptor-guided pass into \texttt{BTreeMap}-ordered
+\texttt{ProtoNode}s (dropping implicit-presence defaults and empty
+lists/maps, merging repeated singular sub-messages, and rejecting
+unknown fields in map entries), so two wire-reordered encodings of the
+same message yield the same \texttt{TreeHash}. A schemaless
+\texttt{from\_wire\_raw}/\texttt{to\_wire\_raw} pair handles
+unknown-only raw round-trips without canonicalizing wire order. Because
+protobuf wire encoding is not unique, \texttt{protoarc} separates
+pluggable \texttt{EncodingScheme}s (\texttt{Exact}, an 8-rule
+\texttt{Canonical} fixed-point scheme with exact-bit float handling and
+opaque \texttt{bytes}/\texttt{Any.value}, \texttt{CosmosAdr027}
+rejecting maps per ADR-027, and caller-defined schemes) with
+\texttt{check}, \texttt{encode}, and \texttt{encode\_node} over
+\texttt{ProtoNode\ +\ MessageDescriptor}.
+
+\textbf{Frozen-Leaf \texttt{mmap} (\texttt{feature\ =\ "mmap"}).} Large
+immutable leaves can be appended into an 8-byte-aligned
+\texttt{SlabBuilder} (little-endian numeric slices) and mapped read-only
+(\texttt{PROT\_READ}) as a \texttt{SlabPin}. \texttt{FrozenLeaf} borrows
+zero-copy \texttt{\&{[}u8{]}}, \texttt{\&{[}f64{]}}, and
+\texttt{\&{[}u64{]}} slices, supports \texttt{as\_buffa\_view} for
+zero-copy
+\texttt{buffa::MessageView\textless{}\textquotesingle{}a\textgreater{}}
+reads, and converts zero-copy into unified
+\texttt{FieldValue::Bytes(bytes::Bytes)} via
+\texttt{Bytes::from\_owner}. (\texttt{SlabBuilder::new} unlinks its temp
+file on Unix; OS-level \texttt{F\_SEAL\_WRITE} sealing is not yet
+applied.)
+
+\textbf{\texttt{DecodeOptions}.} Fallible, object-safe
+\texttt{BlockStore} decoding (\texttt{PAB3} blocks via
+\texttt{decode\_node\_block\_with}, \texttt{from\_cold\_with},
+\texttt{hydrate\_path\_with}) \textbf{always} validates counts against
+remaining buffer length, enforces strictly ascending field numbers and
+map keys, and rejects nested collections. Recursion depth is
+configurable via \texttt{max\_depth} (default \texttt{Some(64)}).
+\texttt{DecodeOptions::untrusted()} (default) verifies every loaded
+block's \texttt{TreeHash}; \texttt{DecodeOptions::trusted()} skips
+SHA-256 hashing and constructs nodes with the requested hash directly.
+
+\section{5. Preliminary Evaluation \& Next
+Baseline}\label{preliminary-evaluation-next-baseline}
+
+Table\textasciitilde{}\ref{tab:bench} summarizes measurements recorded
+at revision \texttt{0e26598} (prior to always-on \texttt{buffa}
+integration).
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Experiment (\texttt{0e26598})} & \textbf{Baseline} & \textbf{\texttt{protoarc}} & \textbf{Result} \\
+\midrule
+Virtual net, 5k frontiers & 4.86\,GiB heap & 63.70\,MiB & \textbf{78.1$\times$ heap} \\
+Anvil analog, 1k snaps & Deep clone & Hot COW & \textbf{193.6$\times$ heap} \\
+Wide map, 500-edit batch & 78.77\,MiB alloc & 2.45\,MiB (4-ary) & \textbf{32.2$\times$ alloc} \\
+Integrated, 256 frontiers & \texttt{std\_compose} & Hot COW & \textbf{$-$112.8\,MiB (3.8\%)} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Standalone sharing vs.\ integrated runtime (`166` $\to$ `226`\,ops/s in the 256-frontier shared-history workload).}
+\label{tab:bench}
+\end{table}
+
+In isolation, structural sharing cuts live heap by
+\textbf{78.1\(\times\)} across 5,000 virtual-network frontiers
+(\texttt{4.86\ GiB} \(\to\) \texttt{63.70\ MiB}) and
+\textbf{193.6\(\times\)} on a 1,000-snapshot chain-reorg analog;
+explicitly constructed 4-ary buckets cut cumulative allocations across a
+500-edit wide-map batch from \texttt{78.77\ MiB} to \texttt{2.45\ MiB}
+(\textbf{32.2\(\times\)} fewer allocated bytes).
+
+In the integrated 256-frontier shared-history runtime, however, live
+heap dropped by only \texttt{112.8\ MiB} (\textbf{3.8\%}) while
+throughput rose from \texttt{166} to \texttt{226\ ops/s}, because
+retained in-memory posit logs dominated whole-process RAM. Eliminating
+state-tree duplication only yields end-to-end RAM reduction once posit
+history is offloaded to disk or cold storage.
+
+\textbf{Isolating Field-Level Sharing (Next Baseline).} Deep cloning is
+a coarse baseline; an application can already obtain cheap branching
+with a shared root (\texttt{Arc\textless{}Message\textgreater{}}) that
+performs \textbf{whole-message copy-on-write on first edit}. Comparing
+whole-message COW against \texttt{ProtoArc} on the same building-model
+workload---measuring first-edit latency and retained heap as studies
+diverge on a handful of fields---will directly isolate the incremental
+value of field-level sharing over root-level sharing.
+
+\end{document}

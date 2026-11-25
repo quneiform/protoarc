@@ -2,6 +2,7 @@ use crate::path::{FieldMask, FieldPath};
 use crate::value::FieldValue;
 
 /// Single edit operation at a `FieldPath`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditOp {
     Set(FieldValue),

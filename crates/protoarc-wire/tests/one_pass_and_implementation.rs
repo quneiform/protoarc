@@ -1,0 +1,726 @@
+use std::collections::{BTreeMap, HashMap};
+
+use buffa::Message as _;
+use buffa_descriptor::generated::descriptor::{
+    DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet, MessageOptions,
+    OneofDescriptorProto, field_descriptor_proto,
+};
+use buffa_reflect::{DescriptorPool, DynamicMessage, MapKey as ReflectMapKey, Value};
+use protoarc_rule::{
+    AlgorithmId, ChunkTreeConfig, HasherAlg, RuleHasher, RuleHasherAlg, Sha256Alg,
+};
+use protoarc_tree::{
+    FieldPath, FieldValue, MapKey, ProtoArc, ProtoNode, Scalar, provisional_chunk_config,
+};
+use protoarc_wire::{
+    CanonicalScheme, EncodingScheme, ExactScheme, ImplementationScheme, PackageSemVer,
+    PackageVersionRange, ProtoArcWireExt, SchemeError, WireError, from_wire, root_from_wire,
+    root_from_wire_with, root_from_wire_with_scheme, roots_from_wire,
+};
+use sha2::Digest as _;
+
+#[derive(Debug, Clone)]
+struct AltTestHasher(sha2::Sha256);
+
+impl RuleHasher for AltTestHasher {
+    type Digest = [u8; 32];
+    const ALGORITHM_ID: AlgorithmId = match AlgorithmId::from_u8(2) {
+        Ok(id) => id,
+        Err(_) => unreachable!(),
+    };
+
+    fn new() -> Self {
+        let mut h = sha2::Sha256::new();
+        h.update(b"wire-alt-2:");
+        Self(h)
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    fn finalize(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
+fn field(
+    name: &str,
+    number: i32,
+    label: field_descriptor_proto::Label,
+    ty: field_descriptor_proto::Type,
+    type_name: Option<&str>,
+) -> FieldDescriptorProto {
+    FieldDescriptorProto {
+        name: Some(name.into()),
+        number: Some(number),
+        label: Some(label),
+        r#type: Some(ty),
+        type_name: type_name.map(Into::into),
+        ..Default::default()
+    }
+}
+
+fn map_entry_desc(
+    name: &str,
+    key_ty: field_descriptor_proto::Type,
+    val_ty: field_descriptor_proto::Type,
+    val_type_name: Option<&str>,
+) -> DescriptorProto {
+    DescriptorProto {
+        name: Some(name.into()),
+        field: vec![
+            field(
+                "key",
+                1,
+                field_descriptor_proto::Label::LABEL_OPTIONAL,
+                key_ty,
+                None,
+            ),
+            field(
+                "value",
+                2,
+                field_descriptor_proto::Label::LABEL_OPTIONAL,
+                val_ty,
+                val_type_name,
+            ),
+        ],
+        options: buffa::MessageField::some(MessageOptions {
+            map_entry: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn build_test_pool() -> DescriptorPool {
+    use field_descriptor_proto::{Label, Type};
+
+    let sub = DescriptorProto {
+        name: Some("Sub".into()),
+        field: vec![
+            field("x", 1, Label::LABEL_OPTIONAL, Type::TYPE_INT32, None),
+            field("y", 2, Label::LABEL_OPTIONAL, Type::TYPE_STRING, None),
+        ],
+        ..Default::default()
+    };
+
+    let mut oa = field("oa", 20, Label::LABEL_OPTIONAL, Type::TYPE_INT32, None);
+    oa.oneof_index = Some(0);
+    let mut ob = field(
+        "ob",
+        21,
+        Label::LABEL_OPTIONAL,
+        Type::TYPE_MESSAGE,
+        Some(".test.Sub"),
+    );
+    ob.oneof_index = Some(0);
+
+    let msg = DescriptorProto {
+        name: Some("Msg".into()),
+        field: vec![
+            field("i32", 1, Label::LABEL_OPTIONAL, Type::TYPE_INT32, None),
+            field("s", 2, Label::LABEL_OPTIONAL, Type::TYPE_STRING, None),
+            field("b", 3, Label::LABEL_OPTIONAL, Type::TYPE_BYTES, None),
+            field("flt", 4, Label::LABEL_OPTIONAL, Type::TYPE_FLOAT, None),
+            field("dbl", 5, Label::LABEL_OPTIONAL, Type::TYPE_DOUBLE, None),
+            field("nums", 6, Label::LABEL_REPEATED, Type::TYPE_SINT32, None),
+            field("tags", 7, Label::LABEL_REPEATED, Type::TYPE_STRING, None),
+            field(
+                "sub",
+                8,
+                Label::LABEL_OPTIONAL,
+                Type::TYPE_MESSAGE,
+                Some(".test.Sub"),
+            ),
+            field(
+                "subs",
+                9,
+                Label::LABEL_REPEATED,
+                Type::TYPE_MESSAGE,
+                Some(".test.Sub"),
+            ),
+            field(
+                "kv",
+                10,
+                Label::LABEL_REPEATED,
+                Type::TYPE_MESSAGE,
+                Some(".test.Msg.KvEntry"),
+            ),
+            field(
+                "sub_map",
+                11,
+                Label::LABEL_REPEATED,
+                Type::TYPE_MESSAGE,
+                Some(".test.Msg.SubMapEntry"),
+            ),
+            oa,
+            ob,
+        ],
+        nested_type: vec![
+            map_entry_desc("KvEntry", Type::TYPE_INT64, Type::TYPE_STRING, None),
+            map_entry_desc(
+                "SubMapEntry",
+                Type::TYPE_STRING,
+                Type::TYPE_MESSAGE,
+                Some(".test.Sub"),
+            ),
+        ],
+        oneof_decl: vec![OneofDescriptorProto {
+            name: Some("choice".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let file = FileDescriptorProto {
+        name: Some("test.proto".into()),
+        package: Some("test".into()),
+        syntax: Some("proto3".into()),
+        message_type: vec![sub, msg],
+        ..Default::default()
+    };
+    let fds = FileDescriptorSet {
+        file: vec![file],
+        ..Default::default()
+    };
+    DescriptorPool::decode(fds.encode_to_vec().as_slice()).unwrap()
+}
+
+#[test]
+fn implementation_scheme_buffa_0_9_and_semver_and_unsupported() {
+    let pool = build_test_pool();
+    let desc = pool.get_message_by_name("test.Msg").unwrap();
+    let sub_desc = pool.get_message_by_name("test.Sub").unwrap();
+
+    // SemVer 2.0.0 prerelease precedence check.
+    let v_alpha = PackageSemVer::new(0, 9, 2, Some("alpha".into())).unwrap();
+    let v_alpha1 = PackageSemVer::new(0, 9, 2, Some("alpha.1".into())).unwrap();
+    let v_num = PackageSemVer::new(0, 9, 2, Some("1".into())).unwrap();
+    let v_beta = PackageSemVer::new(0, 9, 2, Some("beta".into())).unwrap();
+    let v_rel = PackageSemVer::stable(0, 9, 2);
+    assert!(v_num < v_alpha);
+    assert!(v_alpha < v_alpha1);
+    assert!(v_alpha1 < v_beta);
+    assert!(v_beta < v_rel);
+
+    assert!(PackageSemVer::new(0, 9, 2, Some("".into())).is_err());
+    assert!(PackageSemVer::new(0, 9, 2, Some("a..b".into())).is_err());
+    assert!(PackageVersionRange::new(Some(v_rel.clone()), Some(v_rel.clone())).is_err());
+
+    // Verified buffa 0.9 profile.
+    let buffa_scheme = ImplementationScheme::buffa_0_9();
+    assert_eq!(buffa_scheme.name(), "protoarc.encoding.Implementation");
+    assert_eq!(buffa_scheme.version(), "1.0.0");
+    assert_eq!(buffa_scheme.ecosystem(), "cargo");
+    assert_eq!(buffa_scheme.package(), "buffa");
+    assert!(buffa_scheme.options().is_empty());
+
+    let mut sub_msg = DynamicMessage::new(sub_desc);
+    sub_msg.set_field_by_name("x", Value::I32(7));
+    sub_msg.set_field_by_name("y", Value::String("hello".into()));
+
+    let mut msg = DynamicMessage::new(desc.clone());
+    msg.set_field_by_name("i32", Value::I32(-1));
+    msg.set_field_by_name("nums", Value::List(vec![Value::I32(-1), Value::I32(2)]));
+    msg.set_field_by_name("sub", Value::Message(sub_msg));
+    let mut kv = HashMap::new();
+    kv.insert(ReflectMapKey::I64(2), Value::String("two".into()));
+    kv.insert(ReflectMapKey::I64(-1), Value::String("neg".into()));
+    msg.set_field_by_name("kv", Value::Map(kv));
+
+    let wire = buffa_scheme.encode(&desc, &msg).unwrap();
+    buffa_scheme.check(&desc, &wire).unwrap();
+
+    // ProtoArc -> ImplementationScheme::encode_node roundtrip matches buffa output.
+    let arc = ProtoArc::from_wire_with_scheme(&buffa_scheme, &desc, &wire).unwrap();
+    assert_eq!(arc.to_wire_with_scheme(&buffa_scheme, &desc).unwrap(), wire);
+
+    // Non-canonical inputs (reordered fields, padded varint, implicit default) rejected.
+    assert!(matches!(
+        buffa_scheme.check(&desc, &[0x12, 0x01, b'a', 0x08, 0x01]),
+        Err(SchemeError::NonCanonical { .. })
+    ));
+    assert!(matches!(
+        buffa_scheme.check(&desc, &[0x08, 0x81, 0x00]),
+        Err(SchemeError::NonCanonical { .. })
+    ));
+    assert!(matches!(
+        buffa_scheme.check(&desc, &[0x08, 0x00]),
+        Err(SchemeError::NonCanonical { .. })
+    ));
+    // Duplicate singular field and unpacked packable repeated rejected by buffa 0.9 check.
+    assert!(matches!(
+        buffa_scheme.check(&desc, &[0x08, 0x01, 0x08, 0x02]),
+        Err(SchemeError::NonCanonical { .. })
+    ));
+    assert!(matches!(
+        buffa_scheme.check(&desc, &[0x30, 0x01, 0x30, 0x02]),
+        Err(SchemeError::NonCanonical { .. })
+    ));
+
+    // Unverified packages, wider ranges, and unsupported options return SchemeError::Unsupported.
+    let prost = ImplementationScheme::new(
+        "cargo",
+        "prost",
+        Some(
+            PackageVersionRange::new(
+                Some(PackageSemVer::stable(0, 13, 0)),
+                Some(PackageSemVer::stable(0, 14, 0)),
+            )
+            .unwrap(),
+        ),
+        vec![],
+    )
+    .unwrap();
+    assert!(matches!(
+        prost.check(&desc, &wire),
+        Err(SchemeError::Unsupported(_))
+    ));
+    assert!(matches!(
+        prost.encode(&desc, &msg),
+        Err(SchemeError::Unsupported(_))
+    ));
+    assert!(matches!(
+        prost.encode_node(&desc, arc.root()),
+        Err(SchemeError::Unsupported(_))
+    ));
+
+    let too_wide = ImplementationScheme::new(
+        "cargo",
+        "buffa",
+        Some(
+            PackageVersionRange::new(
+                Some(PackageSemVer::stable(0, 9, 0)),
+                Some(PackageSemVer::stable(1, 0, 0)),
+            )
+            .unwrap(),
+        ),
+        vec![],
+    )
+    .unwrap();
+    assert!(matches!(
+        too_wide.check(&desc, &wire),
+        Err(SchemeError::Unsupported(_))
+    ));
+
+    let with_opt = ImplementationScheme::new(
+        "cargo",
+        "buffa",
+        buffa_scheme.versions().cloned(),
+        vec!["deterministic".into()],
+    )
+    .unwrap();
+    assert!(matches!(
+        with_opt.check(&desc, &wire),
+        Err(SchemeError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn one_pass_root_from_wire_matches_from_wire_across_all_edge_cases() {
+    let pool = build_test_pool();
+    let desc = pool.get_message_by_name("test.Msg").unwrap();
+    let sha = Sha256Alg::new();
+    let alt = RuleHasherAlg::<AltTestHasher>::new();
+    let cfg = provisional_chunk_config();
+
+    // 1. Reordered fields + implicit default override (i32 = 5 followed by i32 = 0 -> dropped)
+    let reordered_and_override = [
+        0x08, 0x05, // field 1 = 5
+        0x12, 0x02, b'h', b'i', // field 2 = "hi"
+        0x08, 0x00, // field 1 = 0 (implicit default overrides 5!)
+    ];
+    let arc1 = from_wire(&desc, &reordered_and_override).unwrap();
+    assert_eq!(
+        root_from_wire(&desc, &reordered_and_override).unwrap(),
+        arc1.tree_hash()
+    );
+
+    // 2. Split singular sub-message merging + implicit default inside sub-message
+    let split_sub = [
+        0x42, 0x02, 0x08, 0x05, // sub { x: 5 }
+        0x42, 0x04, 0x12, 0x02, b'o', b'k', // sub { y: "ok" }
+        0x42, 0x02, 0x08, 0x00, // sub { x: 0 } -> clears x!
+    ];
+    let arc2 = from_wire(&desc, &split_sub).unwrap();
+    assert_eq!(root_from_wire(&desc, &split_sub).unwrap(), arc2.tree_hash());
+    assert_eq!(arc2.get(&FieldPath::fields(&[8, 1])).unwrap(), None);
+
+    // 3. Oneof eviction in Exact mode: valid sub-message evicted by oa
+    let oneof_evict_valid = [
+        0xaa, 0x01, 0x02, 0x08, 0x09, // field 21 (ob) = Sub { x: 9 }
+        0xa0, 0x01, 0x07, // field 20 (oa) = 7 -> evicts ob
+    ];
+    let arc3 = from_wire(&desc, &oneof_evict_valid).unwrap();
+    assert_eq!(
+        root_from_wire(&desc, &oneof_evict_valid).unwrap(),
+        arc3.tree_hash()
+    );
+
+    // 4. Oneof eviction of MALFORMED sub-message (invalid UTF-8 in Sub.y) MUST still error!
+    let oneof_evict_bad = [
+        0xaa, 0x01, 0x04, 0x12, 0x02, 0xff, 0xfe, // field 21 (ob) = Sub { y: invalid utf8 }
+        0xa0, 0x01, 0x07, // field 20 (oa) = 7 -> evicts ob
+    ];
+    assert_eq!(
+        from_wire(&desc, &oneof_evict_bad).unwrap_err(),
+        WireError::InvalidUtf8
+    );
+    assert_eq!(
+        root_from_wire(&desc, &oneof_evict_bad).unwrap_err(),
+        WireError::InvalidUtf8
+    );
+
+    // 5. Large bytes chunk tree + repeated + maps + unknown fields + multi-algorithm cuts
+    let mut big_fields = BTreeMap::new();
+    big_fields.insert(1, FieldValue::Scalar(Scalar::Int32(42)));
+    big_fields.insert(3, FieldValue::bytes(vec![0x5Au8; 600])); // > 256 inline threshold
+    big_fields.insert(
+        6,
+        FieldValue::repeated(vec![
+            FieldValue::Scalar(Scalar::Int32(-1)),
+            FieldValue::Scalar(Scalar::Int32(2)),
+        ]),
+    );
+    big_fields.insert(
+        9,
+        FieldValue::repeated(vec![FieldValue::Message(protoarc_tree::NodeRef::hot(
+            ProtoNode::new(
+                BTreeMap::from([(1, FieldValue::Scalar(Scalar::Int32(3)))]),
+                vec![],
+            ),
+        ))]),
+    );
+    big_fields.insert(
+        11,
+        FieldValue::map(BTreeMap::from([(
+            MapKey::from("m"),
+            FieldValue::Message(protoarc_tree::NodeRef::hot(ProtoNode::new(
+                BTreeMap::from([(2, FieldValue::string("val"))]),
+                vec![],
+            ))),
+        )])),
+    );
+    let mut big_wire = ProtoArc::new(big_fields, vec![])
+        .to_wire_with_scheme(&CanonicalScheme, &desc)
+        .unwrap();
+    // Append unknown field 99 = varint 1
+    big_wire.extend_from_slice(&[0x98, 0x06, 0x01]);
+
+    let decoded_big = from_wire(&desc, &big_wire).unwrap();
+    let expected_roots = decoded_big.roots(&[&sha, &alt]).unwrap();
+    let one_pass_roots = roots_from_wire(&desc, &big_wire, &[&sha, &alt], &cfg).unwrap();
+    assert_eq!(one_pass_roots[0], expected_roots[&AlgorithmId::SHA256]);
+    assert_eq!(one_pass_roots[1], expected_roots[&alt.algorithm_id()]);
+
+    // Custom ChunkTreeConfig parity (small inline threshold 8)
+    let small_cfg = ChunkTreeConfig::new(8, 4, 2).unwrap();
+    let r_small = root_from_wire_with(&desc, &big_wire, &sha, &small_cfg).unwrap();
+    assert_ne!(r_small, one_pass_roots[0]);
+
+    // root_from_wire_with_scheme matches CanonicalScheme check
+    assert!(matches!(
+        root_from_wire_with_scheme(&CanonicalScheme, &desc, &big_wire, &[&sha], &cfg),
+        Err(WireError::Scheme(SchemeError::UnknownField {
+            field_number: 99
+        }))
+    ));
+    assert!(root_from_wire_with_scheme(&ExactScheme, &desc, &big_wire, &[&sha], &cfg).is_ok());
+}
+
+struct XorShift64(u64);
+impl XorShift64 {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn next_usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+}
+
+#[test]
+fn property_2000_mutations_one_pass_root_equals_from_wire_tree_hash() {
+    let pool = build_test_pool();
+    let desc = pool.get_message_by_name("test.Msg").unwrap();
+
+    let mut sub_msg = DynamicMessage::new(pool.get_message_by_name("test.Sub").unwrap());
+    sub_msg.set_field_by_name("x", Value::I32(11));
+    sub_msg.set_field_by_name("y", Value::String("abc".into()));
+
+    let mut msg = DynamicMessage::new(desc.clone());
+    msg.set_field_by_name("i32", Value::I32(-5));
+    msg.set_field_by_name("s", Value::String("hello".into()));
+    msg.set_field_by_name("flt", Value::F32(1.5));
+    msg.set_field_by_name("nums", Value::List(vec![Value::I32(-2), Value::I32(7)]));
+    msg.set_field_by_name("sub", Value::Message(sub_msg));
+    let mut kv = HashMap::new();
+    kv.insert(ReflectMapKey::I64(1), Value::String("one".into()));
+    msg.set_field_by_name("kv", Value::Map(kv));
+    let seed = msg.encode_to_vec();
+
+    let mut rng = XorShift64(0x517c_c1b7_2722_0a95);
+    for _ in 0..2_000 {
+        let mut buf = seed.clone();
+        let ops = 1 + rng.next_usize(4);
+        for _ in 0..ops {
+            match rng.next_usize(5) {
+                0 if !buf.is_empty() => {
+                    let i = rng.next_usize(buf.len());
+                    buf[i] ^= 1u8 << rng.next_usize(8);
+                }
+                1 if !buf.is_empty() => {
+                    let i = rng.next_usize(buf.len());
+                    buf[i] = rng.next_u64() as u8;
+                }
+                2 if !buf.is_empty() => {
+                    let i = rng.next_usize(buf.len());
+                    buf.remove(i);
+                }
+                3 => {
+                    let i = rng.next_usize(buf.len() + 1);
+                    buf.insert(i, rng.next_u64() as u8);
+                }
+                _ => {
+                    let len = rng.next_usize(buf.len() + 1);
+                    buf.truncate(len);
+                }
+            }
+        }
+        let expected = from_wire(&desc, &buf).map(|a| a.tree_hash());
+        let actual = root_from_wire(&desc, &buf);
+        match (actual, expected) {
+            (Ok(a), Ok(e)) => assert_eq!(a, e, "hash mismatch for buf {buf:02x?}"),
+            (Err(_), Err(_)) => {}
+            (a, e) => panic!("ok/err mismatch for buf {buf:02x?}: actual={a:?}, expected={e:?}"),
+        }
+    }
+}
+
+#[cfg(feature = "mmap")]
+#[test]
+fn frozen_leaf_ext_as_buffa_view_works() {
+    use buffa_descriptor::generated::descriptor::{
+        FieldDescriptorProto, FieldDescriptorProtoView, field_descriptor_proto,
+    };
+    use protoarc_tree::SlabPin;
+    use protoarc_wire::FrozenLeafExt;
+
+    let msg = FieldDescriptorProto {
+        name: Some("mmap_wire_test".to_owned()),
+        number: Some(7),
+        label: Some(field_descriptor_proto::Label::LABEL_OPTIONAL),
+        r#type: Some(field_descriptor_proto::Type::TYPE_INT32),
+        ..Default::default()
+    };
+    let frozen = SlabPin::freeze_bytes(&msg.encode_to_vec()).unwrap();
+    let view: FieldDescriptorProtoView<'_> = frozen.as_buffa_view().unwrap();
+    assert_eq!(view.name, Some("mmap_wire_test"));
+    assert_eq!(view.number, Some(7));
+}
+
+#[test]
+fn bug6_map_value_max_wire_depth_parity_between_from_wire_and_root_from_wire() {
+    use field_descriptor_proto::{Label, Type};
+
+    let sub = DescriptorProto {
+        name: Some("Sub".into()),
+        field: vec![
+            field("x", 1, Label::LABEL_OPTIONAL, Type::TYPE_INT32, None),
+            field(
+                "next",
+                3,
+                Label::LABEL_OPTIONAL,
+                Type::TYPE_MESSAGE,
+                Some(".probe.Sub"),
+            ),
+            field(
+                "sub_map",
+                4,
+                Label::LABEL_REPEATED,
+                Type::TYPE_MESSAGE,
+                Some(".probe.Sub.SubMapEntry"),
+            ),
+        ],
+        nested_type: vec![map_entry_desc(
+            "SubMapEntry",
+            Type::TYPE_INT32,
+            Type::TYPE_MESSAGE,
+            Some(".probe.Sub"),
+        )],
+        ..Default::default()
+    };
+    let msg = DescriptorProto {
+        name: Some("Msg".into()),
+        field: vec![field(
+            "sub",
+            9,
+            Label::LABEL_OPTIONAL,
+            Type::TYPE_MESSAGE,
+            Some(".probe.Sub"),
+        )],
+        ..Default::default()
+    };
+    let file = FileDescriptorProto {
+        name: Some("probe.proto".into()),
+        package: Some("probe".into()),
+        syntax: Some("proto3".into()),
+        message_type: vec![sub, msg],
+        ..Default::default()
+    };
+    let fds = FileDescriptorSet {
+        file: vec![file],
+        ..Default::default()
+    };
+    let pool = DescriptorPool::decode(fds.encode_to_vec().as_slice()).unwrap();
+    let desc = pool.get_message_by_name("probe.Msg").unwrap();
+    let sha = Sha256Alg::new();
+    let cfg = provisional_chunk_config();
+
+    // Challenger 2's exact 315-byte depth-101 map<int32, Sub> vector (99 outer + map entry + value Sub).
+    let map_val_depth_101: Vec<u8> = vec![
+        0x4a, 0xf2, 0x01, 0x1a, 0xef, 0x01, 0x1a, 0xec, 0x01, 0x1a, 0xe9, 0x01, 0x1a, 0xe6, 0x01,
+        0x1a, 0xe3, 0x01, 0x1a, 0xe0, 0x01, 0x1a, 0xdd, 0x01, 0x1a, 0xda, 0x01, 0x1a, 0xd7, 0x01,
+        0x1a, 0xd4, 0x01, 0x1a, 0xd1, 0x01, 0x1a, 0xce, 0x01, 0x1a, 0xcb, 0x01, 0x1a, 0xc8, 0x01,
+        0x1a, 0xc5, 0x01, 0x1a, 0xc2, 0x01, 0x1a, 0xbf, 0x01, 0x1a, 0xbc, 0x01, 0x1a, 0xb9, 0x01,
+        0x1a, 0xb6, 0x01, 0x1a, 0xb3, 0x01, 0x1a, 0xb0, 0x01, 0x1a, 0xad, 0x01, 0x1a, 0xaa, 0x01,
+        0x1a, 0xa7, 0x01, 0x1a, 0xa4, 0x01, 0x1a, 0xa1, 0x01, 0x1a, 0x9e, 0x01, 0x1a, 0x9b, 0x01,
+        0x1a, 0x98, 0x01, 0x1a, 0x95, 0x01, 0x1a, 0x92, 0x01, 0x1a, 0x8f, 0x01, 0x1a, 0x8c, 0x01,
+        0x1a, 0x89, 0x01, 0x1a, 0x86, 0x01, 0x1a, 0x83, 0x01, 0x1a, 0x80, 0x01, 0x1a, 0x7e, 0x1a,
+        0x7c, 0x1a, 0x7a, 0x1a, 0x78, 0x1a, 0x76, 0x1a, 0x74, 0x1a, 0x72, 0x1a, 0x70, 0x1a, 0x6e,
+        0x1a, 0x6c, 0x1a, 0x6a, 0x1a, 0x68, 0x1a, 0x66, 0x1a, 0x64, 0x1a, 0x62, 0x1a, 0x60, 0x1a,
+        0x5e, 0x1a, 0x5c, 0x1a, 0x5a, 0x1a, 0x58, 0x1a, 0x56, 0x1a, 0x54, 0x1a, 0x52, 0x1a, 0x50,
+        0x1a, 0x4e, 0x1a, 0x4c, 0x1a, 0x4a, 0x1a, 0x48, 0x1a, 0x46, 0x1a, 0x44, 0x1a, 0x42, 0x1a,
+        0x40, 0x1a, 0x3e, 0x1a, 0x3c, 0x1a, 0x3a, 0x1a, 0x38, 0x1a, 0x36, 0x1a, 0x34, 0x1a, 0x32,
+        0x1a, 0x30, 0x1a, 0x2e, 0x1a, 0x2c, 0x1a, 0x2a, 0x1a, 0x28, 0x1a, 0x26, 0x1a, 0x24, 0x1a,
+        0x22, 0x1a, 0x20, 0x1a, 0x1e, 0x1a, 0x1c, 0x1a, 0x1a, 0x1a, 0x18, 0x1a, 0x16, 0x1a, 0x14,
+        0x1a, 0x12, 0x1a, 0x10, 0x1a, 0x0e, 0x1a, 0x0c, 0x1a, 0x0a, 0x1a, 0x08, 0x22, 0x06, 0x08,
+        0x01, 0x12, 0x02, 0x08, 0x07,
+    ];
+    assert_eq!(
+        from_wire(&desc, &map_val_depth_101).unwrap_err(),
+        WireError::MaxDepthExceeded(100)
+    );
+    assert_eq!(
+        root_from_wire(&desc, &map_val_depth_101).unwrap_err(),
+        WireError::MaxDepthExceeded(100)
+    );
+    assert_eq!(
+        roots_from_wire(&desc, &map_val_depth_101, &[&sha], &cfg).unwrap_err(),
+        WireError::MaxDepthExceeded(100)
+    );
+    assert!(matches!(
+        root_from_wire_with_scheme(&ExactScheme, &desc, &map_val_depth_101, &[], &cfg),
+        Err(WireError::Scheme(SchemeError::MalformedWire(msg))) if msg.contains("depth limit (100)")
+    ));
+    assert_eq!(
+        root_from_wire_with_scheme(&ExactScheme, &desc, &map_val_depth_101, &[&sha], &cfg)
+            .unwrap_err(),
+        WireError::MaxDepthExceeded(100)
+    );
+
+    // Depth-100 (98 `next` links -> outer depth 98, map entry 99, map value 100) succeeds identically!
+    let mut map_val_depth_100 = vec![0x4a, 0xef, 0x01];
+    map_val_depth_100.extend_from_slice(&map_val_depth_101[6..]);
+    let arc_100 = from_wire(&desc, &map_val_depth_100).unwrap();
+    assert_eq!(
+        root_from_wire(&desc, &map_val_depth_100).unwrap(),
+        arc_100.tree_hash()
+    );
+    assert_eq!(
+        root_from_wire_with_scheme(&ExactScheme, &desc, &map_val_depth_100, &[&sha], &cfg).unwrap(),
+        vec![arc_100.tree_hash()]
+    );
+    assert_eq!(
+        root_from_wire_with_scheme(&ExactScheme, &desc, &map_val_depth_100, &[], &cfg).unwrap(),
+        Vec::new()
+    );
+
+    // Omitted map value field 2 at outer depth 99 (entry at depth 100) succeeds identically!
+    let mut map_noval_depth_100 = Vec::new();
+    let mut inner = vec![0x22, 0x02, 0x08, 0x01]; // sub_map { key: 1 } (no value field 2)
+    for _ in 0..98 {
+        let mut next = vec![0x1a];
+        buffa::encoding::encode_varint(inner.len() as u64, &mut next);
+        next.extend_from_slice(&inner);
+        inner = next;
+    }
+    map_noval_depth_100.push(0x4a);
+    buffa::encoding::encode_varint(inner.len() as u64, &mut map_noval_depth_100);
+    map_noval_depth_100.extend_from_slice(&inner);
+
+    let arc_noval = from_wire(&desc, &map_noval_depth_100).unwrap();
+    assert_eq!(
+        root_from_wire(&desc, &map_noval_depth_100).unwrap(),
+        arc_noval.tree_hash()
+    );
+    assert_eq!(
+        root_from_wire_with_scheme(&ExactScheme, &desc, &map_noval_depth_100, &[&sha], &cfg)
+            .unwrap(),
+        vec![arc_noval.tree_hash()]
+    );
+}
+
+#[test]
+fn bug7_implementation_scheme_rejects_implicit_defaults_and_matches_roundtrip() {
+    let pool = build_test_pool();
+    let desc = pool.get_message_by_name("test.Msg").unwrap();
+    let sub_desc = pool.get_message_by_name("test.Sub").unwrap();
+    let buffa_scheme = ImplementationScheme::buffa_0_9();
+
+    // Explicit implicit-presence defaults rejected at top-level and nested sub-message.
+    assert!(matches!(
+        buffa_scheme.check(&desc, &[0x08, 0x00]), // i32 = 0
+        Err(SchemeError::NonCanonical { rule: 4, .. })
+    ));
+    assert!(matches!(
+        buffa_scheme.check(&desc, &[0x12, 0x00]), // s = ""
+        Err(SchemeError::NonCanonical { rule: 4, .. })
+    ));
+    assert!(matches!(
+        buffa_scheme.check(&desc, &[0x25, 0x00, 0x00, 0x00, 0x00]), // flt = +0.0
+        Err(SchemeError::NonCanonical { rule: 4, .. })
+    ));
+    assert!(matches!(
+        buffa_scheme.check(&desc, &[0x42, 0x02, 0x08, 0x00]), // sub { x: 0 }
+        Err(SchemeError::NonCanonical { rule: 4, .. })
+    ));
+
+    // -0.0 is non-default per buffa/proto3 bit-pattern rules and round-trips identically.
+    let neg_zero_wire = [0x25, 0x00, 0x00, 0x00, 0x80];
+    buffa_scheme.check(&desc, &neg_zero_wire).unwrap();
+    let arc_nz = ProtoArc::from_wire_with_scheme(&buffa_scheme, &desc, &neg_zero_wire).unwrap();
+    assert_eq!(
+        arc_nz.to_wire_with_scheme(&buffa_scheme, &desc).unwrap(),
+        neg_zero_wire
+    );
+
+    // ImplementationScheme::encode omits implicit-presence defaults (matching check and encode_node).
+    let mut sub_default = DynamicMessage::new(sub_desc);
+    sub_default.set_field_by_name("x", Value::I32(0));
+    let mut msg = DynamicMessage::new(desc.clone());
+    msg.set_field_by_name("i32", Value::I32(0));
+    msg.set_field_by_name("s", Value::String(String::new()));
+    msg.set_field_by_name("flt", Value::F32(0.0));
+    msg.set_field_by_name("sub", Value::Message(sub_default));
+    let encoded = buffa_scheme.encode(&desc, &msg).unwrap();
+    assert_eq!(encoded, vec![0x42, 0x00]); // empty sub message preserved, implicit defaults omitted
+    buffa_scheme.check(&desc, &encoded).unwrap();
+    let arc_enc = ProtoArc::from_wire_with_scheme(&buffa_scheme, &desc, &encoded).unwrap();
+    assert_eq!(
+        arc_enc.to_wire_with_scheme(&buffa_scheme, &desc).unwrap(),
+        encoded
+    );
+
+    // DynamicMessage with -0.0 emits -0.0 and passes check.
+    let mut msg_nz = DynamicMessage::new(desc.clone());
+    msg_nz.set_field_by_name("flt", Value::F32(-0.0));
+    let encoded_nz = buffa_scheme.encode(&desc, &msg_nz).unwrap();
+    assert_eq!(encoded_nz, neg_zero_wire);
+    buffa_scheme.check(&desc, &encoded_nz).unwrap();
+}

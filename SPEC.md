@@ -1,116 +1,62 @@
-# `protoarc` Specification (v0.1 Draft)
+# `protoarc` Specification (v2)
 
-Status: **v0.1 in progress** (aligned with Qune 0.5 / architecture rev 12; independent crate with zero dependency on `qune`).
+Status: **v2** (aligned with `quneiform/protoarc#3`, `quneiform/protoarc#1`, and Qune 0.5; MSRV `1.88`).
 
 ---
 
-## 1. Purpose
+## 1. Crate Architecture
 
-Systems that evaluate standing derivations, speculative previews, and versioned snapshots over large protobuf values (CAD/IFC models, 3D scenes, financial deployments) pay a high cost when every edit clones or re-serializes whole messages.
+`protoarc` is structured as a 3-crate layered Cargo workspace with an optional root `protoarc` facade:
 
-`protoarc` models each protobuf message as an **immutable, structurally shared, content-addressed field tree** (`ProtoArc`) built alongside `buffa`:
-
-```text
-fork(prior: &ProtoArc, diff: &FieldDiff) -> ProtoArc
-```
-
-`fork` preserves the logical object's identity (e.g. a `ThingRef` held by the caller), copies only the nodes along the paths modified by `diff`, shares all untouched subtrees via `Arc` (hot) or `Digest` (cold), and yields a deterministic canonical root digest.
+1. **`protoarc-rule`** (`crates/protoarc-rule`, `#![no_std]`, `alloc` default feature, `sha2` only):
+   - Normative specification ([`crates/protoarc-rule/SPEC.md`](crates/protoarc-rule/SPEC.md)) and deterministic test vectors.
+   - Read-only `NodeView<D>` visitor interface and unified `BodyEncoder` driving `hash_node`, `hash_node_dyn`, and `encode_node_block`.
+   - Compact unified body (`PAB3` / `PABB` stored blocks whose body equals hash-input body), minimal LEB128 varints, 1-byte kind tags, exact-bit floats, literal domain tags in hasher input only, parameterized chunk-tree hashing, multi-algorithm parameterization (`HashAlgorithm::Sha256 = 1` + extensible `AlgorithmId` / `RuleHasher` / `HasherAlg`), and `#![no_std]` (+ `alloc`) proof and update-witness verifiers.
+2. **`protoarc-tree`** (`crates/protoarc-tree`, zero `buffa` dependency):
+   - Immutable structurally shared `ProtoNode` / `ProtoArc`, single-rebuild batched COW `fork`, `FieldMask` / `project_with`, per-algorithm on-demand hash cache (`OnceLock` SHA-256 fast path + `RwLock` extra algorithms), multi-algorithm `NodeRef::Cold(ColdRef)`.
+   - Fallible `BlockStore` / `MemStore` storing `PAB3`/`PABB` and chunk-tree `PABR`/`PABN`/`PABL` blocks with direct `alg.hash_body(kind, &bytes[4..]) == expected` verification before decoding.
+   - Balanced 4-ary `MerkleCollection`, encapsulated persistent `MerkleMap`, proof/witness generators, and optional `mmap` `SlabBuilder` / `SlabPin` / `FrozenLeaf`.
+3. **`protoarc-wire`** (`crates/protoarc-wire`, depends on `protoarc-rule`, `protoarc-tree`, `buffa`, `buffa-descriptor`, `buffa-reflect`):
+   - Descriptor-guided `from_wire`, `from_wire_with_scheme`, `to_wire_with_scheme`, `from_wire_raw`, `to_wire_raw`, `ProtoArcWireExt`, and `FrozenLeafExt::as_buffa_view` (under `mmap`).
+   - One-pass raw-bytes + `MessageDescriptor` v2 rooting (`root_from_wire`, `roots_from_wire`, `root_from_wire_with_scheme`) implementing `NodeView` over borrowed `&[u8]` slices without constructing a `ProtoNode` tree.
+   - Built-in `EncodingScheme`s: `ExactScheme`, `CanonicalScheme`, `CosmosAdr027Scheme`, `ImplementationScheme`, plus custom caller implementations.
 
 ---
 
 ## 2. Core Data Model
 
-### 2.1 `ProtoArc` and `ProtoNode`
-
-```rust
-pub struct Digest(pub [u8; 32]); // SHA-256
-
-pub enum NodeRef {
-    /// In-memory structurally shared node (O(1) clone, O(1) ptr_eq).
-    Hot(Arc<ProtoNode>),
-    /// Content-addressed reference to a node in a BlockStore (not yet hydrated).
-    Cold(Digest),
-}
-
-pub struct ProtoNode {
-    /// Canonical SHA-256 digest of this node (computed lazily or eagerly on freeze).
-    pub digest: Digest,
-    /// Fields keyed by protobuf field number, in ascending order.
-    pub fields: BTreeMap<u32, FieldValue>,
-    /// Preserved unknown fields in wire order for faithful round-trips.
-    pub unknown: Vec<UnknownField>,
-}
-```
-
-`FieldValue` distinguishes:
-- **Scalar** (canonical proto3 value; default-valued scalars are omitted from `fields`).
-- **Bytes / String** (small inline `Arc<[u8]>` or a pinned `FrozenLeaf` handle backed by an immutable `mmap` slab).
-- **Message** (`NodeRef` — hot `Arc<ProtoNode>` or cold `Digest`).
-- **Repeated** (inline small `Arc<[FieldValue]>` or chunked persistent sequence tree for large lists).
-- **Map** (sorted `BTreeMap<MapKey, FieldValue>` or content-addressed HAMT/Prolly tree for large maps).
-
-### 2.2 Frontier Tree (Optional Composition)
-
-A Frontier state at cut `c` is itself a persistent map `ObjectId -> ProtoArc`. Forking a Frontier is `O(1)`; diffing two cuts walks only nodes whose root `Digest`s differ.
+- **`TreeHash`**: `(AlgorithmId, [u8; 32])`, with `HashAlgorithm::Sha256 = 1` (`#[non_exhaustive]`).
+- **`NodeKind`**: `Message = 0` (`protoarc:v2:message` / `PAB3`), `Bucket = 1` (`protoarc:v2:bucket` / `PABB`).
+- **`NodeRef`**: `Hot(Arc<ProtoNode>)` or `Cold(ColdRef)` carrying one `TreeHash` per algorithm in use.
+- **`FieldValue`**: `Scalar`, `Bytes(bytes::Bytes)`, `ColdBytes(ColdRef)`, `String(Arc<str>)`, `ColdString(ColdRef)`, `Message(NodeRef)`, `Repeated(Arc<[FieldValue]>)`, `Map(Arc<BTreeMap<MapKey, FieldValue>>)`.
+- **Explicit presence**: Default scalar/empty values stored in `ProtoNode::fields` are preserved and hashed distinctly from absent fields. `from_wire` and `root_from_wire` drop implicit-presence defaults and empty lists/maps using descriptor presence rules.
 
 ---
 
-## 3. Canonical Proto3 Tree-Hash Rules
+## 3. Structural Tree-Hash Rules (`protoarc:v2`)
 
-Standard protobuf wire encoding is not canonical. `protoarc` defines a single deterministic digest over `ProtoNode`:
-
-1. **Domain separation**: Every node hash is domain-separated by node kind (`message`, `list_chunk`, `map_chunk`, `leaf_bytes`, `unknown`).
-2. **Proto3 default omission**: Scalar fields equal to their proto3 default (`0`, `false`, `""`, `b""`, enum `0`) are omitted from `fields` so adding a new optional/default field in a newer schema never invalidates historical hashes.
-3. **Field ordering**: Known fields are hashed in ascending protobuf field-number order.
-4. **Map ordering**: Map entries are hashed in canonical sorted key order (byte-lexicographic for strings/bytes, numeric ascending for integers, `false < true` for bools).
-5. **Unknown fields**: Unknown fields are hashed as raw `(field_number, wire_type, raw_bytes)` leaves in a dedicated domain-separated section so round-trips through `from_wire` / `to_wire` preserve exact unknown bytes without loss.
-6. **Sub-message sharing**: A `Message` field contributes its child's 32-byte `Digest` (not re-encoded child bytes), so `Hot(Arc<ProtoNode>)` and `Cold(Digest)` produce the **exact same parent hash**.
+See [`crates/protoarc-rule/SPEC.md`](crates/protoarc-rule/SPEC.md) for the normative byte-level specification and hex vectors:
+- `hash_input = domain_tag || body` and `stored_block = magic || body` (`PAB3` / `PABB`), sharing the exact same `body` (`c:varint field{c} u:varint unknown{u}`).
+- Exact-bit floats (`f32::to_bits()`, `f64::to_bits()`).
+- Values `<= inline_bytes_threshold` stay inline in `body`; larger `bytes`/`string` values enter as a 32-byte chunk-tree root (`BytesTree`/`StringTree`) with distinct leaf (`:leaf`), internal node (`:node`), and length-committed root tags.
+- Within a single root calculation, all child messages, chunk trees, and collections use the same algorithm.
 
 ---
 
-## 4. `FieldMask`, Diffs, and CEL Integration
+## 4. Wire Encoding Schemes (`EncodingScheme`)
 
-- **Field paths**: Identified by protobuf field-number path with optional repeated index or typed map key per step (aligning 1-to-1 with Qune 0.5 `A7` / `buf.validate.FieldPath`), giving `O(depth)` lookup without string parsing.
-- **`FieldMask` intersection**: Given a binding's static `FieldMask` (extracted from a CEL pattern or reading declaration) and a `FieldDiff`, `diff.intersects(mask)` runs in `O(|diff|)` without walking untouched subtrees.
-- **Masked projection**: `arc.project(mask)` returns a pruned `ProtoArc` (or witness block set) containing only the paths in `mask`, with untouched siblings collapsed to `Cold(Digest)` commitments.
-- **Synchronous CEL evaluation**: CEL expressions evaluate synchronously over `ProtoArc` using runtime descriptors (`buffa` + `protox`), touching only masked fields.
-
----
-
-## 5. `buffa` Interop and Frozen-Leaf `mmap`
-
-### 5.1 Wire Interop
-- `ProtoArc::from_wire(descriptor, bytes: &[u8]) -> Result<ProtoArc, DecodeError>`
-- `ProtoArc::to_wire(&self) -> Vec<u8>`
-- Round-trip invariant: decoding a valid proto3 message to `ProtoArc` and re-encoding produces semantically identical bytes with all unknown fields preserved, and `buffa::View<'a>` reads identical field values.
-
-### 5.2 Frozen-Leaf `mmap` (`feature = "mmap"`, optional)
-- Large immutable leaves (`bytes`, strings, packed numeric arrays, or pre-encoded sub-messages) may be **frozen** into an append-only, read-only `mmap` slab (`SlabPin`) aligned to 8-byte boundaries.
-- **Soundness boundary**:
-  - Pages in a frozen slab are strictly append-only and never mutated or truncated while any `SlabPin` is live (enforced by OS `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW` on Linux `memfd` and Host-owned immutable files on macOS).
-  - Rust callers receive `buffa::View<'a>` or aligned `&[f64]` / `&[u8]` slices borrowing from the `SlabPin` with zero copy and zero re-deserialization.
-  - Native/subprocess cross-language containers receive `(fd, offset, len)` mapped `PROT_READ` (OS-enforced immutability; no Rust borrow-checker assumptions cross process boundaries).
-  - Container outputs are written to a separate slab/pipe and copied once into Host-owned memory before hashing and validation (preventing TOCTOU races).
-
-### 5.3 Wasm Containers
-- Standard Wasm guests have isolated linear memory; the Host copies only the leaves in the invocation's `FieldMask` into the guest.
-- Long-lived Wasm workers may cache copied immutable leaves by `Digest` to avoid re-copying unchanged subtrees across invocations.
+- **`ExactScheme` (`protoarc.encoding.Exact` `1.0.0`)**: Accepts any well-formed protobuf wire encoding (allowing message-level unknown fields; rejecting unknown fields inside map entries and invalid UTF-8).
+- **`CanonicalScheme` (`protoarc.encoding.Canonical` `1.0.0`)**: Enforces the 8 canonical encoding rules in a single descriptor-guided pass (ascending fields, minimal varints with 10-byte negative `int32`/enum, packed repeated scalars, descriptor-driven presence with `+0.0` as the only implicit float/double default, sorted maps with both key and value written, at most one `oneof` member, valid UTF-8 strings, opaque `bytes`/`Any.value`, and no unknown fields).
+- **`CosmosAdr027Scheme` (`protoarc.encoding.CosmosAdr027` `1.0.0`)**: Enforces Cosmos ADR-027 rules, omits `-0.0` for implicit-presence floats/doubles, rejects unknown fields, and rejects map fields.
+- **`ImplementationScheme` (`protoarc.encoding.Implementation` `1.0.0`)**: Parameterized by `(ecosystem, package, versions: Option<PackageVersionRange>, options: Vec<String>)`. Verified for `("cargo", "buffa", [0.9.0, 0.10.0), [])`; unverified packages, ranges, or options return `SchemeError::Unsupported`. Version ranges are stability statements earned with real release vectors, never inferred.
+- **Custom schemes**: Callers may implement `EncodingScheme` directly.
 
 ---
 
-## 6. Remote / Lazy Hydration (Layered Above `protoarc`)
+## 5. Open / Unsettled Items (`quneiform/protoarc#3`)
 
-`protoarc` never performs async or network I/O inside field getters. Remote object access is a two-phase pattern built above `protoarc`:
-
-1. **Plan & Prefetch**: Collect missing `Cold(Digest)` hashes along the requested `FieldMask`, fetch them in one batch over a transport/Connection, and insert them into a local `BlockStore`.
-2. **Synchronous Read**: Hydrate `Cold(Digest)` -> `Hot(Arc<ProtoNode>)` from the local `BlockStore` and run pure synchronous reads / CEL / `buffa::View` access.
-
----
-
-## 7. Phased Implementation Plan
-
-| Phase | Scope | Target Size | Acceptance |
-|---|---|---:|---|
-| **v0.1** | `ProtoNode`, `ProtoArc`, `fork(prior, diff)`, canonical SHA-256 tree-hash, unknown-field preservation, `FieldMask` intersection/projection, `from_wire`/`to_wire` with `buffa` interop. | ~1.5k–2.5k LOC | Property/fuzz tests: wire round-trip, canonical hash invariance under field/map reordering and default-field addition, `O(1)` `Arc::ptr_eq` sharing on untouched siblings. |
-| **v0.2** | `BlockStore` trait (`MemStore`), `Cold(Digest)` dehydration/hydration, chunked large `repeated`/`map` trees, `no_std` Merkle field-inclusion proof verifier. | ~2.5k–3.5k LOC | Proof verification passes in `no_std`; editing 1 entry in a 10k-element map rehashes `O(log N)` nodes. |
-| **v0.3** | Optional `feature = "mmap"` 8-byte-aligned frozen-leaf slab (`SlabPin`) + cross-language read-only `mmap` fixture test. | ~0.5k–1k LOC | Zero-copy `buffa::View` + aligned numeric slice test; subprocess write-fault (`SIGSEGV`) test on `PROT_READ` slab. |
+The following four design items remain explicitly unsettled and parameterized rather than frozen in `protoarc-rule`:
+1. Chunk size, chunk-tree arity, and inline-bytes threshold (`ChunkTreeConfig` has no `Default` in `protoarc-rule`).
+2. Keyed map internal structure (`MerkleMap` and `KeyedMap*` proofs are encapsulated and provisional).
+3. Naming of hash algorithms beyond SHA-256 (`HashAlgorithm` defines only `Sha256 = 1`).
+4. Wire layout of proofs and witnesses (Rust structs only; no serialized wire format frozen).

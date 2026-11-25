@@ -1,8 +1,16 @@
 use std::collections::BTreeMap;
 
+use buffa::Message as _;
+use buffa_descriptor::generated::descriptor::{
+    DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
+    field_descriptor_proto,
+};
+use buffa_reflect::DescriptorPool;
 use protoarc::{
-    ArcError, FieldDiff, FieldEdit, FieldMask, FieldPath, FieldValue, MapKey, NodeRef, PathStep,
-    ProtoArc, ProtoNode, Scalar, from_wire_raw, to_wire,
+    ArcError, EditOp, FieldDiff, FieldEdit, FieldMask, FieldPath, FieldValue, HashAlgorithm,
+    MapKey, NodeRef, PathStep, ProofValue, ProtoArc, ProtoArcWireExt, ProtoNode, Scalar,
+    build_4ary_merkle_tree, from_wire_raw, merkle_4ary_path, to_wire_raw, verify_collection_proof,
+    verify_proof,
 };
 
 fn build_order() -> ProtoArc {
@@ -35,7 +43,7 @@ fn build_order() -> ProtoArc {
         3,
         FieldValue::Message(NodeRef::hot(ProtoNode::new(shipping, vec![]))),
     );
-    root.insert(4, FieldValue::Map(meta));
+    root.insert(4, FieldValue::map(meta));
 
     ProtoArc::new(root, vec![])
 }
@@ -52,7 +60,8 @@ fn fork_shares_untouched_siblings_by_arc_ptr() {
     )]);
 
     let forked = base.fork(&diff).expect("fork succeeds");
-    assert_ne!(base.digest(), forked.digest());
+    assert_ne!(base.tree_hash(), forked.tree_hash());
+    assert_eq!(base.tree_hash().algorithm(), HashAlgorithm::Sha256);
 
     // Updated leaf reflects new value; base is unchanged.
     assert_eq!(
@@ -65,7 +74,8 @@ fn fork_shares_untouched_siblings_by_arc_ptr() {
     );
 
     // Untouched sibling sub-message `shipping` (field 3) is literally the exact same Arc pointer.
-    let FieldValue::Message(base_ship) = base.get(&FieldPath::fields(&[3])).unwrap().unwrap() else {
+    let FieldValue::Message(base_ship) = base.get(&FieldPath::fields(&[3])).unwrap().unwrap()
+    else {
         panic!("expected shipping message");
     };
     let FieldValue::Message(fork_ship) = forked.get(&FieldPath::fields(&[3])).unwrap().unwrap()
@@ -86,28 +96,65 @@ fn fork_shares_untouched_siblings_by_arc_ptr() {
 }
 
 #[test]
-fn canonical_hash_invariant_under_default_omission_and_insertion_order() {
-    let mut a = BTreeMap::new();
-    a.insert(1, FieldValue::Scalar(Scalar::Int32(42)));
-    a.insert(2, FieldValue::string("hi"));
+fn explicit_default_presence_is_preserved_and_distinct_from_remove() {
+    let mut base_fields = BTreeMap::new();
+    base_fields.insert(1, FieldValue::Scalar(Scalar::Int32(42)));
+    let base = ProtoArc::new(base_fields, vec![]);
 
-    // Same fields inserted in reverse order + extra proto3 default fields (0, false, "", empty bytes).
-    let mut b = BTreeMap::new();
-    b.insert(99, FieldValue::Scalar(Scalar::Int32(0)));
-    b.insert(98, FieldValue::Scalar(Scalar::Bool(false)));
-    b.insert(97, FieldValue::string(""));
-    b.insert(96, FieldValue::bytes([]));
-    b.insert(2, FieldValue::string("hi"));
-    b.insert(1, FieldValue::Scalar(Scalar::Int32(42)));
+    let p1 = FieldPath::fields(&[1]);
+    let p2 = FieldPath::fields(&[2]);
+    let p3 = FieldPath::fields(&[3]);
+    let p4 = FieldPath::fields(&[4]);
 
-    let arc_a = ProtoArc::new(a, vec![]);
-    let arc_b = ProtoArc::new(b, vec![]);
-    assert_eq!(arc_a.digest(), arc_b.digest());
-    assert_eq!(arc_a, arc_b);
+    // Setting field 1 to Int32(0) must keep it explicitly present, distinct from Remove.
+    let set_zero = base
+        .fork(&FieldDiff::new(vec![FieldEdit::set(
+            p1.clone(),
+            FieldValue::Scalar(Scalar::Int32(0)),
+        )]))
+        .unwrap();
+    let removed = base
+        .fork(&FieldDiff::new(vec![FieldEdit::remove(p1.clone())]))
+        .unwrap();
+
+    assert_eq!(
+        set_zero.get(&p1).unwrap(),
+        Some(&FieldValue::Scalar(Scalar::Int32(0)))
+    );
+    assert_eq!(removed.get(&p1).unwrap(), None);
+    assert_ne!(set_zero.tree_hash(), removed.tree_hash());
+    assert_ne!(set_zero, removed);
+
+    // Explicitly setting Bool(false), "", and b"" also preserves presence.
+    let with_defaults = set_zero
+        .fork(&FieldDiff::new(vec![
+            FieldEdit::set(p2.clone(), FieldValue::Scalar(Scalar::Bool(false))),
+            FieldEdit::set(p3.clone(), FieldValue::string("")),
+            FieldEdit::set(p4.clone(), FieldValue::bytes([])),
+        ]))
+        .unwrap();
+    assert_eq!(
+        with_defaults.get(&p2).unwrap(),
+        Some(&FieldValue::Scalar(Scalar::Bool(false)))
+    );
+    assert_eq!(
+        with_defaults.get(&p3).unwrap(),
+        Some(&FieldValue::string(""))
+    );
+    assert_eq!(
+        with_defaults.get(&p4).unwrap(),
+        Some(&FieldValue::bytes([]))
+    );
+    assert_ne!(with_defaults.tree_hash(), set_zero.tree_hash());
+
+    // Merkle proofs verify for explicitly-present default values.
+    let proof = with_defaults.prove(&p1).expect("prove zero scalar");
+    assert_eq!(proof.value, ProofValue::Scalar(Scalar::Int32(0)));
+    assert!(verify_proof(with_defaults.tree_hash(), &proof));
 }
 
 #[test]
-fn hot_and_cold_child_produce_identical_parent_digest() {
+fn hot_and_cold_child_produce_identical_parent_tree_hash() {
     let mut child_fields = BTreeMap::new();
     child_fields.insert(1, FieldValue::string("leaf"));
     let child_hot = NodeRef::hot(ProtoNode::new(child_fields, vec![]));
@@ -121,7 +168,7 @@ fn hot_and_cold_child_produce_identical_parent_digest() {
 
     let hot_arc = ProtoArc::new(parent_hot, vec![]);
     let cold_arc = ProtoArc::new(parent_cold, vec![]);
-    assert_eq!(hot_arc.digest(), cold_arc.digest());
+    assert_eq!(hot_arc.tree_hash(), cold_arc.tree_hash());
 
     // Descending into the cold child fails explicitly with ColdNode.
     let err = cold_arc.get(&FieldPath::fields(&[1, 1])).unwrap_err();
@@ -145,7 +192,7 @@ fn field_mask_intersection_and_projection() {
     assert!(!line0_diff.intersects(&shipping_mask));
     assert!(ship_diff.intersects(&shipping_mask));
 
-    // Projecting only field 1 keeps field 1 and collapses shipping (field 3) to Cold(Digest).
+    // Projecting only field 1 keeps field 1 and collapses shipping (field 3) to Cold(TreeHash).
     let mask = FieldMask::new(vec![FieldPath::fields(&[1])]);
     let projected = base.project(&mask);
     assert_eq!(
@@ -187,11 +234,289 @@ fn map_key_edit_and_removal() {
 
 #[test]
 fn wire_roundtrip_preserves_exact_bytes() {
-    let base = build_order();
-    let wire_bytes = to_wire(&base).expect("encode succeeds");
-    assert!(!wire_bytes.is_empty());
+    // Raw unknown-only wire bytes round-trip cleanly through from_wire_raw / to_wire_raw.
+    let wire_bytes = vec![
+        0x08, 0x2a, // field 1 varint 42
+        0x12, 0x05, b'h', b'e', b'l', b'l', b'o', // field 2 string "hello"
+        0x1d, 0x01, 0x02, 0x03, 0x04, // field 3 fixed32
+        0x21, 1, 2, 3, 4, 5, 6, 7, 8, // field 4 fixed64
+    ];
 
     let raw = from_wire_raw(&wire_bytes).expect("decode raw succeeds");
-    let re_encoded = to_wire(&raw).expect("re-encode succeeds");
+    let re_encoded = to_wire_raw(&raw).expect("re-encode succeeds");
     assert_eq!(wire_bytes, re_encoded);
+
+    // Calling to_wire_raw on a schema-decoded node with known fields is rejected.
+    let base = build_order();
+    assert!(to_wire_raw(&base).is_err());
+}
+
+fn build_sample_descriptor_pool() -> DescriptorPool {
+    let inner_msg = DescriptorProto {
+        name: Some("Inner".to_owned()),
+        field: vec![
+            FieldDescriptorProto {
+                name: Some("label".to_owned()),
+                number: Some(1),
+                label: Some(field_descriptor_proto::Label::LABEL_OPTIONAL),
+                r#type: Some(field_descriptor_proto::Type::TYPE_STRING),
+                ..Default::default()
+            },
+            FieldDescriptorProto {
+                name: Some("weight".to_owned()),
+                number: Some(2),
+                label: Some(field_descriptor_proto::Label::LABEL_OPTIONAL),
+                r#type: Some(field_descriptor_proto::Type::TYPE_INT64),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let sample_msg = DescriptorProto {
+        name: Some("Sample".to_owned()),
+        field: vec![
+            FieldDescriptorProto {
+                name: Some("id".to_owned()),
+                number: Some(1),
+                label: Some(field_descriptor_proto::Label::LABEL_OPTIONAL),
+                r#type: Some(field_descriptor_proto::Type::TYPE_INT32),
+                ..Default::default()
+            },
+            FieldDescriptorProto {
+                name: Some("title".to_owned()),
+                number: Some(2),
+                label: Some(field_descriptor_proto::Label::LABEL_OPTIONAL),
+                r#type: Some(field_descriptor_proto::Type::TYPE_STRING),
+                ..Default::default()
+            },
+            FieldDescriptorProto {
+                name: Some("active".to_owned()),
+                number: Some(3),
+                label: Some(field_descriptor_proto::Label::LABEL_OPTIONAL),
+                r#type: Some(field_descriptor_proto::Type::TYPE_BOOL),
+                ..Default::default()
+            },
+            FieldDescriptorProto {
+                name: Some("inner".to_owned()),
+                number: Some(4),
+                label: Some(field_descriptor_proto::Label::LABEL_OPTIONAL),
+                r#type: Some(field_descriptor_proto::Type::TYPE_MESSAGE),
+                type_name: Some(".test.Inner".to_owned()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let file = FileDescriptorProto {
+        name: Some("sample.proto".to_owned()),
+        package: Some("test".to_owned()),
+        syntax: Some("proto3".to_owned()),
+        message_type: vec![inner_msg, sample_msg],
+        ..Default::default()
+    };
+
+    let fds = FileDescriptorSet {
+        file: vec![file],
+        ..Default::default()
+    };
+    let bytes = fds.encode_to_vec();
+    DescriptorPool::decode(bytes.as_slice()).expect("valid DescriptorPool")
+}
+
+#[test]
+fn descriptor_guided_from_wire_canonicalizes_reordered_wire_bytes() {
+    let pool = build_sample_descriptor_pool();
+    let desc = pool
+        .get_message_by_name("test.Sample")
+        .expect("test.Sample descriptor");
+
+    // Encode Inner with fields in order [1, 2] vs [2, 1].
+    let mut inner_fwd = Vec::new();
+    // field 1 (string "alpha"): tag = (1<<3)|2 = 0x0a, len 5, "alpha"
+    inner_fwd.extend_from_slice(&[0x0a, 5]);
+    inner_fwd.extend_from_slice(b"alpha");
+    // field 2 (int64 99): tag = (2<<3)|0 = 0x10, varint 99
+    inner_fwd.extend_from_slice(&[0x10, 99]);
+
+    let mut inner_rev = Vec::new();
+    inner_rev.extend_from_slice(&[0x10, 99]);
+    inner_rev.extend_from_slice(&[0x0a, 5]);
+    inner_rev.extend_from_slice(b"alpha");
+
+    // Wire encoding A: fields in ascending order [1, 2, 3, 4] with inner_fwd.
+    let mut wire_a = Vec::new();
+    wire_a.extend_from_slice(&[0x08, 7]); // field 1: int32 = 7
+    wire_a.extend_from_slice(&[0x12, 5]);
+    wire_a.extend_from_slice(b"hello"); // field 2: string = "hello"
+    wire_a.extend_from_slice(&[0x18, 1]); // field 3: bool = true
+    wire_a.push((4 << 3) | 2);
+    wire_a.push(inner_fwd.len() as u8);
+    wire_a.extend_from_slice(&inner_fwd);
+
+    // Wire encoding B: fields in reverse order [4, 3, 2, 1] with inner_rev.
+    let mut wire_b = Vec::new();
+    wire_b.push((4 << 3) | 2);
+    wire_b.push(inner_rev.len() as u8);
+    wire_b.extend_from_slice(&inner_rev);
+    wire_b.extend_from_slice(&[0x18, 1]);
+    wire_b.extend_from_slice(&[0x12, 5]);
+    wire_b.extend_from_slice(b"hello");
+    wire_b.extend_from_slice(&[0x08, 7]);
+
+    assert_ne!(wire_a, wire_b);
+
+    // Descriptor-guided decoding produces identical ProtoNodes and identical TreeHashes.
+    let arc_a = ProtoArc::from_wire(&desc, &wire_a).expect("from_wire A");
+    let arc_b = ProtoArc::from_wire(&desc, &wire_b).expect("from_wire B");
+    assert_eq!(arc_a.tree_hash(), arc_b.tree_hash());
+    assert_eq!(arc_a, arc_b);
+
+    assert_eq!(
+        arc_a.get(&FieldPath::fields(&[1])).unwrap(),
+        Some(&FieldValue::Scalar(Scalar::Int32(7)))
+    );
+    assert_eq!(
+        arc_a.get(&FieldPath::fields(&[2])).unwrap(),
+        Some(&FieldValue::string("hello"))
+    );
+    assert_eq!(
+        arc_a.get(&FieldPath::fields(&[3])).unwrap(),
+        Some(&FieldValue::Scalar(Scalar::Bool(true)))
+    );
+    assert_eq!(
+        arc_a.get(&FieldPath::fields(&[4, 1])).unwrap(),
+        Some(&FieldValue::string("alpha"))
+    );
+    assert_eq!(
+        arc_a.get(&FieldPath::fields(&[4, 2])).unwrap(),
+        Some(&FieldValue::Scalar(Scalar::Int64(99)))
+    );
+
+    // Schemaless from_wire_raw preserves wire order and therefore hashes differently.
+    let raw_a = from_wire_raw(&wire_a).unwrap();
+    let raw_b = from_wire_raw(&wire_b).unwrap();
+    assert_ne!(raw_a.tree_hash(), raw_b.tree_hash());
+}
+
+#[test]
+fn merkle_4ary_tree_256_leaves_forks_in_o_log4_n_and_verifies_proofs() {
+    const N: usize = 256;
+    let leaves: Vec<ProtoNode> = (0..N)
+        .map(|i| {
+            let mut f = BTreeMap::new();
+            f.insert(1, FieldValue::Scalar(Scalar::Uint64(i as u64)));
+            f.insert(2, FieldValue::string(format!("leaf-{i}")));
+            ProtoNode::new(f, vec![])
+        })
+        .collect();
+
+    let tree = build_4ary_merkle_tree(leaves);
+    assert_eq!(tree.len(), N);
+
+    // Verify random access across all 256 leaves.
+    for i in [0, 1, 3, 4, 63, 64, 137, 255] {
+        let p = merkle_4ary_path(N, i, &[PathStep::field(1)]).unwrap();
+        assert_eq!(
+            p.steps().len(),
+            5,
+            "log_4(256) = 4 bucket steps + 1 leaf step"
+        );
+        assert_eq!(
+            tree.get(i, &[PathStep::field(1)]).unwrap(),
+            Some(&FieldValue::Scalar(Scalar::Uint64(i as u64)))
+        );
+    }
+
+    // Fork only leaf 137 (in top-level bucket 3, since 137 / 64 == 2 -> field 3).
+    let target_idx = 137;
+    let forked = tree
+        .fork_leaf(
+            target_idx,
+            &[PathStep::field(1)],
+            EditOp::Set(FieldValue::Scalar(Scalar::Uint64(999_999))),
+        )
+        .expect("fork succeeds");
+
+    assert_ne!(tree.tree_hash(), forked.tree_hash());
+    assert_eq!(
+        forked.get(target_idx, &[PathStep::field(1)]).unwrap(),
+        Some(&FieldValue::Scalar(Scalar::Uint64(999_999)))
+    );
+    assert_eq!(
+        tree.get(target_idx, &[PathStep::field(1)]).unwrap(),
+        Some(&FieldValue::Scalar(Scalar::Uint64(target_idx as u64)))
+    );
+
+    let base_root = tree.root().unwrap();
+    let fork_root = forked.root().unwrap();
+
+    // Untouched top-level sibling buckets (fields 1, 2, 4) share exact Arc pointers!
+    for untouched_top in [1u32, 2, 4] {
+        let p = FieldPath::fields(&[untouched_top]);
+        let FieldValue::Message(base_b) = base_root.get(&p).unwrap().unwrap() else {
+            panic!("expected bucket node");
+        };
+        let FieldValue::Message(fork_b) = fork_root.get(&p).unwrap().unwrap() else {
+            panic!("expected bucket node");
+        };
+        assert!(
+            base_b.ptr_eq(fork_b),
+            "top-level sibling bucket {untouched_top} must be shared by Arc::ptr_eq"
+        );
+    }
+
+    // The edited top-level bucket (field 3) is cloned, while its untouched child buckets are shared.
+    let edited_top = FieldPath::fields(&[3]);
+    let FieldValue::Message(base_top3) = base_root.get(&edited_top).unwrap().unwrap() else {
+        panic!("expected bucket 3");
+    };
+    let FieldValue::Message(fork_top3) = fork_root.get(&edited_top).unwrap().unwrap() else {
+        panic!("expected bucket 3");
+    };
+    assert!(!base_top3.ptr_eq(fork_top3));
+
+    // At level 2 under bucket 3, leaf 137 has ((137 >> 4) & 3) + 1 = (8 & 3) + 1 = 1,
+    // so children 2, 3, 4 of bucket 3 must be shared by Arc::ptr_eq.
+    for untouched_lvl2 in [2u32, 3, 4] {
+        let p = FieldPath::fields(&[3, untouched_lvl2]);
+        let FieldValue::Message(base_c) = base_root.get(&p).unwrap().unwrap() else {
+            panic!("expected lvl2 bucket");
+        };
+        let FieldValue::Message(fork_c) = fork_root.get(&p).unwrap().unwrap() else {
+            panic!("expected lvl2 bucket");
+        };
+        assert!(base_c.ptr_eq(fork_c));
+    }
+
+    // Merkle inclusion proof for the forked leaf has O(log_4 N) = 5 steps and verifies cleanly.
+    let cproof = forked
+        .prove(target_idx, &[PathStep::field(1)])
+        .expect("prove succeeds");
+    assert_eq!(cproof.proof.steps.len(), 5);
+    assert_eq!(
+        cproof.proof.value,
+        ProofValue::Scalar(Scalar::Uint64(999_999))
+    );
+    assert!(verify_collection_proof(forked.tree_hash(), &cproof));
+    assert!(!verify_collection_proof(tree.tree_hash(), &cproof));
+
+    // Also verify non-power-of-4 size (17 leaves).
+    let odd_leaves: Vec<ProtoNode> = (0..17)
+        .map(|i| {
+            let mut f = BTreeMap::new();
+            f.insert(1, FieldValue::Scalar(Scalar::Int32(i)));
+            ProtoNode::new(f, vec![])
+        })
+        .collect();
+    let odd_tree = build_4ary_merkle_tree(odd_leaves);
+    for i in 0..17 {
+        assert_eq!(
+            odd_tree.get(i, &[PathStep::field(1)]).unwrap(),
+            Some(&FieldValue::Scalar(Scalar::Int32(i as i32)))
+        );
+        let cproof = odd_tree.prove(i, &[PathStep::field(1)]).unwrap();
+        assert!(verify_collection_proof(odd_tree.tree_hash(), &cproof));
+    }
 }
