@@ -724,3 +724,147 @@ fn bug7_implementation_scheme_rejects_implicit_defaults_and_matches_roundtrip() 
     assert_eq!(encoded_nz, neg_zero_wire);
     buffa_scheme.check(&desc, &encoded_nz).unwrap();
 }
+
+#[test]
+fn wire_depth_limit_parity_for_repeated_singular_and_map_truncated_and_empty_payloads() {
+    use field_descriptor_proto::{Label, Type};
+    use protoarc_wire::from_wire_with_scheme;
+
+    let node = DescriptorProto {
+        name: Some("Node".into()),
+        field: vec![
+            field(
+                "children",
+                1,
+                Label::LABEL_REPEATED,
+                Type::TYPE_MESSAGE,
+                Some(".depth.Node"),
+            ),
+            field(
+                "next",
+                2,
+                Label::LABEL_OPTIONAL,
+                Type::TYPE_MESSAGE,
+                Some(".depth.Node"),
+            ),
+            field(
+                "map_children",
+                3,
+                Label::LABEL_REPEATED,
+                Type::TYPE_MESSAGE,
+                Some(".depth.Node.MapChildrenEntry"),
+            ),
+            field("tag", 4, Label::LABEL_OPTIONAL, Type::TYPE_INT32, None),
+        ],
+        nested_type: vec![map_entry_desc(
+            "MapChildrenEntry",
+            Type::TYPE_INT32,
+            Type::TYPE_MESSAGE,
+            Some(".depth.Node"),
+        )],
+        ..Default::default()
+    };
+    let file = FileDescriptorProto {
+        name: Some("depth.proto".into()),
+        package: Some("depth".into()),
+        syntax: Some("proto3".into()),
+        message_type: vec![node],
+        ..Default::default()
+    };
+    let fds = FileDescriptorSet {
+        file: vec![file],
+        ..Default::default()
+    };
+    let pool = DescriptorPool::decode(fds.encode_to_vec().as_slice()).unwrap();
+    let desc = pool.get_message_by_name("depth.Node").unwrap();
+    let sha = Sha256Alg::new();
+    let cfg = provisional_chunk_config();
+
+    let wrap_depth = |layers: usize, field_num: u8, inner: Vec<u8>| -> Vec<u8> {
+        let tag = (field_num << 3) | 2;
+        let mut buf = inner;
+        for _ in 0..layers {
+            let mut next = vec![tag];
+            buffa::encoding::encode_varint(buf.len() as u64, &mut next);
+            next.extend_from_slice(&buf);
+            buf = next;
+        }
+        buf
+    };
+
+    let assert_all_err = |buf: &[u8], expected: WireError| {
+        assert_eq!(from_wire(&desc, buf).unwrap_err(), expected);
+        assert_eq!(root_from_wire(&desc, buf).unwrap_err(), expected);
+        assert_eq!(
+            roots_from_wire(&desc, buf, &[&sha], &cfg).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            root_from_wire_with_scheme(&ExactScheme, &desc, buf, &[&sha], &cfg).unwrap_err(),
+            expected
+        );
+    };
+
+    // 1. Depth-100 wrapping truncated Repeated Message ([0x0a, 0x05]) -> UnexpectedEof
+    let rep_trunc = wrap_depth(100, 2, vec![0x0a, 0x05]);
+    assert_all_err(&rep_trunc, WireError::UnexpectedEof);
+
+    // 2. Depth-100 wrapping truncated Singular Message ([0x12, 0x05]) -> UnexpectedEof
+    let sing_trunc = wrap_depth(100, 2, vec![0x12, 0x05]);
+    assert_all_err(&sing_trunc, WireError::UnexpectedEof);
+
+    // 3. Depth-99 wrapping map entry whose Node value is truncated ([0x1a, 0x04, 0x08, 0x01, 0x12, 0x05]) -> UnexpectedEof
+    let map_trunc = wrap_depth(99, 2, vec![0x1a, 0x04, 0x08, 0x01, 0x12, 0x05]);
+    assert_all_err(&map_trunc, WireError::UnexpectedEof);
+
+    // 4. Depth-100 wrapping empty Repeated/Singular Message (with and without trailing truncated scalar) -> MaxDepthExceeded(100)
+    for inner in [
+        vec![0x0a, 0x00],
+        vec![0x12, 0x00],
+        vec![0x0a, 0x00, 0x20, 0x80],
+        vec![0x12, 0x00, 0x20, 0x80],
+    ] {
+        let buf = wrap_depth(100, 2, inner);
+        assert_all_err(&buf, WireError::MaxDepthExceeded(100));
+    }
+
+    // 4b. Depth-99 wrapping map entry with empty value followed by invalid/truncated sibling inside entry or parent -> MaxDepthExceeded(100)
+    let map_empty_then_trunc_entry_sibling =
+        wrap_depth(99, 2, vec![0x1a, 0x06, 0x08, 0x01, 0x12, 0x00, 0x20, 0x80]);
+    assert_all_err(
+        &map_empty_then_trunc_entry_sibling,
+        WireError::MaxDepthExceeded(100),
+    );
+    let map_empty_then_trunc_parent_sibling =
+        wrap_depth(99, 2, vec![0x1a, 0x04, 0x08, 0x01, 0x12, 0x00, 0x20, 0x80]);
+    assert_all_err(
+        &map_empty_then_trunc_parent_sibling,
+        WireError::MaxDepthExceeded(100),
+    );
+
+    // 5. Depth-99 wrapping empty Repeated/Singular Message -> succeeds identically
+    for inner in [vec![0x0a, 0x00], vec![0x12, 0x00]] {
+        let buf = wrap_depth(99, 2, inner);
+        let arc = from_wire(&desc, &buf).unwrap();
+        assert_eq!(root_from_wire(&desc, &buf).unwrap(), arc.tree_hash());
+        assert_eq!(
+            root_from_wire_with_scheme(&ExactScheme, &desc, &buf, &[&sha], &cfg).unwrap(),
+            vec![arc.tree_hash()]
+        );
+        assert_eq!(
+            root_from_wire_with_scheme(&CanonicalScheme, &desc, &buf, &[&sha], &cfg).unwrap(),
+            vec![arc.tree_hash()]
+        );
+    }
+
+    // 6. Depth-100 Repeated Message with non-minimal length varint ([0x0a, 0x80, 0x00]) under CanonicalScheme
+    let rep_nonminimal = wrap_depth(100, 2, vec![0x0a, 0x80, 0x00]);
+    assert!(matches!(
+        from_wire_with_scheme(&CanonicalScheme, &desc, &rep_nonminimal),
+        Err(WireError::Scheme(SchemeError::NonCanonical { rule: 2, .. }))
+    ));
+    assert!(matches!(
+        root_from_wire_with_scheme(&CanonicalScheme, &desc, &rep_nonminimal, &[&sha], &cfg),
+        Err(WireError::Scheme(SchemeError::NonCanonical { rule: 2, .. }))
+    ));
+}

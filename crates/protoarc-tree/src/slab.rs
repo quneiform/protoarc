@@ -11,7 +11,7 @@ use thiserror::Error;
 
 use protoarc_rule::{ChunkTreeConfig, HasherAlg, Sha256Alg, TreeHash, hash_bytes_chunk_tree_dyn};
 
-use crate::digest::{hash_bytes_leaf, provisional_chunk_config};
+use crate::digest::provisional_chunk_config;
 
 const ALIGNMENT: usize = 8;
 
@@ -124,25 +124,21 @@ impl SlabBuilder {
         self.cursor += bytes.len();
 
         let tree_hash = if bytes.len() <= cfg.inline_bytes_threshold {
-            if alg.algorithm_id() == protoarc_rule::AlgorithmId::SHA256 {
-                hash_bytes_leaf(bytes)
-            } else {
-                let mut len_buf = [0u8; 10];
-                let mut n = 0usize;
-                let mut v = bytes.len() as u64;
-                loop {
-                    let b = (v & 0x7f) as u8;
-                    v >>= 7;
-                    if v == 0 {
-                        len_buf[n] = b;
-                        n += 1;
-                        break;
-                    }
-                    len_buf[n] = b | 0x80;
+            let mut len_buf = [0u8; 10];
+            let mut n = 0usize;
+            let mut v = bytes.len() as u64;
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    len_buf[n] = b;
                     n += 1;
+                    break;
                 }
-                alg.hash_parts(&[protoarc_rule::TAG_BYTES_ROOT, &len_buf[..n], bytes])
+                len_buf[n] = b | 0x80;
+                n += 1;
             }
+            alg.hash_parts(&[protoarc_rule::TAG_BYTES_ROOT, &len_buf[..n], bytes])
         } else {
             hash_bytes_chunk_tree_dyn(alg, bytes, cfg)?
         };
