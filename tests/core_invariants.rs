@@ -8,8 +8,9 @@ use buffa_descriptor::generated::descriptor::{
 use buffa_reflect::DescriptorPool;
 use protoarc::{
     ArcError, EditOp, FieldDiff, FieldEdit, FieldMask, FieldPath, FieldValue, HashAlgorithm,
-    MapKey, NodeRef, PathStep, ProtoArc, ProtoNode, Scalar, build_4ary_merkle_tree, from_wire_raw,
-    merkle_4ary_path, to_wire_raw, verify_collection_proof, verify_proof,
+    MapKey, NodeRef, PathStep, ProofValue, ProtoArc, ProtoArcWireExt, ProtoNode, Scalar,
+    build_4ary_merkle_tree, from_wire_raw, merkle_4ary_path, to_wire_raw, verify_collection_proof,
+    verify_proof,
 };
 
 fn build_order() -> ProtoArc {
@@ -148,7 +149,7 @@ fn explicit_default_presence_is_preserved_and_distinct_from_remove() {
 
     // Merkle proofs verify for explicitly-present default values.
     let proof = with_defaults.prove(&p1).expect("prove zero scalar");
-    assert_eq!(proof.value, FieldValue::Scalar(Scalar::Int32(0)));
+    assert_eq!(proof.value, ProofValue::Scalar(Scalar::Int32(0)));
     assert!(verify_proof(with_defaults.tree_hash(), &proof));
 }
 
@@ -496,7 +497,7 @@ fn merkle_4ary_tree_256_leaves_forks_in_o_log4_n_and_verifies_proofs() {
     assert_eq!(cproof.proof.steps.len(), 5);
     assert_eq!(
         cproof.proof.value,
-        FieldValue::Scalar(Scalar::Uint64(999_999))
+        ProofValue::Scalar(Scalar::Uint64(999_999))
     );
     assert!(verify_collection_proof(forked.tree_hash(), &cproof));
     assert!(!verify_collection_proof(tree.tree_hash(), &cproof));

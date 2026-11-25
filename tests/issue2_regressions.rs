@@ -11,9 +11,10 @@ use buffa_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
 use protoarc::{
     ArcError, BlockStore, CanonicalScheme, CosmosAdr027Scheme, DecodeOptions, EditOp,
     EncodingScheme, ExactScheme, FieldDiff, FieldEdit, FieldPath, FieldValue, MapKey, MemStore,
-    NodeRef, PathStep, ProofValue, ProtoArc, ProtoNode, Scalar, SchemeError, StoreError, TreeHash,
-    WireError, build_4ary_merkle_tree, decode_node_block, encode_node_block, from_wire,
-    hash_bytes_leaf, hash_string_leaf, merkle_4ary_path, verify_collection_proof, verify_proof,
+    NodeRef, PathStep, ProofValue, ProtoArc, ProtoArcWireExt, ProtoNode, Scalar, SchemeError,
+    StoreError, TreeHash, WireError, build_4ary_merkle_tree, decode_node_block, encode_node_block,
+    from_wire, hash_bytes_leaf, hash_string_leaf, merkle_4ary_path, verify_collection_proof,
+    verify_proof,
 };
 
 fn field(
@@ -297,7 +298,7 @@ fn d1_float_exact_bits_hashing_canonical_and_store_roundtrip() {
     let pz_arc = node_f64(pos_zero_f64);
     let mut proof = pz_arc.prove(&FieldPath::fields(&[9])).unwrap();
     assert!(verify_proof(pz_arc.tree_hash(), &proof));
-    proof.value = FieldValue::Scalar(Scalar::Double(neg_zero_f64));
+    proof.value = ProofValue::Scalar(Scalar::Double(neg_zero_f64));
     assert!(!verify_proof(pz_arc.tree_hash(), &proof));
 }
 
@@ -522,15 +523,13 @@ fn defect_block_decoder_rejects_unsorted_duplicate_fields_and_map_keys() {
     // Duplicate field number (1, 1).
     let mut dup_field = Vec::new();
     dup_field.extend_from_slice(b"PAB3");
-    dup_field.push(0);
-    dup_field.extend_from_slice(&2u64.to_le_bytes());
+    dup_field.push(0x02); // c = 2
     for _ in 0..2 {
-        dup_field.extend_from_slice(&1u32.to_le_bytes());
-        dup_field.push(0x01); // VAL_SCALAR
-        dup_field.push(0x01); // SCALAR_BOOL
-        dup_field.push(1);
+        dup_field.push(0x01); // field_number = 1
+        dup_field.push(0x01); // FieldKindTag::Bool
+        dup_field.push(0x01); // true
     }
-    dup_field.extend_from_slice(&0u64.to_le_bytes());
+    dup_field.push(0x00); // u = 0
     assert!(matches!(
         decode_node_block(&dup_field),
         Err(ArcError::DecodeBlock(msg)) if msg.contains("strictly ascending")
@@ -539,15 +538,13 @@ fn defect_block_decoder_rejects_unsorted_duplicate_fields_and_map_keys() {
     // Descending field numbers (2, 1).
     let mut desc_field = Vec::new();
     desc_field.extend_from_slice(b"PAB3");
-    desc_field.push(0);
-    desc_field.extend_from_slice(&2u64.to_le_bytes());
-    for num in [2u32, 1] {
-        desc_field.extend_from_slice(&num.to_le_bytes());
-        desc_field.push(0x01);
-        desc_field.push(0x01);
-        desc_field.push(1);
+    desc_field.push(0x02); // c = 2
+    for num in [2u8, 1] {
+        desc_field.push(num);
+        desc_field.push(0x01); // FieldKindTag::Bool
+        desc_field.push(0x01); // true
     }
-    desc_field.extend_from_slice(&0u64.to_le_bytes());
+    desc_field.push(0x00); // u = 0
     assert!(matches!(
         decode_node_block(&desc_field),
         Err(ArcError::DecodeBlock(msg)) if msg.contains("strictly ascending")
@@ -556,19 +553,17 @@ fn defect_block_decoder_rejects_unsorted_duplicate_fields_and_map_keys() {
     // Duplicate/descending map keys (2, 1).
     let mut desc_map = Vec::new();
     desc_map.extend_from_slice(b"PAB3");
-    desc_map.push(0);
-    desc_map.extend_from_slice(&1u64.to_le_bytes());
-    desc_map.extend_from_slice(&1u32.to_le_bytes());
-    desc_map.push(0x06); // VAL_MAP
-    desc_map.extend_from_slice(&2u64.to_le_bytes());
+    desc_map.push(0x01); // c = 1
+    desc_map.push(0x01); // field_number = 1
+    desc_map.push(0x0F); // FieldKindTag::Map
+    desc_map.push(0x02); // map count = 2
     for k in [2i64, 1] {
-        desc_map.push(0x02); // KEY_INT
+        desc_map.push(0x02); // MapKeyTag::Int
         desc_map.extend_from_slice(&k.to_le_bytes());
-        desc_map.push(0x01); // VAL_SCALAR
-        desc_map.push(0x01); // SCALAR_BOOL
-        desc_map.push(1);
+        desc_map.push(0x01); // FieldKindTag::Bool
+        desc_map.push(0x01); // true
     }
-    desc_map.extend_from_slice(&0u64.to_le_bytes());
+    desc_map.push(0x00); // u = 0
     assert!(matches!(
         decode_node_block(&desc_map),
         Err(ArcError::DecodeBlock(msg)) if msg.contains("strictly ascending")

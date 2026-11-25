@@ -1,0 +1,1735 @@
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+
+use crate::chunk::{ChunkTreeConfig, hash_collection_root_with};
+use crate::codec::{hash_node, write_map_key};
+use crate::error::RuleError;
+use crate::hasher::{HasherSink, RuleHasher, Sha256Hasher};
+use crate::types::{
+    FieldPath, MapKey, NodeKind, PathStep, Scalar, Subscript, TreeHash, UnknownField,
+};
+use crate::view::{
+    FieldVisitor, MapEntryVisitor, MapView, NodeView, RepeatedView, UnknownVisitor, ValueVisitor,
+};
+
+/// Domain tag for deterministic keyed-map radix key derivation (internal; structure unsettled).
+const TAG_MAP_KEY: &[u8] = b"protoarc:v2:mapkey";
+
+/// Compact value representation inside a [`FieldProof`] or [`UpdateWitness`].
+///
+/// `Message` siblings and large `Bytes`/`String` siblings (`> inline_bytes_threshold`)
+/// collapse to 32-byte digests without salting.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProofValue<D = TreeHash> {
+    Scalar(Scalar),
+    BytesInline(Vec<u8>),
+    BytesDigest(D),
+    StringInline(String),
+    StringDigest(D),
+    MessageDigest(D),
+    Repeated(Vec<ProofValue<D>>),
+    Map(BTreeMap<MapKey, ProofValue<D>>),
+}
+
+impl<D> ProofValue<D> {
+    pub fn is_empty_collection(&self) -> bool {
+        match self {
+            Self::Repeated(items) => items.is_empty(),
+            Self::Map(entries) => entries.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+/// Sibling elements within a `Repeated` or `Map` field at a single proof step.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum CollectionSiblings<D = TreeHash> {
+    None,
+    Repeated {
+        prefix: Vec<ProofValue<D>>,
+        suffix: Vec<ProofValue<D>>,
+    },
+    Map {
+        entries: BTreeMap<MapKey, ProofValue<D>>,
+    },
+}
+
+/// One level of a Merkle field-inclusion proof, corresponding to one node along `FieldPath`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProofStep<D = TreeHash> {
+    pub kind: NodeKind,
+    pub step: PathStep,
+    pub sibling_fields: BTreeMap<u32, ProofValue<D>>,
+    pub collection_siblings: CollectionSiblings<D>,
+    pub unknown: Vec<UnknownField>,
+}
+
+/// Self-contained Merkle inclusion proof for a single field value at `path`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldProof<D = TreeHash> {
+    pub path: FieldPath,
+    pub value: ProofValue<D>,
+    pub steps: Vec<ProofStep<D>>,
+}
+
+/// Self-contained Merkle inclusion proof for a field inside a `MerkleCollection`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectionProof<D = TreeHash> {
+    pub len: usize,
+    pub root_hash: D,
+    pub proof: FieldProof<D>,
+}
+
+/// Absence proof for a key in a protobuf `map<K, V>` field inside a message.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum MapFieldAbsenceProof<D = TreeHash> {
+    /// The map field itself is absent from its parent message.
+    FieldAbsent {
+        /// Path from the root to the parent message containing `field_number` (empty if root).
+        parent_path: FieldPath,
+        field_number: u32,
+        sibling_fields: BTreeMap<u32, ProofValue<D>>,
+        unknown: Vec<UnknownField>,
+        parent_steps: Vec<ProofStep<D>>,
+    },
+    /// The map field is present, and its complete entry map does not contain `target_key`.
+    EntryAbsent {
+        path_to_map: FieldPath,
+        target_key: MapKey,
+        entries: BTreeMap<MapKey, ProofValue<D>>,
+        steps: Vec<ProofStep<D>>,
+    },
+}
+
+/// Provisional step inside a keyed Merkle map proof (layout unsettled per `#3`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyedMapStep<D = TreeHash> {
+    pub nibble: u8,
+    pub sibling_slots: BTreeMap<u32, ProofValue<D>>,
+}
+
+/// Provisional inclusion proof for a key in an encapsulated `MerkleMap` (layout unsettled per `#3`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyedMapInclusionProof<D = TreeHash> {
+    pub key: MapKey,
+    pub value: ProofValue<D>,
+    pub sibling_entries: BTreeMap<MapKey, ProofValue<D>>,
+    pub steps: Vec<KeyedMapStep<D>>,
+    pub len: usize,
+    pub inner_root: D,
+}
+
+/// Provisional absence proof for a key in an encapsulated `MerkleMap` (layout unsettled per `#3`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyedMapAbsenceProof<D = TreeHash> {
+    Empty,
+    EmptySlot {
+        key: MapKey,
+        steps: Vec<KeyedMapStep<D>>,
+        len: usize,
+        inner_root: D,
+    },
+    LeafMismatch {
+        key: MapKey,
+        leaf_entries: BTreeMap<MapKey, ProofValue<D>>,
+        steps: Vec<KeyedMapStep<D>>,
+        len: usize,
+        inner_root: D,
+    },
+}
+
+/// Single-path edit operation inside an [`UpdateWitness`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum WitnessOp<D = TreeHash> {
+    /// Set a field, map entry, or repeated element; `old` is `Some` if previously present or `None` if absent.
+    Set {
+        old: Option<ProofValue<D>>,
+        new: ProofValue<D>,
+    },
+    /// Insert into an absent field, absent map key, or repeated index `0..=len`.
+    Insert { new: ProofValue<D> },
+    /// Remove an existing field, map key, or repeated element at `index`.
+    Remove { old: ProofValue<D> },
+}
+
+/// Single-path update witness (wire layout unsettled per `#3`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateWitness<D = TreeHash> {
+    pub path: FieldPath,
+    pub op: WitnessOp<D>,
+    pub steps: Vec<ProofStep<D>>,
+}
+
+/// Element-level edit inside a batched [`WitnessFieldEdit::Repeated`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum WitnessElementEdit<D = TreeHash> {
+    Replace {
+        index: usize,
+        old: ProofValue<D>,
+        new: ProofValue<D>,
+    },
+    Descend {
+        index: usize,
+        node: WitnessNode<D>,
+    },
+    Remove {
+        index: usize,
+        old: ProofValue<D>,
+    },
+    InsertAfter {
+        after_index: Option<usize>,
+        new: ProofValue<D>,
+    },
+}
+
+/// Map-entry-level edit inside a batched [`WitnessFieldEdit::Map`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum WitnessMapEdit<D = TreeHash> {
+    Insert {
+        new: ProofValue<D>,
+    },
+    Replace {
+        old: ProofValue<D>,
+        new: ProofValue<D>,
+    },
+    Descend(WitnessNode<D>),
+    Remove {
+        old: ProofValue<D>,
+    },
+}
+
+/// Field-level edit inside a batched [`WitnessNode`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum WitnessFieldEdit<D = TreeHash> {
+    Leaf {
+        old: Option<ProofValue<D>>,
+        new: Option<ProofValue<D>>,
+    },
+    Descend(WitnessNode<D>),
+    Repeated {
+        old_len: usize,
+        untouched: BTreeMap<usize, ProofValue<D>>,
+        edits: Vec<WitnessElementEdit<D>>,
+    },
+    Map {
+        untouched: BTreeMap<MapKey, ProofValue<D>>,
+        edits: BTreeMap<MapKey, WitnessMapEdit<D>>,
+    },
+}
+
+/// Batched sparse update witness node (wire layout unsettled per `#3`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WitnessNode<D = TreeHash> {
+    pub kind: NodeKind,
+    pub untouched_fields: BTreeMap<u32, ProofValue<D>>,
+    pub edited_fields: BTreeMap<u32, WitnessFieldEdit<D>>,
+    pub unknown: Vec<UnknownField>,
+}
+
+/// Authenticated opening of the sole remaining sibling bucket when removing a leaf entry
+/// leaves its parent internal bucket with `sibling_slots.len() == 1` (layout unsettled per `#3`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyedMapSiblingProof<D = TreeHash> {
+    /// Sole sibling is a single-entry `Leaf` bucket, which must collapse upward.
+    SingleLeaf(BTreeMap<MapKey, ProofValue<D>>),
+    /// Sole sibling is an `Internal` bucket with 1..=16 `MessageDigest` slots (`2..=17`),
+    /// so the parent bucket remains uncollapsed.
+    InternalSlots(BTreeMap<u32, D>),
+    /// Sole sibling is a depth-64 collision `Leaf` bucket with `>= 2` entries,
+    /// so the parent bucket remains uncollapsed.
+    MultiLeaf(BTreeMap<MapKey, ProofValue<D>>),
+}
+
+/// Provisional single-key update witness for `MerkleMap` (layout unsettled per `#3`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyedMapUpdateWitness<D = TreeHash> {
+    pub key: MapKey,
+    pub old_value: Option<ProofValue<D>>,
+    pub new_value: Option<ProofValue<D>>,
+    pub sibling_entries: BTreeMap<MapKey, ProofValue<D>>,
+    pub steps: Vec<KeyedMapStep<D>>,
+    pub old_len: usize,
+    pub old_inner_root: Option<D>,
+    /// Required when removing the sole entry of a leaf under an internal bucket with
+    /// `steps.last().sibling_slots.len() == 1` (`SingleLeaf` collapses; `InternalSlots` and
+    /// depth-64 `MultiLeaf` stay uncollapsed). Must be `None` in all other cases.
+    pub sibling_proof: Option<KeyedMapSiblingProof<D>>,
+}
+
+// ── NodeView adapter over ProofValue maps ──────────────────────────────────
+
+struct ProofNodeView<'a, D> {
+    kind: NodeKind,
+    fields: &'a BTreeMap<u32, ProofValue<D>>,
+    unknown: &'a [UnknownField],
+}
+
+struct ProofRepeatedView<'a, D>(&'a [ProofValue<D>]);
+struct ProofMapView<'a, D>(&'a BTreeMap<MapKey, ProofValue<D>>);
+
+impl<D: AsRef<[u8]> + Copy> NodeView<D> for ProofNodeView<'_, D> {
+    fn kind(&self) -> NodeKind {
+        self.kind
+    }
+
+    fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+
+    fn visit_fields<V: FieldVisitor<D>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for (&field_number, value) in self.fields {
+            match value {
+                ProofValue::Scalar(s) => visitor.visit_scalar(field_number, *s)?,
+                ProofValue::BytesInline(b) => visitor.visit_bytes(field_number, b)?,
+                ProofValue::BytesDigest(d) => visitor.visit_bytes_digest(field_number, *d)?,
+                ProofValue::StringInline(s) => visitor.visit_string(field_number, s)?,
+                ProofValue::StringDigest(d) => visitor.visit_string_digest(field_number, *d)?,
+                ProofValue::MessageDigest(d) => visitor.visit_message_digest(field_number, *d)?,
+                ProofValue::Repeated(items) => {
+                    visitor.visit_repeated(field_number, &ProofRepeatedView(items))?;
+                }
+                ProofValue::Map(entries) => {
+                    visitor.visit_map(field_number, &ProofMapView(entries))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unknown_count(&self) -> usize {
+        self.unknown.len()
+    }
+
+    fn visit_unknown<V: UnknownVisitor>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for u in self.unknown {
+            visitor.visit_unknown(u.field_number, u.wire_type, &u.raw_bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl<D: AsRef<[u8]> + Copy> RepeatedView<D> for ProofRepeatedView<'_, D> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn visit_items<V: ValueVisitor<D>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for item in self.0 {
+            visit_proof_value(item, visitor)?;
+        }
+        Ok(())
+    }
+}
+
+impl<D: AsRef<[u8]> + Copy> MapView<D> for ProofMapView<'_, D> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn visit_entries<V: MapEntryVisitor<D>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for (k, v) in self.0 {
+            visitor.begin_entry(k.as_ref())?;
+            visit_proof_value(v, visitor)?;
+        }
+        Ok(())
+    }
+}
+
+fn visit_proof_value<D: AsRef<[u8]> + Copy, V: ValueVisitor<D>>(
+    value: &ProofValue<D>,
+    visitor: &mut V,
+) -> Result<(), V::Error> {
+    match value {
+        ProofValue::Scalar(s) => visitor.visit_scalar(*s),
+        ProofValue::BytesInline(b) => visitor.visit_bytes(b),
+        ProofValue::BytesDigest(d) => visitor.visit_bytes_digest(*d),
+        ProofValue::StringInline(s) => visitor.visit_string(s),
+        ProofValue::StringDigest(d) => visitor.visit_string_digest(*d),
+        ProofValue::MessageDigest(d) => visitor.visit_message_digest(*d),
+        ProofValue::Repeated(_) | ProofValue::Map(_) => Err(RuleError::NestedCollection.into()),
+    }
+}
+
+pub(crate) fn hash_proof_node<H: RuleHasher>(
+    kind: NodeKind,
+    fields: &BTreeMap<u32, ProofValue<H::Digest>>,
+    unknown: &[UnknownField],
+    cfg: &ChunkTreeConfig,
+) -> Result<H::Digest, RuleError> {
+    let view = ProofNodeView {
+        kind,
+        fields,
+        unknown,
+    };
+    hash_node::<H>(&view, cfg)
+}
+
+fn has_uniform_map_keys<D>(entries: &BTreeMap<MapKey, ProofValue<D>>) -> bool {
+    let mut first: Option<u8> = None;
+    for k in entries.keys() {
+        let rank = k.as_ref().discriminant_rank();
+        match first {
+            None => first = Some(rank),
+            Some(r) if r != rank => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+// ── Inclusion Proof Verifiers ──────────────────────────────────────────────
+
+/// Verify a SHA-256 [`FieldProof`] against an expected structural root [`TreeHash`].
+pub fn verify_proof(root: TreeHash, proof: &FieldProof<TreeHash>, cfg: &ChunkTreeConfig) -> bool {
+    let converted = FieldProof {
+        path: proof.path.clone(),
+        value: convert_proof_value(&proof.value),
+        steps: proof.steps.iter().map(convert_proof_step).collect(),
+    };
+    verify_proof_with::<Sha256Hasher>(*root.as_bytes(), &converted, cfg)
+}
+
+/// Verify a [`FieldProof`] against an expected structural root under any [`RuleHasher`].
+pub fn verify_proof_with<H: RuleHasher>(
+    root: H::Digest,
+    proof: &FieldProof<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> bool
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if proof.steps.is_empty() || proof.path.steps().len() != proof.steps.len() {
+        return false;
+    }
+
+    for (path_step, proof_step) in proof.path.steps().iter().zip(proof.steps.iter()) {
+        if path_step != &proof_step.step {
+            return false;
+        }
+    }
+
+    let mut current = proof.value.clone();
+
+    for pstep in proof.steps.iter().rev() {
+        if pstep.step.field_number == 0
+            || pstep.sibling_fields.contains_key(&pstep.step.field_number)
+        {
+            return false;
+        }
+
+        let reconstructed = match (&pstep.step.subscript, &pstep.collection_siblings) {
+            (None, CollectionSiblings::None) => current,
+            (Some(Subscript::Index(idx)), CollectionSiblings::Repeated { prefix, suffix }) => {
+                if prefix.len() != *idx {
+                    return false;
+                }
+                let mut vec = Vec::with_capacity(prefix.len() + 1 + suffix.len());
+                vec.extend(prefix.iter().cloned());
+                vec.push(current);
+                vec.extend(suffix.iter().cloned());
+                ProofValue::Repeated(vec)
+            }
+            (Some(Subscript::Key(k)), CollectionSiblings::Map { entries }) => {
+                if entries.contains_key(k) {
+                    return false;
+                }
+                let mut map = entries.clone();
+                map.insert(k.clone(), current);
+                if !has_uniform_map_keys(&map) {
+                    return false;
+                }
+                ProofValue::Map(map)
+            }
+            _ => return false,
+        };
+
+        let mut fields = pstep.sibling_fields.clone();
+        fields.insert(pstep.step.field_number, reconstructed);
+        let Ok(node_hash) = hash_proof_node::<H>(pstep.kind, &fields, &pstep.unknown, cfg) else {
+            return false;
+        };
+        current = ProofValue::MessageDigest(node_hash);
+    }
+
+    matches!(current, ProofValue::MessageDigest(h) if h == root)
+}
+
+/// Verify a SHA-256 [`CollectionProof`] against an expected `MerkleCollection` root.
+pub fn verify_collection_proof(
+    collection_root: TreeHash,
+    proof: &CollectionProof<TreeHash>,
+    cfg: &ChunkTreeConfig,
+) -> bool {
+    let converted = CollectionProof {
+        len: proof.len,
+        root_hash: *proof.root_hash.as_bytes(),
+        proof: FieldProof {
+            path: proof.proof.path.clone(),
+            value: convert_proof_value(&proof.proof.value),
+            steps: proof.proof.steps.iter().map(convert_proof_step).collect(),
+        },
+    };
+    verify_collection_proof_with::<Sha256Hasher>(*collection_root.as_bytes(), &converted, cfg)
+}
+
+/// Verify a [`CollectionProof`] against an expected collection root under any [`RuleHasher`].
+pub fn verify_collection_proof_with<H: RuleHasher>(
+    collection_root: H::Digest,
+    proof: &CollectionProof<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> bool
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if proof.len == 0 {
+        return false;
+    }
+    let Ok(expected) = hash_collection_root_with::<H>(proof.len, Some(proof.root_hash)) else {
+        return false;
+    };
+    if expected != collection_root {
+        return false;
+    }
+    verify_proof_with::<H>(proof.root_hash, &proof.proof, cfg)
+}
+
+// ── Map Field Absence Proof Verifier ───────────────────────────────────────
+
+/// Verify absence of a key in a protobuf `map<K, V>` field inside a message.
+pub fn verify_map_field_absence(
+    root: TreeHash,
+    proof: &MapFieldAbsenceProof<TreeHash>,
+    cfg: &ChunkTreeConfig,
+) -> bool {
+    let converted = match proof {
+        MapFieldAbsenceProof::FieldAbsent {
+            parent_path,
+            field_number,
+            sibling_fields,
+            unknown,
+            parent_steps,
+        } => MapFieldAbsenceProof::FieldAbsent {
+            parent_path: parent_path.clone(),
+            field_number: *field_number,
+            sibling_fields: sibling_fields
+                .iter()
+                .map(|(k, v)| (*k, convert_proof_value(v)))
+                .collect(),
+            unknown: unknown.clone(),
+            parent_steps: parent_steps.iter().map(convert_proof_step).collect(),
+        },
+        MapFieldAbsenceProof::EntryAbsent {
+            path_to_map,
+            target_key,
+            entries,
+            steps,
+        } => MapFieldAbsenceProof::EntryAbsent {
+            path_to_map: path_to_map.clone(),
+            target_key: target_key.clone(),
+            entries: entries
+                .iter()
+                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
+                .collect(),
+            steps: steps.iter().map(convert_proof_step).collect(),
+        },
+    };
+    verify_map_field_absence_with::<Sha256Hasher>(*root.as_bytes(), &converted, cfg)
+}
+
+/// Verify absence of a key in a protobuf `map<K, V>` field under any [`RuleHasher`].
+pub fn verify_map_field_absence_with<H: RuleHasher>(
+    root: H::Digest,
+    proof: &MapFieldAbsenceProof<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> bool
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    match proof {
+        MapFieldAbsenceProof::FieldAbsent {
+            parent_path,
+            field_number,
+            sibling_fields,
+            unknown,
+            parent_steps,
+        } => {
+            if *field_number == 0 || sibling_fields.contains_key(field_number) {
+                return false;
+            }
+            let Ok(parent_hash) =
+                hash_proof_node::<H>(NodeKind::Message, sibling_fields, unknown, cfg)
+            else {
+                return false;
+            };
+            if parent_path.is_empty() {
+                return parent_steps.is_empty() && parent_hash == root;
+            }
+            let fp = FieldProof {
+                path: parent_path.clone(),
+                value: ProofValue::MessageDigest(parent_hash),
+                steps: parent_steps.clone(),
+            };
+            verify_proof_with::<H>(root, &fp, cfg)
+        }
+        MapFieldAbsenceProof::EntryAbsent {
+            path_to_map,
+            target_key,
+            entries,
+            steps,
+        } => {
+            if entries.is_empty() || entries.contains_key(target_key) {
+                return false;
+            }
+            if let Some(last) = path_to_map.steps().last()
+                && last.subscript.is_some()
+            {
+                return false;
+            }
+            let target_rank = target_key.as_ref().discriminant_rank();
+            if entries
+                .keys()
+                .any(|k| k.as_ref().discriminant_rank() != target_rank)
+            {
+                return false;
+            }
+            let fp = FieldProof {
+                path: path_to_map.clone(),
+                value: ProofValue::Map(entries.clone()),
+                steps: steps.clone(),
+            };
+            verify_proof_with::<H>(root, &fp, cfg)
+        }
+    }
+}
+
+// ── Keyed Map Inclusion / Absence / Update Verifiers (Provisional) ─────────
+
+/// Deterministic radix digest of a `MapKey` for provisional `MerkleMap` lookup/proofs.
+pub fn keyed_map_radix<H: RuleHasher>(key: &MapKey) -> H::Digest {
+    let mut sink = HasherSink::<H>::new();
+    sink.0.update(TAG_MAP_KEY);
+    let _ = write_map_key(key.as_ref(), &mut sink);
+    sink.finalize()
+}
+
+#[inline]
+fn nibble_at(bytes: &[u8], depth: usize) -> Option<u8> {
+    let byte_idx = depth / 2;
+    let b = *bytes.get(byte_idx)?;
+    if depth.is_multiple_of(2) {
+        Some(b >> 4)
+    } else {
+        Some(b & 0x0f)
+    }
+}
+
+/// Verify a provisional `MerkleMap` inclusion proof (SHA-256).
+pub fn verify_keyed_map_inclusion(
+    root: TreeHash,
+    proof: &KeyedMapInclusionProof<TreeHash>,
+    cfg: &ChunkTreeConfig,
+) -> bool {
+    let converted = KeyedMapInclusionProof {
+        key: proof.key.clone(),
+        value: convert_proof_value(&proof.value),
+        sibling_entries: proof
+            .sibling_entries
+            .iter()
+            .map(|(k, v)| (k.clone(), convert_proof_value(v)))
+            .collect(),
+        steps: proof.steps.iter().map(convert_km_step).collect(),
+        len: proof.len,
+        inner_root: *proof.inner_root.as_bytes(),
+    };
+    verify_keyed_map_inclusion_with::<Sha256Hasher>(*root.as_bytes(), &converted, cfg)
+}
+
+/// Verify a provisional `MerkleMap` inclusion proof under any [`RuleHasher`].
+pub fn verify_keyed_map_inclusion_with<H: RuleHasher>(
+    root: H::Digest,
+    proof: &KeyedMapInclusionProof<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> bool
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if proof.len == 0 || proof.sibling_entries.contains_key(&proof.key) {
+        return false;
+    }
+    let Ok(expected_root) = hash_collection_root_with::<H>(proof.len, Some(proof.inner_root))
+    else {
+        return false;
+    };
+    if expected_root != root {
+        return false;
+    }
+
+    let rk = keyed_map_radix::<H>(&proof.key);
+    if !validate_km_steps(rk.as_ref(), &proof.steps) {
+        return false;
+    }
+
+    let mut entries = proof.sibling_entries.clone();
+    entries.insert(proof.key.clone(), proof.value.clone());
+    if !has_uniform_map_keys(&entries) {
+        return false;
+    }
+    let mut leaf_fields = BTreeMap::new();
+    leaf_fields.insert(1u32, ProofValue::Map(entries));
+    let Ok(leaf_hash) = hash_proof_node::<H>(NodeKind::Bucket, &leaf_fields, &[], cfg) else {
+        return false;
+    };
+
+    let Some(computed_inner) = walk_km_steps_up::<H>(leaf_hash, &proof.steps, cfg) else {
+        return false;
+    };
+    computed_inner == proof.inner_root
+}
+
+/// Verify a provisional `MerkleMap` absence proof (SHA-256).
+pub fn verify_keyed_map_absence(
+    root: TreeHash,
+    proof: &KeyedMapAbsenceProof<TreeHash>,
+    cfg: &ChunkTreeConfig,
+) -> bool {
+    let converted = match proof {
+        KeyedMapAbsenceProof::Empty => KeyedMapAbsenceProof::Empty,
+        KeyedMapAbsenceProof::EmptySlot {
+            key,
+            steps,
+            len,
+            inner_root,
+        } => KeyedMapAbsenceProof::EmptySlot {
+            key: key.clone(),
+            steps: steps.iter().map(convert_km_step).collect(),
+            len: *len,
+            inner_root: *inner_root.as_bytes(),
+        },
+        KeyedMapAbsenceProof::LeafMismatch {
+            key,
+            leaf_entries,
+            steps,
+            len,
+            inner_root,
+        } => KeyedMapAbsenceProof::LeafMismatch {
+            key: key.clone(),
+            leaf_entries: leaf_entries
+                .iter()
+                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
+                .collect(),
+            steps: steps.iter().map(convert_km_step).collect(),
+            len: *len,
+            inner_root: *inner_root.as_bytes(),
+        },
+    };
+    verify_keyed_map_absence_with::<Sha256Hasher>(*root.as_bytes(), &converted, cfg)
+}
+
+/// Verify a provisional `MerkleMap` absence proof under any [`RuleHasher`].
+pub fn verify_keyed_map_absence_with<H: RuleHasher>(
+    root: H::Digest,
+    proof: &KeyedMapAbsenceProof<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> bool
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    match proof {
+        KeyedMapAbsenceProof::Empty => {
+            hash_collection_root_with::<H>(0, None).is_ok_and(|h| h == root)
+        }
+        KeyedMapAbsenceProof::EmptySlot {
+            key,
+            steps,
+            len,
+            inner_root,
+        } => {
+            if *len == 0 || steps.is_empty() {
+                return false;
+            }
+            let Ok(expected_root) = hash_collection_root_with::<H>(*len, Some(*inner_root)) else {
+                return false;
+            };
+            if expected_root != root {
+                return false;
+            }
+            let rk = keyed_map_radix::<H>(key);
+            if !validate_km_steps(rk.as_ref(), steps) {
+                return false;
+            }
+            let Some((last, parent_steps)) = steps.split_last() else {
+                return false;
+            };
+            if last.sibling_slots.is_empty() || !valid_km_slots(&last.sibling_slots) {
+                return false;
+            }
+            let slot = u32::from(last.nibble) + 2;
+            if last.sibling_slots.contains_key(&slot) {
+                return false;
+            }
+            let Ok(mut cur) = hash_proof_node::<H>(NodeKind::Bucket, &last.sibling_slots, &[], cfg)
+            else {
+                return false;
+            };
+            let Some(computed_inner) = walk_km_steps_up::<H>(cur, parent_steps, cfg) else {
+                return false;
+            };
+            cur = computed_inner;
+            cur == *inner_root
+        }
+        KeyedMapAbsenceProof::LeafMismatch {
+            key,
+            leaf_entries,
+            steps,
+            len,
+            inner_root,
+        } => {
+            if *len == 0 || leaf_entries.is_empty() || leaf_entries.contains_key(key) {
+                return false;
+            }
+            let Ok(expected_root) = hash_collection_root_with::<H>(*len, Some(*inner_root)) else {
+                return false;
+            };
+            if expected_root != root {
+                return false;
+            }
+            let rk = keyed_map_radix::<H>(key);
+            if !validate_km_steps(rk.as_ref(), steps) {
+                return false;
+            }
+            for k in leaf_entries.keys() {
+                let other_rk = keyed_map_radix::<H>(k);
+                for (depth, step) in steps.iter().enumerate() {
+                    if nibble_at(other_rk.as_ref(), depth) != Some(step.nibble) {
+                        return false;
+                    }
+                }
+            }
+            let mut leaf_fields = BTreeMap::new();
+            leaf_fields.insert(1u32, ProofValue::Map(leaf_entries.clone()));
+            let Ok(leaf_hash) = hash_proof_node::<H>(NodeKind::Bucket, &leaf_fields, &[], cfg)
+            else {
+                return false;
+            };
+            let Some(computed_inner) = walk_km_steps_up::<H>(leaf_hash, steps, cfg) else {
+                return false;
+            };
+            computed_inner == *inner_root
+        }
+    }
+}
+
+fn valid_km_slots<D>(slots: &BTreeMap<u32, ProofValue<D>>) -> bool {
+    slots.keys().all(|&s| (2..=17).contains(&s))
+}
+
+fn validate_km_steps<D>(radix: &[u8], steps: &[KeyedMapStep<D>]) -> bool {
+    for (depth, step) in steps.iter().enumerate() {
+        if step.nibble >= 16 || nibble_at(radix, depth) != Some(step.nibble) {
+            return false;
+        }
+        let slot = u32::from(step.nibble) + 2;
+        if step.sibling_slots.contains_key(&slot) || !valid_km_slots(&step.sibling_slots) {
+            return false;
+        }
+    }
+    true
+}
+
+fn walk_km_steps_up<H: RuleHasher>(
+    mut cur: H::Digest,
+    steps: &[KeyedMapStep<H::Digest>],
+    cfg: &ChunkTreeConfig,
+) -> Option<H::Digest>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    for step in steps.iter().rev() {
+        let slot = u32::from(step.nibble) + 2;
+        let mut fields = step.sibling_slots.clone();
+        fields.insert(slot, ProofValue::MessageDigest(cur));
+        cur = hash_proof_node::<H>(NodeKind::Bucket, &fields, &[], cfg).ok()?;
+    }
+    Some(cur)
+}
+
+// ── Single-Path & Batched Update Witness Verifiers ─────────────────────────
+
+/// Verify a single-path [`UpdateWitness`] against `old_root` (SHA-256) and compute the new root.
+pub fn verify_and_update_root_sha256(
+    old_root: TreeHash,
+    witness: &UpdateWitness<TreeHash>,
+    cfg: &ChunkTreeConfig,
+) -> Result<TreeHash, RuleError> {
+    let converted = UpdateWitness {
+        path: witness.path.clone(),
+        op: match &witness.op {
+            WitnessOp::Set { old, new } => WitnessOp::Set {
+                old: old.as_ref().map(convert_proof_value),
+                new: convert_proof_value(new),
+            },
+            WitnessOp::Insert { new } => WitnessOp::Insert {
+                new: convert_proof_value(new),
+            },
+            WitnessOp::Remove { old } => WitnessOp::Remove {
+                old: convert_proof_value(old),
+            },
+        },
+        steps: witness.steps.iter().map(convert_proof_step).collect(),
+    };
+    let next = verify_and_update_root::<Sha256Hasher>(*old_root.as_bytes(), &converted, cfg)?;
+    Ok(TreeHash::sha256(next))
+}
+
+/// Verify a single-path [`UpdateWitness`] against `old_root` under `H` and compute the new root.
+pub fn verify_and_update_root<H: RuleHasher>(
+    old_root: H::Digest,
+    witness: &UpdateWitness<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> Result<H::Digest, RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if witness.steps.is_empty() || witness.path.steps().len() != witness.steps.len() {
+        return Err(RuleError::WitnessMismatch);
+    }
+    for (p, s) in witness.path.steps().iter().zip(witness.steps.iter()) {
+        if p != &s.step
+            || s.step.field_number == 0
+            || s.sibling_fields.contains_key(&s.step.field_number)
+        {
+            return Err(RuleError::WitnessMismatch);
+        }
+    }
+
+    let (leaf_step, ancestors) = witness
+        .steps
+        .split_last()
+        .ok_or(RuleError::WitnessMismatch)?;
+
+    let (old_leaf_opt, new_leaf_opt) = match &witness.op {
+        WitnessOp::Set { old, new } => {
+            let next = if new.is_empty_collection() {
+                None
+            } else {
+                Some(new.clone())
+            };
+            (old.clone(), next)
+        }
+        WitnessOp::Insert { new } => {
+            let next = if new.is_empty_collection() {
+                None
+            } else {
+                Some(new.clone())
+            };
+            (None, next)
+        }
+        WitnessOp::Remove { old } => (Some(old.clone()), None),
+    };
+
+    let (mut old_cur, mut new_cur) =
+        apply_leaf_step::<H>(leaf_step, old_leaf_opt, new_leaf_opt, cfg)?;
+
+    for step in ancestors.iter().rev() {
+        if step.step.subscript.is_some() {
+            let mut old_fields = step.sibling_fields.clone();
+            let mut new_fields = step.sibling_fields.clone();
+            let old_col = reconstruct_collection_step(
+                &step.step,
+                &step.collection_siblings,
+                Some(ProofValue::MessageDigest(old_cur)),
+            )?;
+            let new_col = reconstruct_collection_step(
+                &step.step,
+                &step.collection_siblings,
+                Some(ProofValue::MessageDigest(new_cur)),
+            )?;
+            if let Some(v) = old_col {
+                old_fields.insert(step.step.field_number, v);
+            }
+            if let Some(v) = new_col {
+                new_fields.insert(step.step.field_number, v);
+            }
+            old_cur = hash_proof_node::<H>(step.kind, &old_fields, &step.unknown, cfg)?;
+            new_cur = hash_proof_node::<H>(step.kind, &new_fields, &step.unknown, cfg)?;
+        } else {
+            let mut old_fields = step.sibling_fields.clone();
+            old_fields.insert(step.step.field_number, ProofValue::MessageDigest(old_cur));
+            let mut new_fields = step.sibling_fields.clone();
+            new_fields.insert(step.step.field_number, ProofValue::MessageDigest(new_cur));
+            old_cur = hash_proof_node::<H>(step.kind, &old_fields, &step.unknown, cfg)?;
+            new_cur = hash_proof_node::<H>(step.kind, &new_fields, &step.unknown, cfg)?;
+        }
+    }
+
+    if old_cur != old_root {
+        return Err(RuleError::WitnessMismatch);
+    }
+    Ok(new_cur)
+}
+
+fn apply_leaf_step<H: RuleHasher>(
+    step: &ProofStep<H::Digest>,
+    old_val: Option<ProofValue<H::Digest>>,
+    new_val: Option<ProofValue<H::Digest>>,
+    cfg: &ChunkTreeConfig,
+) -> Result<(H::Digest, H::Digest), RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    let mut old_fields = step.sibling_fields.clone();
+    let mut new_fields = step.sibling_fields.clone();
+
+    match (&step.step.subscript, &step.collection_siblings) {
+        (None, CollectionSiblings::None) => {
+            if let Some(v) = old_val {
+                old_fields.insert(step.step.field_number, v);
+            }
+            if let Some(v) = new_val {
+                new_fields.insert(step.step.field_number, v);
+            }
+        }
+        (Some(Subscript::Index(_)), CollectionSiblings::Repeated { .. })
+        | (Some(Subscript::Key(_)), CollectionSiblings::Map { .. }) => {
+            if let Some(v) =
+                reconstruct_collection_step(&step.step, &step.collection_siblings, old_val)?
+            {
+                old_fields.insert(step.step.field_number, v);
+            }
+            if let Some(v) =
+                reconstruct_collection_step(&step.step, &step.collection_siblings, new_val)?
+            {
+                new_fields.insert(step.step.field_number, v);
+            }
+        }
+        _ => return Err(RuleError::WitnessMismatch),
+    }
+
+    let old_hash = hash_proof_node::<H>(step.kind, &old_fields, &step.unknown, cfg)?;
+    let new_hash = hash_proof_node::<H>(step.kind, &new_fields, &step.unknown, cfg)?;
+    Ok((old_hash, new_hash))
+}
+
+fn reconstruct_collection_step<D: Clone>(
+    step: &PathStep,
+    siblings: &CollectionSiblings<D>,
+    val: Option<ProofValue<D>>,
+) -> Result<Option<ProofValue<D>>, RuleError> {
+    match (&step.subscript, siblings) {
+        (Some(Subscript::Index(idx)), CollectionSiblings::Repeated { prefix, suffix }) => {
+            if prefix.len() != *idx {
+                return Err(RuleError::WitnessMismatch);
+            }
+            let mut vec =
+                Vec::with_capacity(prefix.len() + usize::from(val.is_some()) + suffix.len());
+            vec.extend(prefix.iter().cloned());
+            if let Some(v) = val {
+                vec.push(v);
+            }
+            vec.extend(suffix.iter().cloned());
+            if vec.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(ProofValue::Repeated(vec)))
+            }
+        }
+        (Some(Subscript::Key(k)), CollectionSiblings::Map { entries }) => {
+            if entries.contains_key(k) {
+                return Err(RuleError::WitnessMismatch);
+            }
+            let mut map = entries.clone();
+            if let Some(v) = val {
+                map.insert(k.clone(), v);
+            }
+            if !has_uniform_map_keys(&map) {
+                return Err(RuleError::NonUniformMapKeyType);
+            }
+            if map.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(ProofValue::Map(map)))
+            }
+        }
+        _ => Err(RuleError::WitnessMismatch),
+    }
+}
+
+/// Verify a batched [`WitnessNode`] against `old_root` (SHA-256) and compute the new root.
+pub fn verify_and_update_batch_sha256(
+    old_root: TreeHash,
+    witness: &WitnessNode<TreeHash>,
+    cfg: &ChunkTreeConfig,
+) -> Result<TreeHash, RuleError> {
+    let converted = convert_witness_node(witness);
+    let next = verify_and_update_batch::<Sha256Hasher>(*old_root.as_bytes(), &converted, cfg)?;
+    Ok(TreeHash::sha256(next))
+}
+
+/// Verify a batched [`WitnessNode`] against `old_root` under `H` and compute the new root.
+pub fn verify_and_update_batch<H: RuleHasher>(
+    old_root: H::Digest,
+    witness: &WitnessNode<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> Result<H::Digest, RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    let (computed_old, computed_new) = eval_witness_node::<H>(witness, cfg)?;
+    if computed_old != old_root {
+        return Err(RuleError::WitnessMismatch);
+    }
+    Ok(computed_new)
+}
+
+fn eval_witness_node<H: RuleHasher>(
+    node: &WitnessNode<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> Result<(H::Digest, H::Digest), RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    let mut old_fields = node.untouched_fields.clone();
+    let mut new_fields = node.untouched_fields.clone();
+
+    for (&field_number, edit) in &node.edited_fields {
+        if field_number == 0 || node.untouched_fields.contains_key(&field_number) {
+            return Err(RuleError::WitnessMismatch);
+        }
+        match edit {
+            WitnessFieldEdit::Leaf { old, new } => {
+                if let Some(v) = old {
+                    old_fields.insert(field_number, v.clone());
+                }
+                if let Some(v) = new
+                    && !v.is_empty_collection()
+                {
+                    new_fields.insert(field_number, v.clone());
+                }
+            }
+            WitnessFieldEdit::Descend(child) => {
+                let (oh, nh) = eval_witness_node::<H>(child, cfg)?;
+                old_fields.insert(field_number, ProofValue::MessageDigest(oh));
+                new_fields.insert(field_number, ProofValue::MessageDigest(nh));
+            }
+            WitnessFieldEdit::Repeated {
+                old_len,
+                untouched,
+                edits,
+            } => {
+                let mut old_slots: Vec<Option<ProofValue<H::Digest>>> = vec![None; *old_len];
+                for (&idx, v) in untouched {
+                    if idx >= *old_len || old_slots[idx].is_some() {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+                    old_slots[idx] = Some(v.clone());
+                }
+                let mut new_slots: Vec<Option<ProofValue<H::Digest>>> = old_slots.clone();
+                let mut inserts_after: BTreeMap<Option<usize>, Vec<ProofValue<H::Digest>>> =
+                    BTreeMap::new();
+
+                for ed in edits {
+                    match ed {
+                        WitnessElementEdit::Replace { index, old, new } => {
+                            if *index >= *old_len
+                                || old_slots[*index].is_some()
+                                || untouched.contains_key(index)
+                            {
+                                return Err(RuleError::WitnessMismatch);
+                            }
+                            old_slots[*index] = Some(old.clone());
+                            new_slots[*index] = Some(new.clone());
+                        }
+                        WitnessElementEdit::Descend { index, node: sub } => {
+                            if *index >= *old_len
+                                || old_slots[*index].is_some()
+                                || untouched.contains_key(index)
+                            {
+                                return Err(RuleError::WitnessMismatch);
+                            }
+                            let (oh, nh) = eval_witness_node::<H>(sub, cfg)?;
+                            old_slots[*index] = Some(ProofValue::MessageDigest(oh));
+                            new_slots[*index] = Some(ProofValue::MessageDigest(nh));
+                        }
+                        WitnessElementEdit::Remove { index, old } => {
+                            if *index >= *old_len
+                                || old_slots[*index].is_some()
+                                || untouched.contains_key(index)
+                            {
+                                return Err(RuleError::WitnessMismatch);
+                            }
+                            old_slots[*index] = Some(old.clone());
+                            new_slots[*index] = None;
+                        }
+                        WitnessElementEdit::InsertAfter { after_index, new } => {
+                            if let Some(idx) = after_index
+                                && *idx >= *old_len
+                            {
+                                return Err(RuleError::WitnessMismatch);
+                            }
+                            inserts_after
+                                .entry(*after_index)
+                                .or_default()
+                                .push(new.clone());
+                        }
+                    }
+                }
+
+                let mut old_vec = Vec::with_capacity(*old_len);
+                for slot in old_slots {
+                    old_vec.push(slot.ok_or(RuleError::WitnessMismatch)?);
+                }
+                if !old_vec.is_empty() {
+                    old_fields.insert(field_number, ProofValue::Repeated(old_vec));
+                }
+
+                let mut new_vec = Vec::new();
+                if let Some(front) = inserts_after.remove(&None) {
+                    new_vec.extend(front);
+                }
+                for (idx, slot) in new_slots.into_iter().enumerate() {
+                    if let Some(v) = slot {
+                        new_vec.push(v);
+                    }
+                    if let Some(after) = inserts_after.remove(&Some(idx)) {
+                        new_vec.extend(after);
+                    }
+                }
+                if !new_vec.is_empty() {
+                    new_fields.insert(field_number, ProofValue::Repeated(new_vec));
+                }
+            }
+            WitnessFieldEdit::Map { untouched, edits } => {
+                let mut old_map = untouched.clone();
+                let mut new_map = untouched.clone();
+                for (k, ed) in edits {
+                    if untouched.contains_key(k) {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+                    match ed {
+                        WitnessMapEdit::Insert { new } => {
+                            new_map.insert(k.clone(), new.clone());
+                        }
+                        WitnessMapEdit::Replace { old, new } => {
+                            old_map.insert(k.clone(), old.clone());
+                            new_map.insert(k.clone(), new.clone());
+                        }
+                        WitnessMapEdit::Descend(sub) => {
+                            let (oh, nh) = eval_witness_node::<H>(sub, cfg)?;
+                            old_map.insert(k.clone(), ProofValue::MessageDigest(oh));
+                            new_map.insert(k.clone(), ProofValue::MessageDigest(nh));
+                        }
+                        WitnessMapEdit::Remove { old } => {
+                            old_map.insert(k.clone(), old.clone());
+                        }
+                    }
+                }
+                if !has_uniform_map_keys(&old_map) || !has_uniform_map_keys(&new_map) {
+                    return Err(RuleError::NonUniformMapKeyType);
+                }
+                if !old_map.is_empty() {
+                    old_fields.insert(field_number, ProofValue::Map(old_map));
+                }
+                if !new_map.is_empty() {
+                    new_fields.insert(field_number, ProofValue::Map(new_map));
+                }
+            }
+        }
+    }
+
+    let old_hash = hash_proof_node::<H>(node.kind, &old_fields, &node.unknown, cfg)?;
+    let new_hash = hash_proof_node::<H>(node.kind, &new_fields, &node.unknown, cfg)?;
+    Ok((old_hash, new_hash))
+}
+
+/// Verify and apply a provisional single-key `MerkleMap` update witness.
+pub fn verify_and_update_keyed_map_sha256(
+    old_root: TreeHash,
+    witness: &KeyedMapUpdateWitness<TreeHash>,
+    cfg: &ChunkTreeConfig,
+) -> Result<TreeHash, RuleError> {
+    let converted = KeyedMapUpdateWitness {
+        key: witness.key.clone(),
+        old_value: witness.old_value.as_ref().map(convert_proof_value),
+        new_value: witness.new_value.as_ref().map(convert_proof_value),
+        sibling_entries: witness
+            .sibling_entries
+            .iter()
+            .map(|(k, v)| (k.clone(), convert_proof_value(v)))
+            .collect(),
+        steps: witness.steps.iter().map(convert_km_step).collect(),
+        old_len: witness.old_len,
+        old_inner_root: witness.old_inner_root.map(|h| *h.as_bytes()),
+        sibling_proof: witness.sibling_proof.as_ref().map(convert_km_sibling_proof),
+    };
+    let next = verify_and_update_keyed_map::<Sha256Hasher>(*old_root.as_bytes(), &converted, cfg)?;
+    Ok(TreeHash::sha256(next))
+}
+
+/// Verify and apply a provisional single-key `MerkleMap` update witness under `H`.
+pub fn verify_and_update_keyed_map<H: RuleHasher>(
+    old_root: H::Digest,
+    witness: &KeyedMapUpdateWitness<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> Result<H::Digest, RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if witness.sibling_entries.contains_key(&witness.key) {
+        return Err(RuleError::WitnessMismatch);
+    }
+
+    let expected_old_root =
+        hash_collection_root_with::<H>(witness.old_len, witness.old_inner_root)?;
+    if expected_old_root != old_root {
+        return Err(RuleError::WitnessMismatch);
+    }
+
+    let rk = keyed_map_radix::<H>(&witness.key);
+    if !validate_km_steps(rk.as_ref(), &witness.steps) {
+        return Err(RuleError::WitnessMismatch);
+    }
+
+    // Verify old state matches witness.old_inner_root when non-empty.
+    if witness.old_len > 0 {
+        let old_inner = witness.old_inner_root.ok_or(RuleError::WitnessMismatch)?;
+        let mut old_entries = witness.sibling_entries.clone();
+        if let Some(ref ov) = witness.old_value {
+            old_entries.insert(witness.key.clone(), ov.clone());
+        }
+        let computed_old_inner = if old_entries.is_empty() {
+            // Absent key hitting an empty slot at the deepest step.
+            let (last, parent_steps) = witness
+                .steps
+                .split_last()
+                .ok_or(RuleError::WitnessMismatch)?;
+            if last.sibling_slots.is_empty() {
+                return Err(RuleError::WitnessMismatch);
+            }
+            let slot_hash = hash_proof_node::<H>(NodeKind::Bucket, &last.sibling_slots, &[], cfg)?;
+            walk_km_steps_up::<H>(slot_hash, parent_steps, cfg).ok_or(RuleError::WitnessMismatch)?
+        } else {
+            let mut leaf_fields = BTreeMap::new();
+            leaf_fields.insert(1u32, ProofValue::Map(old_entries));
+            let leaf_hash = hash_proof_node::<H>(NodeKind::Bucket, &leaf_fields, &[], cfg)?;
+            walk_km_steps_up::<H>(leaf_hash, &witness.steps, cfg)
+                .ok_or(RuleError::WitnessMismatch)?
+        };
+        if computed_old_inner != old_inner {
+            return Err(RuleError::WitnessMismatch);
+        }
+    } else if witness.old_value.is_some()
+        || !witness.sibling_entries.is_empty()
+        || !witness.steps.is_empty()
+    {
+        return Err(RuleError::WitnessMismatch);
+    }
+
+    let new_len = match (&witness.old_value, &witness.new_value) {
+        (None, Some(_)) => witness.old_len + 1,
+        (Some(_), None) => witness
+            .old_len
+            .checked_sub(1)
+            .ok_or(RuleError::WitnessMismatch)?,
+        (Some(_), Some(_)) => witness.old_len,
+        (None, None) => witness.old_len,
+    };
+
+    if new_len == 0 {
+        if witness.sibling_proof.is_some() {
+            return Err(RuleError::WitnessMismatch);
+        }
+        return hash_collection_root_with::<H>(0, None);
+    }
+
+    if witness.old_value.is_none() && witness.new_value.is_none() {
+        if witness.sibling_proof.is_some() {
+            return Err(RuleError::WitnessMismatch);
+        }
+        return hash_collection_root_with::<H>(new_len, witness.old_inner_root);
+    }
+
+    // Build the updated leaf / collapsed radix path for `new_entries`.
+    let mut new_entries = witness.sibling_entries.clone();
+    if let Some(ref nv) = witness.new_value {
+        new_entries.insert(witness.key.clone(), nv.clone());
+    }
+    if !has_uniform_map_keys(&new_entries) {
+        return Err(RuleError::NonUniformMapKeyType);
+    }
+
+    let is_leaf_emptying_removal =
+        witness.old_value.is_some() && witness.new_value.is_none() && new_entries.is_empty();
+    let needs_sole_sibling_proof = is_leaf_emptying_removal
+        && witness
+            .steps
+            .last()
+            .is_some_and(|last| last.sibling_slots.len() == 1);
+    if witness.sibling_proof.is_some() != needs_sole_sibling_proof {
+        return Err(RuleError::WitnessMismatch);
+    }
+
+    let new_inner = build_km_subtree_from_entries::<H>(
+        &witness.key,
+        &new_entries,
+        &witness.steps,
+        witness.sibling_proof.as_ref(),
+        new_len,
+        cfg,
+    )?;
+    hash_collection_root_with::<H>(new_len, Some(new_inner))
+}
+
+fn build_km_subtree_from_entries<H: RuleHasher>(
+    key: &MapKey,
+    entries: &BTreeMap<MapKey, ProofValue<H::Digest>>,
+    steps: &[KeyedMapStep<H::Digest>],
+    sibling_proof: Option<&KeyedMapSiblingProof<H::Digest>>,
+    new_len: usize,
+    cfg: &ChunkTreeConfig,
+) -> Result<H::Digest, RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if entries.is_empty() {
+        // Removing the sole entry at a leaf under an internal node: authenticate sole sibling
+        // via `sibling_proof` (collapsing `SingleLeaf`, preserving `InternalSlots`/`MultiLeaf`).
+        let Some((last, parent_steps)) = steps.split_last() else {
+            return Err(RuleError::WitnessMismatch);
+        };
+        if last.sibling_slots.is_empty() {
+            return Err(RuleError::WitnessMismatch);
+        }
+        if let Some(proof) = sibling_proof {
+            if last.sibling_slots.len() != 1 {
+                return Err(RuleError::WitnessMismatch);
+            }
+            let (&sib_slot, sib_slot_val) = last
+                .sibling_slots
+                .iter()
+                .next()
+                .ok_or(RuleError::WitnessMismatch)?;
+            let sib_nib = u8::try_from(sib_slot.checked_sub(2).ok_or(RuleError::WitnessMismatch)?)
+                .map_err(|_| RuleError::WitnessMismatch)?;
+            if sib_nib >= 16 {
+                return Err(RuleError::WitnessMismatch);
+            }
+
+            match proof {
+                KeyedMapSiblingProof::SingleLeaf(sib_entries) => {
+                    if sib_entries.len() != 1
+                        || sib_entries.contains_key(key)
+                        || !has_uniform_map_keys(sib_entries)
+                    {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+                    let sib_key = sib_entries
+                        .keys()
+                        .next()
+                        .ok_or(RuleError::WitnessMismatch)?;
+                    let sib_rk = keyed_map_radix::<H>(sib_key);
+                    for (d, st) in parent_steps.iter().enumerate() {
+                        if nibble_at(sib_rk.as_ref(), d) != Some(st.nibble) {
+                            return Err(RuleError::WitnessMismatch);
+                        }
+                    }
+                    if nibble_at(sib_rk.as_ref(), parent_steps.len()) != Some(sib_nib) {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+
+                    let mut sib_leaf_fields = BTreeMap::new();
+                    sib_leaf_fields.insert(1u32, ProofValue::Map(sib_entries.clone()));
+                    let sib_leaf_hash =
+                        hash_proof_node::<H>(NodeKind::Bucket, &sib_leaf_fields, &[], cfg)?;
+                    if *sib_slot_val != ProofValue::MessageDigest(sib_leaf_hash) {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+
+                    // Collapse `last` and any ancestor chain that only had this single child.
+                    let collapse_end = parent_steps
+                        .iter()
+                        .rposition(|s| !s.sibling_slots.is_empty())
+                        .map_or(0, |i| i + 1);
+                    if (new_len == 1) != (collapse_end == 0) {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+                    return walk_km_steps_up::<H>(
+                        sib_leaf_hash,
+                        &parent_steps[..collapse_end],
+                        cfg,
+                    )
+                    .ok_or(RuleError::WitnessMismatch);
+                }
+                KeyedMapSiblingProof::InternalSlots(slots) => {
+                    if steps.len() >= 64
+                        || new_len < 2
+                        || slots.is_empty()
+                        || slots.len() > 16
+                        || !slots.keys().all(|&s| (2..=17).contains(&s))
+                    {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+                    let mut sib_fields = BTreeMap::new();
+                    for (&s, &d) in slots {
+                        sib_fields.insert(s, ProofValue::MessageDigest(d));
+                    }
+                    let sib_hash = hash_proof_node::<H>(NodeKind::Bucket, &sib_fields, &[], cfg)?;
+                    if *sib_slot_val != ProofValue::MessageDigest(sib_hash) {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+                    let cur =
+                        hash_proof_node::<H>(NodeKind::Bucket, &last.sibling_slots, &[], cfg)?;
+                    return walk_km_steps_up::<H>(cur, parent_steps, cfg)
+                        .ok_or(RuleError::WitnessMismatch);
+                }
+                KeyedMapSiblingProof::MultiLeaf(sib_entries) => {
+                    if steps.len() != 64
+                        || new_len < 2
+                        || sib_entries.len() < 2
+                        || sib_entries.contains_key(key)
+                        || !has_uniform_map_keys(sib_entries)
+                    {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+                    for sib_key in sib_entries.keys() {
+                        let sib_rk = keyed_map_radix::<H>(sib_key);
+                        for (d, st) in parent_steps.iter().enumerate() {
+                            if nibble_at(sib_rk.as_ref(), d) != Some(st.nibble) {
+                                return Err(RuleError::WitnessMismatch);
+                            }
+                        }
+                        if nibble_at(sib_rk.as_ref(), parent_steps.len()) != Some(sib_nib) {
+                            return Err(RuleError::WitnessMismatch);
+                        }
+                    }
+                    let mut sib_leaf_fields = BTreeMap::new();
+                    sib_leaf_fields.insert(1u32, ProofValue::Map(sib_entries.clone()));
+                    let sib_leaf_hash =
+                        hash_proof_node::<H>(NodeKind::Bucket, &sib_leaf_fields, &[], cfg)?;
+                    if *sib_slot_val != ProofValue::MessageDigest(sib_leaf_hash) {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+                    let cur =
+                        hash_proof_node::<H>(NodeKind::Bucket, &last.sibling_slots, &[], cfg)?;
+                    return walk_km_steps_up::<H>(cur, parent_steps, cfg)
+                        .ok_or(RuleError::WitnessMismatch);
+                }
+            }
+        }
+
+        if last.sibling_slots.len() == 1 || new_len < 2 {
+            return Err(RuleError::WitnessMismatch);
+        }
+        let cur = hash_proof_node::<H>(NodeKind::Bucket, &last.sibling_slots, &[], cfg)?;
+        return walk_km_steps_up::<H>(cur, parent_steps, cfg).ok_or(RuleError::WitnessMismatch);
+    }
+
+    let sub_hash = hash_km_entries_at_depth::<H>(entries, steps.len(), cfg)?;
+    if entries.len() == 1 {
+        let collapse_end = steps
+            .iter()
+            .rposition(|s| !s.sibling_slots.is_empty())
+            .map_or(0, |i| i + 1);
+        return walk_km_steps_up::<H>(sub_hash, &steps[..collapse_end], cfg)
+            .ok_or(RuleError::WitnessMismatch);
+    }
+    walk_km_steps_up::<H>(sub_hash, steps, cfg).ok_or(RuleError::WitnessMismatch)
+}
+
+fn hash_km_entries_at_depth<H: RuleHasher>(
+    entries: &BTreeMap<MapKey, ProofValue<H::Digest>>,
+    depth: usize,
+    cfg: &ChunkTreeConfig,
+) -> Result<H::Digest, RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if entries.len() <= 1 || depth >= 64 {
+        let mut leaf_fields = BTreeMap::new();
+        leaf_fields.insert(1u32, ProofValue::Map(entries.clone()));
+        return hash_proof_node::<H>(NodeKind::Bucket, &leaf_fields, &[], cfg);
+    }
+    let mut buckets: BTreeMap<u8, BTreeMap<MapKey, ProofValue<H::Digest>>> = BTreeMap::new();
+    for (k, v) in entries {
+        let rk = keyed_map_radix::<H>(k);
+        let nib = nibble_at(rk.as_ref(), depth).ok_or(RuleError::WitnessMismatch)?;
+        buckets.entry(nib).or_default().insert(k.clone(), v.clone());
+    }
+    let mut slots = BTreeMap::new();
+    for (nib, sub) in buckets {
+        let child_hash = hash_km_entries_at_depth::<H>(&sub, depth + 1, cfg)?;
+        slots.insert(u32::from(nib) + 2, ProofValue::MessageDigest(child_hash));
+    }
+    hash_proof_node::<H>(NodeKind::Bucket, &slots, &[], cfg)
+}
+
+// ── TreeHash -> [u8; 32] conversion helpers for SHA-256 wrappers ───────────
+
+fn convert_proof_value(v: &ProofValue<TreeHash>) -> ProofValue<[u8; 32]> {
+    match v {
+        ProofValue::Scalar(s) => ProofValue::Scalar(*s),
+        ProofValue::BytesInline(b) => ProofValue::BytesInline(b.clone()),
+        ProofValue::BytesDigest(d) => ProofValue::BytesDigest(*d.as_bytes()),
+        ProofValue::StringInline(s) => ProofValue::StringInline(s.clone()),
+        ProofValue::StringDigest(d) => ProofValue::StringDigest(*d.as_bytes()),
+        ProofValue::MessageDigest(d) => ProofValue::MessageDigest(*d.as_bytes()),
+        ProofValue::Repeated(items) => {
+            ProofValue::Repeated(items.iter().map(convert_proof_value).collect())
+        }
+        ProofValue::Map(entries) => ProofValue::Map(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn convert_proof_step(s: &ProofStep<TreeHash>) -> ProofStep<[u8; 32]> {
+    ProofStep {
+        kind: s.kind,
+        step: s.step.clone(),
+        sibling_fields: s
+            .sibling_fields
+            .iter()
+            .map(|(k, v)| (*k, convert_proof_value(v)))
+            .collect(),
+        collection_siblings: match &s.collection_siblings {
+            CollectionSiblings::None => CollectionSiblings::None,
+            CollectionSiblings::Repeated { prefix, suffix } => CollectionSiblings::Repeated {
+                prefix: prefix.iter().map(convert_proof_value).collect(),
+                suffix: suffix.iter().map(convert_proof_value).collect(),
+            },
+            CollectionSiblings::Map { entries } => CollectionSiblings::Map {
+                entries: entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), convert_proof_value(v)))
+                    .collect(),
+            },
+        },
+        unknown: s.unknown.clone(),
+    }
+}
+
+fn convert_km_step(s: &KeyedMapStep<TreeHash>) -> KeyedMapStep<[u8; 32]> {
+    KeyedMapStep {
+        nibble: s.nibble,
+        sibling_slots: s
+            .sibling_slots
+            .iter()
+            .map(|(k, v)| (*k, convert_proof_value(v)))
+            .collect(),
+    }
+}
+
+fn convert_km_sibling_proof(p: &KeyedMapSiblingProof<TreeHash>) -> KeyedMapSiblingProof<[u8; 32]> {
+    match p {
+        KeyedMapSiblingProof::SingleLeaf(m) => KeyedMapSiblingProof::SingleLeaf(
+            m.iter()
+                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
+                .collect(),
+        ),
+        KeyedMapSiblingProof::InternalSlots(slots) => KeyedMapSiblingProof::InternalSlots(
+            slots.iter().map(|(&s, d)| (s, *d.as_bytes())).collect(),
+        ),
+        KeyedMapSiblingProof::MultiLeaf(m) => KeyedMapSiblingProof::MultiLeaf(
+            m.iter()
+                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn convert_witness_node(n: &WitnessNode<TreeHash>) -> WitnessNode<[u8; 32]> {
+    WitnessNode {
+        kind: n.kind,
+        untouched_fields: n
+            .untouched_fields
+            .iter()
+            .map(|(k, v)| (*k, convert_proof_value(v)))
+            .collect(),
+        edited_fields: n
+            .edited_fields
+            .iter()
+            .map(|(k, ed)| (*k, convert_witness_field_edit(ed)))
+            .collect(),
+        unknown: n.unknown.clone(),
+    }
+}
+
+fn convert_witness_field_edit(ed: &WitnessFieldEdit<TreeHash>) -> WitnessFieldEdit<[u8; 32]> {
+    match ed {
+        WitnessFieldEdit::Leaf { old, new } => WitnessFieldEdit::Leaf {
+            old: old.as_ref().map(convert_proof_value),
+            new: new.as_ref().map(convert_proof_value),
+        },
+        WitnessFieldEdit::Descend(n) => WitnessFieldEdit::Descend(convert_witness_node(n)),
+        WitnessFieldEdit::Repeated {
+            old_len,
+            untouched,
+            edits,
+        } => WitnessFieldEdit::Repeated {
+            old_len: *old_len,
+            untouched: untouched
+                .iter()
+                .map(|(k, v)| (*k, convert_proof_value(v)))
+                .collect(),
+            edits: edits.iter().map(convert_witness_elem_edit).collect(),
+        },
+        WitnessFieldEdit::Map { untouched, edits } => WitnessFieldEdit::Map {
+            untouched: untouched
+                .iter()
+                .map(|(k, v)| (k.clone(), convert_proof_value(v)))
+                .collect(),
+            edits: edits
+                .iter()
+                .map(|(k, v)| (k.clone(), convert_witness_map_edit(v)))
+                .collect(),
+        },
+    }
+}
+
+fn convert_witness_elem_edit(ed: &WitnessElementEdit<TreeHash>) -> WitnessElementEdit<[u8; 32]> {
+    match ed {
+        WitnessElementEdit::Replace { index, old, new } => WitnessElementEdit::Replace {
+            index: *index,
+            old: convert_proof_value(old),
+            new: convert_proof_value(new),
+        },
+        WitnessElementEdit::Descend { index, node } => WitnessElementEdit::Descend {
+            index: *index,
+            node: convert_witness_node(node),
+        },
+        WitnessElementEdit::Remove { index, old } => WitnessElementEdit::Remove {
+            index: *index,
+            old: convert_proof_value(old),
+        },
+        WitnessElementEdit::InsertAfter { after_index, new } => WitnessElementEdit::InsertAfter {
+            after_index: *after_index,
+            new: convert_proof_value(new),
+        },
+    }
+}
+
+fn convert_witness_map_edit(ed: &WitnessMapEdit<TreeHash>) -> WitnessMapEdit<[u8; 32]> {
+    match ed {
+        WitnessMapEdit::Insert { new } => WitnessMapEdit::Insert {
+            new: convert_proof_value(new),
+        },
+        WitnessMapEdit::Replace { old, new } => WitnessMapEdit::Replace {
+            old: convert_proof_value(old),
+            new: convert_proof_value(new),
+        },
+        WitnessMapEdit::Descend(n) => WitnessMapEdit::Descend(convert_witness_node(n)),
+        WitnessMapEdit::Remove { old } => WitnessMapEdit::Remove {
+            old: convert_proof_value(old),
+        },
+    }
+}

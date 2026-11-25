@@ -9,7 +9,9 @@ use bytes::Bytes;
 use memmap2::{Mmap, MmapOptions};
 use thiserror::Error;
 
-use crate::digest::{TreeHash, hash_bytes_leaf};
+use protoarc_rule::{ChunkTreeConfig, HasherAlg, Sha256Alg, TreeHash, hash_bytes_chunk_tree_dyn};
+
+use crate::digest::{hash_bytes_leaf, provisional_chunk_config};
 
 const ALIGNMENT: usize = 8;
 
@@ -29,6 +31,8 @@ pub enum SlabError {
     },
     #[error("leaf offset {offset} is not {ALIGNMENT}-byte aligned")]
     UnalignedOffset { offset: usize },
+    #[error("invalid chunk configuration: {0}")]
+    Rule(#[from] protoarc_rule::RuleError),
 }
 
 /// Lightweight handle returned by `SlabBuilder` before sealing into a `SlabPin`.
@@ -49,8 +53,6 @@ pub struct SlabBuilder {
 
 impl SlabBuilder {
     /// Create a new builder backed by a temporary file in the OS temp directory.
-    /// On Unix systems the file is unlinked immediately after creation so the OS
-    /// reclaims its storage automatically once all `SlabPin` handles drop.
     pub fn new() -> Result<Self, SlabError> {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
@@ -81,9 +83,6 @@ impl SlabBuilder {
     }
 
     /// Create a new builder backed by an explicit file path (created or truncated).
-    ///
-    /// Unlike [`Self::new`], sealing an explicit-path slab leaves the caller's file
-    /// permissions unchanged so the path can later be rewritten or removed by the caller.
     pub fn at_path(path: impl AsRef<Path>) -> Result<Self, SlabError> {
         let file = OpenOptions::new()
             .read(true)
@@ -98,8 +97,20 @@ impl SlabBuilder {
         })
     }
 
-    /// Append a byte slice at the next 8-byte-aligned offset and return its `LeafRef`.
+    /// Append a byte slice at the next 8-byte-aligned offset and return its `LeafRef`
+    /// hashed under SHA-256 and [`provisional_chunk_config`].
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<LeafRef, SlabError> {
+        self.push_bytes_with(bytes, &Sha256Alg::new(), &provisional_chunk_config())
+    }
+
+    /// Append a byte slice at the next 8-byte-aligned offset, hashing under `alg` and `cfg`.
+    pub fn push_bytes_with(
+        &mut self,
+        bytes: &[u8],
+        alg: &dyn HasherAlg,
+        cfg: &ChunkTreeConfig,
+    ) -> Result<LeafRef, SlabError> {
+        cfg.validate()?;
         let rem = self.cursor % ALIGNMENT;
         if rem != 0 {
             let pad = ALIGNMENT - rem;
@@ -112,7 +123,30 @@ impl SlabBuilder {
         self.file.write_all(bytes)?;
         self.cursor += bytes.len();
 
-        let tree_hash = hash_bytes_leaf(bytes);
+        let tree_hash = if bytes.len() <= cfg.inline_bytes_threshold {
+            if alg.algorithm_id() == protoarc_rule::AlgorithmId::SHA256 {
+                hash_bytes_leaf(bytes)
+            } else {
+                let mut len_buf = [0u8; 10];
+                let mut n = 0usize;
+                let mut v = bytes.len() as u64;
+                loop {
+                    let b = (v & 0x7f) as u8;
+                    v >>= 7;
+                    if v == 0 {
+                        len_buf[n] = b;
+                        n += 1;
+                        break;
+                    }
+                    len_buf[n] = b | 0x80;
+                    n += 1;
+                }
+                alg.hash_parts(&[protoarc_rule::TAG_BYTES_ROOT, &len_buf[..n], bytes])
+            }
+        } else {
+            hash_bytes_chunk_tree_dyn(alg, bytes, cfg)?
+        };
+
         Ok(LeafRef {
             offset,
             len: bytes.len(),
@@ -139,17 +173,14 @@ impl SlabBuilder {
     }
 
     /// Seal the slab into an immutable, read-only (`PROT_READ`) `SlabPin`.
-    /// The writable file descriptor is closed upon sealing.
     pub fn seal(mut self) -> Result<Arc<SlabPin>, SlabError> {
         let logical_len = self.cursor;
         if self.cursor == 0 {
-            // Ensure the backing file is non-empty so `mmap` succeeds on all platforms.
             let zeros = [0u8; ALIGNMENT];
             self.file.write_all(&zeros)?;
         }
         self.file.flush()?;
 
-        // Only mark anonymous temp inodes read-only; leave explicit caller paths untouched.
         if self.is_temp
             && let Ok(meta) = self.file.metadata()
         {
@@ -160,10 +191,6 @@ impl SlabBuilder {
 
         // SAFETY: `memmap2::MmapOptions::map` requires that the backing file is not mutated
         // or truncated while the mapping is live.
-        // - For `SlabBuilder::new()` on Unix, the file was created with `O_EXCL` and unlinked
-        //   immediately, marked read-only, and its sole writable fd is dropped below.
-        // - For `SlabBuilder::at_path`, the caller is responsible for ensuring no external
-        //   process mutates or truncates the backing path while any `SlabPin` is live.
         let mmap = unsafe { MmapOptions::new().map(&self.file)? };
         drop(self.file);
 
@@ -225,7 +252,6 @@ impl SlabPin {
         })
     }
 
-    /// Logical byte length written to the slab prior to sealing.
     pub fn len(&self) -> usize {
         self.logical_len
     }
@@ -234,12 +260,10 @@ impl SlabPin {
         self.logical_len == 0
     }
 
-    /// Base pointer of the read-only memory mapping (page-aligned, hence 8-byte aligned).
     pub fn as_ptr(&self) -> *const u8 {
         self.mmap.as_ptr()
     }
 
-    /// View the entire logical slab as a read-only byte slice.
     pub fn as_bytes(&self) -> &[u8] {
         &self.mmap[..self.logical_len]
     }
@@ -301,7 +325,7 @@ impl FrozenLeaf {
         self.len == 0
     }
 
-    /// Domain-separated [`TreeHash`] (`protoarc:v2:bytes`) of this leaf.
+    /// Domain-separated [`TreeHash`] of this leaf.
     pub fn tree_hash(&self) -> TreeHash {
         self.tree_hash
     }
@@ -316,13 +340,7 @@ impl FrozenLeaf {
         &self.slab.mmap[self.offset..self.offset + self.len]
     }
 
-    /// Zero-copy `buffa::MessageView<'a>` borrowing directly from the read-only `SlabPin`.
-    pub fn as_buffa_view<'a, M: buffa::MessageView<'a>>(&'a self) -> Result<M, buffa::DecodeError> {
-        M::decode_view(self.as_bytes())
-    }
-
-    /// Zero-copy 8-byte-aligned `&[f64]` view if the leaf length is a multiple of 8,
-    /// the underlying address is properly aligned, and the host is little-endian.
+    /// Zero-copy 8-byte-aligned `&[f64]` view if aligned and host is little-endian.
     pub fn as_f64_slice(&self) -> Option<&[f64]> {
         #[cfg(not(target_endian = "little"))]
         {
@@ -342,15 +360,12 @@ impl FrozenLeaf {
             }
             let count = bytes.len() / std::mem::size_of::<f64>();
             // SAFETY: `bytes` borrows from immutable `PROT_READ` `Mmap` alive for `'_`,
-            // pointer alignment to `align_of::<f64>()` and exact multiple length were verified,
-            // little-endian byte order matches `push_f64_slice`, and every 8-byte bit pattern
-            // is a valid `f64`.
+            // pointer alignment and multiple length were verified, and every 8-byte pattern is valid `f64`.
             Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f64>(), count) })
         }
     }
 
-    /// Zero-copy 8-byte-aligned `&[u64]` view if the leaf length is a multiple of 8,
-    /// the underlying address is properly aligned, and the host is little-endian.
+    /// Zero-copy 8-byte-aligned `&[u64]` view if aligned and host is little-endian.
     pub fn as_u64_slice(&self) -> Option<&[u64]> {
         #[cfg(not(target_endian = "little"))]
         {
@@ -370,9 +385,7 @@ impl FrozenLeaf {
             }
             let count = bytes.len() / std::mem::size_of::<u64>();
             // SAFETY: `bytes` borrows from immutable `PROT_READ` `Mmap` alive for `'_`,
-            // pointer alignment to `align_of::<u64>()` and exact multiple length were verified,
-            // little-endian byte order matches `push_u64_slice`, and every 8-byte bit pattern
-            // is a valid `u64`.
+            // pointer alignment and multiple length were verified, and every 8-byte pattern is valid `u64`.
             Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>(), count) })
         }
     }

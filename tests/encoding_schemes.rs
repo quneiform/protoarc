@@ -10,8 +10,8 @@ use buffa_reflect::{
     DescriptorPool, DynamicMessage, MapKey as ReflectMapKey, MessageDescriptor, Value,
 };
 use protoarc::{
-    CanonicalScheme, CosmosAdr027Scheme, EncodingScheme, ExactScheme, ProtoArc, ProtoNode,
-    SchemeError, WireError,
+    CanonicalScheme, CosmosAdr027Scheme, EncodingScheme, ExactScheme, ProtoArc, ProtoArcWireExt,
+    ProtoNode, SchemeError, WireError,
 };
 use sha2::{Digest, Sha256};
 

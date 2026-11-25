@@ -1,0 +1,557 @@
+#[cfg(feature = "alloc")]
+use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use core::cmp::Ordering;
+use core::fmt;
+
+use crate::error::RuleError;
+
+/// Named hash algorithm tags.
+///
+/// Only `Sha256 = 1` is defined; naming of additional algorithms remains open/unsettled.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum HashAlgorithm {
+    /// SHA-256 (32-byte output).
+    Sha256 = 1,
+}
+
+impl HashAlgorithm {
+    /// Decode a `HashAlgorithm` from its 1-byte discriminant.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Sha256),
+            _ => None,
+        }
+    }
+
+    /// Short canonical lowercase name for display formatting.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+        }
+    }
+}
+
+/// Opaque non-zero 1-byte algorithm identifier allowing multi-algorithm parameterization
+/// without prematurely naming algorithms beyond SHA-256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AlgorithmId(u8);
+
+impl AlgorithmId {
+    /// Identifier for SHA-256 (`1`).
+    pub const SHA256: Self = Self(HashAlgorithm::Sha256 as u8);
+
+    /// Construct an `AlgorithmId` from a non-zero byte.
+    pub const fn from_u8(v: u8) -> Result<Self, RuleError> {
+        if v == 0 {
+            Err(RuleError::InvalidAlgorithmId(v))
+        } else {
+            Ok(Self(v))
+        }
+    }
+
+    /// Raw 1-byte identifier.
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+
+    /// Convert to a named [`HashAlgorithm`] if defined.
+    pub const fn try_hash_algorithm(self) -> Option<HashAlgorithm> {
+        HashAlgorithm::from_u8(self.0)
+    }
+}
+
+impl From<HashAlgorithm> for AlgorithmId {
+    fn from(alg: HashAlgorithm) -> Self {
+        Self(alg as u8)
+    }
+}
+
+impl fmt::Display for AlgorithmId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.try_hash_algorithm() {
+            Some(alg) => f.write_str(alg.as_str()),
+            None => write!(f, "alg({})", self.0),
+        }
+    }
+}
+
+/// Structural kind of a node, domain-separated in its [`TreeHash`] and stored-block magic.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(u8)]
+pub enum NodeKind {
+    /// A protobuf message node (domain tag `protoarc:v2:message`, magic `PAB3`).
+    #[default]
+    Message = 0,
+    /// An internal Merkle bucket node (domain tag `protoarc:v2:bucket`, magic `PABB`).
+    Bucket = 1,
+}
+
+impl NodeKind {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Message),
+            1 => Some(Self::Bucket),
+            _ => None,
+        }
+    }
+
+    /// Literal domain-separation tag fed directly into the hasher before `body`.
+    pub const fn domain_tag(self) -> &'static [u8] {
+        match self {
+            Self::Message => b"protoarc:v2:message",
+            Self::Bucket => b"protoarc:v2:bucket",
+        }
+    }
+
+    /// 4-byte stored-block magic prefix preceding the identical `body`.
+    pub const fn block_magic(self) -> &'static [u8; 4] {
+        match self {
+            Self::Message => b"PAB3",
+            Self::Bucket => b"PABB",
+        }
+    }
+
+    /// Decode `NodeKind` from a 4-byte stored-block magic prefix.
+    pub fn from_block_magic(magic: &[u8]) -> Option<Self> {
+        if magic == b"PAB3" {
+            Some(Self::Message)
+        } else if magic == b"PABB" {
+            Some(Self::Bucket)
+        } else {
+            None
+        }
+    }
+}
+
+/// Algorithm-tagged 32-byte structural tree hash of a node, collection, or leaf.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TreeHash {
+    algorithm: AlgorithmId,
+    bytes: [u8; 32],
+}
+
+impl TreeHash {
+    /// All-zero SHA-256 sentinel hash.
+    pub const ZERO: Self = Self::sha256([0u8; 32]);
+
+    /// Construct a SHA-256 `TreeHash` from raw 32-byte digest output.
+    pub const fn sha256(bytes: [u8; 32]) -> Self {
+        Self {
+            algorithm: AlgorithmId::SHA256,
+            bytes,
+        }
+    }
+
+    /// Construct a `TreeHash` with an explicit [`HashAlgorithm`] tag and 32-byte payload.
+    pub const fn new(algorithm: HashAlgorithm, bytes: [u8; 32]) -> Self {
+        Self {
+            algorithm: AlgorithmId(algorithm as u8),
+            bytes,
+        }
+    }
+
+    /// Construct a `TreeHash` with an explicit [`AlgorithmId`] and 32-byte payload.
+    pub const fn with_algorithm_id(algorithm: AlgorithmId, bytes: [u8; 32]) -> Self {
+        Self { algorithm, bytes }
+    }
+
+    /// Returns the named [`HashAlgorithm`] if defined (`Sha256`), or `None` for unnamed IDs.
+    pub const fn try_algorithm(&self) -> Option<HashAlgorithm> {
+        self.algorithm.try_hash_algorithm()
+    }
+
+    /// Returns the named [`HashAlgorithm`] for SHA-256 hashes.
+    ///
+    /// # Panics
+    /// Panics if this `TreeHash` carries an unnamed custom [`AlgorithmId`]; use
+    /// [`Self::try_algorithm`] or [`Self::algorithm_id`] when handling non-SHA-256 IDs.
+    pub const fn algorithm(&self) -> HashAlgorithm {
+        match self.algorithm.try_hash_algorithm() {
+            Some(alg) => alg,
+            None => panic!("TreeHash holds an unnamed AlgorithmId; use algorithm_id()"),
+        }
+    }
+
+    /// Returns the [`AlgorithmId`] used to compute this `TreeHash`.
+    pub const fn algorithm_id(&self) -> AlgorithmId {
+        self.algorithm
+    }
+
+    /// The raw 32-byte hash output.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for TreeHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TreeHash({}:", self.algorithm)?;
+        for b in &self.bytes[..6] {
+            write!(f, "{b:02x}")?;
+        }
+        write!(f, "..)")
+    }
+}
+
+impl fmt::Display for TreeHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:", self.algorithm)?;
+        for b in &self.bytes {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Protobuf scalar value.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scalar {
+    Bool(bool),
+    Int32(i32),
+    Int64(i64),
+    Uint32(u32),
+    Uint64(u64),
+    Float(f32),
+    Double(f64),
+    Enum(i32),
+}
+
+impl Scalar {
+    /// Returns `true` if this scalar equals its canonical implicit-presence default value.
+    ///
+    /// For `Float` and `Double`, only all-bits-zero (`+0.0`) is the default; `-0.0` and
+    /// NaN bit patterns are non-default values.
+    pub fn is_default(&self) -> bool {
+        match *self {
+            Self::Bool(v) => !v,
+            Self::Int32(v) => v == 0,
+            Self::Int64(v) => v == 0,
+            Self::Uint32(v) => v == 0,
+            Self::Uint64(v) => v == 0,
+            Self::Float(v) => v.to_bits() == 0,
+            Self::Double(v) => v.to_bits() == 0,
+            Self::Enum(v) => v == 0,
+        }
+    }
+}
+
+/// 1-byte field value kind tag `k` in the unified `body` layout (`0x01..=0x0F`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FieldKindTag {
+    Bool = 0x01,
+    Int32 = 0x02,
+    Int64 = 0x03,
+    Uint32 = 0x04,
+    Uint64 = 0x05,
+    Float = 0x06,
+    Double = 0x07,
+    Enum = 0x08,
+    BytesInline = 0x09,
+    BytesTree = 0x0A,
+    StringInline = 0x0B,
+    StringTree = 0x0C,
+    Message = 0x0D,
+    Repeated = 0x0E,
+    Map = 0x0F,
+}
+
+impl FieldKindTag {
+    pub const fn from_u8(v: u8) -> Result<Self, RuleError> {
+        match v {
+            0x01 => Ok(Self::Bool),
+            0x02 => Ok(Self::Int32),
+            0x03 => Ok(Self::Int64),
+            0x04 => Ok(Self::Uint32),
+            0x05 => Ok(Self::Uint64),
+            0x06 => Ok(Self::Float),
+            0x07 => Ok(Self::Double),
+            0x08 => Ok(Self::Enum),
+            0x09 => Ok(Self::BytesInline),
+            0x0A => Ok(Self::BytesTree),
+            0x0B => Ok(Self::StringInline),
+            0x0C => Ok(Self::StringTree),
+            0x0D => Ok(Self::Message),
+            0x0E => Ok(Self::Repeated),
+            0x0F => Ok(Self::Map),
+            _ => Err(RuleError::InvalidFieldKindTag(v)),
+        }
+    }
+}
+
+/// 1-byte map key tag in the unified `body` layout (`0x01..=0x04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MapKeyTag {
+    Bool = 0x01,
+    Int = 0x02,
+    Uint = 0x03,
+    String = 0x04,
+}
+
+impl MapKeyTag {
+    pub const fn from_u8(v: u8) -> Result<Self, RuleError> {
+        match v {
+            0x01 => Ok(Self::Bool),
+            0x02 => Ok(Self::Int),
+            0x03 => Ok(Self::Uint),
+            0x04 => Ok(Self::String),
+            _ => Err(RuleError::InvalidMapKeyTag(v)),
+        }
+    }
+}
+
+/// Zero-copy borrowed canonical protobuf map key.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MapKeyRef<'a> {
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    String(&'a str),
+}
+
+impl MapKeyRef<'_> {
+    #[inline]
+    pub const fn discriminant_rank(&self) -> u8 {
+        match self {
+            Self::Bool(_) => 0,
+            Self::Int(_) => 1,
+            Self::Uint(_) => 2,
+            Self::String(_) => 3,
+        }
+    }
+}
+
+impl Ord for MapKeyRef<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::Uint(a), Self::Uint(b)) => a.cmp(b),
+            (Self::String(a), Self::String(b)) => a.cmp(b),
+            _ => self.discriminant_rank().cmp(&other.discriminant_rank()),
+        }
+    }
+}
+
+impl PartialOrd for MapKeyRef<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Owned canonical protobuf map key (ordered deterministically for canonical hashing).
+#[cfg(feature = "alloc")]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapKey {
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    String(String),
+}
+
+#[cfg(feature = "alloc")]
+impl MapKey {
+    /// Borrow this key as a [`MapKeyRef`].
+    pub fn as_ref(&self) -> MapKeyRef<'_> {
+        match self {
+            Self::Bool(v) => MapKeyRef::Bool(*v),
+            Self::Int(v) => MapKeyRef::Int(*v),
+            Self::Uint(v) => MapKeyRef::Uint(*v),
+            Self::String(s) => MapKeyRef::String(s.as_str()),
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn to_owned_from_ref(r: MapKeyRef<'_>) -> Self {
+        match r {
+            MapKeyRef::Bool(v) => Self::Bool(v),
+            MapKeyRef::Int(v) => Self::Int(v),
+            MapKeyRef::Uint(v) => Self::Uint(v),
+            MapKeyRef::String(s) => Self::String(s.to_owned()),
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<bool> for MapKey {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<i64> for MapKey {
+    fn from(v: i64) -> Self {
+        Self::Int(v)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<i32> for MapKey {
+    fn from(v: i32) -> Self {
+        Self::Int(i64::from(v))
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<u64> for MapKey {
+    fn from(v: u64) -> Self {
+        Self::Uint(v)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<u32> for MapKey {
+    fn from(v: u32) -> Self {
+        Self::Uint(u64::from(v))
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<&str> for MapKey {
+    fn from(v: &str) -> Self {
+        Self::String(v.to_owned())
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<String> for MapKey {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+
+/// Protobuf wire type (for unknown-field preservation and wire encoding).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum WireType {
+    Varint = 0,
+    Fixed64 = 1,
+    LengthDelimited = 2,
+    Fixed32 = 5,
+}
+
+impl WireType {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Varint),
+            1 => Some(Self::Fixed64),
+            2 => Some(Self::LengthDelimited),
+            5 => Some(Self::Fixed32),
+            _ => None,
+        }
+    }
+}
+
+/// Preserved unknown field in wire order for faithful raw wire round-trips.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownField {
+    pub field_number: u32,
+    pub wire_type: WireType,
+    pub raw_bytes: Vec<u8>,
+}
+
+#[cfg(feature = "alloc")]
+impl UnknownField {
+    pub fn new(field_number: u32, wire_type: WireType, raw_bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            field_number,
+            wire_type,
+            raw_bytes: raw_bytes.into(),
+        }
+    }
+}
+
+/// Element selector on a repeated or map field, aligned 1-to-1 with
+/// `buf.validate.FieldPathElement.subscript`.
+#[cfg(feature = "alloc")]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Subscript {
+    Index(usize),
+    Key(MapKey),
+}
+
+/// One step in a protobuf field path: a field number with an optional subscript.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PathStep {
+    pub field_number: u32,
+    pub subscript: Option<Subscript>,
+}
+
+#[cfg(feature = "alloc")]
+impl PathStep {
+    pub fn field(field_number: u32) -> Self {
+        Self {
+            field_number,
+            subscript: None,
+        }
+    }
+
+    pub fn index(field_number: u32, index: usize) -> Self {
+        Self {
+            field_number,
+            subscript: Some(Subscript::Index(index)),
+        }
+    }
+
+    pub fn key(field_number: u32, key: impl Into<MapKey>) -> Self {
+        Self {
+            field_number,
+            subscript: Some(Subscript::Key(key.into())),
+        }
+    }
+}
+
+/// A numbered protobuf field path (mirrors `buf.validate.FieldPath`).
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FieldPath {
+    steps: Vec<PathStep>,
+}
+
+#[cfg(feature = "alloc")]
+impl FieldPath {
+    pub fn new(steps: Vec<PathStep>) -> Self {
+        Self { steps }
+    }
+
+    /// Convenience constructor for a path of plain field numbers (no subscripts).
+    pub fn fields(numbers: &[u32]) -> Self {
+        Self {
+            steps: numbers.iter().copied().map(PathStep::field).collect(),
+        }
+    }
+
+    pub fn steps(&self) -> &[PathStep] {
+        &self.steps
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    /// Returns `true` if `self` and `other` overlap — i.e., one is a prefix of the other.
+    pub fn overlaps(&self, other: &FieldPath) -> bool {
+        for (a, b) in self.steps.iter().zip(other.steps.iter()) {
+            if a.field_number != b.field_number {
+                return false;
+            }
+            match (&a.subscript, &b.subscript) {
+                (Some(sa), Some(sb)) if sa != sb => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+}

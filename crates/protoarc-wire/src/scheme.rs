@@ -2,19 +2,13 @@
 //! (`encode` over `DynamicMessage`, `encode_node` over `ProtoNode`).
 //!
 //! Each scheme implements [`EncodingScheme`] with a stable name and version:
-//! - [`ExactScheme`] (`protoarc.encoding.Exact` `1.0.0`): accepts any well-formed protobuf
-//!   wire encoding (including unknown fields at message level, rejecting unknown fields inside
-//!   map entries) and encodes using the descriptor.
-//! - [`CanonicalScheme`] (`protoarc.encoding.Canonical` `1.0.0`): enforces the 8 canonical
-//!   encoding rules recursively in a single descriptor-guided pass, rejecting unknown fields
-//!   at any depth. Under `Canonical`, implicit-presence `float`/`double` defaults are
-//!   all-bits-zero (`+0.0`) only; `-0.0` and distinct NaN bit patterns are written as-is.
-//! - [`CosmosAdr027Scheme`] (`protoarc.encoding.CosmosAdr027` `1.0.0`): implements Cosmos
-//!   ADR-027 deterministic protobuf serialization (ascending field numbers, minimal varints,
-//!   packed repeated scalars, proto3 default omission matching gogoproto, no unknown fields,
-//!   opaque `bytes`, and rejecting map fields per ADR-027).
+//! - [`ExactScheme`] (`protoarc.encoding.Exact` `1.0.0`)
+//! - [`CanonicalScheme`] (`protoarc.encoding.Canonical` `1.0.0`)
+//! - [`CosmosAdr027Scheme`] (`protoarc.encoding.CosmosAdr027` `1.0.0`)
+//! - [`ImplementationScheme`] (`protoarc.encoding.Implementation` `1.0.0`)
 //! - Callers may also implement [`EncodingScheme`] directly for custom schemes.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use buffa::encoding::encode_varint;
@@ -24,9 +18,10 @@ use buffa_reflect::{
 };
 use thiserror::Error;
 
-use crate::digest::NodeKind;
-use crate::node::{NodeRef, ProtoNode};
-use crate::value::{FieldValue, MapKey, Scalar, WireType};
+use protoarc_tree::{
+    FieldValue, MapKey, NodeKind, NodeRef, ProtoNode, Scalar, UnknownField, WireType,
+};
+
 use crate::wire::{
     DecodeMode, encode_tag, encode_unknown_fields, field_has_explicit_presence,
     is_canonical_default_value, is_cosmos_default_scalar, validate_message_wire,
@@ -55,10 +50,6 @@ pub enum SchemeError {
 }
 
 /// A named, versioned protobuf wire encoding scheme.
-///
-/// Built-in implementations are [`ExactScheme`], [`CanonicalScheme`], and
-/// [`CosmosAdr027Scheme`]. Callers may implement this trait directly to supply custom
-/// schemes with their own `name()`, `version()`, `check()`, `encode()`, and `encode_node()`.
 pub trait EncodingScheme {
     /// Stable scheme name (e.g. `"protoarc.encoding.Canonical"`).
     fn name(&self) -> &str;
@@ -85,11 +76,6 @@ pub trait EncodingScheme {
 }
 
 /// Exact wire scheme (`protoarc.encoding.Exact` `1.0.0`).
-///
-/// Accepts any well-formed protobuf wire encoding (allowing unknown fields, arbitrary field
-/// order, non-minimal varints, unpacked repeated scalars, etc.), rejecting truncated data,
-/// invalid wire types, zero field numbers, varint overflows, unknown fields inside map
-/// entries, and invalid UTF-8 in known `string` fields.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExactScheme;
 
@@ -133,25 +119,6 @@ impl EncodingScheme for ExactScheme {
 }
 
 /// Canonical protobuf encoding scheme (`protoarc.encoding.Canonical` `1.0.0`).
-///
-/// Implements the 8 canonical encoding rules recursively via `buffa-reflect` descriptors:
-/// 1. Ascending field number; singular field appears at most once; unpacked repeated elements
-///    are consecutive in list order.
-/// 2. Minimal varints for tags, lengths, and varint values (negative `int32`/enum uses
-///    10-byte two's complement).
-/// 3. Repeated numeric, enum, and bool fields are written packed; empty repeated fields are
-///    omitted.
-/// 4. Presence is read from the descriptor (explicit presence written when set even at
-///    default; implicit presence written only when non-default, with all-bits-zero `+0.0` as
-///    the only float/double default so `-0.0` and NaN bit patterns are written as-is; empty
-///    set sub-message written as tag + 0 length).
-/// 5. Maps are sorted by key (signed/unsigned integers numerically, strings bytewise UTF-8,
-///    `false < true`), keys are unique, and each entry writes key (field 1) then value
-///    (field 2), both always present.
-/// 6. At most one `oneof` member appears on the wire.
-/// 7. `string` fields are valid UTF-8.
-/// 8. `bytes` fields (including `google.protobuf.Any.value`) are written verbatim without
-///    decoding or canonicalizing their contents.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CanonicalScheme;
 
@@ -189,11 +156,6 @@ impl EncodingScheme for CanonicalScheme {
 
 /// Cosmos ADR-027 deterministic protobuf encoding scheme
 /// (`protoarc.encoding.CosmosAdr027` `1.0.0`).
-///
-/// Enforces ascending field numbers, minimal varints, packed repeated scalars, proto3 default
-/// omission for implicit-presence fields (including `-0.0` matching gogoproto), no unknown
-/// fields at any depth, valid UTF-8 strings, opaque `bytes`, and rejects map fields per
-/// ADR-027.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CosmosAdr027Scheme;
 
@@ -229,11 +191,312 @@ impl EncodingScheme for CosmosAdr027Scheme {
     }
 }
 
+// ── ImplementationScheme (§8.2 / qune.core.ImplementationEncoding) ──────────
+
+/// Semantic version (`major.minor.patch[-prerelease]`) with SemVer 2.0.0 precedence.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PackageSemVer {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    pub prerelease: Option<String>,
+}
+
+impl PackageSemVer {
+    pub fn new(
+        major: u32,
+        minor: u32,
+        patch: u32,
+        prerelease: Option<String>,
+    ) -> Result<Self, SchemeError> {
+        if let Some(ref pre) = prerelease
+            && (pre.is_empty() || pre.split('.').any(|seg| seg.is_empty()))
+        {
+            return Err(SchemeError::Unsupported(
+                "invalid prerelease identifier in PackageSemVer".into(),
+            ));
+        }
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            prerelease,
+        })
+    }
+
+    pub const fn stable(major: u32, minor: u32, patch: u32) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+            prerelease: None,
+        }
+    }
+}
+
+impl Ord for PackageSemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => cmp_prerelease(a, b),
+            })
+    }
+}
+
+impl PartialOrd for PackageSemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let da = !sa.is_empty() && sa.bytes().all(|c| c.is_ascii_digit());
+                let db = !sb.is_empty() && sb.bytes().all(|c| c.is_ascii_digit());
+                let ord = match (da, db) {
+                    (true, true) => {
+                        let na: u128 = sa.parse().unwrap_or(u128::MAX);
+                        let nb: u128 = sb.parse().unwrap_or(u128::MAX);
+                        na.cmp(&nb).then_with(|| sa.cmp(sb))
+                    }
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => sa.cmp(sb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// Half-open version range `[min, max)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct PackageVersionRange {
+    pub min: Option<PackageSemVer>,
+    pub max: Option<PackageSemVer>,
+}
+
+impl PackageVersionRange {
+    pub fn new(
+        min: Option<PackageSemVer>,
+        max: Option<PackageSemVer>,
+    ) -> Result<Self, SchemeError> {
+        if let (Some(lo), Some(hi)) = (&min, &max)
+            && lo >= hi
+        {
+            return Err(SchemeError::Unsupported(
+                "version range min must be strictly less than max".into(),
+            ));
+        }
+        Ok(Self { min, max })
+    }
+
+    pub fn contains(&self, ver: &PackageSemVer) -> bool {
+        if let Some(ref min) = self.min
+            && ver < min
+        {
+            return false;
+        }
+        if let Some(ref max) = self.max
+            && ver >= max
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Implementation-defined encoding scheme (`protoarc.encoding.Implementation` `1.0.0`).
+///
+/// Parameterized by `(ecosystem, package, versions, options)` matching `qune.core.ImplementationEncoding`.
+/// Verified for the linked `("cargo", "buffa", [0.9.0, 0.10.0), [])` release profile; unverified
+/// packages, ranges, or options return [`SchemeError::Unsupported`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImplementationScheme {
+    ecosystem: String,
+    package: String,
+    versions: Option<PackageVersionRange>,
+    options: Vec<String>,
+}
+
+impl ImplementationScheme {
+    /// Construct and validate an [`ImplementationScheme`].
+    pub fn new(
+        ecosystem: impl Into<String>,
+        package: impl Into<String>,
+        versions: Option<PackageVersionRange>,
+        options: Vec<String>,
+    ) -> Result<Self, SchemeError> {
+        let ecosystem = ecosystem.into();
+        let package = package.into();
+        if ecosystem.trim().is_empty() {
+            return Err(SchemeError::Unsupported(
+                "ImplementationScheme requires non-empty ecosystem".into(),
+            ));
+        }
+        if package.trim().is_empty() {
+            return Err(SchemeError::Unsupported(
+                "ImplementationScheme requires non-empty package".into(),
+            ));
+        }
+        if let Some(ref r) = versions
+            && let (Some(lo), Some(hi)) = (&r.min, &r.max)
+            && lo >= hi
+        {
+            return Err(SchemeError::Unsupported(
+                "version range min must be strictly less than max".into(),
+            ));
+        }
+        Ok(Self {
+            ecosystem,
+            package,
+            versions,
+            options,
+        })
+    }
+
+    /// Convenience constructor for the linked `cargo / buffa [0.9.0, 0.10.0)` encoder.
+    pub fn buffa_0_9() -> Self {
+        Self {
+            ecosystem: "cargo".to_owned(),
+            package: "buffa".to_owned(),
+            versions: Some(PackageVersionRange {
+                min: Some(PackageSemVer::stable(0, 9, 0)),
+                max: Some(PackageSemVer::stable(0, 10, 0)),
+            }),
+            options: Vec::new(),
+        }
+    }
+
+    pub fn ecosystem(&self) -> &str {
+        &self.ecosystem
+    }
+
+    pub fn package(&self) -> &str {
+        &self.package
+    }
+
+    pub fn versions(&self) -> Option<&PackageVersionRange> {
+        self.versions.as_ref()
+    }
+
+    pub fn options(&self) -> &[String] {
+        &self.options
+    }
+
+    fn verify_supported_profile(&self) -> Result<(), SchemeError> {
+        if self.ecosystem != "cargo" || self.package != "buffa" {
+            return Err(SchemeError::Unsupported(format!(
+                "unverified implementation scheme `{}:{}`",
+                self.ecosystem, self.package
+            )));
+        }
+        if !self.options.is_empty() {
+            return Err(SchemeError::Unsupported(format!(
+                "unsupported buffa encoding options: {:?}",
+                self.options
+            )));
+        }
+        let buffa_ver = PackageSemVer::stable(0, 9, 2);
+        let min_supported = PackageSemVer::stable(0, 9, 0);
+        let max_supported = PackageSemVer::stable(0, 10, 0);
+        let Some(ref range) = self.versions else {
+            return Err(SchemeError::Unsupported(
+                "unbounded ImplementationScheme version range is not verified".into(),
+            ));
+        };
+        let min_ok = range.min.as_ref().is_some_and(|m| m >= &min_supported);
+        let max_ok = range.max.as_ref().is_some_and(|m| m <= &max_supported);
+        if !(min_ok && max_ok && range.contains(&buffa_ver)) {
+            return Err(SchemeError::Unsupported(
+                "ImplementationScheme version range does not fall within verified cargo/buffa [0.9.0, 0.10.0)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl EncodingScheme for ImplementationScheme {
+    fn name(&self) -> &str {
+        "protoarc.encoding.Implementation"
+    }
+
+    fn version(&self) -> &str {
+        "1.0.0"
+    }
+
+    fn check(&self, desc: &MessageDescriptor, bytes: &[u8]) -> Result<(), SchemeError> {
+        self.verify_supported_profile()?;
+        ExactScheme.check(desc, bytes)?;
+        let msg = DynamicMessage::decode(desc.clone(), bytes)
+            .map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
+        check_no_implicit_defaults(&msg)?;
+        let reencoded = msg.encode_to_vec();
+        if reencoded == bytes {
+            return Ok(());
+        }
+        let offset = bytes
+            .iter()
+            .zip(reencoded.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| bytes.len().min(reencoded.len()));
+        Err(SchemeError::NonCanonical {
+            offset,
+            rule: 1,
+            detail: "wire bytes differ from verified cargo/buffa 0.9.x output".into(),
+        })
+    }
+
+    fn encode(
+        &self,
+        desc: &MessageDescriptor,
+        msg: &DynamicMessage,
+    ) -> Result<Vec<u8>, SchemeError> {
+        self.verify_supported_profile()?;
+        if msg.descriptor() != *desc {
+            return Err(SchemeError::Unsupported(format!(
+                "message descriptor `{}` does not match target `{}`",
+                msg.descriptor().full_name(),
+                desc.full_name()
+            )));
+        }
+        let mut out = Vec::new();
+        encode_dynamic_buffa09(msg, &mut out)?;
+        Ok(out)
+    }
+
+    fn encode_node(
+        &self,
+        desc: &MessageDescriptor,
+        node: &ProtoNode,
+    ) -> Result<Vec<u8>, SchemeError> {
+        self.verify_supported_profile()?;
+        let mut out = Vec::new();
+        encode_proto_node(desc, node, EncodeMode::Buffa09, &mut out)?;
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EncodeMode {
     Exact,
     Canonical,
     CosmosAdr027,
+    Buffa09,
 }
 
 fn wire_type_checked(kind: &Kind) -> Result<WireType, SchemeError> {
@@ -259,16 +522,92 @@ fn encode_dynamic_deterministic(
     Ok(out)
 }
 
+fn check_no_implicit_defaults(msg: &DynamicMessage) -> Result<(), SchemeError> {
+    for (fd, val) in msg.fields() {
+        if fd.is_map() {
+            if let ReflectValue::Map(entries) = val {
+                for v in entries.values() {
+                    if let ReflectValue::Message(sub) = v {
+                        check_no_implicit_defaults(sub)?;
+                    }
+                }
+            }
+            continue;
+        }
+        if fd.is_list() {
+            if let ReflectValue::List(items) = val {
+                for item in items {
+                    if let ReflectValue::Message(sub) = item {
+                        check_no_implicit_defaults(sub)?;
+                    }
+                }
+            }
+            continue;
+        }
+        if !field_has_explicit_presence(&fd) && reflect_is_default(val, EncodeMode::Buffa09) {
+            return Err(SchemeError::NonCanonical {
+                offset: 0,
+                rule: 4,
+                detail: format!(
+                    "implicit-presence field {} written with default value",
+                    fd.number()
+                ),
+            });
+        }
+        if let ReflectValue::Message(sub) = val {
+            check_no_implicit_defaults(sub)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_dynamic_buffa09(msg: &DynamicMessage, out: &mut Vec<u8>) -> Result<(), SchemeError> {
+    let mut known: BTreeMap<u32, (FieldDescriptor, &ReflectValue)> = BTreeMap::new();
+    for (fd, val) in msg.fields() {
+        known.insert(fd.number(), (fd, val));
+    }
+    let mut unknown = BTreeMap::new();
+    for (num, set) in msg.unknown_fields() {
+        unknown.insert(num, set);
+    }
+
+    let mut all_nums: BTreeSet<u32> = known.keys().copied().collect();
+    all_nums.extend(unknown.keys().copied());
+
+    let mut seen_oneofs: BTreeSet<String> = BTreeSet::new();
+    for num in all_nums {
+        if let Some((fd, val)) = known.get(&num) {
+            if let Some(oneof) = fd.containing_oneof()
+                && !oneof.is_synthetic()
+                && !seen_oneofs.insert(oneof.name().to_owned())
+            {
+                return Err(SchemeError::NonCanonical {
+                    offset: out.len(),
+                    rule: 6,
+                    detail: format!("multiple members set for oneof `{}`", oneof.name()),
+                });
+            }
+            encode_dynamic_field(fd, val, EncodeMode::Buffa09, out)?;
+        }
+        if let Some(set) = unknown.get(&num) {
+            set.encode(num, out);
+        }
+    }
+    Ok(())
+}
+
 fn encode_dynamic_message(
     msg: &DynamicMessage,
     mode: EncodeMode,
     out: &mut Vec<u8>,
 ) -> Result<(), SchemeError> {
+    if mode == EncodeMode::Buffa09 {
+        return encode_dynamic_buffa09(msg, out);
+    }
     if let Some(field_number) = msg.unknown_fields().map(|(n, _)| n).min() {
         return Err(SchemeError::UnknownField { field_number });
     }
 
-    // Collect populated fields sorted by ascending field number (Rule 1).
     let mut sorted: BTreeMap<u32, (FieldDescriptor, &ReflectValue)> = BTreeMap::new();
     for (fd, val) in msg.fields() {
         sorted.insert(fd.number(), (fd, val));
@@ -301,11 +640,11 @@ fn reflect_is_default(val: &ReflectValue, mode: EncodeMode) -> bool {
         ReflectValue::EnumNumber(v) => *v == 0,
         ReflectValue::F32(v) => match mode {
             EncodeMode::CosmosAdr027 => *v == 0.0,
-            EncodeMode::Canonical | EncodeMode::Exact => v.to_bits() == 0,
+            EncodeMode::Canonical | EncodeMode::Exact | EncodeMode::Buffa09 => v.to_bits() == 0,
         },
         ReflectValue::F64(v) => match mode {
             EncodeMode::CosmosAdr027 => *v == 0.0,
-            EncodeMode::Canonical | EncodeMode::Exact => v.to_bits() == 0,
+            EncodeMode::Canonical | EncodeMode::Exact | EncodeMode::Buffa09 => v.to_bits() == 0,
         },
         ReflectValue::String(s) => s.is_empty(),
         ReflectValue::Bytes(b) => b.is_empty(),
@@ -364,7 +703,12 @@ fn encode_dynamic_list(
         return Ok(());
     }
     let kind = field.kind();
-    if field.is_packable() {
+    let should_pack = if mode == EncodeMode::Buffa09 {
+        field.is_packed() && field.is_packable()
+    } else {
+        field.is_packable()
+    };
+    if should_pack {
         let mut packed = Vec::new();
         for item in items {
             write_reflect_scalar(&kind, item, &mut packed)?;
@@ -410,7 +754,6 @@ fn encode_dynamic_map(
     for (k, v) in sorted_entries {
         let mut entry_buf = Vec::new();
         let key_val = reflect_map_key_to_value(k);
-        // Canonical Rule 5: key (1) then value (2), both always present.
         encode_dynamic_singular(1, &key_kind, &key_val, mode, &mut entry_buf)?;
         encode_dynamic_singular(2, &val_kind, v, mode, &mut entry_buf)?;
         encode_tag(field.number(), WireType::LengthDelimited, out);
@@ -503,12 +846,16 @@ fn encode_proto_node(
         ));
     }
 
-    if mode != EncodeMode::Exact
+    if matches!(mode, EncodeMode::Canonical | EncodeMode::CosmosAdr027)
         && let Some(u) = node.unknown().first()
     {
         return Err(SchemeError::UnknownField {
             field_number: u.field_number,
         });
+    }
+
+    if mode == EncodeMode::Buffa09 {
+        return encode_proto_node_buffa09(desc, node, out);
     }
 
     let mut seen_oneofs: BTreeSet<String> = BTreeSet::new();
@@ -536,6 +883,53 @@ fn encode_proto_node(
         encode_unknown_fields(node.unknown(), out);
     }
 
+    Ok(())
+}
+
+/// Encode `ProtoNode` matching `buffa` `0.9.x` encoding rules byte-for-byte
+/// (ascending field numbers interleaving known and unknown fields, `field.is_packed()` check,
+/// `+0.0` (`to_bits() == 0`) default omission while preserving `-0.0`, sorted map keys).
+fn encode_proto_node_buffa09(
+    desc: &MessageDescriptor,
+    node: &ProtoNode,
+    out: &mut Vec<u8>,
+) -> Result<(), SchemeError> {
+    let mut unknown_by_num: BTreeMap<u32, Vec<&UnknownField>> = BTreeMap::new();
+    for u in node.unknown() {
+        unknown_by_num.entry(u.field_number).or_default().push(u);
+    }
+
+    let mut all_nums: BTreeSet<u32> = node.fields().keys().copied().collect();
+    all_nums.extend(unknown_by_num.keys().copied());
+
+    let mut seen_oneofs: BTreeSet<String> = BTreeSet::new();
+    for num in all_nums {
+        if let Some(value) = node.fields().get(&num) {
+            let Some(field) = desc.get_field_by_number(num) else {
+                return Err(SchemeError::UnknownField { field_number: num });
+            };
+            if let Some(oneof) = field.containing_oneof()
+                && !oneof.is_synthetic()
+                && !seen_oneofs.insert(oneof.name().to_owned())
+            {
+                return Err(SchemeError::NonCanonical {
+                    offset: out.len(),
+                    rule: 6,
+                    detail: format!("multiple members set for oneof `{}`", oneof.name()),
+                });
+            }
+            encode_proto_field(&field, value, EncodeMode::Buffa09, out)?;
+        }
+        if let Some(unks) = unknown_by_num.get(&num) {
+            for u in unks {
+                encode_tag(u.field_number, u.wire_type, out);
+                if u.wire_type == WireType::LengthDelimited {
+                    encode_varint(u.raw_bytes.len() as u64, out);
+                }
+                out.extend_from_slice(&u.raw_bytes);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -598,7 +992,12 @@ fn encode_proto_field(
             return Ok(());
         }
         let kind = field.kind();
-        if field.is_packable() {
+        let should_pack = if mode == EncodeMode::Buffa09 {
+            field.is_packed() && field.is_packable()
+        } else {
+            field.is_packable()
+        };
+        if should_pack {
             let mut packed = Vec::new();
             for item in items.iter() {
                 let FieldValue::Scalar(s) = item else {
@@ -627,7 +1026,9 @@ fn encode_proto_field(
                 FieldValue::Scalar(s) => is_cosmos_default_scalar(s),
                 other => is_canonical_default_value(other),
             },
-            EncodeMode::Canonical | EncodeMode::Exact => is_canonical_default_value(value),
+            EncodeMode::Canonical | EncodeMode::Exact | EncodeMode::Buffa09 => {
+                is_canonical_default_value(value)
+            }
         };
         if is_default {
             return Ok(());
@@ -653,8 +1054,10 @@ fn encode_proto_singular(
             out.extend_from_slice(&sub_buf);
             Ok(())
         }
-        (Kind::Message(_), FieldValue::Message(NodeRef::Cold(_))) => Err(SchemeError::Unsupported(
-            "cannot encode cold node without hydration".into(),
+        (Kind::Message(_), FieldValue::Message(NodeRef::Cold(_)))
+        | (Kind::Bytes, FieldValue::ColdBytes(_))
+        | (Kind::String, FieldValue::ColdString(_)) => Err(SchemeError::Unsupported(
+            "cannot encode cold node or cold bytes without hydration".into(),
         )),
         (Kind::String, FieldValue::String(s)) => {
             encode_tag(field_number, WireType::LengthDelimited, out);
@@ -709,7 +1112,6 @@ fn map_key_to_field_value(key: &MapKey, kind: &Kind) -> Result<FieldValue, Schem
 fn write_scalar_payload(kind: &Kind, scalar: Scalar, out: &mut Vec<u8>) -> Result<(), SchemeError> {
     match (kind, scalar) {
         (Kind::Bool, Scalar::Bool(b)) => encode_varint(u64::from(b), out),
-        // Rule 2: negative int32/enum uses 10-byte two's complement (`i32 as i64 as u64`).
         (Kind::Int32, Scalar::Int32(v)) => encode_varint(v as i64 as u64, out),
         (Kind::Int64, Scalar::Int64(v)) => encode_varint(v as u64, out),
         (Kind::Uint32, Scalar::Uint32(v)) => encode_varint(u64::from(v), out),

@@ -1,0 +1,214 @@
+use core::marker::PhantomData;
+
+use sha2::Digest as _;
+
+use crate::chunk::{
+    TAG_BYTES_CHUNK_LEAF, TAG_BYTES_CHUNK_NODE, TAG_BYTES_ROOT, TAG_COLLECTION,
+    TAG_STRING_CHUNK_LEAF, TAG_STRING_CHUNK_NODE, TAG_STRING_ROOT,
+};
+use crate::error::RuleError;
+use crate::types::{AlgorithmId, NodeKind, TreeHash};
+use crate::varint::write_varint_u64;
+use crate::view::ByteSink;
+
+/// Streaming hasher interface parameterized into `protoarc-rule`.
+pub trait RuleHasher: Clone {
+    type Digest: AsRef<[u8]> + Copy + Eq + core::fmt::Debug;
+    const ALGORITHM_ID: AlgorithmId;
+
+    fn new() -> Self;
+    fn update(&mut self, data: &[u8]);
+    fn finalize(self) -> Self::Digest;
+}
+
+/// Default built-in SHA-256 [`RuleHasher`].
+#[derive(Debug, Clone, Default)]
+pub struct Sha256Hasher(sha2::Sha256);
+
+impl RuleHasher for Sha256Hasher {
+    type Digest = [u8; 32];
+    const ALGORITHM_ID: AlgorithmId = AlgorithmId::SHA256;
+
+    #[inline]
+    fn new() -> Self {
+        Self(sha2::Sha256::new())
+    }
+
+    #[inline]
+    fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    #[inline]
+    fn finalize(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
+/// [`ByteSink`] adapter feeding bytes directly into any [`RuleHasher`].
+pub struct HasherSink<H: RuleHasher>(pub H);
+
+impl<H: RuleHasher> HasherSink<H> {
+    #[inline]
+    pub fn new() -> Self {
+        Self(H::new())
+    }
+
+    #[inline]
+    pub fn finalize(self) -> H::Digest {
+        self.0.finalize()
+    }
+}
+
+impl<H: RuleHasher> Default for HasherSink<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<H: RuleHasher> ByteSink for HasherSink<H> {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> Result<(), RuleError> {
+        self.0.update(bytes);
+        Ok(())
+    }
+}
+
+/// Object-safe 32-byte digest algorithm interface for dynamic multi-algorithm cuts in `protoarc-tree` / `protoarc-wire`.
+pub trait HasherAlg: Send + Sync {
+    fn algorithm_id(&self) -> AlgorithmId;
+
+    /// Hash raw concatenated slices into a [`TreeHash`].
+    fn hash_parts(&self, parts: &[&[u8]]) -> TreeHash;
+
+    /// Hash a node body directly with its [`NodeKind`] domain tag (`tag || body`).
+    fn hash_body(&self, kind: NodeKind, body: &[u8]) -> TreeHash {
+        self.hash_parts(&[kind.domain_tag(), body])
+    }
+
+    /// Hash a single bytes/string chunk leaf (`tag || varint(chunk.len()) || chunk`).
+    fn hash_chunk_leaf(&self, is_string: bool, chunk: &[u8]) -> TreeHash {
+        let mut len_buf = [0u8; 10];
+        let len_len = encode_varint_stack(chunk.len() as u64, &mut len_buf);
+        let tag = if is_string {
+            TAG_STRING_CHUNK_LEAF
+        } else {
+            TAG_BYTES_CHUNK_LEAF
+        };
+        self.hash_parts(&[tag, &len_buf[..len_len], chunk])
+    }
+
+    /// Hash an internal chunk-tree node (`tag || varint(children.len()) || child_0 || ...`).
+    fn hash_chunk_node(&self, is_string: bool, children: &[TreeHash]) -> TreeHash {
+        let mut hdr = [0u8; 10];
+        let hdr_len = encode_varint_stack(children.len() as u64, &mut hdr);
+        let tag = if is_string {
+            TAG_STRING_CHUNK_NODE
+        } else {
+            TAG_BYTES_CHUNK_NODE
+        };
+        self.hash_chunk_node_raw(tag, &hdr[..hdr_len], children)
+    }
+
+    /// Streaming helper for internal chunk-tree nodes with arbitrary child count.
+    fn hash_chunk_node_raw(
+        &self,
+        tag: &[u8],
+        count_varint: &[u8],
+        children: &[TreeHash],
+    ) -> TreeHash;
+
+    /// Hash the outer length-committed chunk-tree root (`tag || varint(total_len) || inner_root`).
+    fn hash_chunk_root(&self, is_string: bool, total_len: usize, inner_root: TreeHash) -> TreeHash {
+        let mut len_buf = [0u8; 10];
+        let len_len = encode_varint_stack(total_len as u64, &mut len_buf);
+        let tag = if is_string {
+            TAG_STRING_ROOT
+        } else {
+            TAG_BYTES_ROOT
+        };
+        self.hash_parts(&[tag, &len_buf[..len_len], inner_root.as_bytes()])
+    }
+
+    /// Hash a collection root (`protoarc:v2:collection || varint(len) || [inner_root]`).
+    fn hash_collection_root(
+        &self,
+        len: usize,
+        inner_root: Option<TreeHash>,
+    ) -> Result<TreeHash, RuleError> {
+        let mut len_buf = [0u8; 10];
+        let len_len = encode_varint_stack(len as u64, &mut len_buf);
+        match (len, inner_root) {
+            (0, None) => Ok(self.hash_parts(&[TAG_COLLECTION, &len_buf[..len_len]])),
+            (n, Some(root)) if n > 0 => {
+                Ok(self.hash_parts(&[TAG_COLLECTION, &len_buf[..len_len], root.as_bytes()]))
+            }
+            _ => Err(RuleError::InvalidCollectionRoot),
+        }
+    }
+}
+
+/// [`HasherAlg`] implementation backed by any [`RuleHasher`] producing 32-byte digests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RuleHasherAlg<H>(PhantomData<fn() -> H>);
+
+impl<H> RuleHasherAlg<H> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// Default SHA-256 [`HasherAlg`] instance.
+pub type Sha256Alg = RuleHasherAlg<Sha256Hasher>;
+
+impl<H> HasherAlg for RuleHasherAlg<H>
+where
+    H: RuleHasher<Digest = [u8; 32]> + Send + Sync,
+{
+    fn algorithm_id(&self) -> AlgorithmId {
+        H::ALGORITHM_ID
+    }
+
+    fn hash_parts(&self, parts: &[&[u8]]) -> TreeHash {
+        let mut h = H::new();
+        for p in parts {
+            h.update(p);
+        }
+        TreeHash::with_algorithm_id(H::ALGORITHM_ID, h.finalize())
+    }
+
+    fn hash_chunk_node_raw(
+        &self,
+        tag: &[u8],
+        count_varint: &[u8],
+        children: &[TreeHash],
+    ) -> TreeHash {
+        let mut h = H::new();
+        h.update(tag);
+        h.update(count_varint);
+        for c in children {
+            h.update(c.as_bytes());
+        }
+        TreeHash::with_algorithm_id(H::ALGORITHM_ID, h.finalize())
+    }
+}
+
+/// Helper to encode a varint into a 10-byte stack buffer, returning bytes written.
+#[inline]
+pub(crate) fn encode_varint_stack(v: u64, buf: &mut [u8; 10]) -> usize {
+    struct StackSink<'a> {
+        buf: &'a mut [u8; 10],
+        pos: usize,
+    }
+    impl ByteSink for StackSink<'_> {
+        fn write(&mut self, bytes: &[u8]) -> Result<(), RuleError> {
+            let end = self.pos + bytes.len();
+            self.buf[self.pos..end].copy_from_slice(bytes);
+            self.pos = end;
+            Ok(())
+        }
+    }
+    let mut s = StackSink { buf, pos: 0 };
+    let _ = write_varint_u64(v, &mut s);
+    s.pos
+}

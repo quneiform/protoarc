@@ -7,8 +7,8 @@ use buffa_descriptor::generated::descriptor::{
     FieldDescriptorProto, FieldDescriptorProtoView, field_descriptor_proto,
 };
 use protoarc::{
-    FieldPath, FieldValue, MemStore, NodeRef, ProtoArc, ProtoNode, SlabBuilder, SlabPin,
-    verify_proof,
+    FieldPath, FieldValue, FrozenLeafExt, MemStore, NodeRef, ProtoArc, ProtoNode, SlabBuilder,
+    SlabPin, verify_proof,
 };
 
 #[test]

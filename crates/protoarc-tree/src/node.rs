@@ -1,0 +1,1842 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock, RwLock};
+
+use thiserror::Error;
+
+use protoarc_rule::{
+    AlgorithmId, ChunkTreeConfig, FieldProof, FieldVisitor, HasherAlg, MapEntryVisitor, MapKey,
+    MapView, NodeKind, NodeView, RepeatedView, RuleError, Sha256Alg, TreeHash, UnknownField,
+    UnknownVisitor, UpdateWitness, ValueVisitor, WitnessNode, hash_bytes_chunk_tree_dyn,
+    hash_node_dyn, hash_string_chunk_tree_dyn,
+};
+
+use crate::diff::{EditOp, FieldDiff};
+use crate::digest::provisional_chunk_config;
+use crate::path::{FieldMask, FieldPath, MaskDescent, PathStep, Subscript};
+use crate::proof::{prove_map_field_absence, prove_path, witness_for_batch, witness_for_update};
+use crate::store::{
+    BlockStore, DecodeOptions, dehydrate_node_with, hydrate_bytes_from_store,
+    hydrate_string_from_store, load_node_with_alg_and_config,
+};
+use crate::value::FieldValue;
+
+/// Errors returned by `ProtoArc`, `MerkleCollection`, and `MerkleMap` operations.
+#[non_exhaustive]
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ArcError {
+    #[error("empty field path")]
+    EmptyPath,
+    #[error("cannot descend into cold node {0} without hydration")]
+    ColdNode(TreeHash),
+    #[error("cannot read cold bytes {0} without hydration")]
+    ColdBytes(TreeHash),
+    #[error("missing hash for algorithm {algorithm}")]
+    MissingAlgorithmHash { algorithm: AlgorithmId },
+    #[error("empty cold reference")]
+    EmptyColdRef,
+    #[error("conflicting hashes for algorithm {algorithm}")]
+    ConflictingColdHashes { algorithm: AlgorithmId },
+    #[error("field {field_number} not found")]
+    FieldNotFound { field_number: u32 },
+    #[error("field {field_number} is not a message")]
+    NotAMessage { field_number: u32 },
+    #[error("field {field_number} is not a repeated collection")]
+    NotRepeated { field_number: u32 },
+    #[error("field {field_number} is not a map")]
+    NotAMap { field_number: u32 },
+    #[error("repeated index {index} out of bounds (len {len})")]
+    IndexOutOfBounds { index: usize, len: usize },
+    #[error("map key {key:?} not found")]
+    MissingMapKey { key: MapKey },
+    #[error("block {0} not found in store")]
+    MissingBlock(TreeHash),
+    #[error("corrupt block: expected {expected}, got {actual}")]
+    CorruptBlock {
+        expected: TreeHash,
+        actual: TreeHash,
+    },
+    #[error("failed to decode block: {0}")]
+    DecodeBlock(String),
+    #[error("block store error: {0}")]
+    Store(String),
+    #[error("rule error: {0}")]
+    Rule(#[from] RuleError),
+}
+
+/// Content-addressed cold reference carrying one [`TreeHash`] per algorithm in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColdRef {
+    hashes: Arc<BTreeMap<AlgorithmId, TreeHash>>,
+}
+
+impl ColdRef {
+    /// Construct a `ColdRef` with a single [`TreeHash`].
+    pub fn single(hash: TreeHash) -> Self {
+        let mut map = BTreeMap::new();
+        map.insert(hash.algorithm_id(), hash);
+        Self {
+            hashes: Arc::new(map),
+        }
+    }
+
+    /// Construct a `ColdRef` carrying multiple algorithm hashes for the same cut.
+    pub fn multi(hashes: impl IntoIterator<Item = TreeHash>) -> Result<Self, ArcError> {
+        let mut map = BTreeMap::new();
+        for h in hashes {
+            let id = h.algorithm_id();
+            if let Some(prev) = map.insert(id, h)
+                && prev != h
+            {
+                return Err(ArcError::ConflictingColdHashes { algorithm: id });
+            }
+        }
+        if map.is_empty() {
+            return Err(ArcError::EmptyColdRef);
+        }
+        Ok(Self {
+            hashes: Arc::new(map),
+        })
+    }
+
+    /// Look up the [`TreeHash`] for `alg`, if present.
+    pub fn get(&self, alg: AlgorithmId) -> Option<TreeHash> {
+        self.hashes.get(&alg).copied()
+    }
+
+    /// All algorithm hashes stored on this `ColdRef`.
+    pub fn hashes(&self) -> &BTreeMap<AlgorithmId, TreeHash> {
+        &self.hashes
+    }
+
+    /// Primary hash (prefers SHA-256 if present, otherwise the lowest `AlgorithmId`).
+    pub fn primary(&self) -> TreeHash {
+        self.hashes
+            .get(&AlgorithmId::SHA256)
+            .copied()
+            .unwrap_or_else(|| {
+                *self
+                    .hashes
+                    .values()
+                    .next()
+                    .expect("ColdRef invariant: non-empty")
+            })
+    }
+}
+
+/// Reference to a child `ProtoNode`: either in-memory (`Hot`) or content-addressed (`Cold`).
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub enum NodeRef {
+    Hot(Arc<ProtoNode>),
+    Cold(ColdRef),
+}
+
+impl NodeRef {
+    pub fn hot(node: ProtoNode) -> Self {
+        Self::Hot(Arc::new(node))
+    }
+
+    /// Construct a `Cold` reference carrying a single [`TreeHash`].
+    pub fn cold(hash: TreeHash) -> Self {
+        Self::Cold(ColdRef::single(hash))
+    }
+
+    /// Construct a `Cold` reference carrying one [`TreeHash`] per algorithm in `hashes`.
+    pub fn cold_multi(hashes: impl IntoIterator<Item = TreeHash>) -> Result<Self, ArcError> {
+        Ok(Self::Cold(ColdRef::multi(hashes)?))
+    }
+
+    /// Resolve the [`TreeHash`] under `alg` (computing on demand if `Hot`, looking up if `Cold`).
+    pub fn hash_for(&self, alg: &dyn HasherAlg) -> Result<TreeHash, ArcError> {
+        match self {
+            Self::Hot(n) => n.hash_for(alg),
+            Self::Cold(c) => c
+                .get(alg.algorithm_id())
+                .ok_or(ArcError::MissingAlgorithmHash {
+                    algorithm: alg.algorithm_id(),
+                }),
+        }
+    }
+
+    /// Resolve the SHA-256 [`TreeHash`], returning an error if this `Cold` ref has no SHA-256 hash.
+    pub fn try_tree_hash(&self) -> Result<TreeHash, ArcError> {
+        self.hash_for(&Sha256Alg::new())
+    }
+
+    /// Structural SHA-256 [`TreeHash`] (or `primary()` if `Cold` carries only another algorithm).
+    pub fn tree_hash(&self) -> TreeHash {
+        match self {
+            Self::Hot(n) => n.tree_hash(),
+            Self::Cold(c) => c.primary(),
+        }
+    }
+
+    pub fn as_hot(&self) -> Option<&Arc<ProtoNode>> {
+        match self {
+            Self::Hot(n) => Some(n),
+            Self::Cold(_) => None,
+        }
+    }
+
+    /// `O(1)` pointer equality when both are `Hot`, otherwise `false`.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Hot(a), Self::Hot(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Collapse a `Hot` node into a `Cold` commitment using all cached hashes (or SHA-256 on demand).
+    pub fn dehydrate(&self) -> Self {
+        match self {
+            Self::Cold(c) => Self::Cold(c.clone()),
+            Self::Hot(n) => {
+                let mut hashes = n.cached_hashes();
+                if hashes.is_empty() {
+                    let h = n.tree_hash();
+                    hashes.insert(h.algorithm_id(), h);
+                }
+                Self::Cold(ColdRef {
+                    hashes: Arc::new(hashes),
+                })
+            }
+        }
+    }
+
+    /// Collapse into a `Cold` commitment carrying one hash per algorithm in `algs`.
+    pub fn dehydrate_with(&self, algs: &[&dyn HasherAlg]) -> Result<Self, ArcError> {
+        if algs.is_empty() {
+            return Err(ArcError::EmptyColdRef);
+        }
+        let mut hashes = Vec::with_capacity(algs.len());
+        for &alg in algs {
+            hashes.push(self.hash_for(alg)?);
+        }
+        Self::cold_multi(hashes)
+    }
+}
+
+fn proto_nodes_eq(a: &ProtoNode, b: &ProtoNode) -> bool {
+    if std::ptr::eq(a, b) {
+        return true;
+    }
+    if let (Ok(ha), Ok(hb)) = (a.try_tree_hash(), b.try_tree_hash()) {
+        return ha == hb;
+    }
+    let ca = a.cached_hashes();
+    let cb = b.cached_hashes();
+    for (alg_id, ha) in &ca {
+        if let Some(hb) = cb.get(alg_id) {
+            return *ha == *hb;
+        }
+    }
+    a.kind == b.kind
+        && a.chunk_config == b.chunk_config
+        && a.unknown == b.unknown
+        && a.fields == b.fields
+}
+
+impl PartialEq for NodeRef {
+    fn eq(&self, other: &Self) -> bool {
+        if self.ptr_eq(other) {
+            return true;
+        }
+        match (self, other) {
+            (Self::Hot(a), Self::Hot(b)) => proto_nodes_eq(a, b),
+            (Self::Cold(a), Self::Cold(b)) => {
+                for (alg_id, ha) in a.hashes() {
+                    if let Some(hb) = b.get(*alg_id) {
+                        return *ha == hb;
+                    }
+                }
+                false
+            }
+            (Self::Hot(n), Self::Cold(c)) | (Self::Cold(c), Self::Hot(n)) => {
+                if let Some(hc) = c.get(AlgorithmId::SHA256)
+                    && let Ok(hn) = n.try_tree_hash()
+                {
+                    return hn == hc;
+                }
+                let cached = n.cached_hashes();
+                for (alg_id, hc) in c.hashes() {
+                    if let Some(hn) = cached.get(alg_id) {
+                        return hn == hc;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AlgCacheEntry {
+    node_hash: TreeHash,
+    leaf_digests: Option<Arc<BTreeMap<u32, TreeHash>>>,
+}
+
+#[derive(Debug, Default)]
+struct NodeHashCache {
+    sha256: OnceLock<AlgCacheEntry>,
+    extra: RwLock<BTreeMap<AlgorithmId, AlgCacheEntry>>,
+    /// Seeded leaf digests copied from an ancestor during `fork` for pointer-equal `Bytes`/`String` fields.
+    seed_leaf_digests: BTreeMap<AlgorithmId, Arc<BTreeMap<u32, TreeHash>>>,
+}
+
+impl Clone for NodeHashCache {
+    fn clone(&self) -> Self {
+        let sha256 = OnceLock::new();
+        if let Some(entry) = self.sha256.get() {
+            let _ = sha256.set(entry.clone());
+        }
+        let extra_map = self
+            .extra
+            .read()
+            .expect("NodeHashCache lock poisoned")
+            .clone();
+        Self {
+            sha256,
+            extra: RwLock::new(extra_map),
+            seed_leaf_digests: self.seed_leaf_digests.clone(),
+        }
+    }
+}
+
+/// Immutable, canonically hashed protobuf message node (or internal Merkle bucket node).
+///
+/// Hashes are computed **on demand** per algorithm and cached inside the node.
+/// Field presence is explicit (aligned with Protobuf Edition 2023 / `proto3 optional`).
+#[derive(Debug, Clone)]
+pub struct ProtoNode {
+    kind: NodeKind,
+    chunk_config: ChunkTreeConfig,
+    fields: BTreeMap<u32, FieldValue>,
+    unknown: Vec<UnknownField>,
+    cache: NodeHashCache,
+}
+
+impl ProtoNode {
+    pub fn empty() -> Self {
+        Self::new(BTreeMap::new(), Vec::new())
+    }
+
+    /// Construct a message `ProtoNode` using [`provisional_chunk_config`], preserving all
+    /// explicitly present fields. Hashes are computed lazily on demand.
+    pub fn new(fields: BTreeMap<u32, FieldValue>, unknown: Vec<UnknownField>) -> Self {
+        Self::new_with_kind(NodeKind::Message, fields, unknown)
+    }
+
+    /// Construct a `ProtoNode` with an explicit [`NodeKind`] and [`ChunkTreeConfig`].
+    pub fn with_chunk_config(
+        kind: NodeKind,
+        fields: BTreeMap<u32, FieldValue>,
+        unknown: Vec<UnknownField>,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<Self, ArcError> {
+        chunk_config.validate()?;
+        Ok(Self {
+            kind,
+            chunk_config,
+            fields,
+            unknown,
+            cache: NodeHashCache::default(),
+        })
+    }
+
+    /// Construct an internal Merkle bucket `ProtoNode` (`NodeKind::Bucket`).
+    pub fn new_bucket(fields: BTreeMap<u32, FieldValue>) -> Self {
+        Self::new_with_kind(NodeKind::Bucket, fields, Vec::new())
+    }
+
+    pub fn new_with_kind(
+        kind: NodeKind,
+        fields: BTreeMap<u32, FieldValue>,
+        unknown: Vec<UnknownField>,
+    ) -> Self {
+        Self {
+            kind,
+            chunk_config: provisional_chunk_config(),
+            fields,
+            unknown,
+            cache: NodeHashCache::default(),
+        }
+    }
+
+    fn new_reusing_cache(
+        kind: NodeKind,
+        chunk_config: ChunkTreeConfig,
+        fields: BTreeMap<u32, FieldValue>,
+        unknown: Vec<UnknownField>,
+        prev: &ProtoNode,
+    ) -> Self {
+        let mut seed_leaf_digests = BTreeMap::new();
+        if prev.chunk_config == chunk_config {
+            for (alg_id, prev_leaves) in prev.all_leaf_digest_maps() {
+                let mut reused = BTreeMap::new();
+                for (&field_number, new_val) in &fields {
+                    let Some(&digest) = prev_leaves.get(&field_number) else {
+                        continue;
+                    };
+                    let Some(old_val) = prev.fields.get(&field_number) else {
+                        continue;
+                    };
+                    let ptr_equal = match (old_val, new_val) {
+                        (FieldValue::Bytes(a), FieldValue::Bytes(b)) => {
+                            a.as_ptr() == b.as_ptr() && a.len() == b.len()
+                        }
+                        (FieldValue::String(a), FieldValue::String(b)) => Arc::ptr_eq(a, b),
+                        (FieldValue::ColdBytes(a), FieldValue::ColdBytes(b)) => a == b,
+                        (FieldValue::ColdString(a), FieldValue::ColdString(b)) => a == b,
+                        _ => false,
+                    };
+                    if ptr_equal {
+                        reused.insert(field_number, digest);
+                    }
+                }
+                if !reused.is_empty() {
+                    seed_leaf_digests.insert(alg_id, Arc::new(reused));
+                }
+            }
+        }
+        Self {
+            kind,
+            chunk_config,
+            fields,
+            unknown,
+            cache: NodeHashCache {
+                sha256: OnceLock::new(),
+                extra: RwLock::new(BTreeMap::new()),
+                seed_leaf_digests,
+            },
+        }
+    }
+
+    /// Construct a `ProtoNode` with a caller-supplied verified/trusted `node_hash`, skipping hashing.
+    pub(crate) fn from_parts_unchecked(
+        kind: NodeKind,
+        chunk_config: ChunkTreeConfig,
+        node_hash: TreeHash,
+        fields: BTreeMap<u32, FieldValue>,
+        unknown: Vec<UnknownField>,
+        leaf_digests: Option<Arc<BTreeMap<u32, TreeHash>>>,
+    ) -> Self {
+        let cache = NodeHashCache::default();
+        let entry = AlgCacheEntry {
+            node_hash,
+            leaf_digests,
+        };
+        if node_hash.algorithm_id() == AlgorithmId::SHA256 {
+            let _ = cache.sha256.set(entry);
+        } else {
+            cache
+                .extra
+                .write()
+                .expect("NodeHashCache lock poisoned")
+                .insert(node_hash.algorithm_id(), entry);
+        }
+        Self {
+            kind,
+            chunk_config,
+            fields,
+            unknown,
+            cache,
+        }
+    }
+
+    /// Structural kind of this node (`Message` or `Bucket`).
+    pub fn kind(&self) -> NodeKind {
+        self.kind
+    }
+
+    /// Chunk-tree configuration attached to this node.
+    pub fn chunk_config(&self) -> &ChunkTreeConfig {
+        &self.chunk_config
+    }
+
+    /// Structural SHA-256 [`TreeHash`] of this node (computed lazily on first access),
+    /// returning an error if a `Cold` ref lacks SHA-256.
+    pub fn try_tree_hash(&self) -> Result<TreeHash, ArcError> {
+        self.hash_for(&Sha256Alg::new())
+    }
+
+    /// Structural SHA-256 [`TreeHash`] of this node (computed lazily on first access).
+    pub fn tree_hash(&self) -> TreeHash {
+        self.try_tree_hash()
+            .expect("SHA-256 tree_hash on ProtoNode")
+    }
+
+    /// Compute (or return cached) structural [`TreeHash`] under `alg`.
+    pub fn hash_for(&self, alg: &dyn HasherAlg) -> Result<TreeHash, ArcError> {
+        let alg_id = alg.algorithm_id();
+        if alg_id == AlgorithmId::SHA256
+            && let Some(entry) = self.cache.sha256.get()
+        {
+            return Ok(entry.node_hash);
+        }
+        if alg_id != AlgorithmId::SHA256
+            && let Some(entry) = self
+                .cache
+                .extra
+                .read()
+                .expect("NodeHashCache lock poisoned")
+                .get(&alg_id)
+        {
+            return Ok(entry.node_hash);
+        }
+
+        // Pre-resolve child `NodeRef`s and large `Bytes`/`String` leaf digests (reusing seeds).
+        let seed = self.cache.seed_leaf_digests.get(&alg_id).map(Arc::as_ref);
+        let mut leaf_digests = BTreeMap::new();
+        let mut child_hashes = BTreeMap::new();
+
+        for (&field_number, val) in &self.fields {
+            self.resolve_value_for_alg(
+                field_number,
+                val,
+                alg,
+                seed,
+                &mut leaf_digests,
+                &mut child_hashes,
+            )?;
+        }
+
+        let view = ProtoNodeView {
+            node: self,
+            alg,
+            leaf_digests: &leaf_digests,
+            child_hashes: &child_hashes,
+        };
+        let node_hash = hash_node_dyn(alg, &self.chunk_config, &view)?;
+        let entry = AlgCacheEntry {
+            node_hash,
+            leaf_digests: if leaf_digests.is_empty() {
+                None
+            } else {
+                Some(Arc::new(leaf_digests))
+            },
+        };
+
+        if alg_id == AlgorithmId::SHA256 {
+            let _ = self.cache.sha256.set(entry);
+        } else {
+            self.cache
+                .extra
+                .write()
+                .expect("NodeHashCache lock poisoned")
+                .insert(alg_id, entry);
+        }
+
+        Ok(node_hash)
+    }
+
+    fn resolve_value_for_alg(
+        &self,
+        field_number: u32,
+        val: &FieldValue,
+        alg: &dyn HasherAlg,
+        seed: Option<&BTreeMap<u32, TreeHash>>,
+        leaf_digests: &mut BTreeMap<u32, TreeHash>,
+        child_hashes: &mut BTreeMap<usize, TreeHash>,
+    ) -> Result<(), ArcError> {
+        let alg_id = alg.algorithm_id();
+        match val {
+            FieldValue::Scalar(_) => {}
+            FieldValue::Bytes(b) => {
+                if b.len() > self.chunk_config.inline_bytes_threshold {
+                    let h = seed
+                        .and_then(|s| s.get(&field_number).copied())
+                        .unwrap_or_else(|| {
+                            hash_bytes_chunk_tree_dyn(alg, b, &self.chunk_config)
+                                .expect("valid chunk_config")
+                        });
+                    leaf_digests.insert(field_number, h);
+                }
+            }
+            FieldValue::ColdBytes(cold) => {
+                let h = cold
+                    .get(alg_id)
+                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                leaf_digests.insert(field_number, h);
+            }
+            FieldValue::String(s) => {
+                if s.len() > self.chunk_config.inline_bytes_threshold {
+                    let h = seed
+                        .and_then(|m| m.get(&field_number).copied())
+                        .unwrap_or_else(|| {
+                            hash_string_chunk_tree_dyn(alg, s, &self.chunk_config)
+                                .expect("valid chunk_config")
+                        });
+                    leaf_digests.insert(field_number, h);
+                }
+            }
+            FieldValue::ColdString(cold) => {
+                let h = cold
+                    .get(alg_id)
+                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                leaf_digests.insert(field_number, h);
+            }
+            FieldValue::Message(nref) => {
+                let ptr_key = (nref as *const NodeRef) as usize;
+                let h = nref.hash_for(alg)?;
+                child_hashes.insert(ptr_key, h);
+            }
+            FieldValue::Repeated(items) => {
+                for item in items.iter() {
+                    if let FieldValue::Message(nref) = item {
+                        let ptr_key = (nref as *const NodeRef) as usize;
+                        child_hashes.insert(ptr_key, nref.hash_for(alg)?);
+                    } else if let FieldValue::ColdBytes(cold) | FieldValue::ColdString(cold) = item
+                        && cold.get(alg_id).is_none()
+                    {
+                        return Err(ArcError::MissingAlgorithmHash { algorithm: alg_id });
+                    }
+                }
+            }
+            FieldValue::Map(entries) => {
+                for v in entries.values() {
+                    if let FieldValue::Message(nref) = v {
+                        let ptr_key = (nref as *const NodeRef) as usize;
+                        child_hashes.insert(ptr_key, nref.hash_for(alg)?);
+                    } else if let FieldValue::ColdBytes(cold) | FieldValue::ColdString(cold) = v
+                        && cold.get(alg_id).is_none()
+                    {
+                        return Err(ArcError::MissingAlgorithmHash { algorithm: alg_id });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fields(&self) -> &BTreeMap<u32, FieldValue> {
+        &self.fields
+    }
+
+    pub fn unknown(&self) -> &[UnknownField] {
+        &self.unknown
+    }
+
+    pub fn get_field(&self, field_number: u32) -> Option<&FieldValue> {
+        self.fields.get(&field_number)
+    }
+
+    /// Return all currently cached node hashes across algorithms (without triggering new hashing).
+    pub fn cached_hashes(&self) -> BTreeMap<AlgorithmId, TreeHash> {
+        let mut out = BTreeMap::new();
+        if let Some(entry) = self.cache.sha256.get() {
+            out.insert(AlgorithmId::SHA256, entry.node_hash);
+        }
+        let guard = self
+            .cache
+            .extra
+            .read()
+            .expect("NodeHashCache lock poisoned");
+        for (&id, entry) in guard.iter() {
+            out.insert(id, entry.node_hash);
+        }
+        out
+    }
+
+    pub(crate) fn cached_leaf_digest(
+        &self,
+        alg_id: AlgorithmId,
+        field_number: u32,
+    ) -> Option<TreeHash> {
+        if alg_id == AlgorithmId::SHA256
+            && let Some(entry) = self.cache.sha256.get()
+        {
+            return entry
+                .leaf_digests
+                .as_deref()
+                .and_then(|d| d.get(&field_number).copied());
+        }
+        if alg_id != AlgorithmId::SHA256
+            && let Some(entry) = self
+                .cache
+                .extra
+                .read()
+                .expect("NodeHashCache lock poisoned")
+                .get(&alg_id)
+        {
+            return entry
+                .leaf_digests
+                .as_deref()
+                .and_then(|d| d.get(&field_number).copied());
+        }
+        self.cache
+            .seed_leaf_digests
+            .get(&alg_id)
+            .and_then(|d| d.get(&field_number).copied())
+    }
+
+    fn cached_leaf_digests_for(&self, alg_id: AlgorithmId) -> Option<Arc<BTreeMap<u32, TreeHash>>> {
+        if alg_id == AlgorithmId::SHA256 {
+            return self
+                .cache
+                .sha256
+                .get()
+                .and_then(|e| e.leaf_digests.clone())
+                .or_else(|| self.cache.seed_leaf_digests.get(&alg_id).cloned());
+        }
+        self.cache
+            .extra
+            .read()
+            .expect("NodeHashCache lock poisoned")
+            .get(&alg_id)
+            .and_then(|e| e.leaf_digests.clone())
+            .or_else(|| self.cache.seed_leaf_digests.get(&alg_id).cloned())
+    }
+
+    fn all_leaf_digest_maps(&self) -> Vec<(AlgorithmId, Arc<BTreeMap<u32, TreeHash>>)> {
+        let mut out = Vec::new();
+        if let Some(entry) = self.cache.sha256.get()
+            && let Some(ref map) = entry.leaf_digests
+        {
+            out.push((AlgorithmId::SHA256, Arc::clone(map)));
+        }
+        let guard = self
+            .cache
+            .extra
+            .read()
+            .expect("NodeHashCache lock poisoned");
+        for (&id, entry) in guard.iter() {
+            if let Some(ref map) = entry.leaf_digests {
+                out.push((id, Arc::clone(map)));
+            }
+        }
+        for (&id, map) in &self.cache.seed_leaf_digests {
+            if !out.iter().any(|(existing, _)| *existing == id) {
+                out.push((id, Arc::clone(map)));
+            }
+        }
+        out
+    }
+
+    /// Borrow this `ProtoNode` as a [`NodeView`] for the given precomputed [`HasherAlg`] context.
+    pub(crate) fn as_rule_view<'a>(
+        &'a self,
+        alg: &'a dyn HasherAlg,
+        leaf_digests: &'a BTreeMap<u32, TreeHash>,
+        child_hashes: &'a BTreeMap<usize, TreeHash>,
+    ) -> ProtoNodeView<'a> {
+        ProtoNodeView {
+            node: self,
+            alg,
+            leaf_digests,
+            child_hashes,
+        }
+    }
+}
+
+/// [`NodeView`] implementation over [`ProtoNode`] for any active [`HasherAlg`].
+pub(crate) struct ProtoNodeView<'a> {
+    node: &'a ProtoNode,
+    alg: &'a dyn HasherAlg,
+    leaf_digests: &'a BTreeMap<u32, TreeHash>,
+    child_hashes: &'a BTreeMap<usize, TreeHash>,
+}
+
+impl NodeView<TreeHash> for ProtoNode {
+    fn kind(&self) -> NodeKind {
+        self.kind
+    }
+
+    fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+
+    fn visit_fields<V: FieldVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        let sha = Sha256Alg::new();
+        for (&field_number, value) in &self.fields {
+            match value {
+                FieldValue::Scalar(s) => visitor.visit_scalar(field_number, *s)?,
+                FieldValue::Bytes(b) => {
+                    if b.len() > self.chunk_config.inline_bytes_threshold
+                        && let Some(d) = self.cached_leaf_digest(AlgorithmId::SHA256, field_number)
+                    {
+                        visitor.visit_bytes_digest(field_number, d)?;
+                    } else {
+                        visitor.visit_bytes(field_number, b)?;
+                    }
+                }
+                FieldValue::ColdBytes(cold) => {
+                    let h = cold
+                        .get(AlgorithmId::SHA256)
+                        .ok_or(RuleError::InvalidAlgorithmId(AlgorithmId::SHA256.as_u8()))?;
+                    visitor.visit_bytes_digest(field_number, h)?;
+                }
+                FieldValue::String(s) => {
+                    if s.len() > self.chunk_config.inline_bytes_threshold
+                        && let Some(d) = self.cached_leaf_digest(AlgorithmId::SHA256, field_number)
+                    {
+                        visitor.visit_string_digest(field_number, d)?;
+                    } else {
+                        visitor.visit_string(field_number, s)?;
+                    }
+                }
+                FieldValue::ColdString(cold) => {
+                    let h = cold
+                        .get(AlgorithmId::SHA256)
+                        .ok_or(RuleError::InvalidAlgorithmId(AlgorithmId::SHA256.as_u8()))?;
+                    visitor.visit_string_digest(field_number, h)?;
+                }
+                FieldValue::Message(nref) => {
+                    let h = nref
+                        .hash_for(&sha)
+                        .map_err(|_| RuleError::InvalidAlgorithmId(AlgorithmId::SHA256.as_u8()))?;
+                    visitor.visit_message_digest(field_number, h)?;
+                }
+                FieldValue::Repeated(items) => {
+                    visitor.visit_repeated(
+                        field_number,
+                        &ProtoRepeatedView {
+                            items,
+                            alg: &sha,
+                            child_hashes: None,
+                        },
+                    )?;
+                }
+                FieldValue::Map(entries) => {
+                    visitor.visit_map(
+                        field_number,
+                        &ProtoMapView {
+                            entries,
+                            alg: &sha,
+                            child_hashes: None,
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unknown_count(&self) -> usize {
+        self.unknown.len()
+    }
+
+    fn visit_unknown<V: UnknownVisitor>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for u in &self.unknown {
+            visitor.visit_unknown(u.field_number, u.wire_type, &u.raw_bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl NodeView<TreeHash> for ProtoNodeView<'_> {
+    fn kind(&self) -> NodeKind {
+        self.node.kind
+    }
+
+    fn field_count(&self) -> usize {
+        self.node.fields.len()
+    }
+
+    fn visit_fields<V: FieldVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for (&field_number, value) in &self.node.fields {
+            match value {
+                FieldValue::Scalar(s) => visitor.visit_scalar(field_number, *s)?,
+                FieldValue::Bytes(b) => {
+                    if let Some(&d) = self.leaf_digests.get(&field_number) {
+                        visitor.visit_bytes_digest(field_number, d)?;
+                    } else {
+                        visitor.visit_bytes(field_number, b)?;
+                    }
+                }
+                FieldValue::ColdBytes(_) => {
+                    let d = self
+                        .leaf_digests
+                        .get(&field_number)
+                        .copied()
+                        .ok_or(RuleError::InvalidAlgorithmId(0))?;
+                    visitor.visit_bytes_digest(field_number, d)?;
+                }
+                FieldValue::String(s) => {
+                    if let Some(&d) = self.leaf_digests.get(&field_number) {
+                        visitor.visit_string_digest(field_number, d)?;
+                    } else {
+                        visitor.visit_string(field_number, s)?;
+                    }
+                }
+                FieldValue::ColdString(_) => {
+                    let d = self
+                        .leaf_digests
+                        .get(&field_number)
+                        .copied()
+                        .ok_or(RuleError::InvalidAlgorithmId(0))?;
+                    visitor.visit_string_digest(field_number, d)?;
+                }
+                FieldValue::Message(nref) => {
+                    let ptr_key = (nref as *const NodeRef) as usize;
+                    let d = self
+                        .child_hashes
+                        .get(&ptr_key)
+                        .copied()
+                        .ok_or(RuleError::InvalidAlgorithmId(0))?;
+                    visitor.visit_message_digest(field_number, d)?;
+                }
+                FieldValue::Repeated(items) => {
+                    visitor.visit_repeated(
+                        field_number,
+                        &ProtoRepeatedView {
+                            items,
+                            alg: self.alg,
+                            child_hashes: Some(self.child_hashes),
+                        },
+                    )?;
+                }
+                FieldValue::Map(entries) => {
+                    visitor.visit_map(
+                        field_number,
+                        &ProtoMapView {
+                            entries,
+                            alg: self.alg,
+                            child_hashes: Some(self.child_hashes),
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unknown_count(&self) -> usize {
+        self.node.unknown.len()
+    }
+
+    fn visit_unknown<V: UnknownVisitor>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for u in &self.node.unknown {
+            visitor.visit_unknown(u.field_number, u.wire_type, &u.raw_bytes)?;
+        }
+        Ok(())
+    }
+}
+
+struct ProtoRepeatedView<'a> {
+    items: &'a [FieldValue],
+    alg: &'a dyn HasherAlg,
+    child_hashes: Option<&'a BTreeMap<usize, TreeHash>>,
+}
+
+struct ProtoMapView<'a> {
+    entries: &'a BTreeMap<MapKey, FieldValue>,
+    alg: &'a dyn HasherAlg,
+    child_hashes: Option<&'a BTreeMap<usize, TreeHash>>,
+}
+
+impl RepeatedView<TreeHash> for ProtoRepeatedView<'_> {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn visit_items<V: ValueVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for item in self.items {
+            visit_tree_value(item, self.alg, self.child_hashes, visitor)?;
+        }
+        Ok(())
+    }
+}
+
+impl MapView<TreeHash> for ProtoMapView<'_> {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn visit_entries<V: MapEntryVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for (k, v) in self.entries {
+            visitor.begin_entry(k.as_ref())?;
+            visit_tree_value(v, self.alg, self.child_hashes, visitor)?;
+        }
+        Ok(())
+    }
+}
+
+fn visit_tree_value<V: ValueVisitor<TreeHash>>(
+    val: &FieldValue,
+    alg: &dyn HasherAlg,
+    child_hashes: Option<&BTreeMap<usize, TreeHash>>,
+    visitor: &mut V,
+) -> Result<(), V::Error> {
+    match val {
+        FieldValue::Scalar(s) => visitor.visit_scalar(*s),
+        FieldValue::Bytes(b) => visitor.visit_bytes(b),
+        FieldValue::ColdBytes(cold) => {
+            let h = cold
+                .get(alg.algorithm_id())
+                .ok_or(RuleError::InvalidAlgorithmId(alg.algorithm_id().as_u8()))?;
+            visitor.visit_bytes_digest(h)
+        }
+        FieldValue::String(s) => visitor.visit_string(s),
+        FieldValue::ColdString(cold) => {
+            let h = cold
+                .get(alg.algorithm_id())
+                .ok_or(RuleError::InvalidAlgorithmId(alg.algorithm_id().as_u8()))?;
+            visitor.visit_string_digest(h)
+        }
+        FieldValue::Message(nref) => {
+            let h = if let Some(map) = child_hashes {
+                let ptr_key = (nref as *const NodeRef) as usize;
+                map.get(&ptr_key)
+                    .copied()
+                    .ok_or(RuleError::InvalidAlgorithmId(alg.algorithm_id().as_u8()))?
+            } else {
+                nref.hash_for(alg)
+                    .map_err(|_| RuleError::InvalidAlgorithmId(alg.algorithm_id().as_u8()))?
+            };
+            visitor.visit_message_digest(h)
+        }
+        FieldValue::Repeated(_) | FieldValue::Map(_) => Err(RuleError::NestedCollection.into()),
+    }
+}
+
+/// Persistent, `O(1)`-cloneable handle to an immutable `ProtoNode` tree.
+#[derive(Debug, Clone)]
+pub struct ProtoArc {
+    root: Arc<ProtoNode>,
+}
+
+impl Default for ProtoArc {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PartialEq for ProtoArc {
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other) || proto_nodes_eq(&self.root, &other.root)
+    }
+}
+
+impl ProtoArc {
+    pub fn empty() -> Self {
+        Self {
+            root: Arc::new(ProtoNode::empty()),
+        }
+    }
+
+    pub fn new(fields: BTreeMap<u32, FieldValue>, unknown: Vec<UnknownField>) -> Self {
+        Self {
+            root: Arc::new(ProtoNode::new(fields, unknown)),
+        }
+    }
+
+    pub fn from_node(node: Arc<ProtoNode>) -> Self {
+        Self { root: node }
+    }
+
+    pub fn root(&self) -> &Arc<ProtoNode> {
+        &self.root
+    }
+
+    /// Structural SHA-256 [`TreeHash`] of the root node (computed lazily on demand),
+    /// returning an error if a `Cold` ref lacks SHA-256.
+    pub fn try_tree_hash(&self) -> Result<TreeHash, ArcError> {
+        self.root.try_tree_hash()
+    }
+
+    /// Structural SHA-256 [`TreeHash`] of the root node (computed lazily on demand).
+    pub fn tree_hash(&self) -> TreeHash {
+        self.root.tree_hash()
+    }
+
+    /// Structural [`TreeHash`] of the root node under `alg` (computed lazily on demand).
+    pub fn root_hash(&self, alg: &dyn HasherAlg) -> Result<TreeHash, ArcError> {
+        self.root.hash_for(alg)
+    }
+
+    /// Compute one root [`TreeHash`] per algorithm in `algs` for this cut.
+    pub fn roots(
+        &self,
+        algs: &[&dyn HasherAlg],
+    ) -> Result<BTreeMap<AlgorithmId, TreeHash>, ArcError> {
+        let mut out = BTreeMap::new();
+        for &alg in algs {
+            out.insert(alg.algorithm_id(), self.root.hash_for(alg)?);
+        }
+        Ok(out)
+    }
+
+    /// `O(1)` pointer equality check between two `ProtoArc` roots.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.root, &other.root)
+    }
+
+    /// `O(depth)` lookup of a `FieldValue` by numbered `FieldPath`.
+    pub fn get(&self, path: &FieldPath) -> Result<Option<&FieldValue>, ArcError> {
+        if path.is_empty() {
+            return Err(ArcError::EmptyPath);
+        }
+        get_in_node(&self.root, path.steps())
+    }
+
+    /// Copy-on-write fork: applies all edits in `diff` as a single batch, rebuilding each touched
+    /// node **once** while sharing untouched siblings via `Arc`.
+    pub fn fork(&self, diff: &FieldDiff) -> Result<Self, ArcError> {
+        if diff.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut draft = NodeDraft::from_existing(Arc::clone(&self.root));
+        for edit in diff.edits() {
+            if edit.path.is_empty() {
+                return Err(ArcError::EmptyPath);
+            }
+            draft.apply(edit.path.steps(), &edit.op)?;
+        }
+        Ok(Self {
+            root: draft.finalize(),
+        })
+    }
+
+    /// Returns a pruned `ProtoArc` retaining only paths in `mask` (with `Cold` SHA-256 commitments).
+    pub fn project(&self, mask: &FieldMask) -> Self {
+        let sha = Sha256Alg::new();
+        self.project_with(mask, &[&sha])
+            .expect("SHA-256 project_with")
+    }
+
+    /// Returns a pruned `ProtoArc` retaining only paths in `mask`, collapsing untouched child
+    /// messages to `NodeRef::Cold` carrying one [`TreeHash`] per algorithm in `algs`.
+    pub fn project_with(
+        &self,
+        mask: &FieldMask,
+        algs: &[&dyn HasherAlg],
+    ) -> Result<Self, ArcError> {
+        Ok(Self {
+            root: project_node(&self.root, mask, algs)?,
+        })
+    }
+
+    /// Persist all reachable `Hot` nodes (and large chunked `Bytes`/`String` trees) into `store`
+    /// under SHA-256 and return the structural root [`TreeHash`].
+    pub fn dehydrate(&self, store: &(impl BlockStore + ?Sized)) -> Result<TreeHash, ArcError> {
+        dehydrate_node_with(&self.root, &Sha256Alg::new(), store)
+    }
+
+    /// Persist all reachable `Hot` nodes into `store` under each algorithm in `algs`.
+    pub fn dehydrate_with(
+        &self,
+        algs: &[&dyn HasherAlg],
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<BTreeMap<AlgorithmId, TreeHash>, ArcError> {
+        let mut roots = BTreeMap::new();
+        for &alg in algs {
+            roots.insert(
+                alg.algorithm_id(),
+                dehydrate_node_with(&self.root, alg, store)?,
+            );
+        }
+        Ok(roots)
+    }
+
+    /// Load a root `ProtoNode` from `store` with default (untrusted) SHA-256 options.
+    pub fn from_cold(root: TreeHash, store: &(impl BlockStore + ?Sized)) -> Result<Self, ArcError> {
+        Self::from_cold_with(root, store, &DecodeOptions::untrusted())
+    }
+
+    /// Load a root `ProtoNode` from `store` using explicit `DecodeOptions` (SHA-256).
+    pub fn from_cold_with(
+        root: TreeHash,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<Self, ArcError> {
+        Self::from_cold_with_alg(root, &Sha256Alg::new(), store, opts)
+    }
+
+    /// Load a root `ProtoNode` from `store` verifying/decoding under `alg` (`provisional_chunk_config`).
+    pub fn from_cold_with_alg(
+        root: TreeHash,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<Self, ArcError> {
+        Self::from_cold_with_alg_and_config(root, alg, store, opts, provisional_chunk_config())
+    }
+
+    /// Load a root `ProtoNode` from `store` using explicit `DecodeOptions` and `chunk_config` (SHA-256).
+    pub fn from_cold_with_config(
+        root: TreeHash,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<Self, ArcError> {
+        Self::from_cold_with_alg_and_config(root, &Sha256Alg::new(), store, opts, chunk_config)
+    }
+
+    /// Load a root `ProtoNode` from `store` verifying/decoding under `alg` and explicit `chunk_config`.
+    pub fn from_cold_with_alg_and_config(
+        root: TreeHash,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<Self, ArcError> {
+        let node = load_node_with_alg_and_config(root, alg, store, opts, chunk_config)?;
+        Ok(Self {
+            root: Arc::new(node),
+        })
+    }
+
+    /// Hydrate only the `Cold` nodes/bytes along `path` from `store` (untrusted SHA-256).
+    pub fn hydrate_path(
+        &self,
+        path: &FieldPath,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<Self, ArcError> {
+        self.hydrate_path_with(path, store, &DecodeOptions::untrusted())
+    }
+
+    /// Hydrate only the `Cold` nodes/bytes along `path` from `store` using explicit `DecodeOptions`.
+    pub fn hydrate_path_with(
+        &self,
+        path: &FieldPath,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<Self, ArcError> {
+        self.hydrate_path_with_alg(path, &Sha256Alg::new(), store, opts)
+    }
+
+    /// Hydrate only the `Cold` nodes/bytes along `path` from `store` verifying under `alg`,
+    /// preserving `self.root().chunk_config()`.
+    pub fn hydrate_path_with_alg(
+        &self,
+        path: &FieldPath,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<Self, ArcError> {
+        self.hydrate_path_with_alg_and_config(path, alg, store, opts, self.root.chunk_config)
+    }
+
+    /// Hydrate only the `Cold` nodes/bytes along `path` from `store` using explicit `DecodeOptions`
+    /// and `chunk_config` (SHA-256).
+    pub fn hydrate_path_with_config(
+        &self,
+        path: &FieldPath,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<Self, ArcError> {
+        self.hydrate_path_with_alg_and_config(path, &Sha256Alg::new(), store, opts, chunk_config)
+    }
+
+    /// Hydrate only the `Cold` nodes/bytes along `path` from `store` verifying under `alg`
+    /// and explicit `chunk_config`.
+    pub fn hydrate_path_with_alg_and_config(
+        &self,
+        path: &FieldPath,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<Self, ArcError> {
+        chunk_config.validate()?;
+        if path.is_empty() {
+            return Err(ArcError::EmptyPath);
+        }
+        let root = hydrate_node_path(&self.root, path.steps(), alg, store, opts, chunk_config)?;
+        Ok(Self { root })
+    }
+
+    /// Construct a self-contained SHA-256 Merkle inclusion proof for the field value at `path`.
+    pub fn prove(&self, path: &FieldPath) -> Result<FieldProof<TreeHash>, ArcError> {
+        self.prove_with(path, &Sha256Alg::new())
+    }
+
+    /// Construct a self-contained Merkle inclusion proof under `alg`.
+    pub fn prove_with(
+        &self,
+        path: &FieldPath,
+        alg: &dyn HasherAlg,
+    ) -> Result<FieldProof<TreeHash>, ArcError> {
+        prove_path(&self.root, path, alg)
+    }
+
+    /// Construct a key-absence proof for a protobuf `map<K, V>` field at `path_to_map`.
+    pub fn prove_map_absence(
+        &self,
+        path_to_map: &FieldPath,
+        target_key: &MapKey,
+        alg: &dyn HasherAlg,
+    ) -> Result<protoarc_rule::MapFieldAbsenceProof<TreeHash>, ArcError> {
+        prove_map_field_absence(&self.root, path_to_map, target_key, alg)
+    }
+
+    /// Construct a single-path update witness for applying `(path, op)` to this tree.
+    pub fn witness_update(
+        &self,
+        path: &FieldPath,
+        op: &EditOp,
+        alg: &dyn HasherAlg,
+    ) -> Result<UpdateWitness<TreeHash>, ArcError> {
+        witness_for_update(&self.root, path, op, alg)
+    }
+
+    /// Construct a batched sparse update witness for applying `diff` to this tree.
+    pub fn witness_batch(
+        &self,
+        diff: &FieldDiff,
+        alg: &dyn HasherAlg,
+    ) -> Result<WitnessNode<TreeHash>, ArcError> {
+        witness_for_batch(&self.root, diff, alg)
+    }
+}
+
+fn get_in_node<'a>(
+    node: &'a ProtoNode,
+    steps: &[PathStep],
+) -> Result<Option<&'a FieldValue>, ArcError> {
+    let (head, tail) = steps.split_first().ok_or(ArcError::EmptyPath)?;
+    let Some(val) = node.fields.get(&head.field_number) else {
+        return Ok(None);
+    };
+    let selected = match &head.subscript {
+        None => val,
+        Some(Subscript::Index(idx)) => match val {
+            FieldValue::Repeated(items) => match items.get(*idx) {
+                Some(item) => item,
+                None => return Ok(None),
+            },
+            _ => {
+                return Err(ArcError::NotRepeated {
+                    field_number: head.field_number,
+                });
+            }
+        },
+        Some(Subscript::Key(k)) => match val {
+            FieldValue::Map(entries) => match entries.get(k) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+            _ => {
+                return Err(ArcError::NotAMap {
+                    field_number: head.field_number,
+                });
+            }
+        },
+        Some(_) => {
+            return Err(ArcError::NotRepeated {
+                field_number: head.field_number,
+            });
+        }
+    };
+
+    if tail.is_empty() {
+        return Ok(Some(selected));
+    }
+
+    match selected {
+        FieldValue::Message(NodeRef::Hot(child)) => get_in_node(child, tail),
+        FieldValue::Message(NodeRef::Cold(cold)) => Err(ArcError::ColdNode(cold.primary())),
+        _ => Err(ArcError::NotAMessage {
+            field_number: head.field_number,
+        }),
+    }
+}
+
+// ── Batched COW fork draft ──────────────────────────────────────────────────
+
+struct NodeDraft {
+    original: Option<Arc<ProtoNode>>,
+    kind: NodeKind,
+    chunk_config: ChunkTreeConfig,
+    fields: BTreeMap<u32, ValueDraft>,
+    unknown: Vec<UnknownField>,
+    dirty: bool,
+}
+
+enum ValueDraft {
+    Ready(FieldValue),
+    Message(Box<NodeDraft>),
+    Repeated(Vec<ValueDraft>),
+    Map(BTreeMap<MapKey, ValueDraft>),
+}
+
+impl ValueDraft {
+    fn into_field_value(self) -> FieldValue {
+        match self {
+            Self::Ready(v) => v,
+            Self::Message(draft) => FieldValue::Message(NodeRef::Hot(draft.finalize())),
+            Self::Repeated(items) => FieldValue::repeated(
+                items
+                    .into_iter()
+                    .map(ValueDraft::into_field_value)
+                    .collect(),
+            ),
+            Self::Map(entries) => FieldValue::map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, v.into_field_value()))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn as_repeated_mut(&mut self, field_number: u32) -> Result<&mut Vec<ValueDraft>, ArcError> {
+        if let Self::Ready(FieldValue::Repeated(items)) = self {
+            let vec = items.iter().cloned().map(ValueDraft::Ready).collect();
+            *self = Self::Repeated(vec);
+        }
+        match self {
+            Self::Repeated(vec) => Ok(vec),
+            _ => Err(ArcError::NotRepeated { field_number }),
+        }
+    }
+
+    fn as_map_mut(
+        &mut self,
+        field_number: u32,
+    ) -> Result<&mut BTreeMap<MapKey, ValueDraft>, ArcError> {
+        if let Self::Ready(FieldValue::Map(entries)) = self {
+            let map = entries
+                .iter()
+                .map(|(k, v)| (k.clone(), ValueDraft::Ready(v.clone())))
+                .collect();
+            *self = Self::Map(map);
+        }
+        match self {
+            Self::Map(map) => Ok(map),
+            _ => Err(ArcError::NotAMap { field_number }),
+        }
+    }
+
+    fn as_message_mut(&mut self, field_number: u32) -> Result<&mut NodeDraft, ArcError> {
+        match self {
+            Self::Message(draft) => Ok(draft),
+            Self::Ready(FieldValue::Message(NodeRef::Hot(c))) => {
+                let draft = NodeDraft::from_existing(Arc::clone(c));
+                *self = Self::Message(Box::new(draft));
+                let Self::Message(d) = self else {
+                    unreachable!()
+                };
+                Ok(d)
+            }
+            Self::Ready(FieldValue::Message(NodeRef::Cold(c))) => {
+                Err(ArcError::ColdNode(c.primary()))
+            }
+            _ => Err(ArcError::NotAMessage { field_number }),
+        }
+    }
+}
+
+fn is_empty_collection(v: &FieldValue) -> bool {
+    match v {
+        FieldValue::Repeated(items) => items.is_empty(),
+        FieldValue::Map(entries) => entries.is_empty(),
+        _ => false,
+    }
+}
+
+impl NodeDraft {
+    fn from_existing(node: Arc<ProtoNode>) -> Self {
+        let fields = node
+            .fields
+            .iter()
+            .map(|(&k, v)| (k, ValueDraft::Ready(v.clone())))
+            .collect();
+        let kind = node.kind;
+        let chunk_config = node.chunk_config;
+        let unknown = node.unknown.clone();
+        Self {
+            original: Some(node),
+            kind,
+            chunk_config,
+            fields,
+            unknown,
+            dirty: false,
+        }
+    }
+
+    fn empty_message(chunk_config: ChunkTreeConfig) -> Self {
+        Self {
+            original: None,
+            kind: NodeKind::Message,
+            chunk_config,
+            fields: BTreeMap::new(),
+            unknown: Vec::new(),
+            dirty: false,
+        }
+    }
+
+    fn apply(&mut self, steps: &[PathStep], op: &EditOp) -> Result<(), ArcError> {
+        let (head, tail) = steps.split_first().ok_or(ArcError::EmptyPath)?;
+
+        if tail.is_empty() {
+            match &head.subscript {
+                None => match op {
+                    EditOp::Set(v) => {
+                        if is_empty_collection(v) {
+                            if self.fields.remove(&head.field_number).is_some() {
+                                self.dirty = true;
+                            }
+                        } else {
+                            self.fields
+                                .insert(head.field_number, ValueDraft::Ready(v.clone()));
+                            self.dirty = true;
+                        }
+                    }
+                    EditOp::Remove => {
+                        if self.fields.remove(&head.field_number).is_some() {
+                            self.dirty = true;
+                        }
+                    }
+                },
+                Some(Subscript::Index(idx)) => {
+                    let Some(entry) = self.fields.get_mut(&head.field_number) else {
+                        return Err(ArcError::NotRepeated {
+                            field_number: head.field_number,
+                        });
+                    };
+                    let vec = entry.as_repeated_mut(head.field_number)?;
+                    if *idx >= vec.len() {
+                        return Err(ArcError::IndexOutOfBounds {
+                            index: *idx,
+                            len: vec.len(),
+                        });
+                    }
+                    match op {
+                        EditOp::Set(v) => {
+                            vec[*idx] = ValueDraft::Ready(v.clone());
+                            self.dirty = true;
+                        }
+                        EditOp::Remove => {
+                            vec.remove(*idx);
+                            if vec.is_empty() {
+                                self.fields.remove(&head.field_number);
+                            }
+                            self.dirty = true;
+                        }
+                    }
+                }
+                Some(Subscript::Key(k)) => {
+                    if matches!(op, EditOp::Remove) {
+                        let Some(entry) = self.fields.get_mut(&head.field_number) else {
+                            return Ok(());
+                        };
+                        let map = entry.as_map_mut(head.field_number)?;
+                        if map.remove(k).is_some() {
+                            if map.is_empty() {
+                                self.fields.remove(&head.field_number);
+                            }
+                            self.dirty = true;
+                        }
+                    } else if let EditOp::Set(v) = op {
+                        let entry = self
+                            .fields
+                            .entry(head.field_number)
+                            .or_insert_with(|| ValueDraft::Map(BTreeMap::new()));
+                        let map = entry.as_map_mut(head.field_number)?;
+                        map.insert(k.clone(), ValueDraft::Ready(v.clone()));
+                        self.dirty = true;
+                    }
+                }
+                Some(_) => {
+                    return Err(ArcError::NotRepeated {
+                        field_number: head.field_number,
+                    });
+                }
+            }
+            return Ok(());
+        }
+
+        // Descend through a nested message (possibly inside a repeated/map element).
+        match &head.subscript {
+            None => match self.fields.entry(head.field_number) {
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    if matches!(op, EditOp::Remove) {
+                        return Ok(());
+                    }
+                    let mut child = NodeDraft::empty_message(self.chunk_config);
+                    child.apply(tail, op)?;
+                    if child.dirty {
+                        vacant.insert(ValueDraft::Message(Box::new(child)));
+                        self.dirty = true;
+                    }
+                }
+                std::collections::btree_map::Entry::Occupied(mut occupied) => {
+                    let child = occupied.get_mut().as_message_mut(head.field_number)?;
+                    child.apply(tail, op)?;
+                    if child.dirty {
+                        self.dirty = true;
+                    }
+                }
+            },
+            Some(Subscript::Index(idx)) => {
+                let Some(entry) = self.fields.get_mut(&head.field_number) else {
+                    return Err(ArcError::NotRepeated {
+                        field_number: head.field_number,
+                    });
+                };
+                let vec = entry.as_repeated_mut(head.field_number)?;
+                let len = vec.len();
+                let item = vec
+                    .get_mut(*idx)
+                    .ok_or(ArcError::IndexOutOfBounds { index: *idx, len })?;
+                let child = item.as_message_mut(head.field_number)?;
+                child.apply(tail, op)?;
+                if child.dirty {
+                    self.dirty = true;
+                }
+            }
+            Some(Subscript::Key(k)) => {
+                let Some(entry) = self.fields.get_mut(&head.field_number) else {
+                    if matches!(op, EditOp::Remove) {
+                        return Ok(());
+                    }
+                    return Err(ArcError::NotAMap {
+                        field_number: head.field_number,
+                    });
+                };
+                let map = entry.as_map_mut(head.field_number)?;
+                let Some(item) = map.get_mut(k) else {
+                    if matches!(op, EditOp::Remove) {
+                        return Ok(());
+                    }
+                    return Err(ArcError::MissingMapKey { key: k.clone() });
+                };
+                let child = item.as_message_mut(head.field_number)?;
+                child.apply(tail, op)?;
+                if child.dirty {
+                    self.dirty = true;
+                }
+            }
+            Some(_) => {
+                return Err(ArcError::NotRepeated {
+                    field_number: head.field_number,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize(self) -> Arc<ProtoNode> {
+        if !self.dirty
+            && let Some(orig) = self.original
+        {
+            return orig;
+        }
+        let fields: BTreeMap<u32, FieldValue> = self
+            .fields
+            .into_iter()
+            .map(|(k, v)| (k, v.into_field_value()))
+            .collect();
+        let node = match self.original {
+            Some(orig) => ProtoNode::new_reusing_cache(
+                self.kind,
+                self.chunk_config,
+                fields,
+                self.unknown,
+                &orig,
+            ),
+            None => ProtoNode {
+                kind: self.kind,
+                chunk_config: self.chunk_config,
+                fields,
+                unknown: self.unknown,
+                cache: NodeHashCache::default(),
+            },
+        };
+        Arc::new(node)
+    }
+}
+
+fn project_node(
+    node: &Arc<ProtoNode>,
+    mask: &FieldMask,
+    algs: &[&dyn HasherAlg],
+) -> Result<Arc<ProtoNode>, ArcError> {
+    let mut fields = BTreeMap::new();
+    for (&field_number, value) in &node.fields {
+        match mask.descend_field(field_number) {
+            MaskDescent::All => {
+                fields.insert(field_number, value.clone());
+            }
+            MaskDescent::Sub(sub_mask) => match value {
+                FieldValue::Message(NodeRef::Hot(child)) => {
+                    let projected = project_node(child, &sub_mask, algs)?;
+                    fields.insert(field_number, FieldValue::Message(NodeRef::Hot(projected)));
+                }
+                other => {
+                    fields.insert(field_number, other.clone());
+                }
+            },
+            MaskDescent::None => {
+                if let FieldValue::Message(nref) = value {
+                    fields.insert(
+                        field_number,
+                        FieldValue::Message(nref.dehydrate_with(algs)?),
+                    );
+                }
+            }
+        }
+    }
+    Ok(Arc::new(ProtoNode::new_reusing_cache(
+        node.kind,
+        node.chunk_config,
+        fields,
+        node.unknown.clone(),
+        node,
+    )))
+}
+
+fn hydrate_node_path(
+    node: &Arc<ProtoNode>,
+    steps: &[PathStep],
+    alg: &dyn HasherAlg,
+    store: &(impl BlockStore + ?Sized),
+    opts: &DecodeOptions,
+    chunk_config: ChunkTreeConfig,
+) -> Result<Arc<ProtoNode>, ArcError> {
+    let (head, tail) = steps.split_first().ok_or(ArcError::EmptyPath)?;
+    let Some(val) = node.fields.get(&head.field_number) else {
+        return Ok(Arc::clone(node));
+    };
+
+    let mut fields = node.fields.clone();
+    match &head.subscript {
+        None => {
+            let hydrated =
+                hydrate_value(val, head.field_number, tail, alg, store, opts, chunk_config)?;
+            fields.insert(head.field_number, hydrated);
+        }
+        Some(Subscript::Index(idx)) => {
+            let FieldValue::Repeated(items) = val else {
+                return Err(ArcError::NotRepeated {
+                    field_number: head.field_number,
+                });
+            };
+            let Some(item) = items.get(*idx) else {
+                return Ok(Arc::clone(node));
+            };
+            let hydrated_item = hydrate_value(
+                item,
+                head.field_number,
+                tail,
+                alg,
+                store,
+                opts,
+                chunk_config,
+            )?;
+            let mut vec = items.to_vec();
+            vec[*idx] = hydrated_item;
+            fields.insert(head.field_number, FieldValue::repeated(vec));
+        }
+        Some(Subscript::Key(k)) => {
+            let FieldValue::Map(entries) = val else {
+                return Err(ArcError::NotAMap {
+                    field_number: head.field_number,
+                });
+            };
+            let Some(item) = entries.get(k) else {
+                return Ok(Arc::clone(node));
+            };
+            let hydrated_item = hydrate_value(
+                item,
+                head.field_number,
+                tail,
+                alg,
+                store,
+                opts,
+                chunk_config,
+            )?;
+            let mut map = entries.as_ref().clone();
+            map.insert(k.clone(), hydrated_item);
+            fields.insert(head.field_number, FieldValue::map(map));
+        }
+        Some(_) => {
+            return Err(ArcError::NotRepeated {
+                field_number: head.field_number,
+            });
+        }
+    }
+
+    // Hydrating Cold(h) -> Hot(node with hash h) preserves the parent's verified TreeHash for `alg`
+    // when `chunk_config` matches `node.chunk_config`.
+    let alg_id = alg.algorithm_id();
+    if node.chunk_config == chunk_config
+        && let Some(&cached) = node.cached_hashes().get(&alg_id)
+    {
+        Ok(Arc::new(ProtoNode::from_parts_unchecked(
+            node.kind,
+            chunk_config,
+            cached,
+            fields,
+            node.unknown.clone(),
+            node.cached_leaf_digests_for(alg_id),
+        )))
+    } else {
+        Ok(Arc::new(ProtoNode::new_reusing_cache(
+            node.kind,
+            chunk_config,
+            fields,
+            node.unknown.clone(),
+            node,
+        )))
+    }
+}
+
+fn hydrate_value(
+    val: &FieldValue,
+    field_number: u32,
+    tail: &[PathStep],
+    alg: &dyn HasherAlg,
+    store: &(impl BlockStore + ?Sized),
+    opts: &DecodeOptions,
+    chunk_config: ChunkTreeConfig,
+) -> Result<FieldValue, ArcError> {
+    let alg_id = alg.algorithm_id();
+    match val {
+        FieldValue::Message(NodeRef::Cold(cold)) => {
+            let target = cold
+                .get(alg_id)
+                .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+            let loaded = Arc::new(load_node_with_alg_and_config(
+                target,
+                alg,
+                store,
+                opts,
+                chunk_config,
+            )?);
+            let child = if tail.is_empty() {
+                loaded
+            } else {
+                hydrate_node_path(&loaded, tail, alg, store, opts, chunk_config)?
+            };
+            Ok(FieldValue::Message(NodeRef::Hot(child)))
+        }
+        FieldValue::Message(NodeRef::Hot(child)) => {
+            let updated = if tail.is_empty() {
+                Arc::clone(child)
+            } else {
+                hydrate_node_path(child, tail, alg, store, opts, chunk_config)?
+            };
+            Ok(FieldValue::Message(NodeRef::Hot(updated)))
+        }
+        FieldValue::ColdBytes(cold) => {
+            if !tail.is_empty() {
+                return Err(ArcError::NotAMessage { field_number });
+            }
+            let target = cold
+                .get(alg_id)
+                .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+            let bytes = hydrate_bytes_from_store(target, alg, store, opts)?;
+            Ok(FieldValue::Bytes(bytes))
+        }
+        FieldValue::ColdString(cold) => {
+            if !tail.is_empty() {
+                return Err(ArcError::NotAMessage { field_number });
+            }
+            let target = cold
+                .get(alg_id)
+                .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+            let s = hydrate_string_from_store(target, alg, store, opts)?;
+            Ok(FieldValue::String(s))
+        }
+        other => {
+            if tail.is_empty() {
+                Ok(other.clone())
+            } else {
+                Err(ArcError::NotAMessage { field_number })
+            }
+        }
+    }
+}

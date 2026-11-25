@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use protoarc::{
     ArcError, BlockStore, CollectionSiblings, FieldPath, FieldValue, MapKey, MemStore, NodeRef,
@@ -69,7 +68,7 @@ fn build_deep_tree() -> ProtoArc {
     let unknown = vec![UnknownField {
         field_number: 999,
         wire_type: WireType::Varint,
-        raw_bytes: Arc::from([0x2a_u8]),
+        raw_bytes: vec![0x2a_u8],
     }];
 
     ProtoArc::new(root, unknown)
@@ -204,7 +203,7 @@ fn field_proof_verifies_scalar_nested_message_repeated_and_map() {
 
     // Verify exact proven value for nested zip.
     let zip_proof = tree.prove(&FieldPath::fields(&[2, 1, 2])).unwrap();
-    assert_eq!(zip_proof.value, FieldValue::Scalar(Scalar::Uint32(94107)));
+    assert_eq!(zip_proof.value, ProofValue::Scalar(Scalar::Uint32(94107)));
     assert_eq!(zip_proof.steps.len(), 3);
 }
 
@@ -223,7 +222,7 @@ fn field_proof_rejects_tampering_and_wrong_root() {
 
     // Tampered leaf value.
     let mut bad_val = valid.clone();
-    bad_val.value = FieldValue::Scalar(Scalar::Uint32(99999));
+    bad_val.value = ProofValue::Scalar(Scalar::Uint32(99999));
     assert!(!verify_proof(root, &bad_val));
 
     // Tampered path step field number.
@@ -235,7 +234,7 @@ fn field_proof_rejects_tampering_and_wrong_root() {
     let mut bad_sibling = valid.clone();
     bad_sibling.steps[0]
         .sibling_fields
-        .insert(1, ProofValue::from(FieldValue::string("ORD-TAMPERED")));
+        .insert(1, ProofValue::StringInline("ORD-TAMPERED".into()));
     assert!(!verify_proof(root, &bad_sibling));
 
     // Tampered repeated index in collection_siblings.
@@ -288,33 +287,30 @@ fn decode_node_block_rejects_huge_lengths_and_nested_collections() {
     // 1. Huge field_count without backing bytes must return DecodeBlock, not panic/OOM.
     let mut bad_fields = Vec::new();
     bad_fields.extend_from_slice(b"PAB3");
-    bad_fields.push(0); // NodeKind::Message
-    bad_fields.extend_from_slice(&u64::MAX.to_le_bytes());
+    bad_fields.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
     let err = decode_node_block(&bad_fields).unwrap_err();
-    assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("field count")));
+    assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("exceeds remaining bytes")));
 
     // 2. Huge unknown_count must return DecodeBlock, not panic/OOM.
     let mut bad_unknown = Vec::new();
     bad_unknown.extend_from_slice(b"PAB3");
-    bad_unknown.push(0); // NodeKind::Message
-    bad_unknown.extend_from_slice(&0u64.to_le_bytes());
-    bad_unknown.extend_from_slice(&u64::MAX.to_le_bytes());
+    bad_unknown.push(0x00); // c = 0
+    bad_unknown.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
     let err = decode_node_block(&bad_unknown).unwrap_err();
-    assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("unknown count")));
+    assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("exceeds remaining bytes")));
 
     // 3. Nested Repeated values (lists inside lists) are invalid protobuf shapes and rejected.
     let mut nested_list = Vec::new();
     nested_list.extend_from_slice(b"PAB3");
-    nested_list.push(0); // NodeKind::Message
-    nested_list.extend_from_slice(&1u64.to_le_bytes()); // 1 field
-    nested_list.extend_from_slice(&1u32.to_le_bytes()); // field_number = 1
-    nested_list.push(0x05); // VAL_REPEATED
-    nested_list.extend_from_slice(&1u64.to_le_bytes());
-    nested_list.push(0x05); // nested VAL_REPEATED
-    nested_list.extend_from_slice(&1u64.to_le_bytes());
-    nested_list.push(0x02); // VAL_BYTES
-    nested_list.extend_from_slice(&0u64.to_le_bytes());
-    nested_list.extend_from_slice(&0u64.to_le_bytes()); // 0 unknown
+    nested_list.push(0x01); // c = 1
+    nested_list.push(0x01); // field_number = 1
+    nested_list.push(0x0E); // FieldKindTag::Repeated
+    nested_list.push(0x01); // count = 1
+    nested_list.push(0x0E); // nested FieldKindTag::Repeated
+    nested_list.push(0x01); // count = 1
+    nested_list.push(0x09); // FieldKindTag::BytesInline
+    nested_list.push(0x00); // len = 0
+    nested_list.push(0x00); // u = 0
     let err = decode_node_block(&nested_list).unwrap_err();
     assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("nested collections")));
 }
@@ -323,17 +319,16 @@ fn decode_node_block_rejects_huge_lengths_and_nested_collections() {
 fn decode_options_controls_max_depth_and_trusted_vs_untrusted_while_always_checking_lengths() {
     use protoarc::{DecodeOptions, decode_node_block_with};
 
-    // Build a valid block with a repeated field (depth 0 = repeated, depth 1 = element).
+    // Build a valid compact block with a repeated field (depth 0 = repeated, depth 1 = element).
     let mut rep_block = Vec::new();
     rep_block.extend_from_slice(b"PAB3");
-    rep_block.push(0); // NodeKind::Message
-    rep_block.extend_from_slice(&1u64.to_le_bytes());
-    rep_block.extend_from_slice(&1u32.to_le_bytes());
-    rep_block.push(0x05); // VAL_REPEATED
-    rep_block.extend_from_slice(&1u64.to_le_bytes());
-    rep_block.push(0x02); // VAL_BYTES
-    rep_block.extend_from_slice(&0u64.to_le_bytes());
-    rep_block.extend_from_slice(&0u64.to_le_bytes());
+    rep_block.push(0x01); // c = 1
+    rep_block.push(0x01); // field_number = 1
+    rep_block.push(0x0E); // FieldKindTag::Repeated
+    rep_block.push(0x01); // count = 1
+    rep_block.push(0x09); // FieldKindTag::BytesInline
+    rep_block.push(0x00); // len = 0
+    rep_block.push(0x00); // u = 0
 
     // Fails when max_depth is tightened to 1, succeeds at 2.
     assert!(matches!(
@@ -351,11 +346,10 @@ fn decode_options_controls_max_depth_and_trusted_vs_untrusted_while_always_check
     // Even in trusted mode, length-vs-buffer validation is ALWAYS enforced.
     let mut bad_len = Vec::new();
     bad_len.extend_from_slice(b"PAB3");
-    bad_len.push(0); // NodeKind::Message
-    bad_len.extend_from_slice(&u64::MAX.to_le_bytes());
+    bad_len.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
     assert!(matches!(
         decode_node_block_with(&bad_len, &DecodeOptions::trusted()),
-        Err(ArcError::DecodeBlock(msg)) if msg.contains("field count")
+        Err(ArcError::DecodeBlock(msg)) if msg.contains("exceeds remaining bytes")
     ));
 
     // Trusted vs untrusted BlockStore verification check.
