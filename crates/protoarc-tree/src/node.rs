@@ -750,30 +750,14 @@ impl NodeView<TreeHash> for ProtoNode {
         for (&field_number, value) in &self.fields {
             match value {
                 FieldValue::Scalar(s) => visitor.visit_scalar(field_number, *s)?,
-                FieldValue::Bytes(b) => {
-                    if b.len() > self.chunk_config.inline_bytes_threshold
-                        && let Some(d) = self.cached_leaf_digest(AlgorithmId::SHA256, field_number)
-                    {
-                        visitor.visit_bytes_digest(field_number, d)?;
-                    } else {
-                        visitor.visit_bytes(field_number, b)?;
-                    }
-                }
+                FieldValue::Bytes(b) => visitor.visit_bytes(field_number, b)?,
                 FieldValue::ColdBytes(cold) => {
                     let h = cold
                         .get(AlgorithmId::SHA256)
                         .ok_or(RuleError::InvalidAlgorithmId(AlgorithmId::SHA256.as_u8()))?;
                     visitor.visit_bytes_digest(field_number, h)?;
                 }
-                FieldValue::String(s) => {
-                    if s.len() > self.chunk_config.inline_bytes_threshold
-                        && let Some(d) = self.cached_leaf_digest(AlgorithmId::SHA256, field_number)
-                    {
-                        visitor.visit_string_digest(field_number, d)?;
-                    } else {
-                        visitor.visit_string(field_number, s)?;
-                    }
-                }
+                FieldValue::String(s) => visitor.visit_string(field_number, s)?,
                 FieldValue::ColdString(cold) => {
                     let h = cold
                         .get(AlgorithmId::SHA256)

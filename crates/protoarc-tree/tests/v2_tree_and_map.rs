@@ -1265,3 +1265,114 @@ fn mmap_slab_push_bytes_with_honors_custom_chunk_config_for_sha256_and_custom_al
         hot_small.hash_for(&alt2).unwrap()
     );
 }
+
+#[test]
+fn protonode_nodeview_ignores_cached_leaf_digests_under_custom_chunk_config() {
+    use protoarc_rule::{
+        DecodedValue, decode_node_block as rule_decode_node_block,
+        encode_node_block as rule_encode_node_block, hash_node_dyn, verify_stored_block_sha256,
+    };
+
+    let sha = Sha256Alg::new();
+    let alt2 = CountingAlg::new();
+    let small_cfg = ChunkTreeConfig::new(16, 64, 2).unwrap();
+    let large_cfg = ChunkTreeConfig::new(512, 4096, 4).unwrap();
+
+    let payload_257 = vec![0xA5u8; 257];
+    let text_257 = "x".repeat(257);
+    let payload_300 = vec![0x5Au8; 300];
+    let text_300 = "y".repeat(300);
+
+    let child_direct = ProtoNode::new(
+        BTreeMap::from([(1, FieldValue::bytes(&payload_257))]),
+        vec![],
+    );
+    let child_repeated =
+        ProtoNode::new(BTreeMap::from([(1, FieldValue::string(&text_257))]), vec![]);
+    let child_map = ProtoNode::new(
+        BTreeMap::from([(1, FieldValue::bytes(&payload_300))]),
+        vec![],
+    );
+
+    let arc = ProtoArc::new(
+        BTreeMap::from([
+            (1, FieldValue::bytes(&payload_257)),
+            (2, FieldValue::string(&text_257)),
+            (3, FieldValue::Message(NodeRef::hot(child_direct))),
+            (
+                4,
+                FieldValue::repeated(vec![FieldValue::Message(NodeRef::hot(child_repeated))]),
+            ),
+            (
+                5,
+                FieldValue::map(BTreeMap::from([(
+                    MapKey::String("k".into()),
+                    FieldValue::Message(NodeRef::hot(child_map)),
+                )])),
+            ),
+        ]),
+        vec![],
+    );
+
+    // Compute custom_cfg hash and block BEFORE arc.tree_hash() populates provisional cache.
+    let h_sha_before = hash_node_dyn(&sha, &small_cfg, arc.root().as_ref()).unwrap();
+    let block_before = rule_encode_node_block(arc.root().as_ref(), &small_cfg).unwrap();
+    verify_stored_block_sha256(*h_sha_before.as_bytes(), &block_before).unwrap();
+
+    // Populate provisional_chunk_config() caches on root and all hot children.
+    let _ = arc.tree_hash();
+    let first_alt_calls = alt2.calls.load(Ordering::Relaxed);
+    let prov_alt = arc.root_hash(&alt2).unwrap();
+    let after_first_alt_calls = alt2.calls.load(Ordering::Relaxed);
+    assert!(after_first_alt_calls > first_alt_calls);
+    // Repeated hash_for under &self.chunk_config uses the cache with zero additional hash calls.
+    assert_eq!(arc.root_hash(&alt2).unwrap(), prov_alt);
+    assert_eq!(alt2.calls.load(Ordering::Relaxed), after_first_alt_calls);
+
+    // Custom_cfg NodeView evaluation AFTER tree_hash() must match BEFORE bit-for-bit.
+    let h_sha_after = hash_node_dyn(&sha, &small_cfg, arc.root().as_ref()).unwrap();
+    let block_after = rule_encode_node_block(arc.root().as_ref(), &small_cfg).unwrap();
+    assert_eq!(h_sha_before, h_sha_after);
+    assert_eq!(block_before, block_after);
+    verify_stored_block_sha256(*h_sha_after.as_bytes(), &block_after).unwrap();
+
+    let decoded_small = rule_decode_node_block(&block_after, None).unwrap();
+    assert!(matches!(
+        decoded_small.fields.get(&1),
+        Some(DecodedValue::BytesTree(_))
+    ));
+    assert!(matches!(
+        decoded_small.fields.get(&2),
+        Some(DecodedValue::StringTree(_))
+    ));
+
+    // Scenario b: 300-byte fields hashed under large_cfg (threshold 512) AFTER tree_hash()
+    // must still encode inline Bytes/String per SPEC.md rather than cached provisional digests.
+    let arc_300 = ProtoArc::new(
+        BTreeMap::from([
+            (1, FieldValue::bytes(&payload_300)),
+            (2, FieldValue::string(&text_300)),
+        ]),
+        vec![],
+    );
+    let h_300_before = hash_node_dyn(&sha, &large_cfg, arc_300.root().as_ref()).unwrap();
+    let block_300_before = rule_encode_node_block(arc_300.root().as_ref(), &large_cfg).unwrap();
+
+    let _ = arc_300.tree_hash();
+
+    let h_300_after = hash_node_dyn(&sha, &large_cfg, arc_300.root().as_ref()).unwrap();
+    let block_300_after = rule_encode_node_block(arc_300.root().as_ref(), &large_cfg).unwrap();
+    assert_eq!(h_300_before, h_300_after);
+    assert_eq!(block_300_before, block_300_after);
+    verify_stored_block_sha256(*h_300_after.as_bytes(), &block_300_after).unwrap();
+
+    let decoded_large = rule_decode_node_block(&block_300_after, None).unwrap();
+    assert_eq!(
+        decoded_large.fields.get(&1),
+        Some(&DecodedValue::BytesInline(payload_300))
+    );
+    assert_eq!(
+        decoded_large.fields.get(&2),
+        Some(&DecodedValue::StringInline(text_300))
+    );
+}

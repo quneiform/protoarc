@@ -868,3 +868,90 @@ fn wire_depth_limit_parity_for_repeated_singular_and_map_truncated_and_empty_pay
         Err(WireError::Scheme(SchemeError::NonCanonical { rule: 2, .. }))
     ));
 }
+
+#[test]
+fn from_wire_protonode_nodeview_matches_root_from_wire_with_custom_chunk_config() {
+    use field_descriptor_proto::{Label, Type};
+    use protoarc_rule::{
+        DecodedValue, decode_node_block as rule_decode_node_block,
+        encode_node_block as rule_encode_node_block, hash_node_dyn, verify_stored_block_sha256,
+    };
+
+    let root = DescriptorProto {
+        name: Some("RootMsg".into()),
+        field: vec![
+            field("blob", 1, Label::LABEL_OPTIONAL, Type::TYPE_BYTES, None),
+            field("text", 2, Label::LABEL_OPTIONAL, Type::TYPE_STRING, None),
+        ],
+        ..Default::default()
+    };
+    let file = FileDescriptorProto {
+        name: Some("nodeview_cfg.proto".into()),
+        package: Some("test".into()),
+        syntax: Some("proto3".into()),
+        message_type: vec![root],
+        ..Default::default()
+    };
+    let pool = DescriptorPool::from_file_descriptor_set(FileDescriptorSet {
+        file: vec![file],
+        ..Default::default()
+    })
+    .unwrap();
+    let root_desc = pool.get_message_by_name(".test.RootMsg").unwrap();
+
+    let sha = Sha256Alg::new();
+    let small_cfg = ChunkTreeConfig::new(16, 64, 2).unwrap();
+    let large_cfg = ChunkTreeConfig::new(512, 4096, 4).unwrap();
+
+    // Scenario a: 257-byte bytes + string.
+    let payload_257 = vec![0x42u8; 257];
+    let text_257 = "a".repeat(257);
+    let mut msg_257 = DynamicMessage::new(root_desc.clone());
+    msg_257.set_field_by_name("blob", Value::Bytes(payload_257.into()));
+    msg_257.set_field_by_name("text", Value::String(text_257));
+    let wire_257 = msg_257.encode_to_vec();
+
+    let expected_257 = root_from_wire_with(&root_desc, &wire_257, &sha, &small_cfg).unwrap();
+    let arc_257 = from_wire(&root_desc, &wire_257).unwrap();
+
+    let h_before = hash_node_dyn(&sha, &small_cfg, arc_257.root().as_ref()).unwrap();
+    let b_before = rule_encode_node_block(arc_257.root().as_ref(), &small_cfg).unwrap();
+    assert_eq!(h_before, expected_257);
+    verify_stored_block_sha256(*expected_257.as_bytes(), &b_before).unwrap();
+
+    // Populate provisional_chunk_config() cache via tree_hash().
+    let _ = arc_257.tree_hash();
+
+    let h_after = hash_node_dyn(&sha, &small_cfg, arc_257.root().as_ref()).unwrap();
+    let b_after = rule_encode_node_block(arc_257.root().as_ref(), &small_cfg).unwrap();
+    assert_eq!(h_after, expected_257);
+    assert_eq!(b_before, b_after);
+    verify_stored_block_sha256(*expected_257.as_bytes(), &b_after).unwrap();
+
+    // Scenario b: 300-byte bytes + string under large_cfg (512 threshold) after tree_hash().
+    let payload_300 = vec![0x99u8; 300];
+    let text_300 = "b".repeat(300);
+    let mut msg_300 = DynamicMessage::new(root_desc.clone());
+    msg_300.set_field_by_name("blob", Value::Bytes(payload_300.clone().into()));
+    msg_300.set_field_by_name("text", Value::String(text_300.clone()));
+    let wire_300 = msg_300.encode_to_vec();
+
+    let expected_300 = root_from_wire_with(&root_desc, &wire_300, &sha, &large_cfg).unwrap();
+    let arc_300 = from_wire(&root_desc, &wire_300).unwrap();
+    let _ = arc_300.tree_hash();
+
+    let h_300_after = hash_node_dyn(&sha, &large_cfg, arc_300.root().as_ref()).unwrap();
+    let b_300_after = rule_encode_node_block(arc_300.root().as_ref(), &large_cfg).unwrap();
+    assert_eq!(h_300_after, expected_300);
+    verify_stored_block_sha256(*expected_300.as_bytes(), &b_300_after).unwrap();
+
+    let decoded_300 = rule_decode_node_block(&b_300_after, None).unwrap();
+    assert_eq!(
+        decoded_300.fields.get(&1),
+        Some(&DecodedValue::BytesInline(payload_300))
+    );
+    assert_eq!(
+        decoded_300.fields.get(&2),
+        Some(&DecodedValue::StringInline(text_300))
+    );
+}
