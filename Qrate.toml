@@ -38,6 +38,7 @@ package = { description = "Immutable copy-on-write protobuf trees, BlockStore, M
 
 [build.protoarc-tree.manifest.dependencies]
 bytes = { version = "1" }
+libc = { optional = true, version = "0.2" }
 memmap2 = { optional = true, version = "0.9" }
 protoarc-rule = { unit = "protoarc-rule" }
 thiserror = { version = "2" }
@@ -48,6 +49,7 @@ sha2 = { version = "0.11" }
 [build.protoarc-tree.manifest.features]
 default = []
 mmap = ["dep:memmap2"]
+mmap-sealed = ["mmap", "dep:libc"]
 
 [build.protoarc-wire]
 provider = "qn.build.cargo"
@@ -142,3 +144,14 @@ buffa-descriptor = { version = "0.9.2" }
 [build.protoarc-cel.manifest.build-dependencies]
 buffa-build = { version = "0.9.2" }
 protoc-bin-vendored = { version = "3.3.0" }
+
+# protoarc-tree with its mmap-sealed feature: the default build-unit suites run without it.
+[test.suites.tree-mmap-sealed]
+unit = "protoarc-tree"
+features = ["mmap-sealed"]
+description = "protoarc-tree with MmapSealedStore (mmap-sealed)"
+
+[check.suites.tree-mmap-sealed]
+unit = "protoarc-tree"
+features = ["mmap-sealed"]
+description = "protoarc-tree with MmapSealedStore (mmap-sealed)"

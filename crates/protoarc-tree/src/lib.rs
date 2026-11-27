@@ -51,3 +51,10 @@ pub use store::{
     encode_node_block_with,
 };
 pub use value::{FieldValue, MapKey, MapKeyRef, Scalar, UnknownField, WireType};
+
+#[cfg(feature = "mmap-sealed")]
+pub mod sealed;
+#[cfg(feature = "mmap-sealed")]
+pub use sealed::{
+    ChunkLocation, MmapSealedOptions, MmapSealedStore, SealedStoreError, SlabBacking,
+};
