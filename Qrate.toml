@@ -65,6 +65,7 @@ package = { description = "Descriptor-guided protobuf wire decoding, encoding sc
 buffa = { version = "0.9.2" }
 buffa-descriptor = { version = "0.9.2" }
 buffa-reflect = { default-features = false, features = ["dynamic"], version = "0.9.2" }
+buffa-types = { version = "0.9.2" }
 bytes = { version = "1" }
 protoarc-rule = { unit = "protoarc-rule" }
 protoarc-tree = { unit = "protoarc-tree" }
@@ -113,3 +114,31 @@ protoarc-tree = { unit = "protoarc-tree" }
 
 [build.protoarc-c-abi-test.manifest.build-dependencies]
 cc = { version = "1" }
+
+[build.protoarc-cel]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-cel/build.rs", "crates/protoarc-cel/proto/**/*", "crates/protoarc-cel/src/**/*", "crates/protoarc-cel/tests/**/*"]
+requires = ["protoarc-rule", "protoarc-tree", "protoarc-wire"]
+
+[build.protoarc-cel.manifest]
+directory = "crates/protoarc-cel"
+lib = { path = "src/lib.rs" }
+package = { build = "build.rs", description = "CEL bridge over buffa-reflect descriptor pools and cel-core: registry, value and checked-expression conversions", edition = "2024", license = "Apache-2.0", name = "protoarc-cel", rust-version = "1.88" }
+
+[build.protoarc-cel.manifest.dependencies]
+buffa = { version = "0.9.2" }
+buffa-reflect = { default-features = false, features = ["dynamic"], version = "0.9.2" }
+buffa-types = { version = "0.9.2" }
+bytes = { version = "1" }
+cel-core = { version = "0.5.1" }
+protoarc-wire = { unit = "protoarc-wire" }
+thiserror = { version = "2" }
+
+[build.protoarc-cel.manifest.dev-dependencies]
+buffa-descriptor = { version = "0.9.2" }
+
+[build.protoarc-cel.manifest.build-dependencies]
+buffa-build = { version = "0.9.2" }
+protoc-bin-vendored = { version = "3.3.0" }

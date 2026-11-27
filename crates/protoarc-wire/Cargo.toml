@@ -17,6 +17,7 @@ protoarc-tree.workspace = true
 buffa.workspace = true
 buffa-descriptor.workspace = true
 buffa-reflect.workspace = true
+buffa-types.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 

@@ -6,7 +6,7 @@ Status: **v2** (aligned with `quneiform/protoarc#3`, `quneiform/protoarc#1`, and
 
 ## 1. Crate Architecture
 
-`protoarc` is structured as a 3-crate layered Cargo workspace with an optional root `protoarc` facade:
+`protoarc` is structured as a 4-crate layered Cargo workspace with an optional root `protoarc` facade (which re-exports the first three):
 
 1. **`protoarc-rule`** (`crates/protoarc-rule`, `#![no_std]`, `alloc` default feature, `sha2` only):
    - Normative specification ([`crates/protoarc-rule/SPEC.md`](crates/protoarc-rule/SPEC.md)) and deterministic test vectors.
@@ -20,6 +20,11 @@ Status: **v2** (aligned with `quneiform/protoarc#3`, `quneiform/protoarc#1`, and
    - Descriptor-guided `from_wire`, `from_wire_with_scheme`, `to_wire_with_scheme`, `from_wire_raw`, `to_wire_raw`, `ProtoArcWireExt`, and `FrozenLeafExt::as_buffa_view` (under `mmap`).
    - One-pass raw-bytes + `MessageDescriptor` v2 rooting (`root_from_wire`, `roots_from_wire`, `root_from_wire_with_scheme`) implementing `NodeView` over borrowed `&[u8]` slices without constructing a `ProtoNode` tree.
    - Built-in `EncodingScheme`s: `ExactScheme`, `CanonicalScheme`, `CosmosAdr027Scheme`, `ImplementationScheme`, plus custom caller implementations.
+   - `descriptor_path`: descriptor-guided field paths over `buffa_reflect::DynamicMessage`. `resolve_field_path` turns numbered `PathElement`s (mirroring `buf.validate.FieldPathElement`, with optional name/type/key/value cross-checks) into a typed `CanonicalFieldPath`, narrowing map keys to the descriptor key kind. Also `classify_overlap` (disjoint, identical, ancestor/descendant, oneof sibling, list index shift), edition-aware `field_supports_presence` / `dynamic_has_field` (exact-bit defaults, so `-0.0` is present), `read_at_path`, `read_for_expr`, `write_at_path` (implicit defaults never vivify an unset message unless a real oneof arm or map entry must be selected), `remove_at_path`, index-preserving `project_message`, `SchemaDigestIndex` (shared copy-on-write name-to-descriptor-bytes map), and conversions to and from the structural `protoarc_rule::FieldPath`. It is named `descriptor_path` so it is not confused with the structural `protoarc_tree::path`, which the facade re-exports as `protoarc::path`.
+   - `any`: `google.protobuf.Any` packing for `DynamicMessage` and generated messages under `type.googleapis.com/`.
+4. **`protoarc-cel`** (`crates/protoarc-cel`, depends on `protoarc-wire`, `buffa`, `buffa-reflect`, `buffa-types`, `cel-core`; generates `cel.expr` from `proto/`):
+   - `BuffaProtoRegistry`: `cel-core` type resolution and message construction over a `buffa_reflect::DescriptorPool`, including well-known types and wrappers.
+   - Value conversions between `buffa_reflect::Value`, `cel_core::Value` and `cel.expr.Value` (`decode_value_at_path` converts against the terminal field of a `CanonicalFieldPath`), `cel.expr.CheckedExpr` and `cel_core::Ast` in both directions, and `eval_checked_expr`. `CEL_EXPR_FDS` holds the compiled descriptor set.
 
 ---
 

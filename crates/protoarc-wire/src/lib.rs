@@ -1,12 +1,23 @@
 //! `protoarc-wire` — Descriptor-guided protobuf wire decoding, encoding schemes,
-//! one-pass raw-bytes v2 rooting, and `buffa` `MessageView` extensions.
+//! one-pass raw-bytes v2 rooting, `buffa` `MessageView` extensions, descriptor-guided
+//! field paths over `DynamicMessage`, and `google.protobuf.Any` packing.
 
+pub mod any;
+pub mod descriptor_path;
 pub mod scheme;
 pub mod wire;
 
 use buffa_reflect::MessageDescriptor;
 use protoarc_tree::ProtoArc;
 
+pub use any::{
+    AnyError, TYPE_URL_PREFIX, canonical_type_url, pack_dynamic_any, pack_message_any,
+    strip_type_url_prefix, unpack_dynamic_any, unpack_message_any,
+};
+pub use descriptor_path::{
+    CanonicalFieldPath, CanonicalMapKey, CanonicalStep, CanonicalSubscript, ElementSubscript,
+    OverlapKind, PathElement, PathError, SchemaDigestIndex, SharedSchemaDigestMap,
+};
 pub use scheme::{
     CanonicalScheme, CosmosAdr027Scheme, EncodingScheme, ExactScheme, ImplementationScheme,
     PackageSemVer, PackageVersionRange, SchemeError,
