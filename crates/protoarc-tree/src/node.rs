@@ -61,6 +61,24 @@ pub enum ArcError {
     Store(String),
     #[error("rule error: {0}")]
     Rule(#[from] RuleError),
+    /// A mask path names a field the caller's `FieldKindTable` does not declare.
+    #[error("field {field_number} is not declared in the field-kind table")]
+    FieldNotInKinds { field_number: u32 },
+    /// A value's shape disagrees with the kind the `FieldKindTable` declares for its field.
+    #[error("field {field_number} does not hold the kind its field-kind table declares")]
+    FieldKindMismatch { field_number: u32 },
+    /// A `MessageId` that the `FieldKindTable` in use did not hand out.
+    #[error("message kind {id} is not in the field-kind table")]
+    UnknownMessageKind { id: usize },
+    /// A mask path puts a subscript on a singular or oneof field.
+    #[error("field {field_number} is singular and takes no subscript")]
+    SubscriptOnSingular { field_number: u32 },
+    /// Two members of one `oneof` are present on the same node.
+    #[error("fields {first} and {second} are members of the same oneof and both present")]
+    OneofConflict { first: u32, second: u32 },
+    /// `ProtoArc::project` and `project_with` do not take subscripted masks; see their docs.
+    #[error("the structural prune does not take a subscript on field {field_number}; use disclose")]
+    SubscriptInPrune { field_number: u32 },
 }
 
 /// Content-addressed cold reference carrying one [`TreeHash`] per algorithm in use.
@@ -1071,20 +1089,40 @@ impl ProtoArc {
         })
     }
 
-    /// Returns a pruned `ProtoArc` retaining only paths in `mask` (with `Cold` SHA-256 commitments).
-    pub fn project(&self, mask: &FieldMask) -> Self {
+    /// Structural prune under SHA-256: keeps the fields `mask` names and collapses unnamed
+    /// child messages to `Cold` SHA-256 references.
+    ///
+    /// This is an internal tree operation, not a disclosure primitive and not a commitment.
+    /// A hidden message stays behind as an unsalted hash, which can be guessed when its
+    /// content has low entropy, and unknown fields are kept; use [`ProtoArc::disclose`] to
+    /// give data to a reader who may not see the rest. Hidden scalars, bytes, strings, lists
+    /// and maps are dropped outright, so the root hash matches the original only when every
+    /// hidden field is a message.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `project_with`: a path step with a subscript, or a hidden `Cold` message
+    /// without a SHA-256 hash.
+    pub fn project(&self, mask: &FieldMask) -> Result<Self, ArcError> {
         let sha = Sha256Alg::new();
         self.project_with(mask, &[&sha])
-            .expect("SHA-256 project_with")
     }
 
-    /// Returns a pruned `ProtoArc` retaining only paths in `mask`, collapsing untouched child
-    /// messages to `NodeRef::Cold` carrying one [`TreeHash`] per algorithm in `algs`.
+    /// Structural prune: keeps the fields `mask` names and collapses unnamed child messages to
+    /// `NodeRef::Cold` carrying one [`TreeHash`] per algorithm in `algs`.
+    ///
+    /// The same caveats as [`ProtoArc::project`] apply: this is not a disclosure primitive
+    /// and not a commitment. A path step with a subscript (`lines[2]`, `m["k"]`) is refused
+    /// with [`ArcError::SubscriptInPrune`]. The prune keeps collections whole so that the
+    /// collection hash survives, so it cannot select one element, and returning the whole
+    /// collection would widen what the mask asked for. [`ProtoArc::disclose`] honours
+    /// subscripts.
     pub fn project_with(
         &self,
         mask: &FieldMask,
         algs: &[&dyn HasherAlg],
     ) -> Result<Self, ArcError> {
+        mask.refuse_subscripts()?;
         Ok(Self {
             root: project_node(&self.root, mask, algs)?,
         })
@@ -1630,7 +1668,7 @@ fn project_node(
 ) -> Result<Arc<ProtoNode>, ArcError> {
     let mut fields = BTreeMap::new();
     for (&field_number, value) in &node.fields {
-        match mask.descend_field(field_number) {
+        match mask.descend_field(field_number)? {
             MaskDescent::All => {
                 fields.insert(field_number, value.clone());
             }

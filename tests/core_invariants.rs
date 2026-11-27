@@ -194,7 +194,7 @@ fn field_mask_intersection_and_projection() {
 
     // Projecting only field 1 keeps field 1 and collapses shipping (field 3) to Cold(TreeHash).
     let mask = FieldMask::new(vec![FieldPath::fields(&[1])]);
-    let projected = base.project(&mask);
+    let projected = base.project(&mask).unwrap();
     assert_eq!(
         projected.get(&FieldPath::fields(&[1])).unwrap(),
         Some(&FieldValue::string("ORD-100"))

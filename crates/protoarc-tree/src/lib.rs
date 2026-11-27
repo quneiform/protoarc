@@ -7,6 +7,7 @@ pub mod chunk_view;
 pub mod diff;
 pub mod diff_codec;
 pub mod digest;
+pub mod disclose;
 pub mod draft;
 pub mod merkle_collection;
 pub mod node;
@@ -29,6 +30,7 @@ pub use digest::{
     Sha256Alg, Sha256Hasher, TreeHash, hash_bytes_leaf, hash_collection_root, hash_string_leaf,
     provisional_chunk_config,
 };
+pub use disclose::{FieldKind, FieldKindTable, MessageId, ScalarKind, ValueKind};
 pub use draft::ProtoDraft;
 pub use merkle_collection::{
     MERKLE_ARITY, MerkleCollection, MerkleMap, build_4ary_merkle_tree, merkle_4ary_path,

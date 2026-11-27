@@ -1,5 +1,7 @@
 pub use protoarc_rule::{FieldPath, PathStep, Subscript};
 
+use crate::node::ArcError;
+
 /// A set of `FieldPath`s selecting a subset of a `ProtoArc` tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FieldMask {
@@ -24,30 +26,43 @@ impl FieldMask {
         self.paths.iter().any(|p| p.overlaps(path))
     }
 
-    /// Returns the sub-mask for descending into `field_number`.
-    pub(crate) fn descend_field(&self, field_number: u32) -> MaskDescent {
+    /// Refuses a mask with a subscript on any step, for the structural prune.
+    pub(crate) fn refuse_subscripts(&self) -> Result<(), ArcError> {
+        for p in &self.paths {
+            if let Some(step) = p.steps().iter().find(|s| s.subscript.is_some()) {
+                return Err(ArcError::SubscriptInPrune {
+                    field_number: step.field_number,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the sub-mask for descending into `field_number` in the structural prune.
+    ///
+    /// A subscripted step on `field_number` is refused rather than widened to the whole
+    /// collection; `ProtoArc::disclose` is the projection that honours subscripts.
+    pub(crate) fn descend_field(&self, field_number: u32) -> Result<MaskDescent, ArcError> {
         let mut sub_paths = Vec::new();
         for p in &self.paths {
             let Some((first, rest)) = p.steps().split_first() else {
-                return MaskDescent::All;
+                return Ok(MaskDescent::All);
             };
             if first.field_number != field_number {
                 continue;
             }
-            if rest.is_empty() && first.subscript.is_none() {
-                return MaskDescent::All;
+            if first.subscript.is_some() {
+                return Err(ArcError::SubscriptInPrune { field_number });
             }
-            if !rest.is_empty() {
-                sub_paths.push(FieldPath::new(rest.to_vec()));
-            } else {
-                // Leaf subscript selection on a collection: keep the collection.
-                return MaskDescent::All;
+            if rest.is_empty() {
+                return Ok(MaskDescent::All);
             }
+            sub_paths.push(FieldPath::new(rest.to_vec()));
         }
         if sub_paths.is_empty() {
-            MaskDescent::None
+            Ok(MaskDescent::None)
         } else {
-            MaskDescent::Sub(FieldMask::new(sub_paths))
+            Ok(MaskDescent::Sub(FieldMask::new(sub_paths)))
         }
     }
 }
