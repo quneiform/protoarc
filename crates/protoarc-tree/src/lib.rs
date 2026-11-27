@@ -13,9 +13,11 @@ pub mod merkle_collection;
 pub mod node;
 pub mod path;
 pub mod proof;
+pub mod remote;
 #[cfg(feature = "mmap")]
 pub mod slab;
 pub mod store;
+pub mod traits;
 pub mod value;
 
 pub use bytes::Bytes;
@@ -36,7 +38,7 @@ pub use merkle_collection::{
     MERKLE_ARITY, MerkleCollection, MerkleMap, build_4ary_merkle_tree, merkle_4ary_path,
 };
 pub use node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
-pub use path::{FieldMask, FieldPath, PathStep, Subscript};
+pub use path::{FieldMask, FieldPath, MaskDescent, PathStep, Subscript};
 pub use proof::{
     CollectionProof, CollectionSiblings, FieldProof, KeyedMapAbsenceProof, KeyedMapInclusionProof,
     KeyedMapSiblingProof, KeyedMapStep, KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep,
@@ -45,13 +47,15 @@ pub use proof::{
     verify_collection_proof, verify_keyed_map_absence, verify_keyed_map_inclusion,
     verify_map_field_absence, verify_proof,
 };
+pub use remote::StoreBackedTree;
 #[cfg(feature = "mmap")]
 pub use slab::{FrozenLeaf, LeafRef, SlabBuilder, SlabError, SlabPin};
 pub use store::{
-    BlockStore, DEFAULT_MAX_DECODE_DEPTH, DecodeOptions, MemStore, StoreError, decode_node_block,
-    decode_node_block_with, decode_node_block_with_config, encode_node_block,
-    encode_node_block_with,
+    BlockStore, BlockStoreCounters, CountingBlockStore, DEFAULT_MAX_DECODE_DEPTH, DecodeOptions,
+    MemStore, ShardedBlockStore, StoreError, decode_node_block, decode_node_block_with,
+    decode_node_block_with_config, encode_node_block, encode_node_block_with,
 };
+pub use traits::{ColdTree, ProtoTree, ProvableTree, RootedTree, ValueView, WireCodec};
 pub use value::{FieldValue, MapKey, MapKeyRef, Scalar, UnknownField, WireType};
 
 #[cfg(feature = "mmap-sealed")]

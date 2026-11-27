@@ -1862,3 +1862,90 @@ fn hydrate_value(
         }
     }
 }
+
+impl crate::traits::ProtoTree for ProtoArc {
+    type Error = ArcError;
+
+    fn get(&self, path: &FieldPath) -> Result<Option<crate::traits::ValueView<'_>>, ArcError> {
+        Ok(ProtoArc::get(self, path)?.map(crate::traits::ValueView::from_field_value))
+    }
+
+    fn fork(&self, diff: &FieldDiff) -> Result<Self, ArcError> {
+        ProtoArc::fork(self, diff)
+    }
+}
+
+impl crate::traits::RootedTree for ProtoArc {
+    type Error = ArcError;
+
+    fn root_hash(&self, alg: &dyn HasherAlg) -> Result<TreeHash, ArcError> {
+        ProtoArc::root_hash(self, alg)
+    }
+}
+
+impl crate::traits::ProvableTree for ProtoArc {
+    fn prove_with(
+        &self,
+        path: &FieldPath,
+        alg: &dyn HasherAlg,
+    ) -> Result<FieldProof<TreeHash>, ArcError> {
+        ProtoArc::prove_with(self, path, alg)
+    }
+
+    fn prove_map_absence(
+        &self,
+        path_to_map: &FieldPath,
+        target_key: &MapKey,
+        alg: &dyn HasherAlg,
+    ) -> Result<protoarc_rule::MapFieldAbsenceProof<TreeHash>, ArcError> {
+        ProtoArc::prove_map_absence(self, path_to_map, target_key, alg)
+    }
+
+    fn witness_update(
+        &self,
+        path: &FieldPath,
+        op: &EditOp,
+        alg: &dyn HasherAlg,
+    ) -> Result<UpdateWitness<TreeHash>, ArcError> {
+        ProtoArc::witness_update(self, path, op, alg)
+    }
+
+    fn witness_batch(
+        &self,
+        diff: &FieldDiff,
+        alg: &dyn HasherAlg,
+    ) -> Result<WitnessNode<TreeHash>, ArcError> {
+        ProtoArc::witness_batch(self, diff, alg)
+    }
+}
+
+impl crate::traits::ColdTree for ProtoArc {
+    fn dehydrate_with(
+        &self,
+        algs: &[&dyn HasherAlg],
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<BTreeMap<AlgorithmId, TreeHash>, ArcError> {
+        ProtoArc::dehydrate_with(self, algs, store)
+    }
+
+    fn from_cold_with_alg_and_config(
+        root: TreeHash,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<Self, ArcError> {
+        ProtoArc::from_cold_with_alg_and_config(root, alg, store, opts, chunk_config)
+    }
+
+    fn hydrate_path_with_alg_and_config(
+        &self,
+        path: &FieldPath,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<Self, ArcError> {
+        ProtoArc::hydrate_path_with_alg_and_config(self, path, alg, store, opts, chunk_config)
+    }
+}
