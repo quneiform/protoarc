@@ -2,13 +2,15 @@
 resolver = "3"
 members = [
     ".",
+    "crates/protoarc-c",
+    "crates/protoarc-c/abi-test",
     "crates/protoarc-rule",
     "crates/protoarc-tree",
     "crates/protoarc-wire",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"

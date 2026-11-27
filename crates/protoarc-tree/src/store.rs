@@ -77,9 +77,9 @@ impl BlockStore for MemStore {
     }
 }
 
-const CHUNK_LEAF_MAGIC: &[u8; 4] = b"PABL";
-const CHUNK_NODE_MAGIC: &[u8; 4] = b"PABN";
-const CHUNK_ROOT_MAGIC: &[u8; 4] = b"PABR";
+pub(crate) const CHUNK_LEAF_MAGIC: &[u8; 4] = b"PABL";
+pub(crate) const CHUNK_NODE_MAGIC: &[u8; 4] = b"PABN";
+pub(crate) const CHUNK_ROOT_MAGIC: &[u8; 4] = b"PABR";
 
 /// Configuration for block decoding and `BlockStore` hydration.
 ///

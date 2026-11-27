@@ -1,0 +1,19 @@
+[package]
+name = "protoarc-c-abi-test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "A strict C11 program against protoarc_c.h, linked with protoarc-c and run from a Rust test"
+build = "build.rs"
+
+[dependencies]
+protoarc-c = { path = ".." }
+
+[dev-dependencies]
+protoarc-tree.workspace = true
+
+[build-dependencies]
+cc = "1"

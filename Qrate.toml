@@ -1,6 +1,6 @@
 [module]
 name = "protoarc"
-version = "0.1.0"
+version = "0.1.1"
 description = "Manifold-native immutable copy-on-write protobuf trees"
 
 [requires]
@@ -77,3 +77,39 @@ sha2 = { version = "0.11" }
 [build.protoarc-wire.manifest.features]
 default = []
 mmap = ["protoarc-tree/mmap"]
+
+[build.protoarc-c]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-c/include/**/*", "crates/protoarc-c/src/**/*"]
+requires = ["protoarc-tree"]
+
+[build.protoarc-c.manifest]
+directory = "crates/protoarc-c"
+lib = { crate-type = ["rlib", "staticlib", "cdylib"], path = "src/lib.rs" }
+package = { description = "Plain C interface to protoarc: zero-copy read and FieldDiff drafts over caller chunks, and local fork", edition = "2024", license = "Apache-2.0", name = "protoarc-c", rust-version = "1.88" }
+
+[build.protoarc-c.manifest.dependencies]
+protoarc-tree = { unit = "protoarc-tree" }
+
+[build.protoarc-c-abi-test]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-c/include/**/*", "crates/protoarc-c/abi-test/build.rs", "crates/protoarc-c/abi-test/c/**/*", "crates/protoarc-c/abi-test/src/**/*", "crates/protoarc-c/abi-test/tests/**/*"]
+requires = ["protoarc-c", "protoarc-tree"]
+
+[build.protoarc-c-abi-test.manifest]
+directory = "crates/protoarc-c/abi-test"
+lib = { path = "src/lib.rs" }
+package = { build = "build.rs", description = "A strict C11 program against protoarc_c.h, linked with protoarc-c and run from a Rust test", edition = "2024", license = "Apache-2.0", name = "protoarc-c-abi-test", rust-version = "1.88" }
+
+[build.protoarc-c-abi-test.manifest.dependencies]
+protoarc-c = { unit = "protoarc-c" }
+
+[build.protoarc-c-abi-test.manifest.dev-dependencies]
+protoarc-tree = { unit = "protoarc-tree" }
+
+[build.protoarc-c-abi-test.manifest.build-dependencies]
+cc = { version = "1" }

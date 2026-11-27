@@ -1,0 +1,15 @@
+//! Compiles `c/a3_fork.c` as strict C11 against `../include/protoarc_c.h` only.
+
+fn main() {
+    println!("cargo:rerun-if-changed=c/a3_fork.c");
+    println!("cargo:rerun-if-changed=../include/protoarc_c.h");
+    cc::Build::new()
+        .file("c/a3_fork.c")
+        .include("../include")
+        .std("c11")
+        .flag("-Wall")
+        .flag("-Wextra")
+        .flag("-Werror")
+        .flag("-pedantic")
+        .compile("protoarc_c_a3");
+}

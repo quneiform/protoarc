@@ -1,0 +1,562 @@
+//! Zero-copy reads of a dehydrated `ProtoArc` tree out of chunks a caller already holds.
+//!
+//! A [`ChunkReader`] lends stored blocks by hash. [`ColdView`] opens a tree root from one,
+//! walks message paths by decoding only the node blocks it passes through, and returns large
+//! `bytes`/`string` values as slices borrowed straight from the reader: no copy of the value
+//! is ever made. [`TreeDesc`] names the hash algorithm and chunk configuration a tree was
+//! built with, since stored blocks do not carry them.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use protoarc_rule::{AlgorithmId, ChunkTreeConfig, HasherAlg, Sha256Alg, TreeHash, varint};
+use thiserror::Error;
+
+use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode};
+use crate::path::{FieldPath, PathStep, Subscript};
+use crate::store::{
+    BlockStore, CHUNK_LEAF_MAGIC, CHUNK_NODE_MAGIC, CHUNK_ROOT_MAGIC, DecodeOptions, StoreError,
+};
+use crate::value::FieldValue;
+
+/// Lends stored blocks by content hash without copying them.
+///
+/// The returned slice must stay valid and unchanged for as long as the reader is borrowed.
+pub trait ChunkReader {
+    /// Borrow the stored block for `hash`, or `None` when the reader does not hold it or
+    /// refuses to lend it.
+    fn read_chunk(&self, hash: &TreeHash) -> Option<&[u8]>;
+}
+
+impl<R: ChunkReader + ?Sized> ChunkReader for &R {
+    fn read_chunk(&self, hash: &TreeHash) -> Option<&[u8]> {
+        (**self).read_chunk(hash)
+    }
+}
+
+/// Errors from [`ColdView`], [`TreeDesc`] and [`borrow_contiguous`].
+#[non_exhaustive]
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ViewError {
+    #[error("chunk {0} is not held by the reader")]
+    MissingChunk(TreeHash),
+    #[error("corrupt chunk: expected {expected}, got {actual}")]
+    Corrupt {
+        expected: TreeHash,
+        actual: TreeHash,
+    },
+    #[error("malformed chunk: {0}")]
+    Malformed(&'static str),
+    #[error("value {0} spans more than one chunk leaf; it cannot be borrowed as one slice")]
+    NotContiguous(TreeHash),
+    #[error("bad tree descriptor: {0}")]
+    BadDesc(&'static str),
+    #[error("hash algorithm {0} is not supported by ColdView")]
+    UnsupportedAlgorithm(AlgorithmId),
+    #[error("field {field_number} does not hold {expected}")]
+    WrongKind {
+        field_number: u32,
+        expected: &'static str,
+    },
+    #[error("{0}")]
+    Arc(#[from] ArcError),
+}
+
+/// Leading magic of an encoded [`TreeDesc`].
+pub const TREE_DESC_MAGIC: &[u8; 4] = b"PATD";
+/// Encoding version written after [`TREE_DESC_MAGIC`].
+pub const TREE_DESC_VERSION: u8 = 1;
+/// Longest encoding [`TreeDesc::encode`] produces.
+pub const TREE_DESC_MAX_LEN: usize = 4 + 1 + 1 + 3 * 10;
+
+/// The hash algorithm and chunk configuration a dehydrated tree was built with.
+///
+/// ```text
+/// desc := "PATD" | u8 version (1) | u8 algorithm_id
+///         | varint inline_bytes_threshold | varint chunk_size | varint arity
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeDesc {
+    pub algorithm: AlgorithmId,
+    pub chunk_config: ChunkTreeConfig,
+}
+
+impl TreeDesc {
+    /// A SHA-256 descriptor for `chunk_config`.
+    pub const fn sha256(chunk_config: ChunkTreeConfig) -> Self {
+        Self {
+            algorithm: AlgorithmId::SHA256,
+            chunk_config,
+        }
+    }
+
+    /// Canonical bytes of this descriptor (at most [`TREE_DESC_MAX_LEN`]).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(TREE_DESC_MAX_LEN);
+        out.extend_from_slice(TREE_DESC_MAGIC);
+        out.push(TREE_DESC_VERSION);
+        out.push(self.algorithm.as_u8());
+        for v in [
+            self.chunk_config.inline_bytes_threshold,
+            self.chunk_config.chunk_size,
+            self.chunk_config.arity,
+        ] {
+            let mut v = v as u64;
+            while v >= 0x80 {
+                out.push((v as u8) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        out
+    }
+
+    /// Decode canonical descriptor bytes, refusing trailing bytes and invalid configurations.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ViewError> {
+        let rest = bytes
+            .strip_prefix(TREE_DESC_MAGIC.as_slice())
+            .ok_or(ViewError::BadDesc("magic"))?;
+        let (&version, rest) = rest.split_first().ok_or(ViewError::BadDesc("truncated"))?;
+        if version != TREE_DESC_VERSION {
+            return Err(ViewError::BadDesc("version"));
+        }
+        let (&alg, mut cur) = rest.split_first().ok_or(ViewError::BadDesc("truncated"))?;
+        let algorithm = AlgorithmId::from_u8(alg).map_err(|_| ViewError::BadDesc("algorithm"))?;
+        let mut read =
+            || varint::read_varint_usize(&mut cur).map_err(|_| ViewError::BadDesc("varint"));
+        let inline_bytes_threshold = read()?;
+        let chunk_size = read()?;
+        let arity = read()?;
+        if !cur.is_empty() {
+            return Err(ViewError::BadDesc("trailing bytes"));
+        }
+        let chunk_config = ChunkTreeConfig {
+            inline_bytes_threshold,
+            chunk_size,
+            arity,
+        };
+        chunk_config
+            .validate()
+            .map_err(|_| ViewError::BadDesc("chunk configuration"))?;
+        Ok(Self {
+            algorithm,
+            chunk_config,
+        })
+    }
+}
+
+fn split_magic<'a>(block: &'a [u8], magic: &[u8; 4]) -> Option<&'a [u8]> {
+    block.strip_prefix(magic.as_slice())
+}
+
+/// Parse a chunk root block: the value's total length and its inner tree root.
+fn chunk_root<R: ChunkReader + ?Sized>(
+    reader: &R,
+    target: TreeHash,
+) -> Result<(usize, TreeHash), ViewError> {
+    let root = reader
+        .read_chunk(&target)
+        .ok_or(ViewError::MissingChunk(target))?;
+    let mut cur = split_magic(root, CHUNK_ROOT_MAGIC).ok_or(ViewError::Malformed("root magic"))?;
+    let total_len =
+        varint::read_varint_usize(&mut cur).map_err(|_| ViewError::Malformed("root length"))?;
+    let inner: [u8; 32] = cur
+        .try_into()
+        .map_err(|_| ViewError::Malformed("root payload"))?;
+    Ok((
+        total_len,
+        TreeHash::with_algorithm_id(target.algorithm_id(), inner),
+    ))
+}
+
+/// Borrow the whole content of the `bytes`/`string` chunk tree rooted at `target` as one slice.
+///
+/// Succeeds only when the tree has a single leaf (the value fits in one `chunk_size` chunk);
+/// otherwise returns [`ViewError::NotContiguous`] rather than assembling a copy. The root and
+/// the leaf are both verified against their hashes under `alg`; verification reads the value
+/// in place.
+pub fn borrow_contiguous<'r, R: ChunkReader + ?Sized>(
+    reader: &'r R,
+    target: TreeHash,
+    is_string: bool,
+    alg: &dyn HasherAlg,
+) -> Result<&'r [u8], ViewError> {
+    let (total_len, inner) = chunk_root(reader, target)?;
+    let actual = alg.hash_chunk_root(is_string, total_len, inner);
+    if actual != target {
+        return Err(ViewError::Corrupt {
+            expected: target,
+            actual,
+        });
+    }
+
+    let leaf = reader
+        .read_chunk(&inner)
+        .ok_or(ViewError::MissingChunk(inner))?;
+    if split_magic(leaf, CHUNK_NODE_MAGIC).is_some() {
+        return Err(ViewError::NotContiguous(target));
+    }
+    let mut cur = split_magic(leaf, CHUNK_LEAF_MAGIC).ok_or(ViewError::Malformed("leaf magic"))?;
+    let len =
+        varint::read_varint_usize(&mut cur).map_err(|_| ViewError::Malformed("leaf length"))?;
+    if cur.len() != len || len != total_len {
+        return Err(ViewError::Malformed("leaf length mismatch"));
+    }
+    let actual = alg.hash_chunk_leaf(is_string, cur);
+    if actual != inner {
+        return Err(ViewError::Corrupt {
+            expected: inner,
+            actual,
+        });
+    }
+    Ok(cur)
+}
+
+/// A read-only [`BlockStore`] over a [`ChunkReader`].
+///
+/// `get` copies the lent block into an `Arc<[u8]>`, as `BlockStore` requires; use it for node
+/// blocks, which are small, and [`borrow_contiguous`] for values. `put` is refused.
+#[derive(Debug)]
+pub struct ReaderStore<'r, R: ?Sized> {
+    reader: &'r R,
+}
+
+impl<R: ?Sized> Clone for ReaderStore<'_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R: ?Sized> Copy for ReaderStore<'_, R> {}
+
+impl<'r, R: ChunkReader + ?Sized> ReaderStore<'r, R> {
+    pub fn new(reader: &'r R) -> Self {
+        Self { reader }
+    }
+}
+
+impl<R: ChunkReader + ?Sized> BlockStore for ReaderStore<'_, R> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+        Ok(self.reader.read_chunk(hash).map(Arc::from))
+    }
+
+    fn put(&self, _hash: TreeHash, _bytes: Arc<[u8]>) -> Result<(), StoreError> {
+        Err("ReaderStore is read-only".into())
+    }
+
+    fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
+        Ok(self.reader.read_chunk(hash).is_some())
+    }
+}
+
+/// A `bytes` or `string` value read through a [`ColdView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewBytes<'r> {
+    /// A chunked value borrowed straight from the reader: zero copies.
+    Borrowed(&'r [u8]),
+    /// An inline `bytes` value held by a decoded node (shared, not copied, on each read).
+    Bytes(Bytes),
+    /// An inline `string` value held by a decoded node (shared, not copied, on each read).
+    Str(Arc<str>),
+}
+
+impl ViewBytes<'_> {
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Bytes(b) => b,
+            Self::Str(s) => s.as_bytes(),
+        }
+    }
+}
+
+static SHA256: Sha256Alg = Sha256Alg::new();
+
+/// A read-only view of a dehydrated tree, opened from a [`ChunkReader`].
+///
+/// Opening decodes the root node block. Paths through `Cold` child messages decode those
+/// node blocks once and keep them for the life of the view. Chunked values are never
+/// decoded into memory: [`ColdView::get_bytes`] borrows them from the reader.
+pub struct ColdView<'r, R: ChunkReader + ?Sized> {
+    reader: &'r R,
+    desc: TreeDesc,
+    root_hash: TreeHash,
+    root: ProtoArc,
+    nodes: HashMap<TreeHash, Arc<ProtoNode>>,
+    /// Values verified in this view: chunk-tree root to the address and length of the slice
+    /// that was verified. A later read lends without hashing only the same slice.
+    verified: HashMap<TreeHash, (usize, usize)>,
+}
+
+impl<R: ChunkReader + ?Sized> std::fmt::Debug for ColdView<'_, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColdView")
+            .field("desc", &self.desc)
+            .field("root_hash", &self.root_hash)
+            .field("decoded_children", &self.nodes.len())
+            .finish()
+    }
+}
+
+impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
+    /// Open the tree rooted at `root_hash`, verifying the root block under `desc`.
+    pub fn open(reader: &'r R, root_hash: TreeHash, desc: TreeDesc) -> Result<Self, ViewError> {
+        if desc.algorithm != AlgorithmId::SHA256 {
+            return Err(ViewError::UnsupportedAlgorithm(desc.algorithm));
+        }
+        if root_hash.algorithm_id() != desc.algorithm {
+            return Err(ViewError::UnsupportedAlgorithm(root_hash.algorithm_id()));
+        }
+        let root = ProtoArc::from_cold_with_alg_and_config(
+            root_hash,
+            &SHA256,
+            &ReaderStore::new(reader),
+            &DecodeOptions::untrusted(),
+            desc.chunk_config,
+        )?;
+        Ok(Self {
+            reader,
+            desc,
+            root_hash,
+            root,
+            nodes: HashMap::new(),
+            verified: HashMap::new(),
+        })
+    }
+
+    pub fn desc(&self) -> TreeDesc {
+        self.desc
+    }
+
+    pub fn root_hash(&self) -> TreeHash {
+        self.root_hash
+    }
+
+    /// The decoded root node; its large values are `ColdBytes`/`ColdString` references.
+    pub fn root(&self) -> &ProtoArc {
+        &self.root
+    }
+
+    pub fn reader(&self) -> &'r R {
+        self.reader
+    }
+
+    /// A read-only [`BlockStore`] over this view's reader.
+    pub fn store(&self) -> ReaderStore<'r, R> {
+        ReaderStore::new(self.reader)
+    }
+
+    /// The hash algorithm this view verifies under.
+    pub fn hasher(&self) -> &'static dyn HasherAlg {
+        &SHA256
+    }
+
+    fn load_child(&mut self, hash: TreeHash) -> Result<Arc<ProtoNode>, ViewError> {
+        if let Some(node) = self.nodes.get(&hash) {
+            return Ok(Arc::clone(node));
+        }
+        let child = ProtoArc::from_cold_with_alg_and_config(
+            hash,
+            &SHA256,
+            &ReaderStore::new(self.reader),
+            &DecodeOptions::untrusted(),
+            self.desc.chunk_config,
+        )?;
+        let node = Arc::clone(child.root());
+        self.nodes.insert(hash, Arc::clone(&node));
+        Ok(node)
+    }
+
+    /// The value at `path`, decoding `Cold` messages along the way. `Ok(None)` when absent.
+    ///
+    /// The returned value shares its storage with the view (no value bytes are copied);
+    /// large values come back as `ColdBytes`/`ColdString`.
+    pub fn get(&mut self, path: &FieldPath) -> Result<Option<FieldValue>, ViewError> {
+        let (last, parents) = path.steps().split_last().ok_or(ArcError::EmptyPath)?;
+        let mut node = Arc::clone(self.root.root());
+        for step in parents {
+            let Some(value) = select(&node, step)? else {
+                return Ok(None);
+            };
+            node = match value {
+                FieldValue::Message(NodeRef::Hot(child)) => Arc::clone(child),
+                FieldValue::Message(NodeRef::Cold(cold)) => {
+                    let hash =
+                        cold.get(self.desc.algorithm)
+                            .ok_or(ArcError::MissingAlgorithmHash {
+                                algorithm: self.desc.algorithm,
+                            })?;
+                    self.load_child(hash)?
+                }
+                _ => {
+                    return Err(ViewError::WrongKind {
+                        field_number: step.field_number,
+                        expected: "a message",
+                    });
+                }
+            };
+        }
+        Ok(select(&node, last)?.cloned())
+    }
+
+    /// The `bytes` or `string` value at `path`. Chunked values are borrowed from the reader
+    /// with zero copies. Each slice is hashed the first time this view lends it; a later
+    /// read that the reader serves from a different slice is hashed again. Values that span
+    /// more than one chunk leaf are refused with [`ViewError::NotContiguous`].
+    pub fn get_bytes(&mut self, path: &FieldPath) -> Result<Option<ViewBytes<'r>>, ViewError> {
+        let Some(value) = self.get(path)? else {
+            return Ok(None);
+        };
+        let field_number = last_field(path);
+        let (cold, is_string) = match value {
+            FieldValue::Bytes(b) => return Ok(Some(ViewBytes::Bytes(b))),
+            FieldValue::String(s) => return Ok(Some(ViewBytes::Str(s))),
+            FieldValue::ColdBytes(c) => (c, false),
+            FieldValue::ColdString(c) => (c, true),
+            _ => {
+                return Err(ViewError::WrongKind {
+                    field_number,
+                    expected: "bytes or a string",
+                });
+            }
+        };
+        let target = cold
+            .get(self.desc.algorithm)
+            .ok_or(ArcError::MissingAlgorithmHash {
+                algorithm: self.desc.algorithm,
+            })?;
+        // A value verified earlier in this view is lent again without hashing only when the
+        // reader lends the very slice that was verified; any other slice is verified afresh.
+        if let Some(&verified) = self.verified.get(&target)
+            && let Some(slice) = relend(self.reader, target)
+            && (slice.as_ptr() as usize, slice.len()) == verified
+        {
+            return Ok(Some(ViewBytes::Borrowed(slice)));
+        }
+        let slice = borrow_contiguous(self.reader, target, is_string, &SHA256)?;
+        if is_string && std::str::from_utf8(slice).is_err() {
+            return Err(ViewError::Malformed("string chunk is not UTF-8"));
+        }
+        self.verified
+            .insert(target, (slice.as_ptr() as usize, slice.len()));
+        Ok(Some(ViewBytes::Borrowed(slice)))
+    }
+
+    /// The element count of the list or map at `path`, or the byte length of the `bytes` or
+    /// `string` value there. A chunked value's length is read from its chunk root block.
+    pub fn value_len(&mut self, path: &FieldPath) -> Result<Option<usize>, ViewError> {
+        let Some(value) = self.get(path)? else {
+            return Ok(None);
+        };
+        let len = match &value {
+            FieldValue::Repeated(items) => items.len(),
+            FieldValue::Map(entries) => entries.len(),
+            FieldValue::Bytes(b) => b.len(),
+            FieldValue::String(s) => s.len(),
+            FieldValue::ColdBytes(c) | FieldValue::ColdString(c) => {
+                let is_string = matches!(value, FieldValue::ColdString(_));
+                let target = c
+                    .get(self.desc.algorithm)
+                    .ok_or(ArcError::MissingAlgorithmHash {
+                        algorithm: self.desc.algorithm,
+                    })?;
+                let (len, inner) = chunk_root(self.reader, target)?;
+                let actual = SHA256.hash_chunk_root(is_string, len, inner);
+                if actual != target {
+                    return Err(ViewError::Corrupt {
+                        expected: target,
+                        actual,
+                    });
+                }
+                len
+            }
+            _ => {
+                return Err(ViewError::WrongKind {
+                    field_number: last_field(path),
+                    expected: "a list, a map, bytes or a string",
+                });
+            }
+        };
+        Ok(Some(len))
+    }
+
+    /// The structural hash of the `bytes`, `string` or message value at `path`.
+    ///
+    /// For a chunked value this is its chunk-tree root hash, read from the reference without
+    /// touching the chunks.
+    pub fn value_hash(&mut self, path: &FieldPath) -> Result<Option<TreeHash>, ViewError> {
+        let Some(value) = self.get(path)? else {
+            return Ok(None);
+        };
+        let alg = self.desc.algorithm;
+        let missing = ArcError::MissingAlgorithmHash { algorithm: alg };
+        let cfg = &self.desc.chunk_config;
+        let hash = match &value {
+            FieldValue::ColdBytes(c) | FieldValue::ColdString(c) => c.get(alg).ok_or(missing)?,
+            FieldValue::Bytes(b) => {
+                protoarc_rule::hash_bytes_leaf(b, cfg).map_err(ArcError::from)?
+            }
+            FieldValue::String(s) => {
+                protoarc_rule::hash_string_leaf(s, cfg).map_err(ArcError::from)?
+            }
+            FieldValue::Message(r) => r.hash_for(&SHA256)?,
+            _ => {
+                return Err(ViewError::WrongKind {
+                    field_number: last_field(path),
+                    expected: "bytes, a string or a message",
+                });
+            }
+        };
+        Ok(Some(hash))
+    }
+}
+
+fn last_field(path: &FieldPath) -> u32 {
+    path.steps().last().map_or(0, |s| s.field_number)
+}
+
+/// The value slice of the single-leaf chunk tree at `target` as the reader lends it now,
+/// parsed but not hashed, or `None` when it is not a well-formed single leaf of the length
+/// its root states. [`ColdView::get_bytes`] uses it only to compare against a slice it has
+/// already verified.
+fn relend<R: ChunkReader + ?Sized>(reader: &R, target: TreeHash) -> Option<&[u8]> {
+    let (total_len, inner) = chunk_root(reader, target).ok()?;
+    let leaf = reader.read_chunk(&inner)?;
+    let mut cur = split_magic(leaf, CHUNK_LEAF_MAGIC)?;
+    let len = varint::read_varint_usize(&mut cur).ok()?;
+    (cur.len() == len && len == total_len).then_some(cur)
+}
+
+fn select<'n>(node: &'n ProtoNode, step: &PathStep) -> Result<Option<&'n FieldValue>, ViewError> {
+    let Some(value) = node.get_field(step.field_number) else {
+        return Ok(None);
+    };
+    Ok(match &step.subscript {
+        None => Some(value),
+        Some(Subscript::Index(i)) => match value {
+            FieldValue::Repeated(items) => items.get(*i),
+            _ => {
+                return Err(ArcError::NotRepeated {
+                    field_number: step.field_number,
+                }
+                .into());
+            }
+        },
+        Some(Subscript::Key(k)) => match value {
+            FieldValue::Map(entries) => entries.get(k),
+            _ => {
+                return Err(ArcError::NotAMap {
+                    field_number: step.field_number,
+                }
+                .into());
+            }
+        },
+        Some(_) => {
+            return Err(ArcError::NotRepeated {
+                field_number: step.field_number,
+            }
+            .into());
+        }
+    })
+}
