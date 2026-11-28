@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use prost::Message as _;
-use protoarc::{
-    BuffaTree, CountingBlockStore, FieldDiff, FieldEdit, FieldPath, FieldValue, MapKey, PathStep,
-    ProtoArc, ProtoSchema, ProtoTree, RootedTree, Scalar, ShardedBlockStore, StoreBackedTree,
-    WireCodec,
-};
 use protoarc_prost::ProstTree;
+use protoarc_tree::{
+    CountingBlockStore, FieldDiff, FieldEdit, FieldPath, FieldValue, MapKey, PathStep, ProtoArc,
+    ProtoTree, RootedTree, Scalar, ShardedBlockStore, StoreBackedTree, TreeHash, WireCodec,
+};
+use protoarc_wire::{BuffaTree, ProtoSchema};
 
 use common::{
     TypedSnapshot, buffa_snapshot_descriptor, prost_snapshot_descriptor, sample_snapshot,
@@ -127,7 +127,7 @@ fn bench_generic_backend<T, S>(
     point_3: &[FieldPath],
     batch_8: &[FieldPath],
     diff: &FieldDiff,
-) -> (BackendReport, protoarc::TreeHash)
+) -> (BackendReport, TreeHash)
 where
     T: ProtoTree + RootedTree + WireCodec<S>,
     S: ?Sized,

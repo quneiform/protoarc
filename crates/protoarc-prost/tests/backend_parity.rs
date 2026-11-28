@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use prost::Message as _;
-use protoarc::{
-    BuffaTree, CountingBlockStore, FieldDiff, FieldEdit, FieldPath, FieldValue, MapKey, NodeRef,
-    PathStep, ProtoArc, ProtoNode, ProtoSchema, ProtoTree, ProvableTree, RootedTree, Scalar,
-    Sha256Alg, ShardedBlockStore, StoreBackedTree, TreeHash, ValueView, WireCodec, verify_proof,
-};
 use protoarc_prost::ProstTree;
+use protoarc_tree::{
+    CountingBlockStore, FieldDiff, FieldEdit, FieldPath, FieldValue, MapKey, NodeRef, PathStep,
+    ProtoArc, ProtoNode, ProtoTree, ProvableTree, RootedTree, Scalar, Sha256Alg, ShardedBlockStore,
+    StoreBackedTree, TreeHash, ValueView, WireCodec, verify_proof,
+};
+use protoarc_wire::{BuffaTree, ProtoSchema};
 
 use common::{
     TypedSnapshot, buffa_snapshot_descriptor, prost_snapshot_descriptor, sample_snapshot,

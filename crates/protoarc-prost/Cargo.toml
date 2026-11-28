@@ -16,7 +16,6 @@ prost-reflect = "0.16"
 thiserror.workspace = true
 
 [dev-dependencies]
-protoarc = { path = "../.." }
 protoarc-wire.workspace = true
 buffa.workspace = true
 buffa-descriptor.workspace = true

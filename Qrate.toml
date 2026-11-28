@@ -145,6 +145,33 @@ buffa-descriptor = { version = "0.9.2" }
 buffa-build = { version = "0.9.2" }
 protoc-bin-vendored = { version = "3.3.0" }
 
+[build.protoarc-prost]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-prost/src/**/*", "crates/protoarc-prost/tests/**/*"]
+requires = ["protoarc-rule", "protoarc-tree", "protoarc-wire"]
+
+[build.protoarc-prost.manifest]
+directory = "crates/protoarc-prost"
+lib = { path = "src/lib.rs" }
+package = { description = "Isolated prost / prost-reflect backend and multi-backend benchmark suite for protoarc", edition = "2024", license = "Apache-2.0", name = "protoarc-prost", rust-version = "1.88" }
+
+[build.protoarc-prost.manifest.dependencies]
+bytes = { version = "1" }
+prost = { version = "0.14" }
+prost-reflect = { version = "0.16" }
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-tree = { unit = "protoarc-tree" }
+thiserror = { version = "2" }
+
+[build.protoarc-prost.manifest.dev-dependencies]
+buffa = { version = "0.9.2" }
+buffa-descriptor = { version = "0.9.2" }
+buffa-reflect = { default-features = false, features = ["dynamic"], version = "0.9.2" }
+prost-types = { version = "0.14" }
+protoarc-wire = { unit = "protoarc-wire" }
+
 # protoarc-tree with its mmap-sealed feature: the default build-unit suites run without it.
 [test.suites.tree-mmap-sealed]
 unit = "protoarc-tree"

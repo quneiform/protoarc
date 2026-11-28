@@ -38,7 +38,7 @@ pub use merkle_collection::{
     MERKLE_ARITY, MerkleCollection, MerkleMap, build_4ary_merkle_tree, merkle_4ary_path,
 };
 pub use node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
-pub use path::{FieldMask, FieldPath, MaskDescent, PathStep, Subscript};
+pub use path::{FieldMask, FieldPath, PathStep, Subscript};
 pub use proof::{
     CollectionProof, CollectionSiblings, FieldProof, KeyedMapAbsenceProof, KeyedMapInclusionProof,
     KeyedMapSiblingProof, KeyedMapStep, KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep,

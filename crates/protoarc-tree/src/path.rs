@@ -68,7 +68,7 @@ impl FieldMask {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MaskDescent {
+pub(crate) enum MaskDescent {
     None,
     All,
     Sub(FieldMask),
