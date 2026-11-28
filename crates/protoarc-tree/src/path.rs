@@ -67,6 +67,7 @@ impl FieldMask {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MaskDescent {
     None,
     All,

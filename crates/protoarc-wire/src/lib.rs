@@ -3,12 +3,15 @@
 //! field paths over `DynamicMessage`, and `google.protobuf.Any` packing.
 
 pub mod any;
+pub mod buffa_backend;
 pub mod descriptor_path;
 pub mod scheme;
 pub mod wire;
 
 use buffa_reflect::MessageDescriptor;
-use protoarc_tree::ProtoArc;
+use protoarc_tree::{ProtoArc, WireCodec};
+
+pub use buffa_backend::{BuffaBackendError, BuffaTree, ProtoSchema};
 
 pub use any::{
     AnyError, TYPE_URL_PREFIX, canonical_type_url, pack_dynamic_any, pack_message_any,
@@ -76,6 +79,18 @@ impl ProtoArcWireExt for ProtoArc {
 
     fn to_wire_raw(&self) -> Result<Vec<u8>, WireError> {
         to_wire_raw(self)
+    }
+}
+
+impl WireCodec<ProtoSchema> for ProtoArc {
+    type Error = WireError;
+
+    fn decode_wire(schema: &ProtoSchema, bytes: &[u8]) -> Result<Self, Self::Error> {
+        from_wire(&schema.0, bytes)
+    }
+
+    fn encode_wire(&self, schema: &ProtoSchema) -> Result<Vec<u8>, Self::Error> {
+        to_wire_with_scheme(&ExactScheme, &schema.0, self)
     }
 }
 

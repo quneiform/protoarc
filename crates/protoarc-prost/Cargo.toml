@@ -1,0 +1,27 @@
+[package]
+name = "protoarc-prost"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Isolated prost / prost-reflect backend and multi-backend benchmark suite for protoarc"
+
+[dependencies]
+protoarc-rule.workspace = true
+protoarc-tree.workspace = true
+bytes.workspace = true
+prost = "0.14"
+prost-reflect = "0.16"
+thiserror.workspace = true
+
+[dev-dependencies]
+protoarc-wire.workspace = true
+buffa.workspace = true
+buffa-descriptor.workspace = true
+buffa-reflect.workspace = true
+prost-types = "0.14"
+
+[[bench]]
+name = "backends"
+harness = false

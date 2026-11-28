@@ -8,6 +8,7 @@ members = [
     "crates/protoarc-tree",
     "crates/protoarc-wire",
     "crates/protoarc-cel",
+    "crates/protoarc-prost",
 ]
 
 [workspace.package]
