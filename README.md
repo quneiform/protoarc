@@ -1,15 +1,36 @@
 # protoarc
 
-> **Status: v2** — 4-crate layered workspace (`protoarc-rule` `#![no_std]` + `sha2` only, `protoarc-tree` `buffa`-free COW/store/map, `protoarc-wire` `buffa` interop + one-pass rooting + descriptor-guided paths, `protoarc-cel` CEL bridge) with compact unified `PAB3`/`PABB` layout, exact-bit floats, parameterized chunk-tree bytes, multi-algorithm roots, and pluggable `EncodingScheme`s.
+> **Status: v3** — Layered Rust workspace (`protoarc-rule` `#![no_std]` + `sha2` only, `protoarc-tree` `buffa`-free COW/store/cache/observer, `protoarc-wire` `buffa` interop + compiled/descriptor routing + one-pass rooting, `protoarc-build` codegen, `protoarc-cel` CEL bridge, plus `protoarc-c`, `protoarc-prost`, `protoarc-bench`) with format v3 (`PA3*`/`PH3*`), `NONE` and `PLAIN_HASH` redaction modes, exact-bit floats, parameterized chunk-tree bytes, 4-ary Merkle list collections, multi-algorithm roots, and pluggable `EncodingScheme`s.
+
+## Running the Synthetic Benchmarks
+
+```bash
+# Parameter sweep across shapes (wide, deep, blob) x sizes (S..XXXXL) x backends
+cargo bench -p protoarc-bench --bench backends --offline
+
+# Filter by shape or size
+cargo bench -p protoarc-bench --bench backends --offline -- --shapes wide,deep --sizes L,XXXXL
+
+# Backend config sweep (hash algorithms x modes, ChunkTreeConfig, verify/cache modes, wire schemes)
+cargo bench -p protoarc-bench --bench configs --offline
+
+# CEL evaluation over ProtoArcMessageValue + CelEvalCache + tree_hash/changed_paths
+cargo bench -p protoarc-bench --bench cel --offline
+```
+
+*(Domain-specific benchmarks live in `qune bench`.)*
 
 ## Workspace Layout
 
-- **`crates/protoarc-rule`** (`#![no_std]`, `default = ["alloc"]`, `sha2` only): Read-only `NodeView<D>` interface, unified `BodyEncoder`, compact `body` / `PAB3` / `PABB` codec, exact-bit floats, parameterized `ChunkTreeConfig`, multi-algorithm `RuleHasher` / `HasherAlg`, `#![no_std]` proof/absence/update-witness verification, and normative [`SPEC.md`](crates/protoarc-rule/SPEC.md) + test vectors.
-- **`crates/protoarc-tree`** (depends on `protoarc-rule`, `bytes`, `thiserror`, optional `memmap2`; **zero `buffa`**): Immutable COW `ProtoNode` / `ProtoArc`, per-algorithm on-demand hash cache (`OnceLock` SHA-256 fast path + `RwLock` extra algorithms), multi-algorithm `NodeRef::Cold(ColdRef)`, `BlockStore` / `MemStore` with direct-body verification on untrusted load and chunk-tree `PABR`/`PABN`/`PABL` blocks, 4-ary `MerkleCollection`, encapsulated `MerkleMap`, proof/witness generators, and optional `mmap` `SlabBuilder` / `SlabPin` / `FrozenLeaf`.
-- **`crates/protoarc-wire`** (depends on `protoarc-rule`, `protoarc-tree`, `buffa`, `buffa-descriptor`, `buffa-reflect`): Descriptor-guided `from_wire` / `to_wire_with_scheme` / `ProtoArcWireExt`, one-pass raw-bytes + descriptor v2 rooting (`root_from_wire`, `roots_from_wire`, `root_from_wire_with_scheme`) without building `ProtoNode`, `EncodingScheme` (`ExactScheme`, `CanonicalScheme`, `CosmosAdr027Scheme`, `ImplementationScheme`), and `FrozenLeafExt::as_buffa_view` (under `mmap`).
-- **`crates/protoarc-wire`** also holds `descriptor_path` (descriptor-guided `CanonicalFieldPath` resolution, distinct from the structural `protoarc_tree::path`, overlap classification, edition-aware presence, reads, writes, removals, projection, `SchemaDigestIndex`) and `any` (`google.protobuf.Any` packing for `DynamicMessage` and generated messages).
-- **`crates/protoarc-cel`** (depends on `protoarc-wire`, `buffa-reflect`, `buffa-types`, `cel-core`; generates `cel.expr`): `BuffaProtoRegistry` for `cel-core` over a `buffa_reflect::DescriptorPool`, conversions between `buffa_reflect::Value`, `cel_core::Value` and `cel.expr.Value`, `CheckedExpr` and `Ast` in both directions, and checked-expression evaluation.
-- **Root `protoarc` crate**: Facade re-exporting `protoarc-rule`, `protoarc-tree`, and `protoarc-wire` (not `protoarc-cel`, so the facade does not pull in `cel-core`).
+- **`crates/protoarc-rule`** (`#![no_std]`, `default = ["alloc"]`, `sha2` only): Read-only `NodeView<D>` interface, unified `BodyEncoder`, format v3 block codecs (`PA3*`/`PH3*`), exact-bit floats, parameterized `ChunkTreeConfig`, multi-algorithm `RuleHasher` / `HasherAlg`, `#![no_std]` proof/absence/update-witness verification, and normative [`SPEC.md`](crates/protoarc-rule/SPEC.md) + test vectors.
+- **`crates/protoarc-tree`** (depends on `protoarc-rule`, `bytes`, `thiserror`, optional `memmap2`; **zero `buffa`**): Immutable COW `ProtoNode` / `ProtoArc`, `StoreBackedTree` remote/cold tree backend, `ProtoArcObserver` / `ObservedTree`, 16-shard bounded-byte `CachedBlockStore` + mode-scoped `NodeCache`, `TypedNodeRef<T>` / `CachedNode<T>`, per-algorithm on-demand hash cache, `BlockStore` / `MemStore` / `ShardedBlockStore`, 4-ary `MerkleCollection`, encapsulated `MerkleMap`, v2→v3 store migration (`migrate_v2_to_v3`), proof/witness generators, and optional `mmap` `SlabBuilder` / `SlabPin` / `FrozenLeaf`.
+- **`crates/protoarc-wire`** (depends on `protoarc-rule`, `protoarc-tree`, `buffa`, `buffa-descriptor`, `buffa-reflect`): Compiled schema table routing (`CompiledSchema` / `CompiledSchemaRegistry`), descriptor-guided `from_wire` / `to_wire_with_scheme` / `ProtoArcWireExt`, one-pass raw-bytes + descriptor v3 rooting (`root_from_wire`, `roots_from_wire`, `root_from_wire_with_scheme`), `BuffaTree`, `EncodingScheme` (`ExactScheme`, `CanonicalScheme`, `CosmosAdr027Scheme`, `ImplementationScheme`), `FrozenLeafExt::as_buffa_view` (under `mmap`), `descriptor_path` (`CanonicalFieldPath` resolution, overlap classification, edition-aware presence, reads/writes/removals, projection, `SchemaDigestIndex`), and `any` (`google.protobuf.Any` packing).
+- **`crates/protoarc-build`**: Build-time `FileDescriptorSet` code generator emitting zero-allocation `NodeView<TreeHash>` implementations and `ProtoArcCompiled` helpers alongside `buffa-build` structs.
+- **`crates/protoarc-cel`** (depends on `protoarc-tree`, `protoarc-wire`, `buffa-reflect`, `buffa-types`, `cel-core`; generates `cel.expr`): `BuffaProtoRegistry` for `cel-core` over a `buffa_reflect::DescriptorPool`, lazy `ProtoArcMessageValue`, reusable `CelProgram` + 16-shard root transposition `CelEvalCache`, structural `tree_hash`/`changed_paths` host functions (`protoarc_cel_extension`), conversions between `buffa_reflect::Value`, `cel_core::Value` and `cel.expr.Value`, `CheckedExpr` and `Ast` in both directions, and checked-expression evaluation.
+- **`crates/protoarc-c`**: Plain C interface to `protoarc` (`rlib`, `staticlib`, `cdylib`) for zero-copy read, `FieldDiff` drafts, and local fork (ABI 2).
+- **`crates/protoarc-prost`**: Isolated `prost` / `prost-reflect` adapter (`ProstTree`) implementing `ProtoTree`, `RootedTree`, `NodeView`, and `WireCodec` (excluded from root `protoarc`).
+- **`crates/protoarc-bench`**: Parameter-sweep multi-shape (`Wide`, `Deep`, `Blob`), multi-size (`S..XXXXL`), multi-backend comparison suite using `buffa-build` + `protoarc-build` generated structs.
+- **Root `protoarc` crate**: Facade re-exporting `protoarc-rule`, `protoarc-tree`, and `protoarc-wire` (without pulling in `cel-core`, `prost`, or `protoarc-bench`).
 
 ## Select and drop
 
@@ -26,7 +47,7 @@ Under `PLAIN_HASH` the unknown-field section has no stub form, so a mask that wo
 ## Documentation
 
 - [`SPEC.md`](SPEC.md) — Workspace overview, data model, encoding schemes, and open items.
-- [`crates/protoarc-rule/SPEC.md`](crates/protoarc-rule/SPEC.md) — Normative `protoarc:v2` rule specification and deterministic test vectors.
+- [`crates/protoarc-rule/SPEC.md`](crates/protoarc-rule/SPEC.md) — Normative `protoarc:v3` rule specification and deterministic test vectors.
 
 ## License
 

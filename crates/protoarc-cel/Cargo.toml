@@ -9,6 +9,7 @@ description = "CEL bridge over buffa-reflect descriptor pools and cel-core: regi
 build = "build.rs"
 
 [dependencies]
+protoarc-tree.workspace = true
 protoarc-wire.workspace = true
 buffa.workspace = true
 buffa-reflect.workspace = true

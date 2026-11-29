@@ -9,7 +9,10 @@ use protoarc_rule::{
 use crate::diff::{EditOp, FieldDiff};
 use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode, require_exact};
 use crate::path::{FieldPath, PathStep, Subscript};
-use crate::store::{BlockStore, DecodeOptions, dehydrate_node_with, hydrate_list_from_store};
+use crate::store::{
+    BlockStore, DecodeOptions, dehydrate_node_with, hydrate_bytes_from_store,
+    hydrate_list_from_store, hydrate_string_from_store, load_arc_node_cached,
+};
 use crate::traits::{ColdTree, ProtoTree, ProvableTree, RootedTree, ValueView};
 use crate::value::FieldValue;
 
@@ -27,6 +30,7 @@ pub struct StoreBackedTree<S: BlockStore + ?Sized> {
     opts: DecodeOptions,
     chunk_config: ChunkTreeConfig,
     mode: RedactionMode,
+    node_cache: Option<Arc<crate::cache::NodeCache>>,
 }
 
 impl<S: BlockStore + ?Sized> Clone for StoreBackedTree<S> {
@@ -37,6 +41,7 @@ impl<S: BlockStore + ?Sized> Clone for StoreBackedTree<S> {
             opts: self.opts,
             chunk_config: self.chunk_config,
             mode: self.mode,
+            node_cache: self.node_cache.clone(),
         }
     }
 }
@@ -58,6 +63,7 @@ impl<S: BlockStore + ?Sized> StoreBackedTree<S> {
             opts,
             chunk_config,
             mode,
+            node_cache: None,
         }
     }
 
@@ -71,7 +77,21 @@ impl<S: BlockStore + ?Sized> StoreBackedTree<S> {
             opts: DecodeOptions::untrusted(),
             chunk_config: *arc.root().chunk_config(),
             mode: arc.mode(),
+            node_cache: None,
         })
+    }
+
+    /// Attach a decoded [`NodeCache`](crate::cache::NodeCache) so repeated reads and forks
+    /// reuse decoded `Arc<ProtoNode>` instances across calls without re-decoding blocks.
+    #[must_use]
+    pub fn with_node_cache(mut self, cache: Arc<crate::cache::NodeCache>) -> Self {
+        self.node_cache = Some(cache);
+        self
+    }
+
+    /// Attached decoded-node cache, if configured.
+    pub fn node_cache(&self) -> Option<&Arc<crate::cache::NodeCache>> {
+        self.node_cache.as_ref()
     }
 
     /// The redaction mode of the stored tree.
@@ -99,31 +119,370 @@ impl<S: BlockStore + ?Sized> StoreBackedTree<S> {
         }
     }
 
+    fn load_root_arc_with_store(
+        &self,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<ProtoArc, ArcError> {
+        let root = load_arc_node_cached(
+            self.root,
+            alg,
+            store,
+            &self.opts,
+            self.chunk_config,
+            self.mode,
+            self.node_cache.as_deref(),
+        )?;
+        Ok(ProtoArc::from_node(root))
+    }
+
     fn load_sparse<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a FieldPath>,
         alg: &dyn HasherAlg,
     ) -> Result<ProtoArc, ArcError> {
-        let mut arc = ProtoArc::from_cold_with_alg_and_config(
-            self.root,
-            alg,
-            &*self.store,
-            &self.opts,
-            self.chunk_config,
-            self.mode,
-        )?;
+        self.load_sparse_with_store(paths, alg, &*self.store)
+    }
+
+    fn load_sparse_with_store<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a FieldPath>,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<ProtoArc, ArcError> {
+        let mut arc = self.load_root_arc_with_store(alg, store)?;
+        let cache = self.node_cache.as_deref();
         for path in paths {
             if !path.is_empty() {
-                arc = arc.hydrate_path_with_alg_and_config(
-                    path,
+                let hydrated = crate::node::hydrate_node_path_with_cache(
+                    arc.root(),
+                    path.steps(),
                     alg,
-                    &*self.store,
+                    store,
                     &self.opts,
                     self.chunk_config,
+                    cache,
                 )?;
+                arc = ProtoArc::from_node(hydrated);
             }
         }
         Ok(arc)
+    }
+
+    fn get_in_cached_node(
+        &self,
+        node: Arc<ProtoNode>,
+        steps: &[PathStep],
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<Option<ValueView<'static>>, ArcError> {
+        let (head, tail) = steps.split_first().ok_or(ArcError::EmptyPath)?;
+        let Some(val) = node.fields().get(&head.field_number) else {
+            return Ok(None);
+        };
+        let owned_cold_elem: Option<FieldValue>;
+        let selected: &FieldValue = match &head.subscript {
+            None => val,
+            Some(Subscript::Index(idx)) => match val {
+                FieldValue::Repeated(items) => match items.get(*idx) {
+                    Some(item) => item,
+                    None => return Ok(None),
+                },
+                FieldValue::ColdRepeated(cold) => {
+                    let (mut items, _) =
+                        hydrate_list_from_store(cold, alg, store, &self.opts, self.mode)?;
+                    if *idx >= items.len() {
+                        return Ok(None);
+                    }
+                    owned_cold_elem = Some(items.swap_remove(*idx));
+                    owned_cold_elem.as_ref().expect("just set")
+                }
+                _ => {
+                    return Err(ArcError::NotRepeated {
+                        field_number: head.field_number,
+                    });
+                }
+            },
+            Some(Subscript::Key(k)) => match val {
+                FieldValue::Map(entries) => match entries.get(k) {
+                    Some(v) => v,
+                    None => return Ok(None),
+                },
+                _ => {
+                    return Err(ArcError::NotAMap {
+                        field_number: head.field_number,
+                    });
+                }
+            },
+            Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                return Err(ArcError::inexact(head.field_number, s));
+            }
+        };
+
+        let alg_id = alg.algorithm_id();
+        if tail.is_empty() {
+            return match selected {
+                FieldValue::ColdBytes(cold) => {
+                    let target = cold
+                        .get(alg_id)
+                        .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                    let bytes = hydrate_bytes_from_store(target, alg, store, &self.opts)?;
+                    Ok(Some(ValueView::Bytes(std::borrow::Cow::Owned(
+                        bytes.to_vec(),
+                    ))))
+                }
+                FieldValue::ColdString(cold) => {
+                    let target = cold
+                        .get(alg_id)
+                        .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                    let s = hydrate_string_from_store(target, alg, store, &self.opts)?;
+                    Ok(Some(ValueView::String(std::borrow::Cow::Owned(
+                        s.to_string(),
+                    ))))
+                }
+                FieldValue::ColdRepeated(cold) => {
+                    let (items, _) =
+                        hydrate_list_from_store(cold, alg, store, &self.opts, self.mode)?;
+                    Ok(Some(ValueView::Repeated(items.len())))
+                }
+                other => Ok(Some(ValueView::from_field_value(other).into_owned())),
+            };
+        }
+
+        match selected {
+            FieldValue::Message(NodeRef::Hot(child)) => {
+                self.get_in_cached_node(Arc::clone(child), tail, alg, store)
+            }
+            FieldValue::Message(NodeRef::Cold(cold)) => {
+                let target = cold
+                    .get(alg_id)
+                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                let child = load_arc_node_cached(
+                    target,
+                    alg,
+                    store,
+                    &self.opts,
+                    self.chunk_config,
+                    self.mode,
+                    self.node_cache.as_deref(),
+                )?;
+                self.get_in_cached_node(child, tail, alg, store)
+            }
+            _ => Err(ArcError::NotAMessage {
+                field_number: head.field_number,
+            }),
+        }
+    }
+
+    /// Observed lookup hydrating only blocks along `path`, reporting cold fetches and chunk reads.
+    #[inline]
+    pub fn get_observed(
+        &self,
+        path: &FieldPath,
+        observer: &(impl crate::observer::ProtoArcObserver + ?Sized),
+    ) -> Result<Option<ValueView<'_>>, ArcError> {
+        // Refuse a wildcard or range before any block is read.
+        require_exact(path)?;
+        let observed_store = ObservedBlockStore::new(&*self.store, observer);
+        let alg = self.alg_for_root()?;
+        let out = if self.node_cache.is_some() {
+            let arc = self.load_root_arc_with_store(alg, &observed_store)?;
+            self.get_in_cached_node(Arc::clone(arc.root()), path.steps(), alg, &observed_store)?
+        } else {
+            let arc = self.load_sparse_with_store(std::iter::once(path), alg, &observed_store)?;
+            arc.get(path)?
+                .map(|fv| ValueView::from_field_value(fv).into_owned())
+        };
+        observer.on_get(path, out.is_some());
+        Ok(out)
+    }
+
+    /// Observed batch lookup hydrating only blocks along `paths`, reporting cold fetches and chunk reads.
+    #[inline]
+    pub fn get_many_observed(
+        &self,
+        paths: &[FieldPath],
+        observer: &(impl crate::observer::ProtoArcObserver + ?Sized),
+    ) -> Result<Vec<Option<ValueView<'_>>>, ArcError> {
+        for path in paths {
+            require_exact(path)?;
+        }
+        let observed_store = ObservedBlockStore::new(&*self.store, observer);
+        let alg = self.alg_for_root()?;
+        let mut out = Vec::with_capacity(paths.len());
+        if self.node_cache.is_some() {
+            let arc = self.load_root_arc_with_store(alg, &observed_store)?;
+            for path in paths {
+                let v = self.get_in_cached_node(
+                    Arc::clone(arc.root()),
+                    path.steps(),
+                    alg,
+                    &observed_store,
+                )?;
+                observer.on_get(path, v.is_some());
+                out.push(v);
+            }
+        } else {
+            let arc = self.load_sparse_with_store(paths.iter(), alg, &observed_store)?;
+            for path in paths {
+                let v = arc
+                    .get(path)?
+                    .map(|fv| ValueView::from_field_value(fv).into_owned());
+                observer.on_get(path, v.is_some());
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Observed copy-on-write fork over cold store blocks, reporting reads and fork edits.
+    #[inline]
+    pub fn fork_observed(
+        &self,
+        diff: &FieldDiff,
+        observer: &(impl crate::observer::ProtoArcObserver + ?Sized),
+    ) -> Result<Self, ArcError> {
+        if diff.is_empty() {
+            observer.on_fork(0);
+            return Ok(self.clone());
+        }
+        for edit in diff.edits() {
+            require_exact(&edit.path)?;
+        }
+        let observed_store = ObservedBlockStore::new(&*self.store, observer);
+        let alg = self.alg_for_root()?;
+        // Hydrate only ancestor message paths so overwritten ColdBytes/ColdString leaves
+        // do not incur remote reads before replacement. An edit of one list element needs
+        // its list's elements, so a last step with an index also hydrates that list (the
+        // list itself, not the element).
+        let mut parent_paths: Vec<FieldPath> = Vec::new();
+        for edit in diff.edits() {
+            let steps = edit.path.steps();
+            let (last, parents) = steps.split_last().ok_or(ArcError::EmptyPath)?;
+            if !parents.is_empty() {
+                parent_paths.push(FieldPath::new(parents.to_vec()));
+            }
+            if matches!(last.subscript, Some(Subscript::Index(_))) {
+                let mut list = parents.to_vec();
+                list.push(PathStep::field(last.field_number));
+                parent_paths.push(FieldPath::new(list));
+            }
+        }
+        let arc = self.load_sparse_with_store(parent_paths.iter(), alg, &observed_store)?;
+        let forked = arc.fork_observed(diff, observer)?;
+        let new_root = dehydrate_node_with(forked.root(), alg, &*self.store)?;
+        if let Some(cache) = self.node_cache.as_deref() {
+            cache.insert(
+                new_root,
+                self.chunk_config,
+                self.mode,
+                Arc::clone(forked.root()),
+                estimate_node_bytes(forked.root()),
+                true,
+            );
+        }
+        Ok(Self {
+            root: new_root,
+            store: Arc::clone(&self.store),
+            opts: self.opts,
+            chunk_config: self.chunk_config,
+            mode: self.mode,
+            node_cache: self.node_cache.clone(),
+        })
+    }
+}
+
+fn estimate_node_bytes(node: &ProtoNode) -> usize {
+    64 + node.fields().len() * 64 + node.unknown().len() * 32
+}
+
+#[inline]
+fn is_chunk_block(bytes: &[u8]) -> bool {
+    matches!(
+        protoarc_rule::BlockKind::split(bytes),
+        Ok((
+            protoarc_rule::BlockKind::ByteChunkLeaf
+                | protoarc_rule::BlockKind::ByteChunkNode
+                | protoarc_rule::BlockKind::ByteChunkRoot
+                | protoarc_rule::BlockKind::CollectionRoot
+                | protoarc_rule::BlockKind::CollectionNode
+                | protoarc_rule::BlockKind::CollectionChunk
+                | protoarc_rule::BlockKind::PlainHashCollectionRoot
+                | protoarc_rule::BlockKind::PlainHashCollectionNode
+                | protoarc_rule::BlockKind::PlainHashCollectionChunk,
+            _
+        ))
+    )
+}
+
+struct ObservedBlockStore<'a, S: BlockStore + ?Sized, O: crate::observer::ProtoArcObserver + ?Sized>
+{
+    inner: &'a S,
+    observer: &'a O,
+}
+
+impl<'a, S: BlockStore + ?Sized, O: crate::observer::ProtoArcObserver + ?Sized>
+    ObservedBlockStore<'a, S, O>
+{
+    #[inline]
+    fn new(inner: &'a S, observer: &'a O) -> Self {
+        Self { inner, observer }
+    }
+
+    #[inline]
+    fn record_get(&self, out: &Option<Arc<[u8]>>) {
+        match out {
+            Some(bytes) => {
+                self.observer.on_cold_fetch(bytes.len(), true);
+                if is_chunk_block(bytes) {
+                    self.observer.on_chunk_read(bytes.len());
+                }
+            }
+            None => self.observer.on_cold_fetch(0, false),
+        }
+    }
+}
+
+impl<S: BlockStore + ?Sized, O: crate::observer::ProtoArcObserver + ?Sized> BlockStore
+    for ObservedBlockStore<'_, S, O>
+{
+    #[inline]
+    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, crate::store::StoreError> {
+        let out = self.inner.get(hash)?;
+        self.record_get(&out);
+        Ok(out)
+    }
+
+    #[inline]
+    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), crate::store::StoreError> {
+        self.inner.put(hash, bytes)
+    }
+
+    #[inline]
+    fn contains(&self, hash: &TreeHash) -> Result<bool, crate::store::StoreError> {
+        self.inner.contains(hash)
+    }
+
+    #[inline]
+    fn get_many(
+        &self,
+        hashes: &[TreeHash],
+    ) -> Result<Vec<Option<Arc<[u8]>>>, crate::store::StoreError> {
+        let outs = self.inner.get_many(hashes)?;
+        for out in &outs {
+            self.record_get(out);
+        }
+        Ok(outs)
+    }
+
+    #[inline]
+    fn put_many(&self, blocks: &[(TreeHash, Arc<[u8]>)]) -> Result<(), crate::store::StoreError> {
+        self.inner.put_many(blocks)
+    }
+
+    #[inline]
+    fn contains_many(&self, hashes: &[TreeHash]) -> Result<Vec<bool>, crate::store::StoreError> {
+        self.inner.contains_many(hashes)
     }
 }
 
@@ -245,67 +604,48 @@ fn hydrate_value_recursive(
 impl<S: BlockStore + ?Sized> ProtoTree for StoreBackedTree<S> {
     type Error = ArcError;
 
+    #[inline]
     fn get(&self, path: &FieldPath) -> Result<Option<ValueView<'_>>, ArcError> {
-        // Refuse a wildcard or range before any block is read.
-        require_exact(path)?;
-        let alg = self.alg_for_root()?;
-        let arc = self.load_sparse(std::iter::once(path), alg)?;
-        Ok(arc
-            .get(path)?
-            .map(|fv| ValueView::from_field_value(fv).into_owned()))
+        self.get_observed(path, &crate::observer::NoopObserver)
     }
 
+    #[inline]
     fn get_many(&self, paths: &[FieldPath]) -> Result<Vec<Option<ValueView<'_>>>, ArcError> {
-        for path in paths {
-            require_exact(path)?;
-        }
-        let alg = self.alg_for_root()?;
-        let arc = self.load_sparse(paths.iter(), alg)?;
-        let mut out = Vec::with_capacity(paths.len());
-        for path in paths {
-            out.push(
-                arc.get(path)?
-                    .map(|fv| ValueView::from_field_value(fv).into_owned()),
-            );
-        }
-        Ok(out)
+        self.get_many_observed(paths, &crate::observer::NoopObserver)
     }
 
+    #[inline]
     fn fork(&self, diff: &FieldDiff) -> Result<Self, ArcError> {
-        if diff.is_empty() {
-            return Ok(self.clone());
-        }
-        for edit in diff.edits() {
-            require_exact(&edit.path)?;
-        }
-        let alg = self.alg_for_root()?;
-        // Hydrate only ancestor message paths so overwritten ColdBytes/ColdString leaves
-        // do not incur remote reads before replacement. An edit of one list element needs
-        // its list's elements, so a last step with an index also hydrates that list (the
-        // list itself, not the element).
-        let mut parent_paths: Vec<FieldPath> = Vec::new();
-        for edit in diff.edits() {
-            let steps = edit.path.steps();
-            let (last, parents) = steps.split_last().ok_or(ArcError::EmptyPath)?;
-            if !parents.is_empty() {
-                parent_paths.push(FieldPath::new(parents.to_vec()));
-            }
-            if matches!(last.subscript, Some(Subscript::Index(_))) {
-                let mut list = parents.to_vec();
-                list.push(PathStep::field(last.field_number));
-                parent_paths.push(FieldPath::new(list));
-            }
-        }
-        let arc = self.load_sparse(parent_paths.iter(), alg)?;
-        let forked = arc.fork(diff)?;
-        let new_root = dehydrate_node_with(forked.root(), alg, &*self.store)?;
-        Ok(Self {
-            root: new_root,
-            store: Arc::clone(&self.store),
-            opts: self.opts,
-            chunk_config: self.chunk_config,
-            mode: self.mode,
-        })
+        self.fork_observed(diff, &crate::observer::NoopObserver)
+    }
+}
+
+impl<S: BlockStore + ?Sized> crate::observer::ObservableTree for StoreBackedTree<S> {
+    #[inline]
+    fn get_observed(
+        &self,
+        path: &FieldPath,
+        observer: &(impl crate::observer::ProtoArcObserver + ?Sized),
+    ) -> Result<Option<ValueView<'_>>, ArcError> {
+        StoreBackedTree::get_observed(self, path, observer)
+    }
+
+    #[inline]
+    fn get_many_observed(
+        &self,
+        paths: &[FieldPath],
+        observer: &(impl crate::observer::ProtoArcObserver + ?Sized),
+    ) -> Result<Vec<Option<ValueView<'_>>>, ArcError> {
+        StoreBackedTree::get_many_observed(self, paths, observer)
+    }
+
+    #[inline]
+    fn fork_observed(
+        &self,
+        diff: &FieldDiff,
+        observer: &(impl crate::observer::ProtoArcObserver + ?Sized),
+    ) -> Result<Self, ArcError> {
+        StoreBackedTree::fork_observed(self, diff, observer)
     }
 }
 
@@ -444,6 +784,7 @@ impl<S: BlockStore + ?Sized> ColdTree for StoreBackedTree<S> {
             opts: *opts,
             chunk_config,
             mode: self.mode,
+            node_cache: self.node_cache.clone(),
         })
     }
 }

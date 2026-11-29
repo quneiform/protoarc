@@ -20,6 +20,7 @@ buffa-descriptor.workspace = true
 buffa-reflect.workspace = true
 buffa-types.workspace = true
 bytes.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]

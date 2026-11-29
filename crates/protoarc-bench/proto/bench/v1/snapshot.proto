@@ -1,0 +1,53 @@
+syntax = "proto3";
+package bench.v1;
+
+// Shape 1: Wide (shallow tree with large collection/map fan-out + extra payload)
+message Header {
+  uint64 chain_id = 1;
+  uint64 height = 2;
+  bytes block_hash = 3;
+  bytes parent_hash = 4;
+  bytes state_root = 5;
+  int64 timestamp = 6;
+  string proposer = 7;
+}
+
+message Account {
+  uint64 balance = 1;
+  uint64 nonce = 2;
+  bytes code_hash = 3;
+  string label = 4;
+}
+
+message Tx {
+  bytes hash = 1;
+  string sender = 2;
+  uint64 amount = 3;
+  bytes payload = 4;
+}
+
+message Snapshot {
+  Header header = 1;
+  repeated Tx txs = 2;
+  map<string, Account> accounts = 3;
+  bytes extra_data = 4;
+  string tag = 5;
+}
+
+// Shape 2: Deep (balanced recursive binary tree of nested sub-messages)
+message TreeNode {
+  uint64 id = 1;
+  string label = 2;
+  bytes payload = 3;
+  TreeNode left = 4;
+  TreeNode right = 5;
+}
+
+// Shape 3: Blob (compact metadata + multiple large opaque/chunked byte blobs)
+message BlobBundle {
+  uint64 id = 1;
+  string name = 2;
+  map<string, string> meta = 3;
+  repeated bytes chunks = 4;
+  bytes primary = 5;
+}

@@ -3,6 +3,7 @@
 //!
 //! Depends on `protoarc-rule` with **zero** `buffa` dependency.
 
+pub mod cache;
 pub mod chunk_view;
 pub mod diff;
 pub mod diff_codec;
@@ -11,6 +12,7 @@ pub mod draft;
 pub mod merkle_collection;
 pub mod migrate;
 pub mod node;
+pub mod observer;
 pub mod path;
 pub mod proof;
 pub mod remote;
@@ -19,9 +21,11 @@ pub mod select;
 pub mod slab;
 pub mod store;
 pub mod traits;
+pub mod typed_cow;
 pub mod value;
 
 pub use bytes::Bytes;
+pub use cache::{CacheStats, CachedBlockStore, NodeCache};
 pub use chunk_view::{
     ChunkReader, ColdView, ReaderStore, TREE_DESC_MAX_LEN, TreeDesc, ViewBytes, ViewError,
     borrow_contiguous,
@@ -39,6 +43,10 @@ pub use merkle_collection::{
 };
 pub use migrate::{MigrateError, migrate_v2_to_v3};
 pub use node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
+pub use observer::{
+    NoopObserver, ObservableTree, ObservedTree, ObserverSnapshot, ProtoArcObserver,
+    RecordingObserver,
+};
 pub use path::{FieldPath, IndexRange, PathStep, Subscript, SubscriptKind};
 pub use proof::{
     CollectionLevel, CollectionPath, CollectionProof, CollectionSiblings, FieldProof,
@@ -63,6 +71,7 @@ pub use store::{
     decode_node_block_with_config, encode_node_block, encode_node_block_with,
 };
 pub use traits::{ColdTree, ProtoTree, ProvableTree, RootedTree, ValueView, WireCodec};
+pub use typed_cow::{CachedNode, TypedNodeRef};
 pub use value::{
     ColdCollection, FieldValue, MapKey, MapKeyRef, Scalar, Stub, StubKind, UnknownField, WireType,
 };

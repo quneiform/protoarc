@@ -29,6 +29,7 @@ use protoarc_wire::any::{canonical_type_url, strip_type_url_prefix};
 use protoarc_wire::descriptor_path::{CanonicalFieldPath, terminal_field_shape};
 
 use crate::CelError;
+use crate::arc_value::{ProtoArcMessageValue, protoarc_field_access, protoarc_has_field};
 use crate::expr as cel_pb;
 
 /// Target shape for converting `cel.expr.Value` / `cel_core::Value` into `buffa_reflect::Value`.
@@ -516,6 +517,9 @@ impl ProtoRegistry for BuffaProtoRegistry {
         optional: bool,
         strong_enums: bool,
     ) -> CelValue {
+        if let Some(pm) = msg.as_any().downcast_ref::<ProtoArcMessageValue>() {
+            return protoarc_field_access(pm, field, optional, strong_enums, &self.pool);
+        }
         let Some(bm) = msg.as_any().downcast_ref::<BuffaMessageValue>() else {
             return CelValue::error(EvalError::type_mismatch(
                 "BuffaMessageValue",
@@ -571,6 +575,12 @@ impl ProtoRegistry for BuffaProtoRegistry {
     }
 
     fn message_has_field(&self, msg: &dyn MessageValue, field: &str) -> CelValue {
+        if let Some(pm) = msg.as_any().downcast_ref::<ProtoArcMessageValue>() {
+            return match protoarc_has_field(pm, field) {
+                Ok(b) => CelValue::Bool(b),
+                Err(e) => CelValue::error(e),
+            };
+        }
         let Some(bm) = msg.as_any().downcast_ref::<BuffaMessageValue>() else {
             return CelValue::error(EvalError::type_mismatch(
                 "BuffaMessageValue",
@@ -604,7 +614,7 @@ impl ProtoRegistry for BuffaProtoRegistry {
     }
 }
 
-fn is_wrapper_type(full_name: &str) -> bool {
+pub(crate) fn is_wrapper_type(full_name: &str) -> bool {
     matches!(
         full_name,
         "google.protobuf.BoolValue"

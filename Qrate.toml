@@ -72,6 +72,7 @@ buffa-types = { version = "0.9.2" }
 bytes = { version = "1" }
 protoarc-rule = { unit = "protoarc-rule" }
 protoarc-tree = { unit = "protoarc-tree" }
+sha2 = { version = "0.11" }
 thiserror = { version = "2" }
 
 [build.protoarc-wire.manifest.dev-dependencies]
@@ -140,6 +141,7 @@ buffa-reflect = { default-features = false, features = ["dynamic"], version = "0
 buffa-types = { version = "0.9.2" }
 bytes = { version = "1" }
 cel-core = { version = "0.5.1" }
+protoarc-tree = { unit = "protoarc-tree" }
 protoarc-wire = { unit = "protoarc-wire" }
 thiserror = { version = "2" }
 
@@ -200,6 +202,7 @@ prost = { version = "0.14" }
 prost-reflect = { version = "0.16" }
 protoarc-rule = { unit = "protoarc-rule" }
 protoarc-tree = { unit = "protoarc-tree" }
+sha2 = { version = "0.11" }
 thiserror = { version = "2" }
 
 [build.protoarc-prost.manifest.dev-dependencies]
@@ -209,6 +212,33 @@ buffa-reflect = { default-features = false, features = ["dynamic"], version = "0
 prost-types = { version = "0.14" }
 protoarc = { unit = "protoarc" }
 protoarc-wire = { unit = "protoarc-wire" }
+
+[build.protoarc-build]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-build/src/**/*", "crates/protoarc-build/tests/**/*"]
+requires = ["protoarc-rule", "protoarc-tree", "protoarc-wire"]
+
+[build.protoarc-build.manifest]
+directory = "crates/protoarc-build"
+lib = { path = "src/lib.rs" }
+package = { description = "Build-time FileDescriptorSet code generator for protoarc NodeView and compiled hashing", edition = "2024", license = "Apache-2.0", name = "protoarc-build", rust-version = "1.88" }
+
+[build.protoarc-build.manifest.dependencies]
+buffa = { version = "0.9.2" }
+buffa-descriptor = { version = "0.9.2" }
+thiserror = { version = "2" }
+
+[build.protoarc-build.manifest.dev-dependencies]
+buffa-build = { version = "0.9.2" }
+buffa-reflect = { default-features = false, features = ["dynamic"], version = "0.9.2" }
+buffa-types = { version = "0.9.2" }
+bytes = { version = "1" }
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-tree = { unit = "protoarc-tree" }
+protoarc-wire = { unit = "protoarc-wire" }
+protoc-bin-vendored = { version = "3.3.0" }
 
 # protoarc-tree with its mmap-sealed feature: the default build-unit suites run without it.
 [test.suites.tree-mmap-sealed]

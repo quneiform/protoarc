@@ -19,7 +19,8 @@ use crate::path::{FieldPath, PathStep, Subscript};
 use crate::proof::{prove_map_field_absence, prove_path, witness_for_batch, witness_for_update};
 use crate::store::{
     BlockStore, DecodeOptions, dehydrate_node_with, hydrate_bytes_from_store,
-    hydrate_list_from_store, hydrate_string_from_store, load_node_with_alg_and_config,
+    hydrate_list_from_store, hydrate_string_from_store, load_arc_node_cached,
+    load_node_with_alg_and_config,
 };
 use crate::value::{ColdCollection, FieldValue, Stub, StubKind};
 
@@ -1581,6 +1582,18 @@ impl ProtoArc {
         get_in_node(&self.root, path.steps())
     }
 
+    /// Observed variant of [`ProtoArc::get`] notifying `observer` without altering tree state.
+    #[inline]
+    pub fn get_observed(
+        &self,
+        path: &FieldPath,
+        observer: &(impl crate::observer::ProtoArcObserver + ?Sized),
+    ) -> Result<Option<&FieldValue>, ArcError> {
+        let out = self.get(path)?;
+        observer.on_get(path, out.is_some());
+        Ok(out)
+    }
+
     /// Copy-on-write fork: applies all edits in `diff` as a single batch, rebuilding each touched
     /// node **once** while sharing untouched siblings via `Arc`.
     ///
@@ -1601,6 +1614,18 @@ impl ProtoArc {
         Ok(Self {
             root: draft.finalize(),
         })
+    }
+
+    /// Observed variant of [`ProtoArc::fork`] notifying `observer` without altering tree state.
+    #[inline]
+    pub fn fork_observed(
+        &self,
+        diff: &FieldDiff,
+        observer: &(impl crate::observer::ProtoArcObserver + ?Sized),
+    ) -> Result<Self, ArcError> {
+        let forked = self.fork(diff)?;
+        observer.on_fork(diff.edits().len());
+        Ok(forked)
     }
 
     /// Persist all reachable `Hot` nodes (and large chunked `Bytes`/`String` trees) into `store`
@@ -2579,6 +2604,18 @@ fn hydrate_node_path(
     opts: &DecodeOptions,
     chunk_config: ChunkTreeConfig,
 ) -> Result<Arc<ProtoNode>, ArcError> {
+    hydrate_node_path_with_cache(node, steps, alg, store, opts, chunk_config, None)
+}
+
+pub(crate) fn hydrate_node_path_with_cache(
+    node: &Arc<ProtoNode>,
+    steps: &[PathStep],
+    alg: &dyn HasherAlg,
+    store: &(impl BlockStore + ?Sized),
+    opts: &DecodeOptions,
+    chunk_config: ChunkTreeConfig,
+    node_cache: Option<&crate::cache::NodeCache>,
+) -> Result<Arc<ProtoNode>, ArcError> {
     let (head, tail) = steps.split_first().ok_or(ArcError::EmptyPath)?;
     let Some(val) = node.fields.get(&head.field_number) else {
         return Ok(Arc::clone(node));
@@ -2597,6 +2634,7 @@ fn hydrate_node_path(
                 opts,
                 chunk_config,
                 node.mode,
+                node_cache,
             )?;
             if let Some(levels) = levels {
                 hydrated_levels.push((head.field_number, levels));
@@ -2638,6 +2676,7 @@ fn hydrate_node_path(
                 opts,
                 chunk_config,
                 node.mode,
+                node_cache,
             )?;
             let mut vec = items.to_vec();
             vec[*idx] = hydrated_item;
@@ -2661,6 +2700,7 @@ fn hydrate_node_path(
                 opts,
                 chunk_config,
                 node.mode,
+                node_cache,
             )?;
             let mut map = entries.as_ref().clone();
             map.insert(k.clone(), hydrated_item);
@@ -2751,6 +2791,7 @@ fn hydrate_value(
     opts: &DecodeOptions,
     chunk_config: ChunkTreeConfig,
     mode: RedactionMode,
+    node_cache: Option<&crate::cache::NodeCache>,
 ) -> Result<(FieldValue, Option<Arc<CollectionLevels>>), ArcError> {
     let alg_id = alg.algorithm_id();
     match val {
@@ -2758,18 +2799,20 @@ fn hydrate_value(
             let target = cold
                 .get(alg_id)
                 .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
-            let loaded = Arc::new(load_node_with_alg_and_config(
-                target,
-                alg,
-                store,
-                opts,
-                chunk_config,
-                mode,
-            )?);
+            let loaded =
+                load_arc_node_cached(target, alg, store, opts, chunk_config, mode, node_cache)?;
             let child = if tail.is_empty() {
                 loaded
             } else {
-                hydrate_node_path(&loaded, tail, alg, store, opts, chunk_config)?
+                hydrate_node_path_with_cache(
+                    &loaded,
+                    tail,
+                    alg,
+                    store,
+                    opts,
+                    chunk_config,
+                    node_cache,
+                )?
             };
             Ok((FieldValue::Message(NodeRef::Hot(child)), None))
         }
@@ -2777,7 +2820,15 @@ fn hydrate_value(
             let updated = if tail.is_empty() {
                 Arc::clone(child)
             } else {
-                hydrate_node_path(child, tail, alg, store, opts, chunk_config)?
+                hydrate_node_path_with_cache(
+                    child,
+                    tail,
+                    alg,
+                    store,
+                    opts,
+                    chunk_config,
+                    node_cache,
+                )?
             };
             Ok((FieldValue::Message(NodeRef::Hot(updated)), None))
         }
@@ -2827,6 +2878,27 @@ impl crate::traits::ProtoTree for ProtoArc {
 
     fn fork(&self, diff: &FieldDiff) -> Result<Self, ArcError> {
         ProtoArc::fork(self, diff)
+    }
+}
+
+impl crate::observer::ObservableTree for ProtoArc {
+    #[inline]
+    fn get_observed(
+        &self,
+        path: &FieldPath,
+        observer: &(impl crate::observer::ProtoArcObserver + ?Sized),
+    ) -> Result<Option<crate::traits::ValueView<'_>>, ArcError> {
+        Ok(ProtoArc::get_observed(self, path, observer)?
+            .map(crate::traits::ValueView::from_field_value))
+    }
+
+    #[inline]
+    fn fork_observed(
+        &self,
+        diff: &FieldDiff,
+        observer: &(impl crate::observer::ProtoArcObserver + ?Sized),
+    ) -> Result<Self, ArcError> {
+        ProtoArc::fork_observed(self, diff, observer)
     }
 }
 

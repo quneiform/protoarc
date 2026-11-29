@@ -687,14 +687,14 @@ pub(crate) fn load_node_with_alg(
 /// `opts.verify_hash` is `true`, the block is verified **before decoding**: under mode `NONE`
 /// `alg.hash_body(kind, &bytes[4..]) == hash` with zero decoding allocations, under mode
 /// `PLAIN_HASH` the digest form of the body.
-pub(crate) fn load_node_with_alg_and_config(
+pub(crate) fn load_node_and_len_with_alg_and_config(
     hash: TreeHash,
     alg: &dyn HasherAlg,
     store: &(impl BlockStore + ?Sized),
     opts: &DecodeOptions,
     chunk_config: ChunkTreeConfig,
     mode: RedactionMode,
-) -> Result<ProtoNode, ArcError> {
+) -> Result<(ProtoNode, usize), ArcError> {
     chunk_config.validate()?;
     if hash.algorithm_id() != alg.algorithm_id() {
         return Err(ArcError::MissingAlgorithmHash {
@@ -734,8 +734,52 @@ pub(crate) fn load_node_with_alg_and_config(
         }
     }
 
+    let len = bytes.len();
     let decoded = rule_decode_node_block(&bytes, opts.max_depth).map_err(decode_error)?;
-    Ok(node_from_decoded(decoded, hash, chunk_config))
+    Ok((node_from_decoded(decoded, hash, chunk_config), len))
+}
+
+pub(crate) fn load_node_with_alg_and_config(
+    hash: TreeHash,
+    alg: &dyn HasherAlg,
+    store: &(impl BlockStore + ?Sized),
+    opts: &DecodeOptions,
+    chunk_config: ChunkTreeConfig,
+    mode: RedactionMode,
+) -> Result<ProtoNode, ArcError> {
+    Ok(load_node_and_len_with_alg_and_config(hash, alg, store, opts, chunk_config, mode)?.0)
+}
+
+/// Load a single `ProtoNode` using an optional mode-scoped [`NodeCache`] before hitting `store`.
+pub(crate) fn load_arc_node_cached(
+    hash: TreeHash,
+    alg: &dyn HasherAlg,
+    store: &(impl BlockStore + ?Sized),
+    opts: &DecodeOptions,
+    chunk_config: ChunkTreeConfig,
+    mode: RedactionMode,
+    node_cache: Option<&crate::cache::NodeCache>,
+) -> Result<Arc<ProtoNode>, ArcError> {
+    chunk_config.validate()?;
+    if let Some(cache) = node_cache
+        && let Some(hit) = cache.get(hash, chunk_config, mode, opts.verify_hash)
+    {
+        return Ok(hit);
+    }
+    let (node, len) =
+        load_node_and_len_with_alg_and_config(hash, alg, store, opts, chunk_config, mode)?;
+    let arc = Arc::new(node);
+    if let Some(cache) = node_cache {
+        cache.insert(
+            hash,
+            chunk_config,
+            mode,
+            Arc::clone(&arc),
+            len,
+            opts.verify_hash,
+        );
+    }
+    Ok(arc)
 }
 
 pub(crate) fn hydrate_bytes_from_store(

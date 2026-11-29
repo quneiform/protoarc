@@ -4,6 +4,7 @@
 
 pub mod any;
 pub mod buffa_backend;
+pub mod compiled_schema;
 pub mod descriptor_path;
 pub mod mask;
 pub mod scheme;
@@ -21,6 +22,11 @@ use buffa_reflect::MessageDescriptor;
 use protoarc_tree::{ProtoArc, RedactionMode, WireCodec};
 
 pub use buffa_backend::{BuffaBackendError, BuffaTree, ProtoSchema};
+pub use compiled_schema::{
+    CompiledField, CompiledFieldKind, CompiledMapKeyKind, CompiledMessage, CompiledSchema,
+    CompiledSchemaRegistry, CompiledValueKind, from_wire_compiled, from_wire_compiled_observed,
+    to_wire_compiled,
+};
 pub use mask::{field_kinds, mask_from_proto};
 
 pub use any::{
@@ -113,6 +119,20 @@ impl WireCodec<ProtoSchema> for ProtoArc {
 
     fn encode_wire(&self, schema: &ProtoSchema) -> Result<Vec<u8>, Self::Error> {
         to_wire_with_scheme(&ExactScheme, &schema.0, self)
+    }
+}
+
+/// The schema-only codec decodes into a mode `NONE` arc, matching [`ProtoSchema`]; use
+/// [`from_wire_compiled`] with a mode for `PLAIN_HASH`.
+impl WireCodec<CompiledSchema> for ProtoArc {
+    type Error = WireError;
+
+    fn decode_wire(schema: &CompiledSchema, bytes: &[u8]) -> Result<Self, Self::Error> {
+        from_wire_compiled(schema, bytes, RedactionMode::None)
+    }
+
+    fn encode_wire(&self, schema: &CompiledSchema) -> Result<Vec<u8>, Self::Error> {
+        to_wire_compiled(schema, self)
     }
 }
 

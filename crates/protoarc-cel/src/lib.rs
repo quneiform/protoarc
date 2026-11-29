@@ -6,10 +6,12 @@
 //! - Conversions between `buffa_reflect::Value`, `cel_core::Value` and `cel.expr.Value`.
 //! - Conversions between `cel.expr.CheckedExpr` and `cel_core::Ast`, and evaluation of a
 //!   checked expression with bound variables.
+//! - [`arc_value::ProtoArcMessageValue`] for lazy CEL evaluation over immutable [`protoarc_tree::ProtoArc`]s.
 //!
 //! The `cel.expr` messages are generated from the protos under `proto/`, and
 //! [`CEL_EXPR_FDS`] holds their `FileDescriptorSet` with every import included.
 
+pub mod arc_value;
 pub mod bridge;
 
 /// Generated `cel.expr` messages.
@@ -22,6 +24,10 @@ pub use proto::cel::expr;
 /// The `cel-core` this crate is built against, so callers name the same types.
 pub use cel_core;
 
+pub use arc_value::{
+    CelCacheStats, CelEvalCache, CelProgram, ProtoArcMessageValue, diff_protoarc_paths,
+    protoarc_cel_env, protoarc_cel_extension,
+};
 pub use bridge::{
     BuffaFieldShape, BuffaMessageValue, BuffaProtoRegistry, ast_to_checked_expr,
     buffa_value_to_cel, buffa_value_with_kind_to_cel, cel_to_buffa_value, checked_expr_to_ast,

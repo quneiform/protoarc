@@ -9,26 +9,29 @@ pub use protoarc_wire as wire_codec;
 #[cfg(feature = "mmap")]
 pub use protoarc_tree::slab;
 pub use protoarc_tree::{
-    diff, digest, merkle_collection, node, path, proof, remote, store, traits, value,
+    cache, diff, digest, merkle_collection, node, observer, path, proof, remote, store, traits,
+    typed_cow, value,
 };
-pub use protoarc_wire::{buffa_backend, scheme, wire};
+pub use protoarc_wire::{buffa_backend, compiled_schema, scheme, wire};
 
 pub use bytes::Bytes;
 pub use protoarc_tree::{
     AlgorithmId, ArcError, Blake3Alg, Blake3Hasher, BlockKind, BlockStore, BlockStoreCounters,
-    COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, ChunkTreeConfig, ColdCollection, ColdRef,
-    ColdTree, CollectionLevel, CollectionLevels, CollectionPath, CollectionProof, CollectionShape,
-    CollectionSiblings, CountingBlockStore, DEFAULT_MAX_DECODE_DEPTH, DecodeOptions, EditOp,
-    FieldDiff, FieldEdit, FieldKind, FieldKindTable, FieldKindTag, FieldPath, FieldProof,
-    FieldValue, HashAlgorithm, HasherAlg, IndexRange, KeyedMapAbsenceProof, KeyedMapInclusionProof,
-    KeyedMapSiblingProof, KeyedMapStep, KeyedMapUpdateWitness, LeafKind, MERKLE_ARITY,
-    MapFieldAbsenceProof, MapKey, MapKeyRef, Mask, MemStore, MerkleCollection, MerkleMap,
-    MessageId, NodeKind, NodeRef, PathStep, ProofStep, ProofValue, ProtoArc, ProtoNode, ProtoTree,
-    ProvableTree, RedactionMode, RootedTree, RuleHasher, RuleHasherAlg, Scalar, ScalarKind,
-    Selection, Sha256Alg, Sha256Hasher, ShardedBlockStore, StoreBackedTree, StoreError, Stub,
-    StubKind, Subscript, SubscriptKind, TreeDesc, TreeHash, UnknownField, UpdateWitness, ValueKind,
-    ValueView, WireCodec, WireType, WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit,
-    WitnessNode, WitnessOp, build_4ary_merkle_tree, decode_node_block, decode_node_block_with,
+    COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, CacheStats, CachedBlockStore, CachedNode,
+    ChunkTreeConfig, ColdCollection, ColdRef, ColdTree, CollectionLevel, CollectionLevels,
+    CollectionPath, CollectionProof, CollectionShape, CollectionSiblings, CountingBlockStore,
+    DEFAULT_MAX_DECODE_DEPTH, DecodeOptions, EditOp, FieldDiff, FieldEdit, FieldKind,
+    FieldKindTable, FieldKindTag, FieldPath, FieldProof, FieldValue, HashAlgorithm, HasherAlg,
+    IndexRange, KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
+    KeyedMapUpdateWitness, LeafKind, MERKLE_ARITY, MapFieldAbsenceProof, MapKey, MapKeyRef, Mask,
+    MemStore, MerkleCollection, MerkleMap, MessageId, NodeCache, NodeKind, NodeRef, NoopObserver,
+    ObservableTree, ObservedTree, ObserverSnapshot, PathStep, ProofStep, ProofValue, ProtoArc,
+    ProtoArcObserver, ProtoNode, ProtoTree, ProvableTree, RecordingObserver, RedactionMode,
+    RootedTree, RuleHasher, RuleHasherAlg, Scalar, ScalarKind, Selection, Sha256Alg, Sha256Hasher,
+    ShardedBlockStore, StoreBackedTree, StoreError, Stub, StubKind, Subscript, SubscriptKind,
+    TreeDesc, TreeHash, TypedNodeRef, UnknownField, UpdateWitness, ValueKind, ValueView, WireCodec,
+    WireType, WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
+    build_4ary_merkle_tree, decode_node_block, decode_node_block_with,
     decode_node_block_with_config, encode_node_block, encode_node_block_with, hash_bytes_leaf,
     hash_collection_root, hash_string_leaf, merkle_4ary_path, provisional_chunk_config,
     verify_and_update_batch, verify_and_update_keyed_map, verify_and_update_root,
@@ -40,9 +43,11 @@ pub use protoarc_tree::{FrozenLeaf, LeafRef, SlabBuilder, SlabError, SlabPin};
 #[cfg(feature = "mmap")]
 pub use protoarc_wire::FrozenLeafExt;
 pub use protoarc_wire::{
-    BuffaBackendError, BuffaTree, CanonicalScheme, CosmosAdr027Scheme, EncodingScheme, ExactScheme,
-    ImplementationScheme, PackageSemVer, PackageVersionRange, ProtoArcWireExt, ProtoSchema,
-    SchemeError, WireError, from_wire, from_wire_raw, from_wire_with_scheme, root_from_wire,
-    root_from_wire_with, root_from_wire_with_scheme, roots_from_wire, to_wire_raw,
-    to_wire_with_scheme,
+    BuffaBackendError, BuffaTree, CanonicalScheme, CompiledField, CompiledFieldKind,
+    CompiledMapKeyKind, CompiledMessage, CompiledSchema, CompiledSchemaRegistry, CompiledValueKind,
+    CosmosAdr027Scheme, EncodingScheme, ExactScheme, ImplementationScheme, PackageSemVer,
+    PackageVersionRange, ProtoArcWireExt, ProtoSchema, SchemeError, WireError, from_wire,
+    from_wire_compiled, from_wire_compiled_observed, from_wire_raw, from_wire_with_scheme,
+    root_from_wire, root_from_wire_with, root_from_wire_with_scheme, roots_from_wire,
+    to_wire_compiled, to_wire_raw, to_wire_with_scheme,
 };
