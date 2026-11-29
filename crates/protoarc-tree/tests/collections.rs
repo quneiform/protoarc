@@ -528,13 +528,12 @@ fn collection_threshold_measure() {
 }
 
 /// Every reader and writer that meets a list collection still `Cold` (loaded from a store
-/// without its elements): element reads, the store-backed fork, the draft, disclosure, the
+/// without its elements): element reads, the store-backed fork, the draft, `select`, the
 /// diff codec and proofs.
 #[test]
-fn cold_list_collections_through_fork_draft_disclose_diff_codec_and_proofs() {
+fn cold_list_collections_through_fork_draft_select_diff_codec_and_proofs() {
     use protoarc_tree::{
-        ArcError, ColdCollection, FieldKind, FieldKindTable, FieldMask, ProtoDraft, ScalarKind,
-        ValueKind,
+        ArcError, ColdCollection, FieldKind, FieldKindTable, ProtoDraft, ScalarKind, ValueKind,
     };
 
     let n = 40;
@@ -623,7 +622,7 @@ fn cold_list_collections_through_fork_draft_disclose_diff_codec_and_proofs() {
         Err(ArcError::ColdList(_))
     ));
 
-    // Disclosure loads a selected cold list from the store, and refuses without one.
+    // `select` loads a selected cold list from the store, and refuses without one.
     let mut kinds = FieldKindTable::new();
     let root_kind = kinds.root();
     kinds
@@ -633,14 +632,13 @@ fn cold_list_collections_through_fork_draft_disclose_diff_codec_and_proofs() {
             FieldKind::List(ValueKind::Scalar(ScalarKind::Int64)),
         )
         .unwrap();
-    let mask = FieldMask::new(vec![elem(5)]);
+    let mask = vec![elem(5)];
     assert!(matches!(
-        cold.disclose(&mask, &kinds),
+        cold.select(&mask, &kinds),
         Err(ArcError::ColdList(_))
     ));
     let shown = cold
-        .disclose_hydrating(&mask, &kinds, &*store, &DecodeOptions::untrusted())
-        .unwrap()
+        .select_hydrating(&mask, &kinds, &*store, &DecodeOptions::untrusted())
         .unwrap();
     assert_eq!(shown.get(&elem(5)).unwrap(), Some(&list[5]));
 
@@ -797,7 +795,7 @@ fn a_same_length_list_changing_between_values_and_messages_hashes_as_a_fresh_one
 #[test]
 fn a_list_length_that_differs_from_its_parents_is_refused_on_every_read_path() {
     use protoarc_tree::{
-        ArcError, ColdTree, FieldKind, FieldKindTable, FieldMask, ScalarKind, ValueKind, ViewError,
+        ArcError, ColdTree, FieldKind, FieldKindTable, ScalarKind, ValueKind, ViewError,
     };
 
     let n = 40;
@@ -892,9 +890,9 @@ fn a_list_length_that_differs_from_its_parents_is_refused_on_every_read_path() {
                 FieldKind::List(ValueKind::Scalar(ScalarKind::Int64)),
             )
             .unwrap();
-        let mask = FieldMask::new(vec![elem(5)]);
+        let mask = vec![elem(5)];
         check(
-            cold.disclose_hydrating(&mask, &kinds, &*store, &opts)
+            cold.select_hydrating(&mask, &kinds, &*store, &opts)
                 .unwrap_err(),
         );
     }

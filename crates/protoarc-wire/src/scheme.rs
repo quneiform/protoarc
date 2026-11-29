@@ -939,6 +939,13 @@ fn encode_proto_field(
     mode: EncodeMode,
     out: &mut Vec<u8>,
 ) -> Result<(), SchemeError> {
+    // A hidden value (a stub, core/E5.1.1) has no protobuf form: materializing leaves it out,
+    // so a list with stubbed elements re-indexes from 0 and a map loses the stubbed entries
+    // (core/E5.2.1). The bytes then stand for what was kept, not for the original message.
+    if let FieldValue::Stub(_) = value {
+        return Ok(());
+    }
+    let is_stub = |v: &FieldValue| matches!(v, FieldValue::Stub(_));
     if field.is_map() {
         if mode == EncodeMode::CosmosAdr027 {
             return Err(SchemeError::Unsupported(
@@ -969,7 +976,7 @@ fn encode_proto_field(
         let key_kind = key_field.kind();
         let val_kind = val_field.kind();
 
-        for (k, v) in entries.iter() {
+        for (k, v) in entries.iter().filter(|(_, v)| !is_stub(v)) {
             let mut entry_buf = Vec::new();
             let key_fv = map_key_to_field_value(k, &key_kind)?;
             encode_proto_singular(1, &key_kind, &key_fv, mode, &mut entry_buf)?;
@@ -982,12 +989,13 @@ fn encode_proto_field(
     }
 
     if field.is_list() {
-        let FieldValue::Repeated(items) = value else {
+        let FieldValue::Repeated(all_items) = value else {
             return Err(SchemeError::MalformedWire(format!(
                 "expected repeated value for field {}",
                 field.number()
             )));
         };
+        let items: Vec<&FieldValue> = all_items.iter().filter(|v| !is_stub(v)).collect();
         if items.is_empty() {
             return Ok(());
         }

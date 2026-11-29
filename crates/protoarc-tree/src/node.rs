@@ -15,7 +15,7 @@ use protoarc_rule::{
 
 use crate::diff::{EditOp, FieldDiff};
 use crate::digest::provisional_chunk_config;
-use crate::path::{FieldMask, FieldPath, MaskDescent, PathStep, Subscript};
+use crate::path::{FieldPath, PathStep, Subscript};
 use crate::proof::{prove_map_field_absence, prove_path, witness_for_batch, witness_for_update};
 use crate::store::{
     BlockStore, DecodeOptions, dehydrate_node_with, hydrate_bytes_from_store,
@@ -70,6 +70,10 @@ pub enum ArcError {
     /// A mask path names a field the caller's `FieldKindTable` does not declare.
     #[error("field {field_number} is not declared in the field-kind table")]
     FieldNotInKinds { field_number: u32 },
+    /// A `drop` path names a field number that the node holds in its unknown-field section,
+    /// which a drop cannot hide while keeping the rest of the node.
+    #[error("field {field_number} is an unknown field; a drop cannot hide it")]
+    DropOfUnknownField { field_number: u32 },
     /// A value's shape disagrees with the kind the `FieldKindTable` declares for its field.
     #[error("field {field_number} does not hold the kind its field-kind table declares")]
     FieldKindMismatch { field_number: u32 },
@@ -82,9 +86,6 @@ pub enum ArcError {
     /// Two members of one `oneof` are present on the same node.
     #[error("fields {first} and {second} are members of the same oneof and both present")]
     OneofConflict { first: u32, second: u32 },
-    /// `ProtoArc::project` and `project_with` do not take subscripted masks; see their docs.
-    #[error("the structural prune does not take a subscript on field {field_number}; use disclose")]
-    SubscriptInPrune { field_number: u32 },
     /// A wildcard or range subscript reached an operation that resolves exactly one target
     /// (an edit, a draft, a proof, hydration or an element read). Those subscripts are for
     /// reading through a mask.
@@ -932,6 +933,37 @@ impl ProtoNode {
         Ok(digest)
     }
 
+    /// Every field entry of this node with its mode `PLAIN_HASH` digests under `alg`: the
+    /// entry's kind and value digest, and the digests inside an inline list or a map. What a
+    /// stub of each needs (core/E5.2.1).
+    pub(crate) fn entry_digests(
+        &self,
+        alg: &dyn HasherAlg,
+    ) -> Result<Vec<protoarc_rule::EntryDigests>, ArcError> {
+        let block = self.encode_block_with(alg)?;
+        Ok(protoarc_rule::plain_hash_entry_digests(alg, &block[4..])?)
+    }
+
+    /// The kind and mode `PLAIN_HASH` value digest under `alg` of each element of `chunk`, one
+    /// chunk of a list collection of scalar or small values held by this node.
+    pub(crate) fn chunk_element_digests(
+        &self,
+        alg: &dyn HasherAlg,
+        chunk: &[FieldValue],
+    ) -> Result<Vec<(FieldKindTag, TreeHash)>, ArcError> {
+        let view = ProtoRepeatedView {
+            items: chunk,
+            alg,
+            child_hashes: None,
+            digest: None,
+        };
+        let (_, chunk_block) = encode_list_chunk_dyn(alg, &self.chunk_config, self.mode, &view)?;
+        Ok(protoarc_rule::plain_hash_chunk_digests(
+            alg,
+            &chunk_block[4..],
+        )?)
+    }
+
     /// Keep list digests already verified elsewhere (hydration from a store).
     pub(crate) fn seed_list_levels(&self, field_number: u32, levels: Arc<CollectionLevels>) {
         let alg_id = levels.root().algorithm_id();
@@ -1568,45 +1600,6 @@ impl ProtoArc {
         }
         Ok(Self {
             root: draft.finalize(),
-        })
-    }
-
-    /// Structural prune under SHA-256: keeps the fields `mask` names and collapses unnamed
-    /// child messages to `Cold` SHA-256 references.
-    ///
-    /// This is an internal tree operation, not a disclosure primitive and not a commitment.
-    /// A hidden message stays behind as an unsalted hash, which can be guessed when its
-    /// content has low entropy, and unknown fields are kept; use [`ProtoArc::disclose`] to
-    /// give data to a reader who may not see the rest. Hidden scalars, bytes, strings, lists
-    /// and maps are dropped outright, so the root hash matches the original only when every
-    /// hidden field is a message.
-    ///
-    /// # Errors
-    ///
-    /// The errors of `project_with`: a path step with a subscript, or a hidden `Cold` message
-    /// without a SHA-256 hash.
-    pub fn project(&self, mask: &FieldMask) -> Result<Self, ArcError> {
-        let sha = Sha256Alg::new();
-        self.project_with(mask, &[&sha])
-    }
-
-    /// Structural prune: keeps the fields `mask` names and collapses unnamed child messages to
-    /// `NodeRef::Cold` carrying one [`TreeHash`] per algorithm in `algs`.
-    ///
-    /// The same caveats as [`ProtoArc::project`] apply: this is not a disclosure primitive
-    /// and not a commitment. A path step with a subscript (`lines[2]`, `m["k"]`) is refused
-    /// with [`ArcError::SubscriptInPrune`]. The prune keeps collections whole so that the
-    /// collection hash survives, so it cannot select one element, and returning the whole
-    /// collection would widen what the mask asked for. [`ProtoArc::disclose`] honours
-    /// subscripts.
-    pub fn project_with(
-        &self,
-        mask: &FieldMask,
-        algs: &[&dyn HasherAlg],
-    ) -> Result<Self, ArcError> {
-        mask.refuse_subscripts()?;
-        Ok(Self {
-            root: project_node(&self.root, mask, algs)?,
         })
     }
 
@@ -2576,45 +2569,6 @@ impl NodeDraft {
         };
         Arc::new(node)
     }
-}
-
-fn project_node(
-    node: &Arc<ProtoNode>,
-    mask: &FieldMask,
-    algs: &[&dyn HasherAlg],
-) -> Result<Arc<ProtoNode>, ArcError> {
-    let mut fields = BTreeMap::new();
-    for (&field_number, value) in &node.fields {
-        match mask.descend_field(field_number)? {
-            MaskDescent::All => {
-                fields.insert(field_number, value.clone());
-            }
-            MaskDescent::Sub(sub_mask) => match value {
-                FieldValue::Message(NodeRef::Hot(child)) => {
-                    let projected = project_node(child, &sub_mask, algs)?;
-                    fields.insert(field_number, FieldValue::Message(NodeRef::Hot(projected)));
-                }
-                other => {
-                    fields.insert(field_number, other.clone());
-                }
-            },
-            MaskDescent::None => {
-                if let FieldValue::Message(nref) = value {
-                    fields.insert(
-                        field_number,
-                        FieldValue::Message(nref.dehydrate_with(algs)?),
-                    );
-                }
-            }
-        }
-    }
-    Ok(Arc::new(ProtoNode::new_reusing_cache(
-        node.kind,
-        node.chunk_config,
-        fields,
-        node.unknown.clone(),
-        node,
-    )))
 }
 
 fn hydrate_node_path(

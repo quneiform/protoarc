@@ -5,6 +5,7 @@
 pub mod any;
 pub mod buffa_backend;
 pub mod descriptor_path;
+pub mod mask;
 pub mod scheme;
 pub mod wire;
 
@@ -20,6 +21,7 @@ use buffa_reflect::MessageDescriptor;
 use protoarc_tree::{ProtoArc, RedactionMode, WireCodec};
 
 pub use buffa_backend::{BuffaBackendError, BuffaTree, ProtoSchema};
+pub use mask::{field_kinds, mask_from_proto};
 
 pub use any::{
     AnyError, TYPE_URL_PREFIX, canonical_type_url, pack_dynamic_any, pack_message_any,

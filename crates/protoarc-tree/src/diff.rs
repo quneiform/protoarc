@@ -1,4 +1,4 @@
-use crate::path::{FieldMask, FieldPath};
+use crate::path::FieldPath;
 use crate::value::FieldValue;
 
 /// Single edit operation at a `FieldPath`.
@@ -55,9 +55,11 @@ impl FieldDiff {
         self.edits.is_empty()
     }
 
-    /// Returns `true` if any edit in this diff overlaps any path in `mask`.
-    /// Runs in `O(|diff| * |mask|)` without touching the `ProtoArc` tree.
-    pub fn intersects(&self, mask: &FieldMask) -> bool {
-        self.edits.iter().any(|e| mask.matches_path(&e.path))
+    /// Returns `true` if any edit in this diff overlaps any of `paths`.
+    /// Runs in `O(|diff| * |paths|)` without touching the `ProtoArc` tree.
+    pub fn intersects(&self, paths: &[FieldPath]) -> bool {
+        self.edits
+            .iter()
+            .any(|e| paths.iter().any(|p| p.overlaps(&e.path)))
     }
 }

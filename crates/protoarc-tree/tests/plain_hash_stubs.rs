@@ -16,11 +16,11 @@ use std::sync::{Arc, Mutex};
 use protoarc_rule::{DecodedValue, decode_node_block, hidden_chunk_key};
 use protoarc_tree::{
     AlgorithmId, ArcError, Blake3Alg, BlockStore, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD,
-    ChunkReader, ColdView, DecodeOptions, FieldDiff, FieldEdit, FieldKindTag, FieldMask, FieldPath,
-    FieldValue, HasherAlg, MapKey, NodeRef, PathStep, ProofValue, ProtoArc, ProtoNode, ProtoTree,
-    RedactionMode, RootedTree, Scalar, Sha256Alg, StoreBackedTree, StoreError, Stub, StubKind,
-    TreeDesc, TreeHash, UnknownField, ValueView, ViewError, WireType, encode_node_block_with,
-    verify_proof,
+    ChunkReader, ColdView, DecodeOptions, FieldDiff, FieldEdit, FieldKind, FieldKindTable,
+    FieldKindTag, FieldPath, FieldValue, HasherAlg, MapKey, NodeRef, PathStep, ProofValue,
+    ProtoArc, ProtoNode, ProtoTree, RedactionMode, RootedTree, Scalar, ScalarKind, Sha256Alg,
+    StoreBackedTree, StoreError, Stub, StubKind, TreeDesc, TreeHash, UnknownField, ValueKind,
+    ValueView, ViewError, WireType, encode_node_block_with, verify_proof,
 };
 
 const PH: RedactionMode = RedactionMode::PlainHash;
@@ -701,13 +701,19 @@ fn d_none_refuses_leaf_stubs_and_cold_message_refs_still_work() {
         Some(&FieldValue::Scalar(Scalar::Int32(1)))
     );
     assert_eq!(warm.tree_hash(), root);
-    let pruned = tree
-        .project(&FieldMask::new(vec![FieldPath::fields(&[1])]))
+    // A `select` that leaves the Cold message out needs no hydration (core/E5.2.1; this was
+    // `project` keeping it as a Cold reference).
+    let mut kinds = FieldKindTable::new();
+    let root_kind = kinds.root();
+    kinds
+        .field(
+            root_kind,
+            1,
+            FieldKind::Singular(ValueKind::Scalar(ScalarKind::Int64)),
+        )
         .unwrap();
-    assert!(matches!(
-        pruned.get(&FieldPath::fields(&[6])).unwrap(),
-        Some(FieldValue::Message(NodeRef::Cold(_)))
-    ));
+    let selected = cold.select(&[FieldPath::fields(&[1])], &kinds).unwrap();
+    assert!(selected.get(&FieldPath::fields(&[6])).unwrap().is_none());
 }
 
 // ── (e) a hidden chunk survives a store round trip ──────────────────────────────────

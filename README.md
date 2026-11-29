@@ -11,12 +11,17 @@
 - **`crates/protoarc-cel`** (depends on `protoarc-wire`, `buffa-reflect`, `buffa-types`, `cel-core`; generates `cel.expr`): `BuffaProtoRegistry` for `cel-core` over a `buffa_reflect::DescriptorPool`, conversions between `buffa_reflect::Value`, `cel_core::Value` and `cel.expr.Value`, `CheckedExpr` and `Ast` in both directions, and checked-expression evaluation.
 - **Root `protoarc` crate**: Facade re-exporting `protoarc-rule`, `protoarc-tree`, and `protoarc-wire` (not `protoarc-cel`, so the facade does not pull in `cel-core`).
 
-## Prune versus disclosure
+## Select and drop
 
-`protoarc-tree` has two ways to cut a tree down to a `FieldMask`, and they are for different jobs.
+`ProtoArc::select(paths)`, `drop(paths)` and `apply(&Mask { select, drop })` map an arc to an arc in the same redaction mode, chain, and take wildcards (`[*]`) and ranges. `apply` runs in one pass: `select` keeps what its paths reach (an empty `select` keeps the whole message), then `drop` hides what its paths reach inside that. Positions always mean original positions; under `NONE`, chain on the returned `Selection` (not its bare arc), which records each shortened list's original length and placeholders. `nothing_set()` is decided by `select` alone, and a `drop` path naming an undeclared field or one in the unknown-field section is refused. The tree carries no schema, so the verbs take a `FieldKindTable` (`protoarc_wire::field_kinds` builds one from a descriptor). A kept value that is still `Cold` is an error unless a store is given (`*_hydrating`).
 
-- **`ProtoArc::project` / `project_with` is a structural prune** for internal use. Hidden child messages stay behind as `Cold` hashes and unknown fields are kept, so the root hash matches the original when every hidden field is a message; hidden scalars, bytes, strings, lists and maps are dropped, which changes it. It is not a commitment, and it is not a way to show data to someone who may not see the rest: an unsalted hash of low-entropy content can be guessed. It does not return the whole collection for a subscripted mask (`lines[2]`, `m["k"]`): both return `ArcError::SubscriptInPrune`.
-- **`ProtoArc::disclose` / `disclose_hydrating` is the disclosure projection.** It builds a new tree holding only the selected values: hidden fields are absent with no hash or `Cold` reference, unknown fields survive only under the whole-message (empty path) mask, `lines[i]` keeps original indices with default placeholders before `i`, `m["k"]` keeps one entry, and a selected value that is still `Cold` (or that the store cannot supply) is an error, and the result is `None` when nothing selected is set. The tree carries no schema, so the caller passes a `FieldKindTable` saying which fields are singular, lists, maps or oneof members; every disclosed value is checked against it, including values inside a message selected whole.
+| Mode | A hidden value becomes | Root | Lists | When `select` reaches nothing set |
+|---|---|---|---|---|
+| `NONE` | omitted | a new root over what is kept | original indices, default placeholders before the last kept element | `Selection::nothing_set()`, empty message |
+| `PLAIN_HASH` | a stub (kind and digest); a wholly hidden chunk is one chunk stub | unchanged | length kept, stubs at hidden positions | `nothing_set()`, every field a stub |
+| `SALTED_HASH` | planned in core/E5.3.1 | | | |
+
+Under `PLAIN_HASH` the unknown-field section has no stub form, so a mask that would hide a kept node's unknown fields is refused; a `select` under `PLAIN_HASH` therefore works only on arcs whose kept nodes carry no unknown fields, until the section has a digest form (a format change). Materializing a result to protobuf bytes (`protoarc-wire`) leaves stubs out, so stubbed lists re-index from 0 there.
 
 ## Documentation
 

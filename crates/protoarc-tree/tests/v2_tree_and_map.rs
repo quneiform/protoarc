@@ -7,12 +7,12 @@ use protoarc_rule::{
     RuleHasherAlg, Sha256Alg, TreeHash,
 };
 use protoarc_tree::{
-    ArcError, BlockStore, ColdRef, DecodeOptions, EditOp, FieldDiff, FieldEdit, FieldMask,
-    FieldPath, FieldValue, MapKey, MemStore, MerkleCollection, MerkleMap, NodeRef, PathStep,
-    ProtoArc, ProtoNode, RedactionMode, Scalar, decode_node_block, decode_node_block_with_config,
-    encode_node_block, encode_node_block_with, verify_and_update_batch,
-    verify_and_update_keyed_map, verify_and_update_root, verify_keyed_map_absence,
-    verify_keyed_map_inclusion, verify_map_field_absence, verify_proof,
+    ArcError, BlockStore, ColdRef, DecodeOptions, EditOp, FieldDiff, FieldEdit, FieldKind,
+    FieldKindTable, FieldPath, FieldValue, MapKey, Mask, MemStore, MerkleCollection, MerkleMap,
+    NodeRef, PathStep, ProtoArc, ProtoNode, RedactionMode, Scalar, ScalarKind, ValueKind,
+    decode_node_block, decode_node_block_with_config, encode_node_block, encode_node_block_with,
+    verify_and_update_batch, verify_and_update_keyed_map, verify_and_update_root,
+    verify_keyed_map_absence, verify_keyed_map_inclusion, verify_map_field_absence, verify_proof,
 };
 use sha2::Digest as _;
 
@@ -76,8 +76,16 @@ impl HasherAlg for CountingAlg {
     }
 }
 
+/// The hot child message at field 2.
+fn child_of(arc: &ProtoArc) -> Arc<ProtoNode> {
+    match arc.root().get_field(2) {
+        Some(FieldValue::Message(NodeRef::Hot(c))) => Arc::clone(c),
+        other => panic!("expected a hot child, got {other:?}"),
+    }
+}
+
 #[test]
-fn multi_algorithm_on_demand_cache_cold_ref_and_project_with() {
+fn multi_algorithm_on_demand_cache_cold_ref_and_plain_hash_select() {
     let sha = Sha256Alg::new();
     let alt = CountingAlg::new();
 
@@ -110,22 +118,36 @@ fn multi_algorithm_on_demand_cache_cold_ref_and_project_with() {
     assert_eq!(roots.get(&AlgorithmId::SHA256), Some(&h_sha));
     assert_eq!(roots.get(&alt.algorithm_id()), Some(&h_alt));
 
-    // project_with collapses untouched child to ColdRef carrying BOTH algorithm hashes.
-    let projected = arc
-        .project_with(
-            &FieldMask::new(vec![FieldPath::fields(&[1])]),
+    // Was project_with collapsing the untouched child to a ColdRef carrying both algorithm
+    // hashes (core/E5.2.1): a PLAIN_HASH select of field 1 under both algorithms hides the
+    // child as a stub carrying both digests, and both roots are unchanged.
+    let ph = arc.rebuilt_in(RedactionMode::PlainHash).unwrap();
+    let ph_roots = ph.roots(&[&sha, &alt]).unwrap();
+    let mut kinds = FieldKindTable::new();
+    let root_kind = kinds.root();
+    kinds
+        .field(
+            root_kind,
+            1,
+            FieldKind::Singular(ValueKind::Scalar(ScalarKind::Int32)),
+        )
+        .unwrap();
+    let selected = ph
+        .apply_with(
+            &Mask::selecting(vec![FieldPath::fields(&[1])]),
+            &kinds,
             &[&sha, &alt],
         )
         .unwrap();
-    assert_eq!(projected.tree_hash(), h_sha);
-    assert_eq!(projected.root_hash(&alt).unwrap(), h_alt);
-
-    let FieldValue::Message(NodeRef::Cold(cold)) =
-        projected.get(&FieldPath::fields(&[2])).unwrap().unwrap()
-    else {
-        panic!("expected multi-algorithm ColdRef");
+    assert_eq!(selected.roots(&[&sha, &alt]).unwrap(), ph_roots);
+    let FieldValue::Stub(stub) = selected.get(&FieldPath::fields(&[2])).unwrap().unwrap() else {
+        panic!("expected a stub of the child");
     };
-    assert_eq!(cold.hashes().len(), 2);
+    assert_eq!(stub.digest().hashes().len(), 2);
+    assert_eq!(
+        stub.get(AlgorithmId::SHA256),
+        Some(child_of(&ph).hash_for(&sha).unwrap())
+    );
 
     // ColdRef::multi rejects empty or conflicting hashes.
     assert_eq!(ColdRef::multi([]).unwrap_err(), ArcError::EmptyColdRef);

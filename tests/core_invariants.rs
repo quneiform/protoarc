@@ -7,10 +7,10 @@ use buffa_descriptor::generated::descriptor::{
 };
 use buffa_reflect::DescriptorPool;
 use protoarc::{
-    ArcError, EditOp, FieldDiff, FieldEdit, FieldMask, FieldPath, FieldValue, HashAlgorithm,
-    MapKey, NodeRef, PathStep, ProofValue, ProtoArc, ProtoArcWireExt, ProtoNode, RedactionMode,
-    Scalar, build_4ary_merkle_tree, from_wire_raw, merkle_4ary_path, to_wire_raw,
-    verify_collection_proof, verify_proof,
+    ArcError, EditOp, FieldDiff, FieldEdit, FieldKind, FieldKindTable, FieldPath, FieldValue,
+    HashAlgorithm, MapKey, NodeRef, PathStep, ProofValue, ProtoArc, ProtoArcWireExt, ProtoNode,
+    RedactionMode, Scalar, ValueKind, build_4ary_merkle_tree, from_wire_raw, merkle_4ary_path,
+    to_wire_raw, verify_collection_proof, verify_proof,
 };
 
 fn build_order() -> ProtoArc {
@@ -192,10 +192,10 @@ fn hot_and_cold_child_produce_identical_parent_tree_hash() {
 }
 
 #[test]
-fn field_mask_intersection_and_projection() {
+fn path_intersection_and_select() {
     let base = build_order();
 
-    let shipping_mask = FieldMask::new(vec![FieldPath::fields(&[3])]);
+    let shipping_mask = vec![FieldPath::fields(&[3])];
     let line0_diff = FieldDiff::new(vec![FieldEdit::set(
         FieldPath::new(vec![PathStep::index(2, 0), PathStep::field(2)]),
         FieldValue::Scalar(Scalar::Uint32(9)),
@@ -208,18 +208,35 @@ fn field_mask_intersection_and_projection() {
     assert!(!line0_diff.intersects(&shipping_mask));
     assert!(ship_diff.intersects(&shipping_mask));
 
-    // Projecting only field 1 keeps field 1 and collapses shipping (field 3) to Cold(TreeHash).
-    let mask = FieldMask::new(vec![FieldPath::fields(&[1])]);
-    let projected = base.project(&mask).unwrap();
+    // Was `project`, collapsing shipping (field 3) to Cold(TreeHash) (core/E5.2.1): selecting
+    // only field 1 keeps field 1; under NONE shipping is absent, and under PLAIN_HASH it is a
+    // stub holding shipping's digest, with the root unchanged.
+    let mut kinds = FieldKindTable::new();
+    let root_kind = kinds.root();
+    kinds
+        .field(root_kind, 1, FieldKind::Singular(ValueKind::String))
+        .unwrap();
+    let only_id = [FieldPath::fields(&[1])];
+    let selected = base.select(&only_id, &kinds).unwrap();
     assert_eq!(
-        projected.get(&FieldPath::fields(&[1])).unwrap(),
+        selected.get(&FieldPath::fields(&[1])).unwrap(),
         Some(&FieldValue::string("ORD-100"))
     );
-    let FieldValue::Message(ship_ref) = projected.get(&FieldPath::fields(&[3])).unwrap().unwrap()
-    else {
-        panic!("expected cold shipping ref");
+    assert!(selected.get(&FieldPath::fields(&[3])).unwrap().is_none());
+
+    let ph = base.rebuilt_in(RedactionMode::PlainHash).unwrap();
+    let stubbed = ph.select(&only_id, &kinds).unwrap();
+    assert_eq!(stubbed.tree_hash(), ph.tree_hash());
+    let Some(FieldValue::Stub(ship_stub)) = stubbed.get(&FieldPath::fields(&[3])).unwrap() else {
+        panic!("expected a shipping stub");
     };
-    assert!(ship_ref.as_hot().is_none());
+    let Some(FieldValue::Message(ship_ref)) = ph.get(&FieldPath::fields(&[3])).unwrap() else {
+        panic!("expected shipping");
+    };
+    assert_eq!(
+        ship_stub.get(protoarc::AlgorithmId::SHA256),
+        Some(ship_ref.tree_hash())
+    );
 }
 
 #[test]
