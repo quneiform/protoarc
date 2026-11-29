@@ -12,7 +12,7 @@ use std::sync::Arc;
 use protoarc_rule::{BlockKind, RuleError};
 use protoarc_tree::{
     ArcError, BlockStore, ChunkReader, ChunkTreeConfig, ColdView, DecodeOptions, MemStore,
-    ProtoArc, TreeDesc, TreeHash, ViewError, decode_node_block,
+    ProtoArc, RedactionMode, TreeDesc, TreeHash, ViewError, decode_node_block,
 };
 
 /// (magic, block kind, hash, stored block hex) for each v2 block kind.
@@ -89,9 +89,13 @@ fn v2_node_blocks_are_refused_by_the_block_decoder_and_verifier() {
         let bytes = unhex(block);
         let err = protoarc_rule::decode_node_block(&bytes, None).unwrap_err();
         assert!(is_v2_refusal(&err), "{kind} ({magic}): {err}");
-        let err =
-            protoarc_rule::verify_stored_block(hash(h), &bytes, &protoarc_rule::Sha256Alg::new())
-                .unwrap_err();
+        let err = protoarc_rule::verify_stored_block(
+            hash(h),
+            &bytes,
+            &protoarc_rule::Sha256Alg::new(),
+            RedactionMode::None,
+        )
+        .unwrap_err();
         assert!(is_v2_refusal(&err), "{kind} ({magic}): {err}");
         let err = decode_node_block(&bytes).unwrap_err();
         assert!(
@@ -106,16 +110,27 @@ fn a_v2_tree_in_a_store_is_refused_when_loaded() {
     let store = v2_store();
     let cfg = ChunkTreeConfig::new(8, 4, 2).unwrap();
     for (magic, kind, h, _) in &V2_BLOCKS[..2] {
-        let err =
-            ProtoArc::from_cold_with_config(hash(h), &store, &DecodeOptions::untrusted(), cfg)
-                .unwrap_err();
+        let err = ProtoArc::from_cold_with_config(
+            hash(h),
+            &store,
+            &DecodeOptions::untrusted(),
+            cfg,
+            RedactionMode::None,
+        )
+        .unwrap_err();
         assert!(
             matches!(&err, ArcError::Rule(e) if is_v2_refusal(e)),
             "{kind} ({magic}): {err}"
         );
         // Trusted decoding skips the digest check but still reads the magic.
-        let err = ProtoArc::from_cold_with_config(hash(h), &store, &DecodeOptions::trusted(), cfg)
-            .unwrap_err();
+        let err = ProtoArc::from_cold_with_config(
+            hash(h),
+            &store,
+            &DecodeOptions::trusted(),
+            cfg,
+            RedactionMode::None,
+        )
+        .unwrap_err();
         assert!(
             matches!(&err, ArcError::Rule(e) if is_v2_refusal(e)),
             "{kind} ({magic}) trusted: {err}"
@@ -147,7 +162,12 @@ fn a_v2_byte_chunk_tree_is_refused_when_borrowed_or_hydrated() {
     );
 
     let cfg = ChunkTreeConfig::new(8, 4, 2).unwrap();
-    let err = ColdView::open(&reader, hash(V2_BLOCKS[0].2), TreeDesc::sha256(cfg)).unwrap_err();
+    let err = ColdView::open(
+        &reader,
+        hash(V2_BLOCKS[0].2),
+        TreeDesc::sha256(RedactionMode::None, cfg),
+    )
+    .unwrap_err();
     assert!(
         matches!(&err, ViewError::Arc(ArcError::Rule(e)) if is_v2_refusal(e)),
         "ColdView over a v2 root: {err}"

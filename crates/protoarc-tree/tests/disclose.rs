@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use protoarc_tree::{
     ArcError, DecodeOptions, FieldKind, FieldKindTable, FieldMask, FieldPath, FieldValue, MapKey,
-    MemStore, MessageId, NodeRef, PathStep, ProtoArc, ProtoNode, Scalar, ScalarKind, TreeHash,
-    UnknownField, ValueKind, WireType, encode_node_block,
+    MemStore, MessageId, NodeRef, PathStep, ProtoArc, ProtoNode, RedactionMode, Scalar, ScalarKind,
+    TreeHash, UnknownField, ValueKind, WireType, encode_node_block,
 };
 
 // Order
@@ -97,7 +97,7 @@ fn kinds() -> Kinds {
 }
 
 fn node(fields: Vec<(u32, FieldValue)>, unknown: Vec<UnknownField>) -> ProtoNode {
-    ProtoNode::new(fields.into_iter().collect(), unknown)
+    ProtoNode::new(RedactionMode::None, fields.into_iter().collect(), unknown)
 }
 
 fn msg(n: ProtoNode) -> FieldValue {
@@ -596,7 +596,7 @@ fn cold_values_selected_without_a_store_are_refused() {
     let k = kinds();
     let store = MemStore::new();
     let root = order().dehydrate(&store).unwrap();
-    let cold = ProtoArc::from_cold(root, &store).unwrap();
+    let cold = ProtoArc::from_cold(root, &store, RedactionMode::None).unwrap();
 
     for m in [
         mask(vec![vec![PathStep::index(LINES, 1), f(SKU)]]),
@@ -620,7 +620,7 @@ fn hydrating_disclosure_matches_the_hot_tree() {
     let hot = order();
     let store = MemStore::new();
     let root = hot.dehydrate(&store).unwrap();
-    let cold = ProtoArc::from_cold(root, &store).unwrap();
+    let cold = ProtoArc::from_cold(root, &store, RedactionMode::None).unwrap();
     let opts = DecodeOptions::untrusted();
 
     for m in [
@@ -652,6 +652,7 @@ fn cold_left_after_hydration_is_an_error_in_lists_and_maps() {
         FieldValue::Message(NodeRef::cold(missing)),
     );
     let arc = ProtoArc::new(
+        RedactionMode::None,
         [
             (
                 LINES,
@@ -810,6 +811,7 @@ fn oneof_members_disclose_like_singular_fields() {
 fn oneof_conflicts_are_refused_only_in_the_output() {
     let k = kinds();
     let both = ProtoArc::new(
+        RedactionMode::None,
         [
             (ID, FieldValue::string("ORD-2")),
             (CARD, FieldValue::string("4111")),
@@ -864,6 +866,7 @@ fn oneof_conflicts_are_refused_only_in_the_output() {
         .field(inner, B, member)
         .unwrap();
     let nested = ProtoArc::new(
+        RedactionMode::None,
         [(
             WRAP,
             msg(node(
@@ -897,6 +900,7 @@ fn whole_selections_are_checked_against_the_kinds_all_the_way_down() {
     let k = kinds();
     let bad_ship = |extra: (u32, FieldValue)| {
         ProtoArc::new(
+            RedactionMode::None,
             [(
                 SHIPPING,
                 msg(node(
@@ -945,6 +949,7 @@ fn nothing_disclosed_is_none_and_distinct_from_an_empty_message() {
 
     // Selected fields that are all unset.
     let only_id = ProtoArc::new(
+        RedactionMode::None,
         [(ID, FieldValue::string("ORD-3"))].into_iter().collect(),
         vec![],
     );
@@ -954,7 +959,7 @@ fn nothing_disclosed_is_none_and_distinct_from_an_empty_message() {
     assert_eq!(none, None);
 
     // The whole-message mask on an empty root discloses that empty root.
-    let empty = ProtoArc::new(BTreeMap::new(), vec![]);
+    let empty = ProtoArc::new(RedactionMode::None, BTreeMap::new(), vec![]);
     let whole = empty
         .disclose(&mask(vec![vec![]]), &k.table)
         .unwrap()

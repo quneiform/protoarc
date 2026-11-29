@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use protoarc_rule::{HasherAlg, RuleHasherAlg, Sha256Alg};
 use protoarc_tree::{
     AlgorithmId, BlockStore, ChunkTreeConfig, DecodeOptions, MemStore, MigrateError, ProtoArc,
-    StoreError, TreeHash, migrate_v2_to_v3,
+    RedactionMode, StoreError, TreeHash, migrate_v2_to_v3,
 };
 
 const ROOTS: &str = include_str!("fixtures/v2-sealed/roots.txt");
@@ -194,6 +194,7 @@ fn assert_matches_direct_v3(map: &BTreeMap<TreeHash, TreeHash>, dst: &(impl Bloc
             dst,
             &DecodeOptions::untrusted(),
             t.chunk_config,
+            RedactionMode::None,
         )
         .unwrap();
         assert_eq!(loaded.root_hash(alg).unwrap(), direct_root, "{}", t.name);

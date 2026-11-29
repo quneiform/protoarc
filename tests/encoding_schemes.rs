@@ -11,7 +11,7 @@ use buffa_reflect::{
 };
 use protoarc::{
     CanonicalScheme, CosmosAdr027Scheme, EncodingScheme, ExactScheme, ProtoArc, ProtoArcWireExt,
-    ProtoNode, SchemeError, WireError,
+    ProtoNode, RedactionMode, SchemeError, WireError,
 };
 use sha2::{Digest, Sha256};
 
@@ -591,15 +591,19 @@ fn vectors_v1_through_v6_canonical_and_exact() {
     assert_eq!(CanonicalScheme.encode(&posit_desc, &msg_v6).unwrap(), v1);
 
     // ProtoArc::from_wire_with_scheme integration on V1 vs V2/V5.
-    let arc_v1 = ProtoArc::from_wire_with_scheme(&CanonicalScheme, &posit_desc, &v1).unwrap();
-    let arc_v2_exact = ProtoArc::from_wire_with_scheme(&ExactScheme, &posit_desc, &v2).unwrap();
+    let arc_v1 =
+        ProtoArc::from_wire_with_scheme(&CanonicalScheme, &posit_desc, &v1, RedactionMode::None)
+            .unwrap();
+    let arc_v2_exact =
+        ProtoArc::from_wire_with_scheme(&ExactScheme, &posit_desc, &v2, RedactionMode::None)
+            .unwrap();
     assert_eq!(arc_v1.tree_hash(), arc_v2_exact.tree_hash());
     assert!(matches!(
-        ProtoArc::from_wire_with_scheme(&CanonicalScheme, &posit_desc, &v2),
+        ProtoArc::from_wire_with_scheme(&CanonicalScheme, &posit_desc, &v2, RedactionMode::None),
         Err(WireError::Scheme(SchemeError::NonCanonical { rule: 1, .. }))
     ));
     assert!(matches!(
-        ProtoArc::from_wire_with_scheme(&CanonicalScheme, &posit_desc, &v5),
+        ProtoArc::from_wire_with_scheme(&CanonicalScheme, &posit_desc, &v5, RedactionMode::None),
         Err(WireError::Scheme(SchemeError::UnknownField {
             field_number: 9
         }))
@@ -990,7 +994,7 @@ fn cosmos_adr027_scheme_rules_and_rejects_maps() {
         CosmosAdr027Scheme.check(&desc, &canonical_map_bytes),
         Err(SchemeError::Unsupported(_))
     ));
-    let map_arc = ProtoArc::from_wire(&desc, &canonical_map_bytes).unwrap();
+    let map_arc = ProtoArc::from_wire(&desc, &canonical_map_bytes, RedactionMode::None).unwrap();
     assert!(matches!(
         CosmosAdr027Scheme.encode_node(&desc, map_arc.root()),
         Err(SchemeError::Unsupported(_))
@@ -1067,7 +1071,8 @@ fn custom_scheme_trait_implementation_works_with_protoarc() {
     let mut small = DynamicMessage::new(desc.clone());
     small.set_field_by_name("a", Value::I32(7));
     let small_bytes = custom.encode(&desc, &small).unwrap();
-    let arc = ProtoArc::from_wire_with_scheme(&custom, &desc, &small_bytes).unwrap();
+    let arc =
+        ProtoArc::from_wire_with_scheme(&custom, &desc, &small_bytes, RedactionMode::None).unwrap();
     assert_eq!(arc.root().fields().len(), 1);
 
     let mut large = DynamicMessage::new(desc.clone());
@@ -1078,7 +1083,7 @@ fn custom_scheme_trait_implementation_works_with_protoarc() {
     ));
     let large_bytes = CanonicalScheme.encode(&desc, &large).unwrap();
     assert!(matches!(
-        ProtoArc::from_wire_with_scheme(&custom, &desc, &large_bytes),
+        ProtoArc::from_wire_with_scheme(&custom, &desc, &large_bytes, RedactionMode::None),
         Err(WireError::Scheme(SchemeError::Unsupported(_)))
     ));
 }

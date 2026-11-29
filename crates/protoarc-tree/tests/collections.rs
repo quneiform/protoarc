@@ -13,9 +13,9 @@ use protoarc_rule::{
 };
 use protoarc_tree::{
     BlockStore, ChunkReader, ColdView, CollectionSiblings, DecodeOptions, EditOp, FieldDiff,
-    FieldEdit, FieldPath, FieldValue, NodeRef, PathStep, ProtoArc, ProtoNode, ProtoTree, Scalar,
-    Sha256Alg, StoreBackedTree, StoreError, TreeDesc, TreeHash, ValueView, ViewBytes,
-    provisional_chunk_config, verify_proof,
+    FieldEdit, FieldPath, FieldValue, NodeRef, PathStep, ProtoArc, ProtoNode, ProtoTree,
+    RedactionMode, Scalar, Sha256Alg, StoreBackedTree, StoreError, TreeDesc, TreeHash, ValueView,
+    ViewBytes, provisional_chunk_config, verify_proof,
 };
 
 const LIST: u32 = 1;
@@ -56,7 +56,7 @@ fn message_element(i: usize) -> ProtoNode {
     let mut fields = BTreeMap::new();
     fields.insert(1, FieldValue::Scalar(Scalar::Uint64(i as u64)));
     fields.insert(2, FieldValue::string(format!("item-{i}")));
-    ProtoNode::new(fields, Vec::new())
+    ProtoNode::new(RedactionMode::None, fields, Vec::new())
 }
 
 fn items(kind: Kind, len: usize) -> Vec<FieldValue> {
@@ -66,7 +66,7 @@ fn items(kind: Kind, len: usize) -> Vec<FieldValue> {
 fn arc_with_list(items: Vec<FieldValue>) -> ProtoArc {
     let mut fields = BTreeMap::new();
     fields.insert(LIST, FieldValue::repeated(items));
-    ProtoArc::new(fields, Vec::new())
+    ProtoArc::new(RedactionMode::None, fields, Vec::new())
 }
 
 fn elem(i: usize) -> FieldPath {
@@ -109,7 +109,7 @@ fn list_tag(arc: &ProtoArc) -> u8 {
 
 #[test]
 fn lists_up_to_the_threshold_stay_inline_longer_lists_are_collections_and_every_element_reads() {
-    let desc = TreeDesc::sha256(provisional_chunk_config());
+    let desc = TreeDesc::sha256(RedactionMode::None, provisional_chunk_config());
     for kind in KINDS {
         for len in [COLLECTION_THRESHOLD, COLLECTION_THRESHOLD + 1, BIG] {
             let list = items(kind, len);
@@ -162,7 +162,7 @@ fn lists_up_to_the_threshold_stay_inline_longer_lists_are_collections_and_every_
             );
 
             // A cold load keeps the root; hydrating one element path reads it back.
-            let cold = ProtoArc::from_cold(root, &store).unwrap();
+            let cold = ProtoArc::from_cold(root, &store, RedactionMode::None).unwrap();
             assert_eq!(cold.tree_hash(), root);
             for i in [0, len / 2, len - 1] {
                 let hydrated = cold.hydrate_path(&elem(i), &store).unwrap();
@@ -182,6 +182,7 @@ fn lists_up_to_the_threshold_stay_inline_longer_lists_are_collections_and_every_
                 Arc::new(store),
                 DecodeOptions::untrusted(),
                 provisional_chunk_config(),
+                RedactionMode::None,
             );
             assert_eq!(
                 tree.get(&FieldPath::fields(&[LIST])).unwrap(),
@@ -214,7 +215,7 @@ fn a_list_collection_of_mixed_messages_and_values_is_refused() {
 }
 
 fn message_height(len: usize) -> usize {
-    CollectionShape::v3(LeafKind::Message, len)
+    CollectionShape::v3(LeafKind::Message, len, RedactionMode::None)
         .unwrap()
         .height()
 }
@@ -228,7 +229,7 @@ fn proof_of_element_7345_carries_at_most_three_sibling_digests_per_level_and_no_
     assert_eq!(height, 7, "4^6 < 10,000 <= 4^7");
 
     let proof = arc.prove(&elem(7345)).unwrap();
-    assert!(verify_proof(root, &proof));
+    assert!(verify_proof(root, &proof, RedactionMode::None));
     assert_eq!(proof.steps.len(), 1);
     let step = &proof.steps[0];
     assert!(step.sibling_fields.is_empty(), "the list is the only field");
@@ -261,21 +262,21 @@ fn proof_of_element_7345_carries_at_most_three_sibling_digests_per_level_and_no_
         let level = p.levels.iter_mut().find(|l| !l.left.is_empty()).unwrap();
         level.left[0] = TreeHash::sha256([0xEE; 32]);
     }
-    assert!(!verify_proof(root, &bad));
+    assert!(!verify_proof(root, &bad, RedactionMode::None));
     let mut bad = proof.clone();
     bad.path = elem(7346);
     bad.steps[0].step = PathStep::index(LIST, 7346);
-    assert!(!verify_proof(root, &bad));
+    assert!(!verify_proof(root, &bad, RedactionMode::None));
     let mut bad = proof.clone();
     if let CollectionSiblings::Collection(p) = &mut bad.steps[0].collection_siblings {
         p.len = BIG + 1;
     }
-    assert!(!verify_proof(root, &bad));
+    assert!(!verify_proof(root, &bad, RedactionMode::None));
 
     // A proof through the element into its field verifies as well.
     let deep = FieldPath::new(vec![PathStep::index(LIST, 7345), PathStep::field(2)]);
     let deep_proof = arc.prove(&deep).unwrap();
-    assert!(verify_proof(root, &deep_proof));
+    assert!(verify_proof(root, &deep_proof, RedactionMode::None));
     assert_eq!(
         deep_proof.value,
         ProofValue::StringInline("item-7345".to_owned())
@@ -288,11 +289,11 @@ fn proof_of_a_scalar_element_carries_its_chunk_and_at_most_three_digests_per_lev
     let arc = arc_with_list(list.clone());
     let root = arc.tree_hash();
     let proof = arc.prove(&elem(7345)).unwrap();
-    assert!(verify_proof(root, &proof));
+    assert!(verify_proof(root, &proof, RedactionMode::None));
     let CollectionSiblings::Collection(path) = &proof.steps[0].collection_siblings else {
         panic!("expected a collection path");
     };
-    let shape = CollectionShape::v3(LeafKind::Values, BIG).unwrap();
+    let shape = CollectionShape::v3(LeafKind::Values, BIG, RedactionMode::None).unwrap();
     assert_eq!(path.kind, LeafKind::Values);
     assert_eq!(path.levels.len(), shape.height());
     assert!(path.sibling_digests() <= 3 * shape.height());
@@ -305,7 +306,7 @@ fn proof_of_a_scalar_element_carries_its_chunk_and_at_most_three_digests_per_lev
     // A wrong element value inside the chunk breaks it.
     let mut bad = proof.clone();
     bad.value = ProofValue::Scalar(Scalar::Int64(1));
-    assert!(!verify_proof(root, &bad));
+    assert!(!verify_proof(root, &bad, RedactionMode::None));
 }
 
 /// A SHA-256 [`HasherAlg`] that counts every hash it computes. It reports the SHA-256
@@ -388,7 +389,7 @@ fn a_fork_changing_one_element_rehashes_only_that_elements_path() {
         let mut f = changed.fields().clone();
         f.insert(1, FieldValue::Scalar(Scalar::Uint64(999_999)));
         let _ = changed;
-        ProtoNode::new(f, Vec::new())
+        ProtoNode::new(RedactionMode::None, f, Vec::new())
     };
     rebuilt[5000] = FieldValue::Message(NodeRef::hot(changed));
     assert_eq!(forked_root, arc_with_list(rebuilt).tree_hash());
@@ -405,7 +406,7 @@ fn a_fork_changing_one_element_rehashes_only_that_elements_path() {
         .unwrap();
     let forked_root = forked.root_hash(&alg).unwrap();
     let rehashed = alg.take();
-    let shape = CollectionShape::v3(LeafKind::Values, BIG).unwrap();
+    let shape = CollectionShape::v3(LeafKind::Values, BIG, RedactionMode::None).unwrap();
     assert_eq!(rehashed, 1 + shape.height() + 1 + 1);
     let mut rebuilt = items(Kind::VarintScalar, BIG);
     rebuilt[5000] = FieldValue::Scalar(Scalar::Int64(-1));
@@ -429,6 +430,7 @@ fn collection_threshold_measure() {
         let mut n = 4;
         while n <= 4096 {
             let node = ProtoNode::new(
+                RedactionMode::None,
                 BTreeMap::from([(LIST, FieldValue::repeated(items(kind, n)))]),
                 Vec::new(),
             );
@@ -437,8 +439,14 @@ fn collection_threshold_measure() {
             let time = |params: CollectionParams| {
                 let start = Instant::now();
                 for _ in 0..reps {
-                    protoarc_rule::codec::hash_node_dyn_with_params(&alg, &cfg, &node, params)
-                        .unwrap();
+                    protoarc_rule::codec::hash_node_dyn_with_params(
+                        &alg,
+                        &cfg,
+                        RedactionMode::None,
+                        &node,
+                        params,
+                    )
+                    .unwrap();
                 }
                 start.elapsed().as_secs_f64() * 1e6 / reps as f64
             };
@@ -460,7 +468,7 @@ fn collection_threshold_measure() {
                     chunk_size: c,
                 };
                 coll_us.push(time(params));
-                let shape = CollectionShape::with_params(leaf_kind, n, params);
+                let shape = CollectionShape::with_params(leaf_kind, n, RedactionMode::None, params);
                 let width = shape.leaf_width();
                 let mut worst = 0;
                 for leaf in 0..shape.leaf_count() {
@@ -498,13 +506,20 @@ fn collection_threshold_measure() {
     }
     // The measured tree's default root is unchanged by the measurement hook.
     let node = ProtoNode::new(
+        RedactionMode::None,
         BTreeMap::from([(LIST, FieldValue::repeated(items(Kind::Message, 64)))]),
         Vec::new(),
     );
     assert_eq!(
-        hash_node_dyn(&alg, &cfg, &node).unwrap(),
-        protoarc_rule::codec::hash_node_dyn_with_params(&alg, &cfg, &node, CollectionParams::V3)
-            .unwrap()
+        hash_node_dyn(&alg, &cfg, RedactionMode::None, &node).unwrap(),
+        protoarc_rule::codec::hash_node_dyn_with_params(
+            &alg,
+            &cfg,
+            RedactionMode::None,
+            &node,
+            CollectionParams::V3
+        )
+        .unwrap()
     );
     println!("{report}");
     if let Ok(out) = std::env::var("PROTOARC_MEASURE_OUT") {
@@ -527,7 +542,7 @@ fn cold_list_collections_through_fork_draft_disclose_diff_codec_and_proofs() {
     let arc = arc_with_list(list.clone());
     let store = Arc::new(BlockMap::default());
     let root = arc.dehydrate(&*store).unwrap();
-    let cold = ProtoArc::from_cold(root, &*store).unwrap();
+    let cold = ProtoArc::from_cold(root, &*store, RedactionMode::None).unwrap();
     let Some(FieldValue::ColdRepeated(cc)) = cold.get(&FieldPath::fields(&[LIST])).unwrap() else {
         panic!("a list collection loads cold");
     };
@@ -551,7 +566,7 @@ fn cold_list_collections_through_fork_draft_disclose_diff_codec_and_proofs() {
             digest: cc.get(AlgorithmId::SHA256).unwrap(),
         }
     );
-    assert!(verify_proof(root, &whole));
+    assert!(verify_proof(root, &whole, RedactionMode::None));
 
     // The expected result of setting element 3.
     let mut changed = list.clone();
@@ -564,6 +579,7 @@ fn cold_list_collections_through_fork_draft_disclose_diff_codec_and_proofs() {
         Arc::clone(&store),
         DecodeOptions::untrusted(),
         provisional_chunk_config(),
+        RedactionMode::None,
     );
     assert_eq!(tree.fork(&set3).unwrap().root(), expected);
 
@@ -638,7 +654,7 @@ fn cold_list_collections_through_fork_draft_disclose_diff_codec_and_proofs() {
     )]);
     let bytes = cold_set.encode().unwrap();
     assert_eq!(
-        FieldDiff::decode(&bytes, provisional_chunk_config()).unwrap(),
+        FieldDiff::decode(&bytes, provisional_chunk_config(), RedactionMode::None).unwrap(),
         cold_set
     );
 }
@@ -696,16 +712,28 @@ fn a_stored_inline_list_above_the_threshold_is_refused_on_load() {
     let store = BlockMap::default();
     let (hash, block) = inline_block(COLLECTION_THRESHOLD + 1);
     store.put(hash, Arc::from(block.clone())).unwrap();
-    let err = ProtoArc::from_cold(hash, &store).unwrap_err();
+    let err = ProtoArc::from_cold(hash, &store, RedactionMode::None).unwrap_err();
     assert!(err.to_string().contains("shape its length fixes"), "{err}");
     assert!(protoarc_tree::decode_node_block(&block).is_err());
     let frozen = Frozen(store.0.read().unwrap().clone());
-    assert!(ColdView::open(&frozen, hash, TreeDesc::sha256(provisional_chunk_config())).is_err());
+    assert!(
+        ColdView::open(
+            &frozen,
+            hash,
+            TreeDesc::sha256(RedactionMode::None, provisional_chunk_config())
+        )
+        .is_err()
+    );
 
     // At the threshold the inline form is the canonical one and loads with its digest.
     let (hash, block) = inline_block(COLLECTION_THRESHOLD);
     store.put(hash, Arc::from(block)).unwrap();
-    assert_eq!(ProtoArc::from_cold(hash, &store).unwrap().tree_hash(), hash);
+    assert_eq!(
+        ProtoArc::from_cold(hash, &store, RedactionMode::None)
+            .unwrap()
+            .tree_hash(),
+        hash
+    );
 }
 
 #[test]
@@ -787,7 +815,7 @@ fn a_list_length_that_differs_from_its_parents_is_refused_on_every_read_path() {
     // (b) The root is rewritten to commit 41 over the same inner root, re-keyed, and the
     //     parent, still saying 40, points at it.
     let forged_root = Sha256Alg::new()
-        .hash_list_root(LeafKind::Values, n + 1, inner)
+        .hash_list_root(RedactionMode::None, LeafKind::Values, n + 1, inner)
         .unwrap();
     let forgeries = [
         (parent_block(n + 1, levels.root()), None, n, n + 1),
@@ -795,7 +823,12 @@ fn a_list_length_that_differs_from_its_parents_is_refused_on_every_read_path() {
             parent_block(n, forged_root),
             Some((
                 forged_root,
-                protoarc_rule::encode_list_root_block(LeafKind::Values, n + 1, &inner),
+                protoarc_rule::encode_list_root_block(
+                    RedactionMode::None,
+                    LeafKind::Values,
+                    n + 1,
+                    &inner,
+                ),
             )),
             n + 1,
             n,
@@ -819,12 +852,16 @@ fn a_list_length_that_differs_from_its_parents_is_refused_on_every_read_path() {
             );
         };
 
-        let cold = ProtoArc::from_cold(root, &*store).unwrap();
+        let cold = ProtoArc::from_cold(root, &*store, RedactionMode::None).unwrap();
         check(cold.hydrate_path(&elem(3), &*store).unwrap_err());
 
         let frozen = Frozen(store.0.read().unwrap().clone());
-        let mut view =
-            ColdView::open(&frozen, root, TreeDesc::sha256(provisional_chunk_config())).unwrap();
+        let mut view = ColdView::open(
+            &frozen,
+            root,
+            TreeDesc::sha256(RedactionMode::None, provisional_chunk_config()),
+        )
+        .unwrap();
         assert_eq!(
             view.get(&elem(3)),
             Err(ViewError::Malformed(
@@ -832,7 +869,13 @@ fn a_list_length_that_differs_from_its_parents_is_refused_on_every_read_path() {
             ))
         );
 
-        let tree = StoreBackedTree::new(root, Arc::clone(&store), opts, provisional_chunk_config());
+        let tree = StoreBackedTree::new(
+            root,
+            Arc::clone(&store),
+            opts,
+            provisional_chunk_config(),
+            RedactionMode::None,
+        );
         check(tree.get(&elem(3)).unwrap_err());
         // The recursive hydration behind `dehydrate_with` and a second algorithm's root.
         check(
@@ -874,11 +917,11 @@ impl Blocks {
         let shape = self.levels.shape();
         let len = shape.len;
         let root = Sha256Alg::new()
-            .hash_list_root(shape.kind, len, inner)
+            .hash_list_root(RedactionMode::None, shape.kind, len, inner)
             .unwrap();
         self.put(
             root,
-            protoarc_rule::encode_list_root_block(shape.kind, len, &inner),
+            protoarc_rule::encode_list_root_block(RedactionMode::None, shape.kind, len, &inner),
         );
         let (hash, block) = parent_block(len, root);
         self.put(hash, block)
@@ -886,8 +929,11 @@ impl Blocks {
 
     /// Store a node over `children` in place of the inner root, then re-key above it.
     fn rekey_inner_children(&mut self, children: &[TreeHash]) -> TreeHash {
-        let inner = Sha256Alg::new().hash_list_node(children);
-        self.put(inner, protoarc_rule::encode_list_node_block(children));
+        let inner = Sha256Alg::new().hash_list_node(RedactionMode::None, children);
+        self.put(
+            inner,
+            protoarc_rule::encode_list_node_block(RedactionMode::None, children),
+        );
         self.rekey_from_inner(inner)
     }
 
@@ -901,8 +947,11 @@ impl Blocks {
             let end = (start + COLLECTION_ARITY).min(level.len());
             let mut group = level[start..end].to_vec();
             group[pos - start] = cur;
-            cur = Sha256Alg::new().hash_list_node(&group);
-            self.put(cur, protoarc_rule::encode_list_node_block(&group));
+            cur = Sha256Alg::new().hash_list_node(RedactionMode::None, &group);
+            self.put(
+                cur,
+                protoarc_rule::encode_list_node_block(RedactionMode::None, &group),
+            );
             pos /= COLLECTION_ARITY;
         }
         self.rekey_from_inner(cur)
@@ -924,16 +973,22 @@ impl Blocks {
         let mut current: Vec<TreeHash> = groups
             .iter()
             .map(|g| {
-                let h = Sha256Alg::new().hash_list_node(g);
-                self.put(h, protoarc_rule::encode_list_node_block(g))
+                let h = Sha256Alg::new().hash_list_node(RedactionMode::None, g);
+                self.put(
+                    h,
+                    protoarc_rule::encode_list_node_block(RedactionMode::None, g),
+                )
             })
             .collect();
         while current.len() > 1 {
             current = current
                 .chunks(COLLECTION_ARITY)
                 .map(|g| {
-                    let h = Sha256Alg::new().hash_list_node(g);
-                    self.put(h, protoarc_rule::encode_list_node_block(g))
+                    let h = Sha256Alg::new().hash_list_node(RedactionMode::None, g);
+                    self.put(
+                        h,
+                        protoarc_rule::encode_list_node_block(RedactionMode::None, g),
+                    )
                 })
                 .collect();
         }
@@ -969,8 +1024,12 @@ fn refused_on_every_path(blocks: &Blocks, root: TreeHash, i: usize, expect: &Exp
         ),
     };
     let frozen = Frozen(blocks.map.clone());
-    let mut view =
-        ColdView::open(&frozen, root, TreeDesc::sha256(provisional_chunk_config())).unwrap();
+    let mut view = ColdView::open(
+        &frozen,
+        root,
+        TreeDesc::sha256(RedactionMode::None, provisional_chunk_config()),
+    )
+    .unwrap();
     let err = view.get(&elem(i)).unwrap_err();
     match expect {
         Expect::Corrupt => assert!(
@@ -981,7 +1040,7 @@ fn refused_on_every_path(blocks: &Blocks, root: TreeHash, i: usize, expect: &Exp
     }
 
     let store = Arc::new(BlockMap(RwLock::new(blocks.map.clone())));
-    let cold = ProtoArc::from_cold(root, &*store).unwrap();
+    let cold = ProtoArc::from_cold(root, &*store, RedactionMode::None).unwrap();
     check(
         cold.hydrate_path(&elem(i), &*store).unwrap_err(),
         "hydrate_path",
@@ -991,6 +1050,7 @@ fn refused_on_every_path(blocks: &Blocks, root: TreeHash, i: usize, expect: &Exp
         store,
         DecodeOptions::untrusted(),
         provisional_chunk_config(),
+        RedactionMode::None,
     );
     check(tree.get(&elem(i)).unwrap_err(), "StoreBackedTree");
 }

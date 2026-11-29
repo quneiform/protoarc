@@ -3,31 +3,32 @@
 use std::collections::BTreeMap;
 
 use protoarc_rule::{
-    AlgorithmId, ChunkTreeConfig, CollectionProof, CollectionSiblings, DecodedValue, FieldKindTag,
-    FieldPath, FieldProof, FieldVisitor, HashAlgorithm, KeyedMapAbsenceProof,
-    KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep, KeyedMapUpdateWitness,
-    MapEntryVisitor, MapFieldAbsenceProof, MapKey, MapKeyRef, MapView, NodeKind, NodeView,
-    PathStep, ProofStep, ProofValue, RepeatedView, RuleError, RuleHasher, RuleHasherAlg, Scalar,
-    Sha256Alg, Sha256Hasher, TreeHash, UnknownField, UnknownVisitor, UpdateWitness, ValueVisitor,
-    VecSink, WireType, WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode,
-    WitnessOp, decode_node_block, decode_node_body, encode_node_block, hash_bytes_leaf,
-    hash_bytes_value, hash_collection_root, hash_collection_root_with, hash_node, hash_node_dyn,
-    hash_string_leaf, hash_string_value, keyed_map_radix, verify_and_update_batch,
-    verify_and_update_batch_sha256, verify_and_update_keyed_map,
-    verify_and_update_keyed_map_sha256, verify_and_update_root_sha256, verify_collection_proof,
-    verify_keyed_map_absence, verify_keyed_map_inclusion, verify_map_field_absence, verify_proof,
-    verify_stored_block, write_node_body,
+    AlgorithmId, Blake3Alg, Blake3Hasher, ChunkTreeConfig, CollectionProof, CollectionSiblings,
+    DecodedValue, FieldKindTag, FieldPath, FieldProof, FieldVisitor, HashAlgorithm, HasherAlg,
+    KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
+    KeyedMapUpdateWitness, MapEntryVisitor, MapFieldAbsenceProof, MapKey, MapKeyRef, MapView,
+    NodeKind, NodeView, PathStep, ProofStep, ProofValue, RedactionMode, RepeatedView, RuleError,
+    RuleHasher, RuleHasherAlg, Scalar, Sha256Alg, Sha256Hasher, TAG_PH_LIST_CHUNK,
+    TAG_PH_LIST_NODE, TAG_PH_LIST_ROOT, TAG_PH_MAP_ENTRY, TAG_PH_MESSAGE, TAG_PH_VALUE, TreeHash,
+    UnknownField, UnknownVisitor, UpdateWitness, ValueVisitor, VecSink, WireType,
+    WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
+    decode_node_block, decode_node_body, encode_node_block, hash_bytes_leaf, hash_bytes_value,
+    hash_collection_root, hash_collection_root_with, hash_node, hash_node_dyn, hash_string_leaf,
+    hash_string_value, keyed_map_radix, verify_and_update_batch, verify_and_update_batch_sha256,
+    verify_and_update_keyed_map, verify_and_update_keyed_map_sha256, verify_and_update_root_sha256,
+    verify_collection_proof, verify_keyed_map_absence, verify_keyed_map_inclusion,
+    verify_map_field_absence, verify_proof, verify_stored_block, write_node_body,
 };
 use sha2::Digest as _;
 
-// Test-only unnamed secondary RuleHasher (custom AlgorithmId(2)) to verify multi-algorithm
-// parameterization without naming any non-SHA-256 algorithm in protoarc-rule.
+// Test-only unnamed secondary RuleHasher (custom AlgorithmId(255); BLAKE3 took 2 in
+// core/E5.1.1) to verify multi-algorithm parameterization over an id no algorithm is named for.
 #[derive(Debug, Clone)]
 struct AltTestHasher(sha2::Sha256);
 
 impl RuleHasher for AltTestHasher {
     type Digest = [u8; 32];
-    const ALGORITHM_ID: AlgorithmId = match AlgorithmId::from_u8(2) {
+    const ALGORITHM_ID: AlgorithmId = match AlgorithmId::from_u8(255) {
         Ok(id) => id,
         Err(_) => unreachable!(),
     };
@@ -61,6 +62,8 @@ enum OwnedValue {
     MessageDigest([u8; 32]),
     Repeated(Vec<OwnedValue>),
     Map(BTreeMap<MapKey, OwnedValue>),
+    /// A hidden value: its kind and value digest (core/E5.1.1).
+    Stub(FieldKindTag, [u8; 32]),
 }
 
 struct OwnedRepeated<'a>(&'a [OwnedValue]);
@@ -82,6 +85,7 @@ impl NodeView<[u8; 32]> for OwnedNode {
                 OwnedValue::MessageDigest(d) => visitor.visit_message_digest(n, *d)?,
                 OwnedValue::Repeated(items) => visitor.visit_repeated(n, &OwnedRepeated(items))?,
                 OwnedValue::Map(entries) => visitor.visit_map(n, &OwnedMap(entries))?,
+                OwnedValue::Stub(k, d) => visitor.visit_stub(n, *k, *d)?,
             }
         }
         Ok(())
@@ -115,6 +119,7 @@ impl NodeView<TreeHash> for OwnedNode {
                 }
                 OwnedValue::Repeated(items) => visitor.visit_repeated(n, &OwnedRepeated(items))?,
                 OwnedValue::Map(entries) => visitor.visit_map(n, &OwnedMap(entries))?,
+                OwnedValue::Stub(k, d) => visitor.visit_stub(n, *k, TreeHash::sha256(*d))?,
             }
         }
         Ok(())
@@ -141,6 +146,7 @@ impl RepeatedView<[u8; 32]> for OwnedRepeated<'_> {
                 OwnedValue::Bytes(b) => visitor.visit_bytes(b)?,
                 OwnedValue::String(s) => visitor.visit_string(s)?,
                 OwnedValue::MessageDigest(d) => visitor.visit_message_digest(*d)?,
+                OwnedValue::Stub(k, d) => visitor.visit_stub(*k, *d)?,
                 OwnedValue::Repeated(_) | OwnedValue::Map(_) => {
                     return Err(RuleError::NestedCollection.into());
                 }
@@ -163,6 +169,7 @@ impl RepeatedView<TreeHash> for OwnedRepeated<'_> {
                 OwnedValue::MessageDigest(d) => {
                     visitor.visit_message_digest(TreeHash::sha256(*d))?
                 }
+                OwnedValue::Stub(k, d) => visitor.visit_stub(*k, TreeHash::sha256(*d))?,
                 OwnedValue::Repeated(_) | OwnedValue::Map(_) => {
                     return Err(RuleError::NestedCollection.into());
                 }
@@ -184,6 +191,7 @@ impl MapView<[u8; 32]> for OwnedMap<'_> {
                 OwnedValue::Bytes(b) => visitor.visit_bytes(b)?,
                 OwnedValue::String(s) => visitor.visit_string(s)?,
                 OwnedValue::MessageDigest(d) => visitor.visit_message_digest(*d)?,
+                OwnedValue::Stub(k, d) => visitor.visit_stub(*k, *d)?,
                 OwnedValue::Repeated(_) | OwnedValue::Map(_) => {
                     return Err(RuleError::NestedCollection.into());
                 }
@@ -207,6 +215,7 @@ impl MapView<TreeHash> for OwnedMap<'_> {
                 OwnedValue::MessageDigest(d) => {
                     visitor.visit_message_digest(TreeHash::sha256(*d))?
                 }
+                OwnedValue::Stub(k, d) => visitor.visit_stub(*k, TreeHash::sha256(*d))?,
                 OwnedValue::Repeated(_) | OwnedValue::Map(_) => {
                     return Err(RuleError::NestedCollection.into());
                 }
@@ -235,9 +244,9 @@ fn spec_vector_empty_and_sub_message_exact_bytes() {
         fields: BTreeMap::new(),
         unknown: Vec::new(),
     };
-    let empty_block = encode_node_block(&empty, &cfg).unwrap();
+    let empty_block = encode_node_block(&empty, &cfg, RedactionMode::None).unwrap();
     assert_eq!(empty_block, b"PA3M\x00\x00");
-    let empty_hash = hash_node::<Sha256Hasher>(&empty, &cfg).unwrap();
+    let empty_hash = hash_node::<Sha256Hasher>(&empty, &cfg, RedactionMode::None).unwrap();
     assert_eq!(
         empty_hash,
         <[u8; 32]>::from(sha2::Sha256::digest(b"protoarc:v3:message\x00\x00"))
@@ -246,7 +255,8 @@ fn spec_vector_empty_and_sub_message_exact_bytes() {
         verify_stored_block(
             TreeHash::sha256(empty_hash),
             &empty_block,
-            &Sha256Alg::new()
+            &Sha256Alg::new(),
+            RedactionMode::None
         ),
         Ok(NodeKind::Message)
     );
@@ -266,29 +276,34 @@ fn spec_vector_empty_and_sub_message_exact_bytes() {
     };
 
     let mut sink = VecSink::default();
-    write_node_body::<Sha256Hasher>(&sub, &cfg, &mut sink).unwrap();
+    write_node_body::<Sha256Hasher>(&sub, &cfg, RedactionMode::None, &mut sink).unwrap();
     assert_eq!(sink.0.len(), 27);
     assert_eq!(
         to_hex(&sink.0),
         "02010207000000020b103031323334353637383961626364656600"
     );
 
-    let block = encode_node_block(&sub, &cfg).unwrap();
+    let block = encode_node_block(&sub, &cfg, RedactionMode::None).unwrap();
     assert_eq!(block.len(), 31);
     assert_eq!(&block[..4], b"PA3M");
     assert_eq!(&block[4..], &sink.0[..]);
 
-    let sub_hash = hash_node::<Sha256Hasher>(&sub, &cfg).unwrap();
+    let sub_hash = hash_node::<Sha256Hasher>(&sub, &cfg, RedactionMode::None).unwrap();
     assert_eq!(
         to_hex(&sub_hash),
         "270688feb86868768859e3cd20d7353ba8287c16838afda8b49c0348aec6f31c"
     );
     assert_eq!(
-        hash_node_dyn(&Sha256Alg::new(), &cfg, &sub).unwrap(),
+        hash_node_dyn(&Sha256Alg::new(), &cfg, RedactionMode::None, &sub).unwrap(),
         TreeHash::sha256(sub_hash)
     );
     assert_eq!(
-        verify_stored_block(TreeHash::sha256(sub_hash), &block, &Sha256Alg::new()),
+        verify_stored_block(
+            TreeHash::sha256(sub_hash),
+            &block,
+            &Sha256Alg::new(),
+            RedactionMode::None
+        ),
         Ok(NodeKind::Message)
     );
     let decoded_sub = decode_node_block(&block, Some(64)).unwrap();
@@ -314,11 +329,16 @@ fn spec_vector_bucket_magic_and_exact_bit_floats() {
         fields,
         unknown: Vec::new(),
     };
-    let bblock = encode_node_block(&bucket, &cfg).unwrap();
+    let bblock = encode_node_block(&bucket, &cfg, RedactionMode::None).unwrap();
     assert_eq!(&bblock[..4], b"PA3B");
-    let bhash = hash_node::<Sha256Hasher>(&bucket, &cfg).unwrap();
+    let bhash = hash_node::<Sha256Hasher>(&bucket, &cfg, RedactionMode::None).unwrap();
     assert_eq!(
-        verify_stored_block(TreeHash::sha256(bhash), &bblock, &Sha256Alg::new()),
+        verify_stored_block(
+            TreeHash::sha256(bhash),
+            &bblock,
+            &Sha256Alg::new(),
+            RedactionMode::None
+        ),
         Ok(NodeKind::Bucket)
     );
 
@@ -336,7 +356,7 @@ fn spec_vector_bucket_magic_and_exact_bit_floats() {
             fields: BTreeMap::from([(1, OwnedValue::Scalar(Scalar::Double(v)))]),
             unknown: Vec::new(),
         };
-        f64_hashes.push(hash_node::<Sha256Hasher>(&node, &cfg).unwrap());
+        f64_hashes.push(hash_node::<Sha256Hasher>(&node, &cfg, RedactionMode::None).unwrap());
     }
     for i in 0..f64_hashes.len() {
         for j in (i + 1)..f64_hashes.len() {
@@ -357,7 +377,7 @@ fn spec_vector_bucket_magic_and_exact_bit_floats() {
             fields: BTreeMap::from([(1, OwnedValue::Scalar(Scalar::Float(v)))]),
             unknown: Vec::new(),
         };
-        f32_hashes.push(hash_node::<Sha256Hasher>(&node, &cfg).unwrap());
+        f32_hashes.push(hash_node::<Sha256Hasher>(&node, &cfg, RedactionMode::None).unwrap());
     }
     for i in 0..f32_hashes.len() {
         for j in (i + 1)..f32_hashes.len() {
@@ -422,10 +442,15 @@ fn spec_vector_all_types_chunk_trees_and_multi_algorithm_roots() {
         unknown: vec![UnknownField::new(99, WireType::Varint, vec![0x2a])],
     };
 
-    let block = encode_node_block(&node, &cfg_small).unwrap();
-    let sha_digest = hash_node::<Sha256Hasher>(&node, &cfg_small).unwrap();
+    let block = encode_node_block(&node, &cfg_small, RedactionMode::None).unwrap();
+    let sha_digest = hash_node::<Sha256Hasher>(&node, &cfg_small, RedactionMode::None).unwrap();
     assert_eq!(
-        verify_stored_block(TreeHash::sha256(sha_digest), &block, &Sha256Alg::new()),
+        verify_stored_block(
+            TreeHash::sha256(sha_digest),
+            &block,
+            &Sha256Alg::new(),
+            RedactionMode::None
+        ),
         Ok(NodeKind::Message)
     );
     let decoded = decode_node_block(&block, Some(64)).unwrap();
@@ -437,8 +462,8 @@ fn spec_vector_all_types_chunk_trees_and_multi_algorithm_roots() {
 
     // Multi-algorithm root differs from SHA-256 and encodes its own PA3B/PA3M block.
     let alt_alg = RuleHasherAlg::<AltTestHasher>::new();
-    let alt_root = hash_node_dyn(&alt_alg, &cfg_small, &node).unwrap();
-    assert_eq!(alt_root.algorithm_id().as_u8(), 2);
+    let alt_root = hash_node_dyn(&alt_alg, &cfg_small, RedactionMode::None, &node).unwrap();
+    assert_eq!(alt_root.algorithm_id().as_u8(), 255);
     assert_eq!(alt_root.try_algorithm(), None);
     assert_ne!(alt_root.as_bytes(), &sha_digest);
 
@@ -473,7 +498,8 @@ fn spec_vector_proofs_map_absence_and_update_witnesses() {
         ]),
         unknown: Vec::new(),
     };
-    let old_root = TreeHash::sha256(hash_node::<Sha256Hasher>(&node, &cfg).unwrap());
+    let old_root =
+        TreeHash::sha256(hash_node::<Sha256Hasher>(&node, &cfg, RedactionMode::None).unwrap());
 
     // 1. FieldProof with BytesDigest & StringDigest redaction (no salt).
     let proof = FieldProof {
@@ -483,8 +509,20 @@ fn spec_vector_proofs_map_absence_and_update_witnesses() {
             kind: NodeKind::Message,
             step: PathStep::field(1),
             sibling_fields: BTreeMap::from([
-                (2, ProofValue::BytesDigest(big_digest)),
-                (3, ProofValue::StringDigest(big_str_digest)),
+                (
+                    2,
+                    ProofValue::Stub {
+                        kind: FieldKindTag::BytesTree,
+                        digest: big_digest,
+                    },
+                ),
+                (
+                    3,
+                    ProofValue::Stub {
+                        kind: FieldKindTag::StringTree,
+                        digest: big_str_digest,
+                    },
+                ),
                 (
                     4,
                     ProofValue::Map(BTreeMap::from([
@@ -497,7 +535,7 @@ fn spec_vector_proofs_map_absence_and_update_witnesses() {
             unknown: Vec::new(),
         }],
     };
-    assert!(verify_proof(old_root, &proof, &cfg));
+    assert!(verify_proof(old_root, &proof, &cfg, RedactionMode::None));
 
     // CollectionProof wrapper
     let col_root = hash_collection_root(1, Some(old_root)).unwrap();
@@ -521,8 +559,20 @@ fn spec_vector_proofs_map_absence_and_update_witnesses() {
             step: PathStep::field(4),
             sibling_fields: BTreeMap::from([
                 (1, ProofValue::Scalar(Scalar::Uint32(10))),
-                (2, ProofValue::BytesDigest(big_digest)),
-                (3, ProofValue::StringDigest(big_str_digest)),
+                (
+                    2,
+                    ProofValue::Stub {
+                        kind: FieldKindTag::BytesTree,
+                        digest: big_digest,
+                    },
+                ),
+                (
+                    3,
+                    ProofValue::Stub {
+                        kind: FieldKindTag::StringTree,
+                        digest: big_str_digest,
+                    },
+                ),
             ]),
             collection_siblings: CollectionSiblings::None,
             unknown: Vec::new(),
@@ -535,8 +585,20 @@ fn spec_vector_proofs_map_absence_and_update_witnesses() {
         field_number: 5,
         sibling_fields: BTreeMap::from([
             (1, ProofValue::Scalar(Scalar::Uint32(10))),
-            (2, ProofValue::BytesDigest(big_digest)),
-            (3, ProofValue::StringDigest(big_str_digest)),
+            (
+                2,
+                ProofValue::Stub {
+                    kind: FieldKindTag::BytesTree,
+                    digest: big_digest,
+                },
+            ),
+            (
+                3,
+                ProofValue::Stub {
+                    kind: FieldKindTag::StringTree,
+                    digest: big_str_digest,
+                },
+            ),
             (
                 4,
                 ProofValue::Map(BTreeMap::from([
@@ -578,7 +640,9 @@ fn spec_vector_proofs_map_absence_and_update_witnesses() {
     };
     assert_eq!(
         after_set,
-        TreeHash::sha256(hash_node::<Sha256Hasher>(&expected_after_set_node, &cfg).unwrap())
+        TreeHash::sha256(
+            hash_node::<Sha256Hasher>(&expected_after_set_node, &cfg, RedactionMode::None).unwrap()
+        )
     );
 
     // Insert new map key "k2" -> 2
@@ -592,8 +656,20 @@ fn spec_vector_proofs_map_absence_and_update_witnesses() {
             step: PathStep::key(4, "k2"),
             sibling_fields: BTreeMap::from([
                 (1, ProofValue::Scalar(Scalar::Uint32(10))),
-                (2, ProofValue::BytesDigest(big_digest)),
-                (3, ProofValue::StringDigest(big_str_digest)),
+                (
+                    2,
+                    ProofValue::Stub {
+                        kind: FieldKindTag::BytesTree,
+                        digest: big_digest,
+                    },
+                ),
+                (
+                    3,
+                    ProofValue::Stub {
+                        kind: FieldKindTag::StringTree,
+                        digest: big_str_digest,
+                    },
+                ),
             ]),
             collection_siblings: CollectionSiblings::Map {
                 entries: BTreeMap::from([
@@ -628,8 +704,20 @@ fn spec_vector_proofs_map_absence_and_update_witnesses() {
     let batch = WitnessNode {
         kind: NodeKind::Message,
         untouched_fields: BTreeMap::from([
-            (2, ProofValue::BytesDigest(big_digest)),
-            (3, ProofValue::StringDigest(big_str_digest)),
+            (
+                2,
+                ProofValue::Stub {
+                    kind: FieldKindTag::BytesTree,
+                    digest: big_digest,
+                },
+            ),
+            (
+                3,
+                ProofValue::Stub {
+                    kind: FieldKindTag::StringTree,
+                    digest: big_str_digest,
+                },
+            ),
         ]),
         edited_fields: BTreeMap::from([
             (
@@ -677,7 +765,9 @@ fn spec_vector_proofs_map_absence_and_update_witnesses() {
     };
     assert_eq!(
         after_batch,
-        TreeHash::sha256(hash_node::<Sha256Hasher>(&expected_batch_node, &cfg).unwrap())
+        TreeHash::sha256(
+            hash_node::<Sha256Hasher>(&expected_batch_node, &cfg, RedactionMode::None).unwrap()
+        )
     );
 
     // Unused WitnessElementEdit check in scope
@@ -721,35 +811,50 @@ fn negative_vectors_reject_non_minimal_varint_descending_invalid_tags_and_traili
     // Non-minimal varint [0x81, 0x00] for field count 1.
     let non_minimal = [0x81, 0x00, 0x01, 0x01, 0x01, 0x00];
     assert_eq!(
-        decode_node_body(NodeKind::Message, &non_minimal, Some(64)),
+        decode_node_body(
+            NodeKind::Message,
+            RedactionMode::None,
+            &non_minimal,
+            Some(64)
+        ),
         Err(RuleError::NonCanonicalVarint)
     );
 
     // Field number 0.
     let field_zero = [0x01, 0x00, 0x01, 0x01, 0x00];
     assert_eq!(
-        decode_node_body(NodeKind::Message, &field_zero, Some(64)),
+        decode_node_body(
+            NodeKind::Message,
+            RedactionMode::None,
+            &field_zero,
+            Some(64)
+        ),
         Err(RuleError::InvalidFieldNumber(0))
     );
 
     // Duplicate field number (1, 1).
     let dup_field = [0x02, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00];
     assert_eq!(
-        decode_node_body(NodeKind::Message, &dup_field, Some(64)),
+        decode_node_body(NodeKind::Message, RedactionMode::None, &dup_field, Some(64)),
         Err(RuleError::NonAscendingFieldNumber { prev: 1, got: 1 })
     );
 
     // Descending field number (2, 1).
     let desc_field = [0x02, 0x02, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00];
     assert_eq!(
-        decode_node_body(NodeKind::Message, &desc_field, Some(64)),
+        decode_node_body(
+            NodeKind::Message,
+            RedactionMode::None,
+            &desc_field,
+            Some(64)
+        ),
         Err(RuleError::NonAscendingFieldNumber { prev: 2, got: 1 })
     );
 
     // Invalid bool byte 2.
     let bad_bool = [0x01, 0x01, FieldKindTag::Bool as u8, 0x02, 0x00];
     assert_eq!(
-        decode_node_body(NodeKind::Message, &bad_bool, Some(64)),
+        decode_node_body(NodeKind::Message, RedactionMode::None, &bad_bool, Some(64)),
         Err(RuleError::InvalidBoolByte(2))
     );
 
@@ -764,7 +869,7 @@ fn negative_vectors_reject_non_minimal_varint_descending_invalid_tags_and_traili
         0x00,
     ];
     assert_eq!(
-        decode_node_body(NodeKind::Message, &bad_utf8, Some(64)),
+        decode_node_body(NodeKind::Message, RedactionMode::None, &bad_utf8, Some(64)),
         Err(RuleError::InvalidUtf8)
     );
 
@@ -775,14 +880,19 @@ fn negative_vectors_reject_non_minimal_varint_descending_invalid_tags_and_traili
     hetero_map.extend_from_slice(&1i64.to_le_bytes());
     hetero_map.extend_from_slice(&[0x01, 0x01, 0x00]);
     assert_eq!(
-        decode_node_body(NodeKind::Message, &hetero_map, Some(64)),
+        decode_node_body(
+            NodeKind::Message,
+            RedactionMode::None,
+            &hetero_map,
+            Some(64)
+        ),
         Err(RuleError::NonUniformMapKeyType)
     );
 
     // Trailing bytes.
     let trailing = [0x00, 0x00, 0x99];
     assert_eq!(
-        decode_node_body(NodeKind::Message, &trailing, Some(64)),
+        decode_node_body(NodeKind::Message, RedactionMode::None, &trailing, Some(64)),
         Err(RuleError::TrailingBytes)
     );
 
@@ -835,8 +945,8 @@ fn keyed_map_update_witness_collapses_2_to_1_and_3_to_2_colliding_prefix_removal
         )]),
         unknown: Vec::new(),
     };
-    let h_leaf1 = hash_node::<Sha256Hasher>(&leaf1, &cfg).unwrap();
-    let h_leaf2 = hash_node::<Sha256Hasher>(&leaf2, &cfg).unwrap();
+    let h_leaf1 = hash_node::<Sha256Hasher>(&leaf1, &cfg, RedactionMode::None).unwrap();
+    let h_leaf2 = hash_node::<Sha256Hasher>(&leaf2, &cfg, RedactionMode::None).unwrap();
 
     let n1 = nibble_of(&k1, 0);
     let n2 = nibble_of(&k2, 0);
@@ -849,7 +959,8 @@ fn keyed_map_update_witness_collapses_2_to_1_and_3_to_2_colliding_prefix_removal
         ]),
         unknown: Vec::new(),
     };
-    let old_inner2 = TreeHash::sha256(hash_node::<Sha256Hasher>(&internal2, &cfg).unwrap());
+    let old_inner2 =
+        TreeHash::sha256(hash_node::<Sha256Hasher>(&internal2, &cfg, RedactionMode::None).unwrap());
     let old_root2 = hash_collection_root(2, Some(old_inner2)).unwrap();
     let expected_root1 = hash_collection_root(1, Some(TreeHash::sha256(h_leaf1))).unwrap();
 
@@ -949,9 +1060,9 @@ fn keyed_map_update_witness_collapses_2_to_1_and_3_to_2_colliding_prefix_removal
         )]),
         unknown: Vec::new(),
     };
-    let ha = hash_node::<Sha256Hasher>(&leaf_a, &cfg).unwrap();
-    let hb = hash_node::<Sha256Hasher>(&leaf_b, &cfg).unwrap();
-    let hc = hash_node::<Sha256Hasher>(&leaf_c, &cfg).unwrap();
+    let ha = hash_node::<Sha256Hasher>(&leaf_a, &cfg, RedactionMode::None).unwrap();
+    let hb = hash_node::<Sha256Hasher>(&leaf_b, &cfg, RedactionMode::None).unwrap();
+    let hc = hash_node::<Sha256Hasher>(&leaf_c, &cfg, RedactionMode::None).unwrap();
 
     let sub_ab = OwnedNode {
         kind: NodeKind::Bucket,
@@ -961,7 +1072,7 @@ fn keyed_map_update_witness_collapses_2_to_1_and_3_to_2_colliding_prefix_removal
         ]),
         unknown: Vec::new(),
     };
-    let h_ab = hash_node::<Sha256Hasher>(&sub_ab, &cfg).unwrap();
+    let h_ab = hash_node::<Sha256Hasher>(&sub_ab, &cfg, RedactionMode::None).unwrap();
     let root3_node = OwnedNode {
         kind: NodeKind::Bucket,
         fields: BTreeMap::from([
@@ -970,7 +1081,9 @@ fn keyed_map_update_witness_collapses_2_to_1_and_3_to_2_colliding_prefix_removal
         ]),
         unknown: Vec::new(),
     };
-    let old_inner3 = TreeHash::sha256(hash_node::<Sha256Hasher>(&root3_node, &cfg).unwrap());
+    let old_inner3 = TreeHash::sha256(
+        hash_node::<Sha256Hasher>(&root3_node, &cfg, RedactionMode::None).unwrap(),
+    );
     let old_root3 = hash_collection_root(3, Some(old_inner3)).unwrap();
 
     let root2_node = OwnedNode {
@@ -981,7 +1094,9 @@ fn keyed_map_update_witness_collapses_2_to_1_and_3_to_2_colliding_prefix_removal
         ]),
         unknown: Vec::new(),
     };
-    let expected_inner2 = TreeHash::sha256(hash_node::<Sha256Hasher>(&root2_node, &cfg).unwrap());
+    let expected_inner2 = TreeHash::sha256(
+        hash_node::<Sha256Hasher>(&root2_node, &cfg, RedactionMode::None).unwrap(),
+    );
     let expected_root2 = hash_collection_root(2, Some(expected_inner2)).unwrap();
 
     let w_3_to_2 = KeyedMapUpdateWitness {
@@ -1074,8 +1189,9 @@ fn keyed_map_update_witness_collapses_2_to_1_and_3_to_2_colliding_prefix_removal
         fields: BTreeMap::from([(u32::from(n0_a) + 2, OwnedValue::MessageDigest(h_ab))]),
         unknown: Vec::new(),
     };
-    let expected_uncollapsed_inner2 =
-        TreeHash::sha256(hash_node::<Sha256Hasher>(&uncollapsed_root2_node, &cfg).unwrap());
+    let expected_uncollapsed_inner2 = TreeHash::sha256(
+        hash_node::<Sha256Hasher>(&uncollapsed_root2_node, &cfg, RedactionMode::None).unwrap(),
+    );
     let expected_uncollapsed_root2 =
         hash_collection_root(2, Some(expected_uncollapsed_inner2)).unwrap();
 
@@ -1192,9 +1308,9 @@ fn keyed_map_update_witness_accepts_legitimate_1_slot_internal_slots_sibling() {
         )]),
         unknown: Vec::new(),
     };
-    let h1 = hash_node::<Sha256Hasher>(&leaf1, &cfg).unwrap();
-    let h2 = hash_node::<Sha256Hasher>(&leaf2, &cfg).unwrap();
-    let h3 = hash_node::<Sha256Hasher>(&leaf3, &cfg).unwrap();
+    let h1 = hash_node::<Sha256Hasher>(&leaf1, &cfg, RedactionMode::None).unwrap();
+    let h2 = hash_node::<Sha256Hasher>(&leaf2, &cfg, RedactionMode::None).unwrap();
+    let h3 = hash_node::<Sha256Hasher>(&leaf3, &cfg, RedactionMode::None).unwrap();
 
     // Depth-2 internal bucket holding {k1, k2}, wrapped in a 1-slot depth-1 internal bucket.
     let sub_depth2 = OwnedNode {
@@ -1205,13 +1321,13 @@ fn keyed_map_update_witness_accepts_legitimate_1_slot_internal_slots_sibling() {
         ]),
         unknown: Vec::new(),
     };
-    let h_depth2 = hash_node::<Sha256Hasher>(&sub_depth2, &cfg).unwrap();
+    let h_depth2 = hash_node::<Sha256Hasher>(&sub_depth2, &cfg, RedactionMode::None).unwrap();
     let sub_depth1 = OwnedNode {
         kind: NodeKind::Bucket,
         fields: BTreeMap::from([(u32::from(n1_1) + 2, OwnedValue::MessageDigest(h_depth2))]),
         unknown: Vec::new(),
     };
-    let h_depth1 = hash_node::<Sha256Hasher>(&sub_depth1, &cfg).unwrap();
+    let h_depth1 = hash_node::<Sha256Hasher>(&sub_depth1, &cfg, RedactionMode::None).unwrap();
 
     let root3_node = OwnedNode {
         kind: NodeKind::Bucket,
@@ -1221,7 +1337,9 @@ fn keyed_map_update_witness_accepts_legitimate_1_slot_internal_slots_sibling() {
         ]),
         unknown: Vec::new(),
     };
-    let old_inner3 = TreeHash::sha256(hash_node::<Sha256Hasher>(&root3_node, &cfg).unwrap());
+    let old_inner3 = TreeHash::sha256(
+        hash_node::<Sha256Hasher>(&root3_node, &cfg, RedactionMode::None).unwrap(),
+    );
     let old_root3 = hash_collection_root(3, Some(old_inner3)).unwrap();
 
     let expected_root2_node = OwnedNode {
@@ -1229,8 +1347,9 @@ fn keyed_map_update_witness_accepts_legitimate_1_slot_internal_slots_sibling() {
         fields: BTreeMap::from([(u32::from(n0_1) + 2, OwnedValue::MessageDigest(h_depth1))]),
         unknown: Vec::new(),
     };
-    let expected_inner2 =
-        TreeHash::sha256(hash_node::<Sha256Hasher>(&expected_root2_node, &cfg).unwrap());
+    let expected_inner2 = TreeHash::sha256(
+        hash_node::<Sha256Hasher>(&expected_root2_node, &cfg, RedactionMode::None).unwrap(),
+    );
     let expected_root2 = hash_collection_root(2, Some(expected_inner2)).unwrap();
 
     let w_3_to_2 = KeyedMapUpdateWitness {
@@ -1274,8 +1393,9 @@ fn keyed_map_update_witness_accepts_legitimate_1_slot_internal_slots_sibling() {
         ]),
         unknown: Vec::new(),
     };
-    let single_leaf_inner =
-        TreeHash::sha256(hash_node::<Sha256Hasher>(&root3_single_leaf_node, &cfg).unwrap());
+    let single_leaf_inner = TreeHash::sha256(
+        hash_node::<Sha256Hasher>(&root3_single_leaf_node, &cfg, RedactionMode::None).unwrap(),
+    );
     let single_leaf_root = hash_collection_root(3, Some(single_leaf_inner)).unwrap();
     let mut w_forged_over_single = w_3_to_2;
     w_forged_over_single.old_inner_root = Some(single_leaf_inner);
@@ -1359,8 +1479,10 @@ fn keyed_map_update_witness_depth64_multi_leaf_sibling_stays_uncollapsed() {
         )]),
         unknown: Vec::new(),
     };
-    let h_multi = hash_node::<CollidingRadixHasher>(&multi_leaf, &cfg).unwrap();
-    let h_single = hash_node::<CollidingRadixHasher>(&single_leaf, &cfg).unwrap();
+    let h_multi =
+        hash_node::<CollidingRadixHasher>(&multi_leaf, &cfg, RedactionMode::None).unwrap();
+    let h_single =
+        hash_node::<CollidingRadixHasher>(&single_leaf, &cfg, RedactionMode::None).unwrap();
 
     // Depth 63 (64th nibble): sibling at nibble 1 (`slot 3`), target k3 at nibble 2 (`slot 4`).
     let depth63_node = OwnedNode {
@@ -1371,7 +1493,8 @@ fn keyed_map_update_witness_depth64_multi_leaf_sibling_stays_uncollapsed() {
         ]),
         unknown: Vec::new(),
     };
-    let mut cur = hash_node::<CollidingRadixHasher>(&depth63_node, &cfg).unwrap();
+    let mut cur =
+        hash_node::<CollidingRadixHasher>(&depth63_node, &cfg, RedactionMode::None).unwrap();
     let mut steps = Vec::with_capacity(64);
     for _ in 0..63 {
         steps.push(KeyedMapStep {
@@ -1389,7 +1512,7 @@ fn keyed_map_update_witness_depth64_multi_leaf_sibling_stays_uncollapsed() {
             fields: BTreeMap::from([(3, OwnedValue::MessageDigest(cur))]),
             unknown: Vec::new(),
         };
-        cur = hash_node::<CollidingRadixHasher>(&parent, &cfg).unwrap();
+        cur = hash_node::<CollidingRadixHasher>(&parent, &cfg, RedactionMode::None).unwrap();
     }
     let old_root = hash_collection_root_with::<CollidingRadixHasher>(3, Some(cur)).unwrap();
 
@@ -1401,6 +1524,7 @@ fn keyed_map_update_witness_depth64_multi_leaf_sibling_stays_uncollapsed() {
             unknown: Vec::new(),
         },
         &cfg,
+        RedactionMode::None,
     )
     .unwrap();
     for _ in 0..63 {
@@ -1409,7 +1533,7 @@ fn keyed_map_update_witness_depth64_multi_leaf_sibling_stays_uncollapsed() {
             fields: BTreeMap::from([(3, OwnedValue::MessageDigest(new_cur))]),
             unknown: Vec::new(),
         };
-        new_cur = hash_node::<CollidingRadixHasher>(&parent, &cfg).unwrap();
+        new_cur = hash_node::<CollidingRadixHasher>(&parent, &cfg, RedactionMode::None).unwrap();
     }
     let expected_new_root =
         hash_collection_root_with::<CollidingRadixHasher>(2, Some(new_cur)).unwrap();
@@ -1559,7 +1683,7 @@ fn t2_f02_05_rejects_mismatched_child_tree_hash_algorithm_and_accepts_matching()
     let cfg = ChunkTreeConfig::new(8, 4, 2).unwrap();
     let sha = Sha256Alg::new();
     let alt = RuleHasherAlg::<AltTestHasher>::new();
-    let alg2 = AlgorithmId::from_u8(2).unwrap();
+    let alg2 = AlgorithmId::from_u8(255).unwrap();
 
     let h_sha = TreeHash::sha256([0x11; 32]);
     let h_alt = TreeHash::with_algorithm_id(alg2, [0x22; 32]);
@@ -1625,75 +1749,101 @@ fn t2_f02_05_rejects_mismatched_child_tree_hash_algorithm_and_accepts_matching()
     // Active root = SHA-256 (1): h_alt (2) MUST be rejected; h_sha (1) MUST succeed.
     for node in make_cases(h_alt) {
         assert_eq!(
-            hash_node::<TreeHashTestHasher<Sha256Hasher>>(&node, &cfg),
-            Err(RuleError::InvalidAlgorithmId(2))
+            hash_node::<TreeHashTestHasher<Sha256Hasher>>(&node, &cfg, RedactionMode::None),
+            Err(RuleError::InvalidAlgorithmId(255))
         );
         let mut sink = VecSink::default();
         assert_eq!(
-            write_node_body::<TreeHashTestHasher<Sha256Hasher>>(&node, &cfg, &mut sink),
-            Err(RuleError::InvalidAlgorithmId(2))
+            write_node_body::<TreeHashTestHasher<Sha256Hasher>>(
+                &node,
+                &cfg,
+                RedactionMode::None,
+                &mut sink
+            ),
+            Err(RuleError::InvalidAlgorithmId(255))
         );
         assert_eq!(
-            hash_node_dyn(&sha, &cfg, &node),
-            Err(RuleError::InvalidAlgorithmId(2))
+            hash_node_dyn(&sha, &cfg, RedactionMode::None, &node),
+            Err(RuleError::InvalidAlgorithmId(255))
         );
         assert_eq!(
-            encode_node_block(&node, &cfg),
-            Err(RuleError::InvalidAlgorithmId(2))
+            encode_node_block(&node, &cfg, RedactionMode::None),
+            Err(RuleError::InvalidAlgorithmId(255))
         );
         assert_eq!(
-            encode_node_block_with(&sha, &node, &cfg),
-            Err(RuleError::InvalidAlgorithmId(2))
+            encode_node_block_with(&sha, &node, &cfg, RedactionMode::None),
+            Err(RuleError::InvalidAlgorithmId(255))
         );
     }
 
     for node in make_cases(h_sha) {
-        let h_static = hash_node::<TreeHashTestHasher<Sha256Hasher>>(&node, &cfg).unwrap();
-        let h_dyn = hash_node_dyn(&sha, &cfg, &node).unwrap();
+        let h_static =
+            hash_node::<TreeHashTestHasher<Sha256Hasher>>(&node, &cfg, RedactionMode::None)
+                .unwrap();
+        let h_dyn = hash_node_dyn(&sha, &cfg, RedactionMode::None, &node).unwrap();
         assert_eq!(h_static, h_dyn);
-        let b1 = encode_node_block(&node, &cfg).unwrap();
-        let b2 = encode_node_block_with(&sha, &node, &cfg).unwrap();
+        let b1 = encode_node_block(&node, &cfg, RedactionMode::None).unwrap();
+        let b2 = encode_node_block_with(&sha, &node, &cfg, RedactionMode::None).unwrap();
         assert_eq!(b1, b2);
         let mut sink = VecSink::default();
-        write_node_body::<TreeHashTestHasher<Sha256Hasher>>(&node, &cfg, &mut sink).unwrap();
+        write_node_body::<TreeHashTestHasher<Sha256Hasher>>(
+            &node,
+            &cfg,
+            RedactionMode::None,
+            &mut sink,
+        )
+        .unwrap();
         assert_eq!(&b1[4..], sink.0.as_slice());
     }
 
     // Active root = Alt (2): h_sha (1) MUST be rejected; h_alt (2) MUST succeed.
     for node in make_cases(h_sha) {
         assert_eq!(
-            hash_node::<TreeHashTestHasher<AltTestHasher>>(&node, &cfg),
+            hash_node::<TreeHashTestHasher<AltTestHasher>>(&node, &cfg, RedactionMode::None),
             Err(RuleError::InvalidAlgorithmId(1))
         );
         let mut sink = VecSink::default();
         assert_eq!(
-            write_node_body::<TreeHashTestHasher<AltTestHasher>>(&node, &cfg, &mut sink),
+            write_node_body::<TreeHashTestHasher<AltTestHasher>>(
+                &node,
+                &cfg,
+                RedactionMode::None,
+                &mut sink
+            ),
             Err(RuleError::InvalidAlgorithmId(1))
         );
         assert_eq!(
-            hash_node_dyn(&alt, &cfg, &node),
+            hash_node_dyn(&alt, &cfg, RedactionMode::None, &node),
             Err(RuleError::InvalidAlgorithmId(1))
         );
         assert_eq!(
-            encode_node_block_with(&alt, &node, &cfg),
+            encode_node_block_with(&alt, &node, &cfg, RedactionMode::None),
             Err(RuleError::InvalidAlgorithmId(1))
         );
     }
 
     for node in make_cases(h_alt) {
-        let h_static = hash_node::<TreeHashTestHasher<AltTestHasher>>(&node, &cfg).unwrap();
-        let h_dyn = hash_node_dyn(&alt, &cfg, &node).unwrap();
+        let h_static =
+            hash_node::<TreeHashTestHasher<AltTestHasher>>(&node, &cfg, RedactionMode::None)
+                .unwrap();
+        let h_dyn = hash_node_dyn(&alt, &cfg, RedactionMode::None, &node).unwrap();
         assert_eq!(h_static, h_dyn);
-        let block = encode_node_block_with(&alt, &node, &cfg).unwrap();
+        let block = encode_node_block_with(&alt, &node, &cfg, RedactionMode::None).unwrap();
         let mut sink = VecSink::default();
-        write_node_body::<TreeHashTestHasher<AltTestHasher>>(&node, &cfg, &mut sink).unwrap();
+        write_node_body::<TreeHashTestHasher<AltTestHasher>>(
+            &node,
+            &cfg,
+            RedactionMode::None,
+            &mut sink,
+        )
+        .unwrap();
         assert_eq!(&block[4..], sink.0.as_slice());
     }
 
     // Collection root helpers must also reject mismatched inner TreeHash algorithms.
     assert_eq!(
         hash_collection_root(1, Some(h_alt)),
-        Err(RuleError::InvalidAlgorithmId(2))
+        Err(RuleError::InvalidAlgorithmId(255))
     );
     assert_eq!(
         alt.hash_collection_root(1, Some(h_sha)),
@@ -1713,7 +1863,7 @@ fn t2_f02_05_rejects_mismatched_child_tree_hash_algorithm_and_accepts_matching()
             unknown: Vec::new(),
         }],
     };
-    assert!(!verify_proof(h_sha, &bad_proof, &cfg));
+    assert!(!verify_proof(h_sha, &bad_proof, &cfg, RedactionMode::None));
     assert!(!verify_proof(
         h_alt,
         &FieldProof {
@@ -1727,7 +1877,8 @@ fn t2_f02_05_rejects_mismatched_child_tree_hash_algorithm_and_accepts_matching()
                 unknown: Vec::new(),
             }],
         },
-        &cfg
+        &cfg,
+        RedactionMode::None
     ));
     let bad_witness = UpdateWitness {
         path: FieldPath::fields(&[1]),
@@ -1745,7 +1896,7 @@ fn t2_f02_05_rejects_mismatched_child_tree_hash_algorithm_and_accepts_matching()
     };
     assert_eq!(
         verify_and_update_root_sha256(h_sha, &bad_witness, &cfg),
-        Err(RuleError::InvalidAlgorithmId(2))
+        Err(RuleError::InvalidAlgorithmId(255))
     );
 }
 
@@ -1813,18 +1964,23 @@ fn spec_vector_v3_list_tags_name_the_threshold_and_chunk_size() {
 fn spec_vector_v3_inline_list_at_the_threshold() {
     let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
     let node = int32_list(16);
-    let block = encode_node_block(&node, &cfg).unwrap();
+    let block = encode_node_block(&node, &cfg, RedactionMode::None).unwrap();
     assert_eq!(
         to_hex(&block),
         "5041334d01010e100200000000020100000002020000000203000000020400000002050000000206000000020700000002080000000209000000020a000000020b000000020c000000020d000000020e000000020f00000000"
     );
-    let h = hash_node::<Sha256Hasher>(&node, &cfg).unwrap();
+    let h = hash_node::<Sha256Hasher>(&node, &cfg, RedactionMode::None).unwrap();
     assert_eq!(
         to_hex(&h),
         "376207c0293a064754733dd920cad1a93e4b802fdae62617df451b27f76c6011"
     );
     assert_eq!(
-        verify_stored_block(TreeHash::sha256(h), &block, &Sha256Alg::new()),
+        verify_stored_block(
+            TreeHash::sha256(h),
+            &block,
+            &Sha256Alg::new(),
+            RedactionMode::None
+        ),
         Ok(NodeKind::Message)
     );
 }
@@ -1834,18 +1990,18 @@ fn spec_vector_v3_collection_list_of_scalars() {
     use protoarc_rule::{LeafKind, collection_levels_dyn, encode_list_chunk_dyn};
     let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
     let node = int32_list(17);
-    let block = encode_node_block(&node, &cfg).unwrap();
+    let block = encode_node_block(&node, &cfg, RedactionMode::None).unwrap();
     assert_eq!(
         to_hex(&block),
         "5041334d0101101147e0eafde2bb632c294561ce053cf20519dec56f8807d0267aec41c86fb0dae900"
     );
-    let h = hash_node::<Sha256Hasher>(&node, &cfg).unwrap();
+    let h = hash_node::<Sha256Hasher>(&node, &cfg, RedactionMode::None).unwrap();
     assert_eq!(
         to_hex(&h),
         "c0cc8d9aaa260860fcfb6dab93e0abc2c31a829509b8012591051a0f2fc71fa4"
     );
     assert_eq!(
-        hash_node_dyn(&Sha256Alg::new(), &cfg, &node).unwrap(),
+        hash_node_dyn(&Sha256Alg::new(), &cfg, RedactionMode::None, &node).unwrap(),
         TreeHash::sha256(h)
     );
     assert_eq!(
@@ -1862,7 +2018,8 @@ fn spec_vector_v3_collection_list_of_scalars() {
         unreachable!()
     };
     let alg = Sha256Alg::new();
-    let levels = collection_levels_dyn(&alg, &cfg, &OwnedRepeated(items)).unwrap();
+    let levels =
+        collection_levels_dyn(&alg, &cfg, RedactionMode::None, &OwnedRepeated(items)).unwrap();
     assert_eq!(levels.shape().kind, LeafKind::Values);
     assert_eq!(
         to_hex(levels.root().as_bytes()),
@@ -1870,14 +2027,20 @@ fn spec_vector_v3_collection_list_of_scalars() {
     );
     assert_eq!(
         to_hex(&protoarc_rule::encode_list_root_block(
+            RedactionMode::None,
             LeafKind::Values,
             17,
             &levels.inner_root()
         )),
         "504133430211f9833f499a41af66c955317410d590ecacc4cfb82a656d82addc76dc75fbd3e4"
     );
-    let (chunk_hash, chunk_block) =
-        encode_list_chunk_dyn(&alg, &cfg, &OwnedRepeated(&items[16..])).unwrap();
+    let (chunk_hash, chunk_block) = encode_list_chunk_dyn(
+        &alg,
+        &cfg,
+        RedactionMode::None,
+        &OwnedRepeated(&items[16..]),
+    )
+    .unwrap();
     assert_eq!(to_hex(&chunk_block), "50413353010210000000");
     assert_eq!(
         to_hex(chunk_hash.as_bytes()),
@@ -1902,12 +2065,12 @@ fn spec_vector_v3_collection_list_of_messages() {
         )]),
         unknown: Vec::new(),
     };
-    let block = encode_node_block(&node, &cfg).unwrap();
+    let block = encode_node_block(&node, &cfg, RedactionMode::None).unwrap();
     assert_eq!(
         to_hex(&block),
         "5041334d01011011699af0dff19ca4a0faccb1869029560f1601131c6fd8971d7c43f912e38b843a00"
     );
-    let h = hash_node::<Sha256Hasher>(&node, &cfg).unwrap();
+    let h = hash_node::<Sha256Hasher>(&node, &cfg, RedactionMode::None).unwrap();
     assert_eq!(
         to_hex(&h),
         "fe05e3451d8ad6080dc529cb863916ecfd626425045d0c999a474630bb0c59a4"
@@ -1915,7 +2078,13 @@ fn spec_vector_v3_collection_list_of_messages() {
     let OwnedValue::Repeated(items) = &node.fields[&1] else {
         unreachable!()
     };
-    let levels = collection_levels_dyn(&Sha256Alg::new(), &cfg, &OwnedRepeated(items)).unwrap();
+    let levels = collection_levels_dyn(
+        &Sha256Alg::new(),
+        &cfg,
+        RedactionMode::None,
+        &OwnedRepeated(items),
+    )
+    .unwrap();
     assert_eq!(levels.shape().kind, LeafKind::Message);
     // 17 leaves -> 5 nodes -> 2 nodes -> the inner root.
     assert_eq!(
@@ -1924,6 +2093,7 @@ fn spec_vector_v3_collection_list_of_messages() {
     );
     assert_eq!(
         to_hex(&protoarc_rule::encode_list_root_block(
+            RedactionMode::None,
             LeafKind::Message,
             17,
             &levels.inner_root()
@@ -2112,7 +2282,7 @@ fn spec_vector_v3_lists_rederive_from_the_spec_preimages() {
             .collect(),
     );
     assert_eq!(
-        hash_node::<Sha256Hasher>(&node, &cfg).unwrap(),
+        hash_node::<Sha256Hasher>(&node, &cfg, RedactionMode::None).unwrap(),
         spec_list::parent(1, 65, root)
     );
     assert_eq!(to_hex(&root), V3_LIST_65_VALUES_ROOT);
@@ -2134,7 +2304,7 @@ fn spec_vector_v3_lists_rederive_from_the_spec_preimages() {
             .collect(),
     );
     assert_eq!(
-        hash_node::<Sha256Hasher>(&node, &cfg).unwrap(),
+        hash_node::<Sha256Hasher>(&node, &cfg, RedactionMode::None).unwrap(),
         spec_list::parent(1, 257, root)
     );
     assert_eq!(to_hex(&root), V3_LIST_257_MESSAGES_ROOT);
@@ -2144,7 +2314,7 @@ fn spec_vector_v3_lists_rederive_from_the_spec_preimages() {
     let (owned, encoded) = mixed_values();
     let root = spec_list::value_list_root(&encoded);
     assert_eq!(
-        hash_node::<Sha256Hasher>(&list_node(owned), &cfg).unwrap(),
+        hash_node::<Sha256Hasher>(&list_node(owned), &cfg, RedactionMode::None).unwrap(),
         spec_list::parent(1, encoded.len(), root)
     );
     assert_eq!(to_hex(&root), V3_LIST_MIXED_VALUES_ROOT);
@@ -2224,12 +2394,17 @@ fn spec_vector_v3_element_proof_from_the_spec_preimages_verifies() {
             unknown: Vec::new(),
         }],
     };
-    assert!(verify_proof(sha(parent), &proof, &cfg));
+    assert!(verify_proof(sha(parent), &proof, &cfg, RedactionMode::None));
 
     // Another value at index 40 does not verify.
     let mut wrong = proof.clone();
     wrong.value = int(41);
-    assert!(!verify_proof(sha(parent), &wrong, &cfg));
+    assert!(!verify_proof(
+        sha(parent),
+        &wrong,
+        &cfg,
+        RedactionMode::None
+    ));
 }
 
 #[test]
@@ -2242,7 +2417,7 @@ fn v3_decoder_refuses_an_inline_list_above_the_threshold() {
     }
     body.push(0);
     assert_eq!(
-        decode_node_body(NodeKind::Message, &body, Some(64)),
+        decode_node_body(NodeKind::Message, RedactionMode::None, &body, Some(64)),
         Err(RuleError::InvalidCollectionShape)
     );
     let mut block = b"PA3M".to_vec();
@@ -2257,7 +2432,7 @@ fn v3_decoder_refuses_an_inline_list_above_the_threshold() {
         body.extend(spec_list::int32(i));
     }
     body.push(0);
-    decode_node_body(NodeKind::Message, &body, Some(64)).unwrap();
+    decode_node_body(NodeKind::Message, RedactionMode::None, &body, Some(64)).unwrap();
 }
 
 #[test]
@@ -2267,7 +2442,7 @@ fn v3_decoder_refuses_a_collection_at_or_below_the_threshold_and_nested_collecti
     body.extend_from_slice(&[0u8; 32]);
     body.push(0);
     assert_eq!(
-        decode_node_body(NodeKind::Message, &body, Some(64)),
+        decode_node_body(NodeKind::Message, RedactionMode::None, &body, Some(64)),
         Err(RuleError::InvalidCollectionShape)
     );
     // A collection inside a repeated list is a nested collection.
@@ -2275,7 +2450,379 @@ fn v3_decoder_refuses_a_collection_at_or_below_the_threshold_and_nested_collecti
     body.extend_from_slice(&[0u8; 32]);
     body.push(0);
     assert_eq!(
-        decode_node_body(NodeKind::Message, &body, Some(64)),
+        decode_node_body(NodeKind::Message, RedactionMode::None, &body, Some(64)),
         Err(RuleError::NestedCollection)
     );
+}
+
+// ── core/E5.1.1: mode PLAIN_HASH and BLAKE3 ─────────────────────────────────────────
+
+/// `H(parts...)` under SHA-256 or BLAKE3, computed straight from the preimage.
+fn h(blake: bool, parts: &[&[u8]]) -> [u8; 32] {
+    if blake {
+        let mut x = blake3::Hasher::new();
+        for p in parts {
+            x.update(p);
+        }
+        *x.finalize().as_bytes()
+    } else {
+        let mut x = sha2::Sha256::new();
+        for p in parts {
+            x.update(p);
+        }
+        x.finalize().into()
+    }
+}
+
+fn ph_sample() -> OwnedNode {
+    let mut fields = BTreeMap::new();
+    fields.insert(1, OwnedValue::Scalar(Scalar::Int32(7)));
+    fields.insert(2, OwnedValue::String("0123456789abcdef".into()));
+    fields.insert(
+        3,
+        OwnedValue::Repeated(vec![
+            OwnedValue::Scalar(Scalar::Int32(1)),
+            OwnedValue::Scalar(Scalar::Int32(2)),
+        ]),
+    );
+    let mut map = BTreeMap::new();
+    map.insert(MapKey::from("a"), OwnedValue::Scalar(Scalar::Bool(true)));
+    fields.insert(4, OwnedValue::Map(map));
+    OwnedNode {
+        kind: NodeKind::Message,
+        fields,
+        unknown: Vec::new(),
+    }
+}
+
+/// The PLAIN_HASH digest of `ph_sample()` built from its preimages by hand (SPEC §4.4),
+/// independently of the encoder.
+fn ph_sample_by_hand(blake: bool) -> [u8; 32] {
+    let v = TAG_PH_VALUE;
+    let v1 = h(blake, &[v, &[0x02], &7i32.to_le_bytes()]);
+    let v2 = h(blake, &[v, &[0x0b, 16], b"0123456789abcdef"]);
+    let e1 = h(blake, &[v, &[0x02], &1i32.to_le_bytes()]);
+    let e2 = h(blake, &[v, &[0x02], &2i32.to_le_bytes()]);
+    // Each element and map value commits its kind beside its digest.
+    let v3 = h(blake, &[v, &[0x0e, 2], &[0x02], &e1, &[0x02], &e2]);
+    let val = h(blake, &[v, &[0x01, 1]]);
+    let entry = h(blake, &[TAG_PH_MAP_ENTRY, &[0x04, 1, b'a'], &[0x01], &val]);
+    let v4 = h(blake, &[v, &[0x0f, 1], &entry]);
+    h(
+        blake,
+        &[
+            TAG_PH_MESSAGE,
+            &[4],
+            &[1, 0x02],
+            &v1,
+            &[2, 0x0b],
+            &v2,
+            &[3, 0x0e],
+            &v3,
+            &[4, 0x0f],
+            &v4,
+            &[0],
+        ],
+    )
+}
+
+/// SPEC §5 vector 10: `ph_sample()` under PLAIN_HASH.
+const PH_SAMPLE_SHA256: &str = "a9d8c4a0a4715c1f14fe1cc0354c1c1a98fe7fd8709dbaa4b706954bd521af49";
+const PH_SAMPLE_BLAKE3: &str = "fda297174c30c323820df803f997cf3f17c3926bb6fdf710a98bf2a151d6d4ad";
+
+#[test]
+fn spec_vector_plain_hash_node_under_sha256_and_blake3() {
+    let cfg = ChunkTreeConfig::new(64, 64, 4).unwrap();
+    let node = ph_sample();
+    let sha = hash_node::<Sha256Hasher>(&node, &cfg, RedactionMode::PlainHash).unwrap();
+    let blake = hash_node::<Blake3Hasher>(&node, &cfg, RedactionMode::PlainHash).unwrap();
+    assert_eq!(sha, ph_sample_by_hand(false));
+    assert_eq!(blake, ph_sample_by_hand(true));
+    eprintln!(
+        "vector 10: sha256 {} blake3 {}",
+        to_hex(&sha),
+        to_hex(&blake)
+    );
+    assert_eq!(to_hex(&sha), PH_SAMPLE_SHA256);
+    assert_eq!(to_hex(&blake), PH_SAMPLE_BLAKE3);
+    // The dynamic hashers agree, and the two modes and two algorithms give four roots.
+    let dyn_blake =
+        hash_node_dyn(&Blake3Alg::new(), &cfg, RedactionMode::PlainHash, &node).unwrap();
+    assert_eq!(
+        dyn_blake,
+        TreeHash::with_algorithm_id(AlgorithmId::BLAKE3, blake)
+    );
+    let none = hash_node::<Sha256Hasher>(&node, &cfg, RedactionMode::None).unwrap();
+    let none_blake = hash_node::<Blake3Hasher>(&node, &cfg, RedactionMode::None).unwrap();
+    let all = [sha, blake, none, none_blake];
+    for i in 0..4 {
+        for j in i + 1..4 {
+            assert_ne!(all[i], all[j]);
+        }
+    }
+
+    // The stored block is `PH3M || body`, the same body as mode NONE's under a new magic, and
+    // verifies only as PLAIN_HASH.
+    let block = encode_node_block(&node_th(&node), &cfg, RedactionMode::PlainHash).unwrap();
+    let none_block = encode_node_block(&node_th(&node), &cfg, RedactionMode::None).unwrap();
+    assert_eq!(&block[..4], b"PH3M");
+    assert_eq!(&block[4..], &none_block[4..]);
+    assert_eq!(
+        verify_stored_block(
+            TreeHash::sha256(sha),
+            &block,
+            &Sha256Alg::new(),
+            RedactionMode::PlainHash
+        ),
+        Ok(NodeKind::Message)
+    );
+    assert_eq!(
+        verify_stored_block(
+            TreeHash::sha256(sha),
+            &block,
+            &Sha256Alg::new(),
+            RedactionMode::None
+        ),
+        Err(RuleError::RedactionModeMismatch {
+            expected: RedactionMode::None,
+            found: RedactionMode::PlainHash
+        })
+    );
+}
+
+fn node_th(node: &OwnedNode) -> OwnedNode {
+    OwnedNode {
+        kind: node.kind,
+        fields: node.fields.clone(),
+        unknown: node.unknown.clone(),
+    }
+}
+
+#[test]
+fn spec_vector_plain_hash_stubs_keep_the_digest() {
+    let cfg = ChunkTreeConfig::new(64, 64, 4).unwrap();
+    let sha_alg = Sha256Alg::new();
+    let blake_alg = Blake3Alg::new();
+    for blake in [false, true] {
+        let digest = |n: &OwnedNode| {
+            if blake {
+                hash_node::<Blake3Hasher>(n, &cfg, RedactionMode::PlainHash).unwrap()
+            } else {
+                hash_node::<Sha256Hasher>(n, &cfg, RedactionMode::PlainHash).unwrap()
+            }
+        };
+        let base = ph_sample();
+        let root = digest(&base);
+        let v = TAG_PH_VALUE;
+        // The whole string field, one list element, the whole list, the map value.
+        let mut a = ph_sample();
+        a.fields.insert(
+            2,
+            OwnedValue::Stub(
+                FieldKindTag::StringInline,
+                h(blake, &[v, &[0x0b, 16], b"0123456789abcdef"]),
+            ),
+        );
+        assert_eq!(digest(&a), root);
+        let mut b = ph_sample();
+        b.fields.insert(
+            3,
+            OwnedValue::Repeated(vec![
+                OwnedValue::Stub(
+                    FieldKindTag::Int32,
+                    h(blake, &[v, &[0x02], &1i32.to_le_bytes()]),
+                ),
+                OwnedValue::Scalar(Scalar::Int32(2)),
+            ]),
+        );
+        assert_eq!(digest(&b), root);
+        let mut map = BTreeMap::new();
+        map.insert(
+            MapKey::from("a"),
+            OwnedValue::Stub(FieldKindTag::Bool, h(blake, &[v, &[0x01, 1]])),
+        );
+        let mut c = ph_sample();
+        c.fields.insert(4, OwnedValue::Map(map));
+        assert_eq!(digest(&c), root);
+        // A wrong kind on a stub changes the digest: the kind is committed, at a field
+        // entry, at a list element and at a map value.
+        let mut d = ph_sample();
+        d.fields.insert(
+            2,
+            OwnedValue::Stub(
+                FieldKindTag::BytesInline,
+                h(blake, &[v, &[0x0b, 16], b"0123456789abcdef"]),
+            ),
+        );
+        assert_ne!(digest(&d), root);
+        let mut e = ph_sample();
+        e.fields.insert(
+            3,
+            OwnedValue::Repeated(vec![
+                OwnedValue::Stub(
+                    FieldKindTag::Int64,
+                    h(blake, &[v, &[0x02], &1i32.to_le_bytes()]),
+                ),
+                OwnedValue::Scalar(Scalar::Int32(2)),
+            ]),
+        );
+        assert_ne!(digest(&e), root, "a list element stub's kind is committed");
+        let mut map = BTreeMap::new();
+        map.insert(
+            MapKey::from("a"),
+            OwnedValue::Stub(FieldKindTag::Int32, h(blake, &[v, &[0x01, 1]])),
+        );
+        let mut f = ph_sample();
+        f.fields.insert(4, OwnedValue::Map(map));
+        assert_ne!(digest(&f), root, "a map value stub's kind is committed");
+        // A value whose digest is its bare payload digest (`0x0A`, `0x0C`, `0x0D`) cannot be
+        // relabelled either: a stored message element rewritten as `BytesTree` (the same 32
+        // bytes after another kind byte) no longer verifies.
+        let mut m = ph_sample();
+        m.fields.insert(
+            3,
+            OwnedValue::Repeated(vec![OwnedValue::MessageDigest([9; 32])]),
+        );
+        let block = encode_node_block(&m, &cfg, RedactionMode::PlainHash).unwrap();
+        let at = block
+            .windows(33)
+            .position(|w| w[0] == 0x0d && w[1..] == [9; 32])
+            .unwrap();
+        let mut relabelled = block.clone();
+        relabelled[at] = FieldKindTag::BytesTree as u8;
+        let (alg, expected): (&dyn HasherAlg, TreeHash) = if blake {
+            (
+                &blake_alg,
+                TreeHash::with_algorithm_id(AlgorithmId::BLAKE3, digest(&m)),
+            )
+        } else {
+            (&sha_alg, TreeHash::sha256(digest(&m)))
+        };
+        assert_eq!(
+            verify_stored_block(expected, &block, alg, RedactionMode::PlainHash),
+            Ok(NodeKind::Message)
+        );
+        assert_eq!(
+            verify_stored_block(expected, &relabelled, alg, RedactionMode::PlainHash),
+            Err(RuleError::BlockDigestMismatch),
+            "a message element relabelled as BytesTree keeps its digest"
+        );
+    }
+    // Mode NONE refuses the same stub by name.
+    let mut a = ph_sample();
+    a.fields
+        .insert(2, OwnedValue::Stub(FieldKindTag::StringInline, [0; 32]));
+    assert_eq!(
+        hash_node::<Sha256Hasher>(&a, &cfg, RedactionMode::None),
+        Err(RuleError::StubRefused {
+            mode: RedactionMode::None,
+            kind: FieldKindTag::StringInline as u8
+        })
+    );
+}
+
+/// A mode `PLAIN_HASH` map body whose keys are out of order or repeated has no digest
+/// (SPEC §4.4): a map proof cannot show a key appears once, so the hasher refuses such a
+/// body rather than commit two values for one key.
+#[test]
+fn plain_hash_map_keys_must_ascend_to_be_hashed() {
+    let sha = Sha256Alg::new();
+    // `PH3M || 1 field: 4 -> map of 2 entries (string keys, bool values) || no unknowns`.
+    let block = |k0: u8, k1: u8| {
+        let mut b = b"PH3M".to_vec();
+        b.extend_from_slice(&[1, 4, 0x0f, 2, 0x04, 1, k0, 0x01, 1, 0x04, 1, k1, 0x01, 0, 0]);
+        b
+    };
+    let anything = TreeHash::sha256([0; 32]);
+    let check = |b: &[u8]| verify_stored_block(anything, b, &sha, RedactionMode::PlainHash);
+    assert_eq!(
+        check(&block(b'a', b'b')),
+        Err(RuleError::BlockDigestMismatch)
+    );
+    assert_eq!(
+        check(&block(b'b', b'a')),
+        Err(RuleError::NonAscendingMapKey)
+    );
+    assert_eq!(
+        check(&block(b'a', b'a')),
+        Err(RuleError::NonAscendingMapKey)
+    );
+}
+
+/// SPEC §5 vector 11: `{ 1: [int32 0, 1, ..., 16] }` under PLAIN_HASH, a list collection
+/// whose chunk leaves are over their elements' digests.
+const PH_LIST_SHA256: &str = "44a3d84a26cd5bf240ee4811db7e328e122a00cb284134ce9ba4e943f3dafddd";
+const PH_LIST_BLAKE3: &str = "bec5c93f404bd3ef5e002c08334d1260ba2717efb3e758cc1865169872a6474b";
+
+#[test]
+fn spec_vector_plain_hash_list_collection() {
+    let cfg = ChunkTreeConfig::new(64, 64, 4).unwrap();
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        1,
+        OwnedValue::Repeated(
+            (0..17)
+                .map(|i| OwnedValue::Scalar(Scalar::Int32(i)))
+                .collect(),
+        ),
+    );
+    let node = OwnedNode {
+        kind: NodeKind::Message,
+        fields,
+        unknown: Vec::new(),
+    };
+    let mut got = Vec::new();
+    for blake in [false, true] {
+        let e: Vec<[u8; 32]> = (0..17i32)
+            .map(|i| h(blake, &[TAG_PH_VALUE, &[0x02], &i.to_le_bytes()]))
+            .collect();
+        // Each chunk element commits its kind (`0x02` Int32) beside its digest.
+        let mut leaf0: Vec<&[u8]> = vec![TAG_PH_LIST_CHUNK, &[16]];
+        for d in &e[..16] {
+            leaf0.push(&[0x02]);
+            leaf0.push(d.as_slice());
+        }
+        let leaf0 = h(blake, &leaf0);
+        let leaf1 = h(blake, &[TAG_PH_LIST_CHUNK, &[1], &[0x02], &e[16]]);
+        let inner = h(blake, &[TAG_PH_LIST_NODE, &[2], &leaf0, &leaf1]);
+        let list_root = h(blake, &[TAG_PH_LIST_ROOT, &[2, 17], &inner]);
+        let v = h(blake, &[TAG_PH_VALUE, &[0x10, 17], &list_root]);
+        let expected = h(blake, &[TAG_PH_MESSAGE, &[1, 1, 0x10], &v, &[0]]);
+        let actual = if blake {
+            hash_node::<Blake3Hasher>(&node, &cfg, RedactionMode::PlainHash).unwrap()
+        } else {
+            hash_node::<Sha256Hasher>(&node, &cfg, RedactionMode::PlainHash).unwrap()
+        };
+        assert_eq!(actual, expected);
+        got.push(to_hex(&actual));
+        // A stub of element 16 keeps the digest; the same stub with another kind does not.
+        let hash = |n: &OwnedNode| {
+            if blake {
+                hash_node::<Blake3Hasher>(n, &cfg, RedactionMode::PlainHash).unwrap()
+            } else {
+                hash_node::<Sha256Hasher>(n, &cfg, RedactionMode::PlainHash).unwrap()
+            }
+        };
+        let with_last = |kind: FieldKindTag| {
+            let mut items: Vec<OwnedValue> = (0..16)
+                .map(|i| OwnedValue::Scalar(Scalar::Int32(i)))
+                .collect();
+            items.push(OwnedValue::Stub(kind, e[16]));
+            let mut fields = BTreeMap::new();
+            fields.insert(1, OwnedValue::Repeated(items));
+            OwnedNode {
+                kind: NodeKind::Message,
+                fields,
+                unknown: Vec::new(),
+            }
+        };
+        assert_eq!(hash(&with_last(FieldKindTag::Int32)), expected);
+        assert_ne!(
+            hash(&with_last(FieldKindTag::Uint32)),
+            expected,
+            "a chunk element stub's kind is committed"
+        );
+    }
+    eprintln!("vector 11: {got:?}");
+    assert_eq!(got, [PH_LIST_SHA256, PH_LIST_BLAKE3]);
 }

@@ -10,8 +10,8 @@ use thiserror::Error;
 
 use protoarc_rule::{
     ChunkTreeConfig, FieldVisitor, HasherAlg, MapEntryVisitor, MapKey, MapKeyRef, MapView,
-    NodeKind, NodeView, RepeatedView, RuleError, Scalar, Sha256Alg, TreeHash, UnknownField,
-    UnknownVisitor, ValueVisitor, WireType, hash_node_dyn,
+    NodeKind, NodeView, RedactionMode, RepeatedView, RuleError, Scalar, Sha256Alg, TreeHash,
+    UnknownField, UnknownVisitor, ValueVisitor, WireType, hash_node_dyn,
 };
 use protoarc_tree::{FieldValue, NodeRef, ProtoArc, ProtoNode, provisional_chunk_config};
 
@@ -57,6 +57,8 @@ pub enum WireError {
     Scheme(#[from] SchemeError),
     #[error("tree-hash rule error: {0}")]
     Rule(#[from] RuleError),
+    #[error("tree error: {0}")]
+    Arc(#[from] protoarc_tree::ArcError),
 }
 
 /// Validation mode for the single-pass descriptor-guided wire decoder and one-pass rooter.
@@ -67,24 +69,36 @@ pub(crate) enum DecodeMode {
     CosmosAdr027,
 }
 
-/// Descriptor-guided protobuf wire decoding.
-pub fn from_wire(desc: &MessageDescriptor, bytes: &[u8]) -> Result<ProtoArc, WireError> {
+/// Descriptor-guided protobuf wire decoding into an arc of redaction `mode`.
+pub fn from_wire(
+    desc: &MessageDescriptor,
+    bytes: &[u8],
+    redaction: RedactionMode,
+) -> Result<ProtoArc, WireError> {
     let node = decode_message(desc, bytes, 0, DecodeMode::Exact, 0)?;
-    Ok(ProtoArc::from_node(Arc::new(node)))
+    in_mode(ProtoArc::from_node(Arc::new(node)), redaction)
 }
 
-/// Verify `bytes` against `scheme` for `desc`, then decode into a [`ProtoArc`].
+/// Verify `bytes` against `scheme` for `desc`, then decode into a [`ProtoArc`] of redaction
+/// `mode`.
 pub fn from_wire_with_scheme(
     scheme: &dyn EncodingScheme,
     desc: &MessageDescriptor,
     bytes: &[u8],
+    redaction: RedactionMode,
 ) -> Result<ProtoArc, WireError> {
     if let Some(mode) = builtin_mode_for_scheme(scheme) {
         let node = decode_message(desc, bytes, 0, mode, 0)?;
-        return Ok(ProtoArc::from_node(Arc::new(node)));
+        return in_mode(ProtoArc::from_node(Arc::new(node)), redaction);
     }
     scheme.check(desc, bytes)?;
-    from_wire(desc, bytes)
+    from_wire(desc, bytes, redaction)
+}
+
+/// The decoder builds mode `NONE` nodes; an arc of another mode is rebuilt from them (the
+/// decoded tree is all hot, so the rebuild cannot meet a cold value or a stub).
+fn in_mode(arc: ProtoArc, redaction: RedactionMode) -> Result<ProtoArc, WireError> {
+    Ok(arc.rebuilt_in(redaction)?)
 }
 
 /// Encode a [`ProtoArc`] into protobuf wire bytes according to `scheme` and `desc`.
@@ -107,7 +121,7 @@ fn builtin_mode_for_scheme(scheme: &dyn EncodingScheme) -> Option<DecodeMode> {
 
 /// Decode raw protobuf wire bytes **without** a schema descriptor: every field is captured
 /// losslessly as an [`UnknownField`] in wire order so [`to_wire_raw`] round-trips them.
-pub fn from_wire_raw(mut input: &[u8]) -> Result<ProtoArc, WireError> {
+pub fn from_wire_raw(mut input: &[u8], redaction: RedactionMode) -> Result<ProtoArc, WireError> {
     let mut unknown = Vec::new();
     while !input.is_empty() {
         let (tag, _) = read_varint(&mut input)?;
@@ -120,7 +134,7 @@ pub fn from_wire_raw(mut input: &[u8]) -> Result<ProtoArc, WireError> {
             raw_bytes: payload.to_vec(),
         });
     }
-    Ok(ProtoArc::new(BTreeMap::new(), unknown))
+    Ok(ProtoArc::new(redaction, BTreeMap::new(), unknown))
 }
 
 /// Re-encode an unknown-only raw [`ProtoArc`] back into protobuf wire bytes.
@@ -153,37 +167,59 @@ pub(crate) fn encode_tag(field_number: u32, wire_type: WireType, out: &mut Vec<u
 
 // ── One-pass raw-bytes + MessageDescriptor v3 root computation ──────────────
 
-/// Compute the SHA-256 structural [`TreeHash`] directly from raw wire bytes and `desc`
-/// without allocating a `ProtoNode` tree (bit-exact with `from_wire(desc, bytes)?.tree_hash()`).
-pub fn root_from_wire(desc: &MessageDescriptor, bytes: &[u8]) -> Result<TreeHash, WireError> {
-    root_from_wire_with(desc, bytes, &Sha256Alg::new(), &provisional_chunk_config())
+/// Compute the SHA-256 structural [`TreeHash`] of a redaction `mode` tree directly from raw
+/// wire bytes and `desc` without allocating a `ProtoNode` tree (bit-exact with
+/// `from_wire(desc, bytes, mode)?.tree_hash()`).
+pub fn root_from_wire(
+    desc: &MessageDescriptor,
+    bytes: &[u8],
+    redaction: RedactionMode,
+) -> Result<TreeHash, WireError> {
+    root_from_wire_with(
+        desc,
+        bytes,
+        &Sha256Alg::new(),
+        &provisional_chunk_config(),
+        redaction,
+    )
 }
 
-/// Compute the structural [`TreeHash`] under `alg` and `chunk_cfg` directly from raw wire
-/// bytes and `desc` without allocating a `ProtoNode` tree.
+/// Compute the structural [`TreeHash`] of a redaction `mode` tree under `alg` and
+/// `chunk_cfg` directly from raw wire bytes and `desc` without allocating a `ProtoNode` tree.
 pub fn root_from_wire_with(
     desc: &MessageDescriptor,
     bytes: &[u8],
     alg: &dyn HasherAlg,
     chunk_cfg: &ChunkTreeConfig,
+    redaction: RedactionMode,
 ) -> Result<TreeHash, WireError> {
-    let mut roots = roots_from_wire(desc, bytes, &[alg], chunk_cfg)?;
+    let mut roots = roots_from_wire(desc, bytes, &[alg], chunk_cfg, redaction)?;
     Ok(roots.pop().expect("single algorithm root"))
 }
 
-/// Compute one structural [`TreeHash`] per algorithm in `algs` in a single wire scan
-/// without allocating a `ProtoNode` tree.
+/// Compute one structural [`TreeHash`] of a redaction `mode` tree per algorithm in `algs`
+/// in a single wire scan without allocating a `ProtoNode` tree.
 pub fn roots_from_wire(
     desc: &MessageDescriptor,
     bytes: &[u8],
     algs: &[&dyn HasherAlg],
     chunk_cfg: &ChunkTreeConfig,
+    redaction: RedactionMode,
 ) -> Result<Vec<TreeHash>, WireError> {
     chunk_cfg.validate()?;
     if algs.is_empty() {
         return Ok(Vec::new());
     }
-    hash_wire_slices(desc, &[bytes], 0, DecodeMode::Exact, algs, chunk_cfg, 0)
+    hash_wire_slices(
+        desc,
+        &[bytes],
+        0,
+        DecodeMode::Exact,
+        algs,
+        chunk_cfg,
+        redaction,
+        0,
+    )
 }
 
 /// Verify `bytes` against `scheme` and compute one [`TreeHash`] per algorithm in `algs`
@@ -194,6 +230,7 @@ pub fn root_from_wire_with_scheme(
     bytes: &[u8],
     algs: &[&dyn HasherAlg],
     chunk_cfg: &ChunkTreeConfig,
+    redaction: RedactionMode,
 ) -> Result<Vec<TreeHash>, WireError> {
     chunk_cfg.validate()?;
     if let Some(mode) = builtin_mode_for_scheme(scheme) {
@@ -202,10 +239,10 @@ pub fn root_from_wire_with_scheme(
             validate_message_wire(desc, bytes, mode)?;
             return Ok(Vec::new());
         }
-        return hash_wire_slices(desc, &[bytes], 0, mode, algs, chunk_cfg, 0);
+        return hash_wire_slices(desc, &[bytes], 0, mode, algs, chunk_cfg, redaction, 0);
     }
     scheme.check(desc, bytes)?;
-    roots_from_wire(desc, bytes, algs, chunk_cfg)
+    roots_from_wire(desc, bytes, algs, chunk_cfg, redaction)
 }
 
 enum ScannedField<'a> {
@@ -409,6 +446,7 @@ impl MapView<TreeHash> for WireMapView<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hash_wire_slices<'a>(
     desc: &MessageDescriptor,
     slices: &[&'a [u8]],
@@ -416,10 +454,11 @@ fn hash_wire_slices<'a>(
     mode: DecodeMode,
     algs: &[&dyn HasherAlg],
     chunk_cfg: &ChunkTreeConfig,
+    redaction: RedactionMode,
     depth: usize,
 ) -> Result<Vec<TreeHash>, WireError> {
     let slice_pairs: Vec<(&'a [u8], usize)> = slices.iter().map(|&s| (s, base_offset)).collect();
-    hash_wire_slice_pairs(desc, &slice_pairs, mode, algs, chunk_cfg, depth)
+    hash_wire_slice_pairs(desc, &slice_pairs, mode, algs, chunk_cfg, redaction, depth)
 }
 
 fn hash_wire_slice_pairs(
@@ -428,6 +467,7 @@ fn hash_wire_slice_pairs(
     mode: DecodeMode,
     algs: &[&dyn HasherAlg],
     chunk_cfg: &ChunkTreeConfig,
+    redaction: RedactionMode,
     depth: usize,
 ) -> Result<Vec<TreeHash>, WireError> {
     let (scanned_fields, unknowns) = scan_wire_slices(desc, slices, mode, depth)?;
@@ -454,6 +494,7 @@ fn hash_wire_slice_pairs(
                     mode,
                     algs,
                     chunk_cfg,
+                    redaction,
                     depth + 1,
                 )?;
                 hashed_fields.insert(num, HashedWireField::Message(child_hashes));
@@ -486,6 +527,7 @@ fn hash_wire_slice_pairs(
                             mode,
                             algs,
                             chunk_cfg,
+                            redaction,
                             depth + 1,
                         )?);
                     }
@@ -511,6 +553,7 @@ fn hash_wire_slice_pairs(
                                         mode,
                                         algs,
                                         chunk_cfg,
+                                        redaction,
                                         depth + 1,
                                     )?
                                 } else {
@@ -520,6 +563,7 @@ fn hash_wire_slice_pairs(
                                         mode,
                                         algs,
                                         chunk_cfg,
+                                        redaction,
                                         depth + 2,
                                     )?
                                 };
@@ -541,7 +585,7 @@ fn hash_wire_slice_pairs(
             unknowns: &unknowns,
             alg_idx,
         };
-        roots.push(hash_node_dyn(alg, chunk_cfg, &view)?);
+        roots.push(hash_node_dyn(alg, chunk_cfg, redaction, &view)?);
     }
     Ok(roots)
 }
@@ -1485,7 +1529,8 @@ impl MessageAcc {
                 }
             }
         }
-        ProtoNode::new_with_kind(NodeKind::Message, fields, self.unknown)
+        // Decoding builds mode NONE nodes; `from_wire` rebuilds them in the arc's mode.
+        ProtoNode::new_with_kind(NodeKind::Message, RedactionMode::None, fields, self.unknown)
     }
 }
 
@@ -2212,7 +2257,7 @@ fn decode_map_entry(
     let value = match val_kind {
         Kind::Message(_) => match val_msg {
             Some(sub) => FieldValue::Message(NodeRef::hot(sub.into_node())),
-            None => FieldValue::Message(NodeRef::hot(ProtoNode::empty())),
+            None => FieldValue::Message(NodeRef::hot(ProtoNode::empty(RedactionMode::None))),
         },
         _ => val_non_msg.unwrap_or_else(|| default_field_value(&val_kind)),
     };
@@ -2232,7 +2277,9 @@ fn default_field_value(kind: &Kind) -> FieldValue {
         Kind::Enum(_) => FieldValue::Scalar(Scalar::Enum(0)),
         Kind::String => FieldValue::string(""),
         Kind::Bytes => FieldValue::Bytes(Bytes::new()),
-        Kind::Message(_) => FieldValue::Message(NodeRef::hot(ProtoNode::empty())),
+        Kind::Message(_) => {
+            FieldValue::Message(NodeRef::hot(ProtoNode::empty(RedactionMode::None)))
+        }
         _ => FieldValue::Bytes(Bytes::new()),
     }
 }

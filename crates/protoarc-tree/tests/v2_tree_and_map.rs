@@ -9,7 +9,7 @@ use protoarc_rule::{
 use protoarc_tree::{
     ArcError, BlockStore, ColdRef, DecodeOptions, EditOp, FieldDiff, FieldEdit, FieldMask,
     FieldPath, FieldValue, MapKey, MemStore, MerkleCollection, MerkleMap, NodeRef, PathStep,
-    ProtoArc, ProtoNode, Scalar, decode_node_block, decode_node_block_with_config,
+    ProtoArc, ProtoNode, RedactionMode, Scalar, decode_node_block, decode_node_block_with_config,
     encode_node_block, encode_node_block_with, verify_and_update_batch,
     verify_and_update_keyed_map, verify_and_update_root, verify_keyed_map_absence,
     verify_keyed_map_inclusion, verify_map_field_absence, verify_proof,
@@ -83,12 +83,12 @@ fn multi_algorithm_on_demand_cache_cold_ref_and_project_with() {
 
     let mut child_f = BTreeMap::new();
     child_f.insert(1, FieldValue::string("child-value"));
-    let child = ProtoNode::new(child_f, vec![]);
+    let child = ProtoNode::new(RedactionMode::None, child_f, vec![]);
 
     let mut root_f = BTreeMap::new();
     root_f.insert(1, FieldValue::Scalar(Scalar::Int32(7)));
     root_f.insert(2, FieldValue::Message(NodeRef::hot(child)));
-    let arc = ProtoArc::new(root_f, vec![]);
+    let arc = ProtoArc::new(RedactionMode::None, root_f, vec![]);
 
     // Lazy: neither SHA-256 nor Alt has run yet on construction!
     assert_eq!(alt.calls.load(Ordering::Relaxed), 0);
@@ -136,6 +136,7 @@ fn multi_algorithm_on_demand_cache_cold_ref_and_project_with() {
 
     // Single-algorithm ColdRef returns MissingAlgorithmHash for another algorithm.
     let single_cold = ProtoArc::new(
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::Message(NodeRef::cold(h_sha)))]),
         vec![],
     );
@@ -156,8 +157,14 @@ fn large_bytes_and_string_chunk_tree_dehydrate_from_cold_and_hydrate_path() {
     fields.insert(2, FieldValue::bytes(&big_bytes));
     fields.insert(3, FieldValue::string(&big_string));
 
-    let node = ProtoNode::with_chunk_config(protoarc_tree::NodeKind::Message, fields, vec![], cfg)
-        .unwrap();
+    let node = ProtoNode::with_chunk_config(
+        protoarc_tree::NodeKind::Message,
+        RedactionMode::None,
+        fields,
+        vec![],
+        cfg,
+    )
+    .unwrap();
     let arc = ProtoArc::from_node(Arc::new(node));
 
     let store = MemStore::new();
@@ -168,8 +175,14 @@ fn large_bytes_and_string_chunk_tree_dehydrate_from_cold_and_hydrate_path() {
     let alt_root = roots[&alt.algorithm_id()];
 
     // Loading from cold keeps large Bytes/String as ColdBytes/ColdString!
-    let cold_sha =
-        ProtoArc::from_cold_with_alg(sha_root, &sha, &store, &DecodeOptions::untrusted()).unwrap();
+    let cold_sha = ProtoArc::from_cold_with_alg(
+        sha_root,
+        &sha,
+        &store,
+        &DecodeOptions::untrusted(),
+        RedactionMode::None,
+    )
+    .unwrap();
     assert_eq!(cold_sha.tree_hash(), sha_root);
     assert!(matches!(
         cold_sha.get(&FieldPath::fields(&[2])).unwrap(),
@@ -199,8 +212,14 @@ fn large_bytes_and_string_chunk_tree_dehydrate_from_cold_and_hydrate_path() {
     ));
 
     // Hydrating field 3 under Alt algorithm restores exact String and preserves Alt root!
-    let cold_alt =
-        ProtoArc::from_cold_with_alg(alt_root, &alt, &store, &DecodeOptions::untrusted()).unwrap();
+    let cold_alt = ProtoArc::from_cold_with_alg(
+        alt_root,
+        &alt,
+        &store,
+        &DecodeOptions::untrusted(),
+        RedactionMode::None,
+    )
+    .unwrap();
     let hyd_str = cold_alt
         .hydrate_path_with_alg(
             &FieldPath::fields(&[3]),
@@ -227,17 +246,18 @@ fn untrusted_load_verifies_message_block_body_directly_before_decode() {
         .put(fake_hash, Arc::from(bad_order_block.clone()))
         .unwrap();
     assert!(matches!(
-        ProtoArc::from_cold(fake_hash, &store),
+        ProtoArc::from_cold(fake_hash, &store, RedactionMode::None),
         Err(ArcError::CorruptBlock { expected, .. }) if expected == fake_hash
     ));
     // Trusted mode skips hash check and still rejects descending fields on decode!
     assert!(matches!(
-        ProtoArc::from_cold_with(fake_hash, &store, &DecodeOptions::trusted()),
+        ProtoArc::from_cold_with(fake_hash, &store, &DecodeOptions::trusted(), RedactionMode::None),
         Err(ArcError::DecodeBlock(msg)) if msg.contains("strictly ascending")
     ));
 
     // Also verify encode_node_block / decode_node_block roundtrip.
     let node = ProtoNode::new(
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::Scalar(Scalar::Int32(99)))]),
         vec![],
     );
@@ -258,18 +278,24 @@ fn merkle_map_order_independent_sharing_proofs_absence_and_witnesses() {
     // Insertion order independence
     let mut m1 = MerkleMap::empty();
     for i in 0..40i64 {
-        m1 = m1.insert(MapKey::Int(i), FieldValue::Scalar(Scalar::Int64(i * 10)));
+        m1 = m1
+            .insert(MapKey::Int(i), FieldValue::Scalar(Scalar::Int64(i * 10)))
+            .unwrap();
     }
     let mut m2 = MerkleMap::empty();
     for i in (0..40i64).rev() {
-        m2 = m2.insert(MapKey::Int(i), FieldValue::Scalar(Scalar::Int64(i * 10)));
+        m2 = m2
+            .insert(MapKey::Int(i), FieldValue::Scalar(Scalar::Int64(i * 10)))
+            .unwrap();
     }
     assert_eq!(m1.len(), 40);
     assert_eq!(m1.tree_hash(), m2.tree_hash());
     assert_eq!(m1, m2);
 
     // Removing keys restores exact prior root hash
-    let m1_plus = m1.insert(MapKey::Int(999), FieldValue::Scalar(Scalar::Int64(9990)));
+    let m1_plus = m1
+        .insert(MapKey::Int(999), FieldValue::Scalar(Scalar::Int64(9990)))
+        .unwrap();
     assert_eq!(
         m1_plus.remove(&MapKey::Int(999)).tree_hash(),
         m1.tree_hash()
@@ -288,7 +314,9 @@ fn merkle_map_order_independent_sharing_proofs_absence_and_witnesses() {
         .unwrap();
     let expected = m1
         .insert(MapKey::Int(5), FieldValue::Scalar(Scalar::Int64(555)))
+        .unwrap()
         .insert(MapKey::Int(100), FieldValue::Scalar(Scalar::Int64(1000)))
+        .unwrap()
         .remove(&MapKey::Int(12));
     assert_eq!(m1_batch.tree_hash(), expected.tree_hash());
     assert_eq!(
@@ -320,6 +348,7 @@ fn merkle_map_order_independent_sharing_proofs_absence_and_witnesses() {
     assert_eq!(
         next_root,
         m1.insert(MapKey::Int(7), FieldValue::Scalar(Scalar::Int64(777)))
+            .unwrap()
             .tree_hash()
     );
 
@@ -329,6 +358,7 @@ fn merkle_map_order_independent_sharing_proofs_absence_and_witnesses() {
 
     // ProtoArc map absence & update witnesses
     let sub = ProtoNode::new(
+        RedactionMode::None,
         BTreeMap::from([(
             1,
             FieldValue::map(BTreeMap::from([
@@ -339,6 +369,7 @@ fn merkle_map_order_independent_sharing_proofs_absence_and_witnesses() {
         vec![],
     );
     let arc = ProtoArc::new(
+        RedactionMode::None,
         BTreeMap::from([
             (1, FieldValue::Scalar(Scalar::Int32(5))),
             (2, FieldValue::Message(NodeRef::hot(sub))),
@@ -389,19 +420,22 @@ fn merkle_map_order_independent_sharing_proofs_absence_and_witnesses() {
     let alt = CountingAlg::new();
     let col = MerkleCollection::from_leaves(vec![
         ProtoNode::new(
+            RedactionMode::None,
             BTreeMap::from([(1, FieldValue::Scalar(Scalar::Int32(1)))]),
             vec![],
         ),
         ProtoNode::new(
+            RedactionMode::None,
             BTreeMap::from([(1, FieldValue::Scalar(Scalar::Int32(2)))]),
             vec![],
         ),
-    ]);
+    ])
+    .unwrap();
     assert_eq!(col.root_hash(&sha).unwrap(), col.tree_hash());
     let alt_col_root = col.root_hash(&alt).unwrap();
     assert_ne!(alt_col_root, col.tree_hash());
     let p0 = arc.prove(&FieldPath::fields(&[2, 1])).unwrap();
-    assert!(verify_proof(arc.tree_hash(), &p0));
+    assert!(verify_proof(arc.tree_hash(), &p0, RedactionMode::None));
 }
 
 #[cfg(feature = "mmap")]
@@ -419,10 +453,15 @@ fn mmap_slab_push_bytes_with_agrees_with_protonode_chunk_tree() {
     let frozen = slab.leaf(r).unwrap();
 
     let node = ProtoNode::new(
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::frozen_bytes(frozen.clone()))]),
         vec![],
     );
-    let node_inline = ProtoNode::new(BTreeMap::from([(1, FieldValue::bytes(&payload))]), vec![]);
+    let node_inline = ProtoNode::new(
+        RedactionMode::None,
+        BTreeMap::from([(1, FieldValue::bytes(&payload))]),
+        vec![],
+    );
     assert_eq!(node.tree_hash(), node_inline.tree_hash());
     assert_eq!(frozen.tree_hash(), protoarc_tree::hash_bytes_leaf(&payload));
 }
@@ -438,6 +477,7 @@ fn bug1_repeated_and_map_cold_bytes_and_string_use_active_hasher_alg() {
 
     let hot = ProtoNode::with_chunk_config(
         protoarc_tree::NodeKind::Message,
+        RedactionMode::None,
         BTreeMap::from([
             (1, FieldValue::repeated(vec![FieldValue::bytes(&big_bytes)])),
             (
@@ -463,6 +503,7 @@ fn bug1_repeated_and_map_cold_bytes_and_string_use_active_hasher_alg() {
         &store,
         &DecodeOptions::untrusted(),
         cfg,
+        RedactionMode::None,
     )
     .unwrap();
     let encoded_alt = encode_node_block_with(&alt2, cold_alt.root()).unwrap();
@@ -485,6 +526,7 @@ fn bug1_repeated_and_map_cold_bytes_and_string_use_active_hasher_alg() {
 
     let multi_cold = ProtoNode::with_chunk_config(
         protoarc_tree::NodeKind::Message,
+        RedactionMode::None,
         BTreeMap::from([
             (
                 1,
@@ -524,7 +566,8 @@ fn bug2_merkle_map_witness_update_2_to_1_and_3_to_2_colliding_prefix_removals() 
     let m2 = MerkleMap::from_entries([
         (MapKey::Int(1), FieldValue::Scalar(Scalar::Int64(10))),
         (MapKey::Int(2), FieldValue::Scalar(Scalar::Int64(20))),
-    ]);
+    ])
+    .unwrap();
     let w2 = m2.witness_update(&MapKey::Int(2), None, &sha).unwrap();
     assert_eq!(
         verify_and_update_keyed_map(m2.tree_hash(), &w2).unwrap(),
@@ -563,7 +606,8 @@ fn bug2_merkle_map_witness_update_2_to_1_and_3_to_2_colliding_prefix_removals() 
         (k_a.clone(), FieldValue::Scalar(Scalar::Int64(1))),
         (k_b.clone(), FieldValue::Scalar(Scalar::Int64(2))),
         (k_c.clone(), FieldValue::Scalar(Scalar::Int64(3))),
-    ]);
+    ])
+    .unwrap();
     let w3_b = m3.witness_update(&k_b, None, &sha).unwrap();
     assert_eq!(
         verify_and_update_keyed_map(m3.tree_hash(), &w3_b).unwrap(),
@@ -589,7 +633,8 @@ fn bug2_merkle_map_witness_update_2_to_1_and_3_to_2_colliding_prefix_removals() 
         (k_a.clone(), FieldValue::Scalar(Scalar::Int64(1))),
         (k_b2.clone(), FieldValue::Scalar(Scalar::Int64(2))),
         (k_c.clone(), FieldValue::Scalar(Scalar::Int64(3))),
-    ]);
+    ])
+    .unwrap();
     let w3_deep = m3_deep.witness_update(&k_b2, None, &sha).unwrap();
     assert_eq!(
         verify_and_update_keyed_map(m3_deep.tree_hash(), &w3_deep).unwrap(),
@@ -607,6 +652,7 @@ fn bug3_custom_chunk_config_from_cold_hydrate_fork_and_redehydrate() {
     let b300 = vec![0x77u8; 300];
     let node = ProtoNode::with_chunk_config(
         protoarc_tree::NodeKind::Message,
+        RedactionMode::None,
         BTreeMap::from([
             (1, FieldValue::bytes(&b32)),
             (2, FieldValue::bytes(&b300)),
@@ -631,8 +677,14 @@ fn bug3_custom_chunk_config_from_cold_hydrate_fork_and_redehydrate() {
     assert_eq!(decoded.tree_hash(), sha_root);
 
     // Load with custom config, hydrate fields 1 & 2, verify alt2 matches, fork field 3, re-dehydrate.
-    let cold = ProtoArc::from_cold_with_config(sha_root, &store1, &DecodeOptions::untrusted(), cfg)
-        .unwrap();
+    let cold = ProtoArc::from_cold_with_config(
+        sha_root,
+        &store1,
+        &DecodeOptions::untrusted(),
+        cfg,
+        RedactionMode::None,
+    )
+    .unwrap();
     assert_eq!(cold.root().chunk_config(), &cfg);
     let hyd1 = cold
         .hydrate_path_with_config(
@@ -669,8 +721,14 @@ fn bug3_custom_chunk_config_from_cold_hydrate_fork_and_redehydrate() {
 
     let store2 = MemStore::new();
     let root2 = forked.dehydrate(&store2).unwrap();
-    let reloaded =
-        ProtoArc::from_cold_with_config(root2, &store2, &DecodeOptions::untrusted(), cfg).unwrap();
+    let reloaded = ProtoArc::from_cold_with_config(
+        root2,
+        &store2,
+        &DecodeOptions::untrusted(),
+        cfg,
+        RedactionMode::None,
+    )
+    .unwrap();
     let rehydrated = reloaded
         .hydrate_path_with_config(
             &FieldPath::fields(&[2]),
@@ -692,6 +750,7 @@ fn bug4_witness_batch_matches_fork_across_sequential_same_field_edits() {
 
     // Case 1: [Remove(1[0]), Set(1[0], 99)] on Repeated([10, 20])
     let arc_rep = ProtoArc::new(
+        RedactionMode::None,
         BTreeMap::from([(
             1,
             FieldValue::repeated(vec![
@@ -731,7 +790,7 @@ fn bug4_witness_batch_matches_fork_across_sequential_same_field_edits() {
     );
 
     // Case 3: [Set(1, Map({"a": 1})), Set(1["b"], 2)] on empty ProtoArc
-    let empty = ProtoArc::empty();
+    let empty = ProtoArc::empty(RedactionMode::None);
     let diff3 = FieldDiff::new(vec![
         FieldEdit::set(
             FieldPath::fields(&[1]),
@@ -754,6 +813,7 @@ fn bug4_witness_batch_matches_fork_across_sequential_same_field_edits() {
 
     // Case 4: Auto-vivifying missing intermediate message on Set + overwriting Scalar with Map
     let scalar_arc = ProtoArc::new(
+        RedactionMode::None,
         BTreeMap::from([(2, FieldValue::Scalar(Scalar::Int32(7)))]),
         vec![],
     );
@@ -777,14 +837,17 @@ fn bug4_witness_batch_matches_fork_across_sequential_same_field_edits() {
 
     // Case 5: Nested repeated message remove + descend in same batch
     let child_a = ProtoNode::new(
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::Scalar(Scalar::Int32(1)))]),
         vec![],
     );
     let child_b = ProtoNode::new(
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::Scalar(Scalar::Int32(2)))]),
         vec![],
     );
     let rep_msg_arc = ProtoArc::new(
+        RedactionMode::None,
         BTreeMap::from([(
             1,
             FieldValue::repeated(vec![
@@ -818,6 +881,7 @@ fn bug5_node_ref_and_proto_arc_partial_eq_never_panics_on_non_sha256_cold_refs()
         TreeHash::with_algorithm_id(alt2.algorithm_id(), [0x55; 32]),
     );
     let node = ProtoNode::new(
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::ColdBytes(ColdRef::single(alt_digest)))]),
         vec![],
     );
@@ -886,7 +950,8 @@ fn r3_keyed_map_witness_sole_sibling_authentication_and_forgery_rejection() {
         (k_a.clone(), FieldValue::Scalar(Scalar::Int64(1))),
         (k_b.clone(), FieldValue::Scalar(Scalar::Int64(2))),
         (k_c.clone(), FieldValue::Scalar(Scalar::Int64(3))),
-    ]);
+    ])
+    .unwrap();
 
     // Case 1: 3 -> 2 removing k_b where sole sibling is SingleLeaf(k_a) (must collapse).
     let w3_b = m3.witness_update(&k_b, None, &sha).unwrap();
@@ -944,7 +1009,9 @@ fn r3_keyed_map_witness_sole_sibling_authentication_and_forgery_rejection() {
     );
 
     // Case 3: 4 -> 3 removing k_b where sole sibling is SingleLeaf(k_a) (must collapse).
-    let m4 = m3.insert(k_d.clone(), FieldValue::Scalar(Scalar::Int64(4)));
+    let m4 = m3
+        .insert(k_d.clone(), FieldValue::Scalar(Scalar::Int64(4)))
+        .unwrap();
     let w4_b = m4.witness_update(&k_b, None, &sha).unwrap();
     assert!(matches!(
         w4_b.sibling_proof,
@@ -987,7 +1054,8 @@ fn r3_keyed_map_witness_sole_sibling_authentication_and_forgery_rejection() {
         (k_a2, FieldValue::Scalar(Scalar::Int64(2))),
         (k_b.clone(), FieldValue::Scalar(Scalar::Int64(3))),
         (k_c, FieldValue::Scalar(Scalar::Int64(4))),
-    ]);
+    ])
+    .unwrap();
     let w4_int = m4_int.witness_update(&k_b, None, &sha).unwrap();
     assert!(matches!(
         w4_int.sibling_proof,
@@ -1045,7 +1113,8 @@ fn r4_keyed_map_witness_3_to_2_with_1_slot_internal_slots_sibling() {
         (k1.clone(), FieldValue::Scalar(Scalar::Int64(10))),
         (k2, FieldValue::Scalar(Scalar::Int64(20))),
         (k3.clone(), FieldValue::Scalar(Scalar::Int64(30))),
-    ]);
+    ])
+    .unwrap();
     let w3_k3 = m3.witness_update(&k3, None, &sha).unwrap();
     assert!(matches!(
         w3_k3.sibling_proof,
@@ -1076,7 +1145,8 @@ fn r4_keyed_map_witness_3_to_2_with_1_slot_internal_slots_sibling() {
         (k1, FieldValue::Scalar(Scalar::Int64(10))),
         (k_sib.clone(), FieldValue::Scalar(Scalar::Int64(25))),
         (k3, FieldValue::Scalar(Scalar::Int64(30))),
-    ]);
+    ])
+    .unwrap();
     let mut w_single_sib = m3_single_sib.witness_update(&k_sib, None, &sha).unwrap();
     assert!(matches!(
         w_single_sib.sibling_proof,
@@ -1099,10 +1169,12 @@ fn t2_f02_05_direct_proto_node_view_under_alt_alg_rejects_sha256_child_hash() {
     let cfg = protoarc_tree::provisional_chunk_config();
 
     let leaf = ProtoNode::new(
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::Scalar(Scalar::Int32(42)))]),
         vec![],
     );
     let parent = ProtoNode::new(
+        RedactionMode::None,
         BTreeMap::from([
             (1, FieldValue::Message(NodeRef::hot(leaf.clone()))),
             (
@@ -1127,21 +1199,21 @@ fn t2_f02_05_direct_proto_node_view_under_alt_alg_rejects_sha256_child_hash() {
     // Calling protoarc_rule::{hash_node_dyn, encode_node_block_with} directly on ProtoNode's
     // SHA-256 NodeView<TreeHash> impl under alt2 MUST reject the SHA-256 child TreeHash!
     assert_eq!(
-        protoarc_rule::hash_node_dyn(&alt2, &cfg, &parent),
+        protoarc_rule::hash_node_dyn(&alt2, &cfg, RedactionMode::None, &parent),
         Err(RuleError::InvalidAlgorithmId(1))
     );
     assert_eq!(
-        protoarc_rule::encode_node_block_with(&alt2, &parent, &cfg),
+        protoarc_rule::encode_node_block_with(&alt2, &parent, &cfg, RedactionMode::None),
         Err(RuleError::InvalidAlgorithmId(1))
     );
 
     // Matching SHA-256 succeeds.
     assert_eq!(
-        protoarc_rule::hash_node_dyn(&sha, &cfg, &parent).unwrap(),
+        protoarc_rule::hash_node_dyn(&sha, &cfg, RedactionMode::None, &parent).unwrap(),
         parent.try_tree_hash().unwrap()
     );
     assert_eq!(
-        protoarc_rule::encode_node_block_with(&sha, &parent, &cfg).unwrap(),
+        protoarc_rule::encode_node_block_with(&sha, &parent, &cfg, RedactionMode::None).unwrap(),
         encode_node_block(&parent)
     );
 }
@@ -1187,6 +1259,7 @@ fn mmap_slab_push_bytes_with_honors_custom_chunk_config_for_sha256_and_custom_al
 
     let hot_large = ProtoNode::with_chunk_config(
         NodeKind::Message,
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::bytes(&payload_large))]),
         vec![],
         cfg_large,
@@ -1194,6 +1267,7 @@ fn mmap_slab_push_bytes_with_honors_custom_chunk_config_for_sha256_and_custom_al
     .unwrap();
     let frozen_bytes_large = ProtoNode::with_chunk_config(
         NodeKind::Message,
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::frozen_bytes(frozen_sha_large.clone()))]),
         vec![],
         cfg_large,
@@ -1238,6 +1312,7 @@ fn mmap_slab_push_bytes_with_honors_custom_chunk_config_for_sha256_and_custom_al
 
     let hot_small = ProtoNode::with_chunk_config(
         NodeKind::Message,
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::bytes(&payload_small))]),
         vec![],
         cfg_small,
@@ -1245,6 +1320,7 @@ fn mmap_slab_push_bytes_with_honors_custom_chunk_config_for_sha256_and_custom_al
     .unwrap();
     let cold_small = ProtoNode::with_chunk_config(
         NodeKind::Message,
+        RedactionMode::None,
         BTreeMap::from([(
             1,
             FieldValue::ColdBytes(
@@ -1284,17 +1360,23 @@ fn protonode_nodeview_ignores_cached_leaf_digests_under_custom_chunk_config() {
     let text_300 = "y".repeat(300);
 
     let child_direct = ProtoNode::new(
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::bytes(&payload_257))]),
         vec![],
     );
-    let child_repeated =
-        ProtoNode::new(BTreeMap::from([(1, FieldValue::string(&text_257))]), vec![]);
+    let child_repeated = ProtoNode::new(
+        RedactionMode::None,
+        BTreeMap::from([(1, FieldValue::string(&text_257))]),
+        vec![],
+    );
     let child_map = ProtoNode::new(
+        RedactionMode::None,
         BTreeMap::from([(1, FieldValue::bytes(&payload_300))]),
         vec![],
     );
 
     let arc = ProtoArc::new(
+        RedactionMode::None,
         BTreeMap::from([
             (1, FieldValue::bytes(&payload_257)),
             (2, FieldValue::string(&text_257)),
@@ -1315,9 +1397,12 @@ fn protonode_nodeview_ignores_cached_leaf_digests_under_custom_chunk_config() {
     );
 
     // Compute custom_cfg hash and block BEFORE arc.tree_hash() populates provisional cache.
-    let h_sha_before = hash_node_dyn(&sha, &small_cfg, arc.root().as_ref()).unwrap();
-    let block_before = rule_encode_node_block(arc.root().as_ref(), &small_cfg).unwrap();
-    verify_stored_block_sha256(*h_sha_before.as_bytes(), &block_before).unwrap();
+    let h_sha_before =
+        hash_node_dyn(&sha, &small_cfg, RedactionMode::None, arc.root().as_ref()).unwrap();
+    let block_before =
+        rule_encode_node_block(arc.root().as_ref(), &small_cfg, RedactionMode::None).unwrap();
+    verify_stored_block_sha256(*h_sha_before.as_bytes(), &block_before, RedactionMode::None)
+        .unwrap();
 
     // Populate provisional_chunk_config() caches on root and all hot children.
     let _ = arc.tree_hash();
@@ -1330,11 +1415,13 @@ fn protonode_nodeview_ignores_cached_leaf_digests_under_custom_chunk_config() {
     assert_eq!(alt2.calls.load(Ordering::Relaxed), after_first_alt_calls);
 
     // Custom_cfg NodeView evaluation AFTER tree_hash() must match BEFORE bit-for-bit.
-    let h_sha_after = hash_node_dyn(&sha, &small_cfg, arc.root().as_ref()).unwrap();
-    let block_after = rule_encode_node_block(arc.root().as_ref(), &small_cfg).unwrap();
+    let h_sha_after =
+        hash_node_dyn(&sha, &small_cfg, RedactionMode::None, arc.root().as_ref()).unwrap();
+    let block_after =
+        rule_encode_node_block(arc.root().as_ref(), &small_cfg, RedactionMode::None).unwrap();
     assert_eq!(h_sha_before, h_sha_after);
     assert_eq!(block_before, block_after);
-    verify_stored_block_sha256(*h_sha_after.as_bytes(), &block_after).unwrap();
+    verify_stored_block_sha256(*h_sha_after.as_bytes(), &block_after, RedactionMode::None).unwrap();
 
     let decoded_small = rule_decode_node_block(&block_after, None).unwrap();
     assert!(matches!(
@@ -1349,22 +1436,42 @@ fn protonode_nodeview_ignores_cached_leaf_digests_under_custom_chunk_config() {
     // Scenario b: 300-byte fields hashed under large_cfg (threshold 512) AFTER tree_hash()
     // must still encode inline Bytes/String per SPEC.md rather than cached provisional digests.
     let arc_300 = ProtoArc::new(
+        RedactionMode::None,
         BTreeMap::from([
             (1, FieldValue::bytes(&payload_300)),
             (2, FieldValue::string(&text_300)),
         ]),
         vec![],
     );
-    let h_300_before = hash_node_dyn(&sha, &large_cfg, arc_300.root().as_ref()).unwrap();
-    let block_300_before = rule_encode_node_block(arc_300.root().as_ref(), &large_cfg).unwrap();
+    let h_300_before = hash_node_dyn(
+        &sha,
+        &large_cfg,
+        RedactionMode::None,
+        arc_300.root().as_ref(),
+    )
+    .unwrap();
+    let block_300_before =
+        rule_encode_node_block(arc_300.root().as_ref(), &large_cfg, RedactionMode::None).unwrap();
 
     let _ = arc_300.tree_hash();
 
-    let h_300_after = hash_node_dyn(&sha, &large_cfg, arc_300.root().as_ref()).unwrap();
-    let block_300_after = rule_encode_node_block(arc_300.root().as_ref(), &large_cfg).unwrap();
+    let h_300_after = hash_node_dyn(
+        &sha,
+        &large_cfg,
+        RedactionMode::None,
+        arc_300.root().as_ref(),
+    )
+    .unwrap();
+    let block_300_after =
+        rule_encode_node_block(arc_300.root().as_ref(), &large_cfg, RedactionMode::None).unwrap();
     assert_eq!(h_300_before, h_300_after);
     assert_eq!(block_300_before, block_300_after);
-    verify_stored_block_sha256(*h_300_after.as_bytes(), &block_300_after).unwrap();
+    verify_stored_block_sha256(
+        *h_300_after.as_bytes(),
+        &block_300_after,
+        RedactionMode::None,
+    )
+    .unwrap();
 
     let decoded_large = rule_decode_node_block(&block_300_after, None).unwrap();
     assert_eq!(

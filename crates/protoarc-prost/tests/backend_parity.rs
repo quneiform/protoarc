@@ -1,5 +1,6 @@
 mod common;
 
+use protoarc_tree::RedactionMode;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -53,7 +54,11 @@ fn sample_diff() -> FieldDiff {
         ),
         FieldEdit::set(
             FieldPath::new(vec![PathStep::key(3, MapKey::String("acct_new".into()))]),
-            FieldValue::Message(NodeRef::Hot(Arc::new(ProtoNode::new(new_acct, Vec::new())))),
+            FieldValue::Message(NodeRef::Hot(Arc::new(ProtoNode::new(
+                RedactionMode::None,
+                new_acct,
+                Vec::new(),
+            )))),
         ),
         FieldEdit::remove(path_tag()),
     ])
@@ -227,11 +232,11 @@ fn all_five_backends_produce_identical_roots_and_semantics() {
         total_initial_blocks
     );
     assert!(
-        verify_proof(s_buffa.initial_root, &proof),
+        verify_proof(s_buffa.initial_root, &proof, RedactionMode::None),
         "verify remote proof against BuffaTree root"
     );
     assert!(
-        verify_proof(s_prost.initial_root, &proof),
+        verify_proof(s_prost.initial_root, &proof, RedactionMode::None),
         "verify remote proof against ProstTree root"
     );
 
@@ -265,6 +270,7 @@ fn all_five_backends_produce_identical_roots_and_semantics() {
 // ── core/E5.0.2, E5.A3 (b): list collections in every backend ────────────────
 
 mod lists {
+    use super::RedactionMode;
     use buffa::Message as _;
     use buffa_descriptor::generated::descriptor::FileDescriptorSet as BuffaFds;
     use bytes::Bytes;
@@ -274,8 +280,8 @@ mod lists {
         DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
     };
     use protoarc::{
-        BuffaTree, COLLECTION_THRESHOLD, ProtoArc, ProtoSchema, RootedTree, Sha256Alg, TreeDesc,
-        WireCodec, provisional_chunk_config,
+        BuffaTree, COLLECTION_THRESHOLD, ProtoSchema, RootedTree, Sha256Alg, TreeDesc, WireCodec,
+        provisional_chunk_config,
     };
     use protoarc_prost::ProstTree;
 
@@ -349,70 +355,91 @@ mod lists {
         let item_desc = buffa_pool.get_message_by_name("lists.Item").unwrap();
         let prost_pool = prost_reflect::DescriptorPool::decode(fds.as_slice()).unwrap();
         let prost_desc = prost_pool.get_message_by_name("lists.Lists").unwrap();
-        let schema = ProtoSchema(buffa_desc.clone());
-        let tree_desc = TreeDesc::sha256(provisional_chunk_config());
+        let _schema = ProtoSchema(buffa_desc.clone());
         let sha = Sha256Alg::new();
+        let blake = protoarc::Blake3Alg::new();
 
-        for n in [COLLECTION_THRESHOLD, COLLECTION_THRESHOLD + 1, 10_000] {
-            for name in LISTS {
-                let values: Vec<buffa_reflect::Value> = (0..n)
-                    .map(|i| match name {
-                        "varints" => buffa_reflect::Value::I64(i as i64 * 7919 + 1),
-                        "fixeds" => buffa_reflect::Value::U64(i as u64 * 31 + 1),
-                        "names" => buffa_reflect::Value::String(format!("line {i}")),
-                        "blobs" => buffa_reflect::Value::Bytes(Bytes::from(
-                            (i as u32 + 1).to_le_bytes().to_vec(),
-                        )),
-                        "big_blobs" => {
-                            buffa_reflect::Value::Bytes(Bytes::from(vec![(i % 251) as u8 + 1; 300]))
-                        }
-                        _ => {
-                            let mut item = buffa_reflect::DynamicMessage::new(item_desc.clone());
-                            item.set_field_by_name("id", buffa_reflect::Value::U64(i as u64 + 1));
-                            item.set_field_by_name(
-                                "name",
-                                buffa_reflect::Value::String(format!("item-{i}")),
-                            );
-                            buffa_reflect::Value::Message(item)
-                        }
-                    })
-                    .collect();
-                let mut msg = buffa_reflect::DynamicMessage::new(buffa_desc.clone());
-                msg.set_field_by_name(name, buffa_reflect::Value::List(values));
-                let wire = msg.encode_to_vec();
+        // core/E5.1.1: both redaction modes, both algorithms.
+        for mode in [RedactionMode::None, RedactionMode::PlainHash] {
+            let tree_desc = TreeDesc::sha256(mode, provisional_chunk_config());
+            for n in [COLLECTION_THRESHOLD, COLLECTION_THRESHOLD + 1, 10_000] {
+                for name in LISTS {
+                    let values: Vec<buffa_reflect::Value> =
+                        (0..n)
+                            .map(|i| match name {
+                                "varints" => buffa_reflect::Value::I64(i as i64 * 7919 + 1),
+                                "fixeds" => buffa_reflect::Value::U64(i as u64 * 31 + 1),
+                                "names" => buffa_reflect::Value::String(format!("line {i}")),
+                                "blobs" => buffa_reflect::Value::Bytes(Bytes::from(
+                                    (i as u32 + 1).to_le_bytes().to_vec(),
+                                )),
+                                "big_blobs" => buffa_reflect::Value::Bytes(Bytes::from(vec![
+                                    (i % 251) as u8 + 1;
+                                    300
+                                ])),
+                                _ => {
+                                    let mut item =
+                                        buffa_reflect::DynamicMessage::new(item_desc.clone());
+                                    item.set_field_by_name(
+                                        "id",
+                                        buffa_reflect::Value::U64(i as u64 + 1),
+                                    );
+                                    item.set_field_by_name(
+                                        "name",
+                                        buffa_reflect::Value::String(format!("item-{i}")),
+                                    );
+                                    buffa_reflect::Value::Message(item)
+                                }
+                            })
+                            .collect();
+                    let mut msg = buffa_reflect::DynamicMessage::new(buffa_desc.clone());
+                    msg.set_field_by_name(name, buffa_reflect::Value::List(values));
+                    let wire = msg.encode_to_vec();
 
-                let arc = ProtoArc::decode_wire(&schema, &wire).unwrap();
-                let buffa = <BuffaTree as WireCodec<_>>::decode_wire(
-                    &(buffa_desc.clone(), tree_desc),
-                    &wire,
-                )
-                .unwrap();
-                let prost = <ProstTree as WireCodec<_>>::decode_wire(
-                    &(prost_desc.clone(), tree_desc),
-                    &wire,
-                )
-                .unwrap();
-                let root = arc.root_hash(&sha).unwrap();
-                assert_eq!(
-                    buffa.root_hash(&sha).unwrap(),
-                    root,
-                    "BuffaTree {name} x{n}"
-                );
-                assert_eq!(
-                    prost.root_hash(&sha).unwrap(),
-                    root,
-                    "ProstTree {name} x{n}"
-                );
-                assert_eq!(
-                    arc.root()
-                        .list_levels(
-                            &sha,
-                            (LISTS.iter().position(|l| *l == name).unwrap() + 1) as u32
-                        )
-                        .unwrap()
-                        .is_some(),
-                    n > COLLECTION_THRESHOLD
-                );
+                    let arc = protoarc::from_wire(&buffa_desc, &wire, mode).unwrap();
+                    let buffa = <BuffaTree as WireCodec<_>>::decode_wire(
+                        &(buffa_desc.clone(), tree_desc),
+                        &wire,
+                    )
+                    .unwrap();
+                    let prost = <ProstTree as WireCodec<_>>::decode_wire(
+                        &(prost_desc.clone(), tree_desc),
+                        &wire,
+                    )
+                    .unwrap();
+                    let root = arc.root_hash(&sha).unwrap();
+                    assert_eq!(
+                        buffa.root_hash(&sha).unwrap(),
+                        root,
+                        "BuffaTree {name} x{n}"
+                    );
+                    assert_eq!(
+                        prost.root_hash(&sha).unwrap(),
+                        root,
+                        "ProstTree {name} x{n}"
+                    );
+                    let root_blake = arc.root_hash(&blake).unwrap();
+                    assert_eq!(
+                        buffa.root_hash(&blake).unwrap(),
+                        root_blake,
+                        "{mode} {name} x{n}"
+                    );
+                    assert_eq!(
+                        prost.root_hash(&blake).unwrap(),
+                        root_blake,
+                        "{mode} {name} x{n}"
+                    );
+                    assert_eq!(
+                        arc.root()
+                            .list_levels(
+                                &sha,
+                                (LISTS.iter().position(|l| *l == name).unwrap() + 1) as u32
+                            )
+                            .unwrap()
+                            .is_some(),
+                        n > COLLECTION_THRESHOLD
+                    );
+                }
             }
         }
     }

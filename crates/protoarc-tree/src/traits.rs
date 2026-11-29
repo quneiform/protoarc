@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 
 use protoarc_rule::{
     AlgorithmId, ChunkTreeConfig, FieldPath, FieldProof, HasherAlg, MapFieldAbsenceProof, MapKey,
-    Scalar, Sha256Alg, TreeHash, UpdateWitness, WitnessNode,
+    RedactionMode, Scalar, Sha256Alg, TreeHash, UpdateWitness, WitnessNode,
 };
 
 use crate::diff::{EditOp, FieldDiff};
 use crate::node::NodeRef;
 use crate::store::{BlockStore, DecodeOptions};
-use crate::value::FieldValue;
+use crate::value::{FieldValue, StubKind};
 
 /// Borrowed-or-owned view of a field value returned by [`ProtoTree::get`].
 ///
@@ -32,6 +32,11 @@ pub enum ValueView<'a> {
     Repeated(usize),
     /// A present map field with its entry count.
     Map(usize),
+    /// A hidden value (core/E5.1.1): what it was and its primary digest.
+    Stub {
+        kind: StubKind,
+        digest: TreeHash,
+    },
 }
 
 impl<'a> ValueView<'a> {
@@ -48,6 +53,10 @@ impl<'a> ValueView<'a> {
             FieldValue::Repeated(items) => Self::Repeated(items.len()),
             FieldValue::ColdRepeated(cold) => Self::Repeated(cold.len()),
             FieldValue::Map(entries) => Self::Map(entries.len()),
+            FieldValue::Stub(stub) => Self::Stub {
+                kind: stub.kind(),
+                digest: stub.digest().primary(),
+            },
         }
     }
 
@@ -63,6 +72,7 @@ impl<'a> ValueView<'a> {
             Self::ColdMessage(h) => ValueView::ColdMessage(h),
             Self::Repeated(n) => ValueView::Repeated(n),
             Self::Map(n) => ValueView::Map(n),
+            Self::Stub { kind, digest } => ValueView::Stub { kind, digest },
         }
     }
 
@@ -85,6 +95,11 @@ impl<'a> ValueView<'a> {
             Self::String(s) => Some(s.as_ref()),
             _ => None,
         }
+    }
+
+    /// `true` for a hidden value.
+    pub fn is_stub(&self) -> bool {
+        matches!(self, Self::Stub { .. })
     }
 
     pub fn is_cold(&self) -> bool {
@@ -201,13 +216,15 @@ pub trait ColdTree: RootedTree + Sized {
         Ok(roots[&AlgorithmId::SHA256])
     }
 
-    /// Load a root node from `store` verifying/decoding under `alg` and `chunk_config`.
+    /// Load a root node of redaction `mode` from `store` verifying/decoding under `alg` and
+    /// `chunk_config`; a root block of another mode is refused.
     fn from_cold_with_alg_and_config(
         root: TreeHash,
         alg: &dyn HasherAlg,
         store: &(impl BlockStore + ?Sized),
         opts: &DecodeOptions,
         chunk_config: ChunkTreeConfig,
+        mode: RedactionMode,
     ) -> Result<Self, Self::Error>;
 
     /// Hydrate only `Cold` nodes/bytes along `path` from `store`.

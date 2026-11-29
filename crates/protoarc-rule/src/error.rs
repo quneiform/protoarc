@@ -1,5 +1,7 @@
 use core::fmt;
 
+use crate::types::RedactionMode;
+
 /// Errors returned by `protoarc-rule` encoding, decoding, hashing, and witness verification.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,22 @@ pub enum RuleError {
     /// leaf kind fix (child counts, sibling counts, chunk sizes, or a length at or below the
     /// inline threshold).
     InvalidCollectionShape,
+    /// A block, descriptor or node of one redaction mode met where another was expected
+    /// (core/E5.1.1): the mode is part of the root format.
+    RedactionModeMismatch {
+        expected: RedactionMode,
+        found: RedactionMode,
+    },
+    /// A stub of a value of kind `kind` was given under `mode`, which cannot commit it
+    /// without the value: mode `NONE` keeps scalars and small values inline as plaintext.
+    StubRefused { mode: RedactionMode, kind: u8 },
+    /// A chunk stub (one digest for a whole list collection chunk) was given anywhere other
+    /// than at the start of a chunk of a mode `PLAIN_HASH` list collection, or for another
+    /// number of elements than that chunk holds.
+    InvalidChunkStub,
+    /// A mode `PLAIN_HASH` digest was asked for without the `alloc` feature: the digest form
+    /// of a node is built from its buffered body.
+    PlainHashNeedsAlloc,
 }
 
 impl fmt::Display for RuleError {
@@ -119,6 +137,21 @@ impl fmt::Display for RuleError {
                     f,
                     "list collection does not match the shape its length fixes"
                 )
+            }
+            Self::RedactionModeMismatch { expected, found } => write!(
+                f,
+                "redaction mode mismatch: expected {expected}, found {found}"
+            ),
+            Self::StubRefused { mode, kind } => write!(
+                f,
+                "a stub of value kind {kind:#04x} is refused under redaction mode {mode}"
+            ),
+            Self::InvalidChunkStub => write!(
+                f,
+                "a chunk stub must stand for one whole chunk of a PLAIN_HASH list collection"
+            ),
+            Self::PlainHashNeedsAlloc => {
+                write!(f, "PLAIN_HASH digests need the alloc feature")
             }
         }
     }

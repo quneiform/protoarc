@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use protoarc_rule::{AlgorithmId, ChunkTreeConfig, RuleHasher, WireType};
 use protoarc_tree::{
-    FieldValue, MapKey, NodeKind, NodeRef, ProtoArc, ProtoNode, Scalar, UnknownField,
+    FieldValue, MapKey, NodeKind, NodeRef, ProtoArc, ProtoNode, RedactionMode, Scalar, UnknownField,
 };
 use sha2::Digest as _;
 
@@ -93,7 +93,14 @@ fn node(
     unknown: Vec<UnknownField>,
     c: ChunkTreeConfig,
 ) -> ProtoNode {
-    ProtoNode::with_chunk_config(kind, fields.into_iter().collect(), unknown, c).unwrap()
+    ProtoNode::with_chunk_config(
+        kind,
+        RedactionMode::None,
+        fields.into_iter().collect(),
+        unknown,
+        c,
+    )
+    .unwrap()
 }
 
 fn msg(fields: Vec<(u32, FieldValue)>, c: ChunkTreeConfig) -> ProtoNode {

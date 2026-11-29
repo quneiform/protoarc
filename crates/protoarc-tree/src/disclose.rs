@@ -36,7 +36,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use protoarc_rule::{AlgorithmId, ChunkTreeConfig, MapKey, Scalar, Sha256Alg};
+use protoarc_rule::{AlgorithmId, ChunkTreeConfig, MapKey, RedactionMode, Scalar, Sha256Alg};
 
 use crate::node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
 use crate::path::{FieldMask, PathStep, Subscript};
@@ -210,6 +210,9 @@ impl FieldKindTable {
 struct Source<'a> {
     store: Option<(&'a dyn BlockStore, &'a DecodeOptions)>,
     chunk_config: ChunkTreeConfig,
+    /// The redaction mode of the arc being disclosed: loaded blocks must be of it, and the
+    /// output keeps it.
+    mode: RedactionMode,
 }
 
 impl Source<'_> {
@@ -224,6 +227,7 @@ impl Source<'_> {
             store,
             opts,
             self.chunk_config,
+            self.mode,
         )?;
         Ok(Arc::new(node))
     }
@@ -259,7 +263,7 @@ impl Source<'_> {
         let Some((store, opts)) = self.store else {
             return Err(ArcError::ColdList(target));
         };
-        let (items, _) = hydrate_list_from_store(cold, &Sha256Alg::new(), store, opts)?;
+        let (items, _) = hydrate_list_from_store(cold, &Sha256Alg::new(), store, opts, self.mode)?;
         Ok(Arc::from(items))
     }
 
@@ -309,6 +313,7 @@ impl ProtoArc {
         let source = Source {
             store: None,
             chunk_config: *self.root().chunk_config(),
+            mode: self.mode(),
         };
         disclose_root(self, mask, kinds, &source)
     }
@@ -327,6 +332,7 @@ impl ProtoArc {
         let source = Source {
             store: Some((store, opts)),
             chunk_config: *self.root().chunk_config(),
+            mode: self.mode(),
         };
         disclose_root(self, mask, kinds, &source)
     }
@@ -391,6 +397,7 @@ fn disclose_node(
     check_oneofs(out.keys().copied(), kinds, message)?;
     Ok(Some(Arc::new(ProtoNode::with_chunk_config(
         node.kind(),
+        node.mode(),
         out,
         Vec::new(),
         *node.chunk_config(),
@@ -652,6 +659,7 @@ fn whole_node(
     };
     Ok(Arc::new(ProtoNode::with_chunk_config(
         node.kind(),
+        node.mode(),
         fields,
         unknown_fields,
         *node.chunk_config(),
@@ -691,6 +699,7 @@ fn placeholder(vk: ValueKind, source: &Source<'_>) -> Result<FieldValue, ArcErro
         ValueKind::Message(_) => {
             FieldValue::Message(NodeRef::Hot(Arc::new(ProtoNode::with_chunk_config(
                 protoarc_rule::NodeKind::Message,
+                source.mode,
                 BTreeMap::new(),
                 Vec::new(),
                 source.chunk_config,

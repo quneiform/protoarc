@@ -7,8 +7,8 @@ use buffa_descriptor::generated::descriptor::{
     FieldDescriptorProto, FieldDescriptorProtoView, field_descriptor_proto,
 };
 use protoarc::{
-    FieldPath, FieldValue, FrozenLeafExt, MemStore, NodeRef, ProtoArc, ProtoNode, SlabBuilder,
-    SlabPin, verify_proof,
+    FieldPath, FieldValue, FrozenLeafExt, MemStore, NodeRef, ProtoArc, ProtoNode, RedactionMode,
+    SlabBuilder, SlabPin, verify_proof,
 };
 
 #[test]
@@ -76,18 +76,26 @@ fn frozen_bytes_and_inline_bytes_produce_identical_tree_hash() {
     root_inline.insert(1, FieldValue::bytes(&payload));
     root_inline.insert(
         2,
-        FieldValue::Message(NodeRef::hot(ProtoNode::new(child_inline, vec![]))),
+        FieldValue::Message(NodeRef::hot(ProtoNode::new(
+            RedactionMode::None,
+            child_inline,
+            vec![],
+        ))),
     );
 
     let mut root_frozen = BTreeMap::new();
     root_frozen.insert(1, FieldValue::frozen_bytes(frozen));
     root_frozen.insert(
         2,
-        FieldValue::Message(NodeRef::hot(ProtoNode::new(child_frozen, vec![]))),
+        FieldValue::Message(NodeRef::hot(ProtoNode::new(
+            RedactionMode::None,
+            child_frozen,
+            vec![],
+        ))),
     );
 
-    let arc_inline = ProtoArc::new(root_inline, vec![]);
-    let arc_frozen = ProtoArc::new(root_frozen, vec![]);
+    let arc_inline = ProtoArc::new(RedactionMode::None, root_inline, vec![]);
+    let arc_frozen = ProtoArc::new(RedactionMode::None, root_frozen, vec![]);
 
     // Structural tree hashes and ProtoArc equality must be identical.
     assert_eq!(arc_inline.tree_hash(), arc_frozen.tree_hash());
@@ -97,7 +105,7 @@ fn frozen_bytes_and_inline_bytes_produce_identical_tree_hash() {
     let store = MemStore::new();
     let root = arc_frozen.dehydrate(&store).unwrap();
     assert_eq!(root, arc_inline.tree_hash());
-    let rehydrated = ProtoArc::from_cold(root, &store)
+    let rehydrated = ProtoArc::from_cold(root, &store, RedactionMode::None)
         .unwrap()
         .hydrate_path(&FieldPath::fields(&[2, 1]), &store)
         .unwrap();
@@ -105,7 +113,11 @@ fn frozen_bytes_and_inline_bytes_produce_identical_tree_hash() {
 
     // Merkle inclusion proof generated from the frozen tree verifies against inline root hash.
     let proof = arc_frozen.prove(&FieldPath::fields(&[2, 1])).unwrap();
-    assert!(verify_proof(arc_inline.tree_hash(), &proof));
+    assert!(verify_proof(
+        arc_inline.tree_hash(),
+        &proof,
+        RedactionMode::None
+    ));
 }
 
 #[test]

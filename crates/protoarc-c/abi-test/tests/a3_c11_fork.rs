@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use protoarc_c_abi_test::protoarc_a3_run;
 use protoarc_tree::{
     BlockStore, Bytes, ChunkTreeConfig, FieldDiff, FieldEdit, FieldPath, FieldValue, NodeKind,
-    NodeRef, ProtoArc, ProtoNode, Scalar, StoreError, TreeHash,
+    NodeRef, ProtoArc, ProtoNode, RedactionMode, Scalar, StoreError, TreeHash,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -41,7 +41,14 @@ fn fixture() -> ProtoArc {
         .collect();
     let mut meta = BTreeMap::new();
     meta.insert(1, FieldValue::string("fixture"));
-    let meta = ProtoNode::with_chunk_config(NodeKind::Message, meta, Vec::new(), cfg).unwrap();
+    let meta = ProtoNode::with_chunk_config(
+        NodeKind::Message,
+        RedactionMode::None,
+        meta,
+        Vec::new(),
+        cfg,
+    )
+    .unwrap();
     let mut fields = BTreeMap::new();
     fields.insert(1, FieldValue::Scalar(Scalar::Uint64(0)));
     fields.insert(2, FieldValue::string("rust"));
@@ -49,7 +56,14 @@ fn fixture() -> ProtoArc {
     fields.insert(4, FieldValue::from_bytes(Bytes::from(payload)));
     fields.insert(5, FieldValue::Message(NodeRef::hot(meta)));
     ProtoArc::from_node(Arc::new(
-        ProtoNode::with_chunk_config(NodeKind::Message, fields, Vec::new(), cfg).unwrap(),
+        ProtoNode::with_chunk_config(
+            NodeKind::Message,
+            RedactionMode::None,
+            fields,
+            Vec::new(),
+            cfg,
+        )
+        .unwrap(),
     ))
 }
 

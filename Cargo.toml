@@ -19,6 +19,7 @@ license = "Apache-2.0"
 repository = "https://github.com/quneiform/protoarc"
 
 [workspace.dependencies]
+blake3 = { version = "1.8", default-features = false }
 protoarc-rule = { path = "crates/protoarc-rule" }
 protoarc-tree = { path = "crates/protoarc-tree" }
 protoarc-wire = { path = "crates/protoarc-wire" }

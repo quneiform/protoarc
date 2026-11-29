@@ -8,9 +8,9 @@ use buffa_descriptor::generated::descriptor::{
 use buffa_reflect::DescriptorPool;
 use protoarc::{
     ArcError, EditOp, FieldDiff, FieldEdit, FieldMask, FieldPath, FieldValue, HashAlgorithm,
-    MapKey, NodeRef, PathStep, ProofValue, ProtoArc, ProtoArcWireExt, ProtoNode, Scalar,
-    build_4ary_merkle_tree, from_wire_raw, merkle_4ary_path, to_wire_raw, verify_collection_proof,
-    verify_proof,
+    MapKey, NodeRef, PathStep, ProofValue, ProtoArc, ProtoArcWireExt, ProtoNode, RedactionMode,
+    Scalar, build_4ary_merkle_tree, from_wire_raw, merkle_4ary_path, to_wire_raw,
+    verify_collection_proof, verify_proof,
 };
 
 fn build_order() -> ProtoArc {
@@ -35,17 +35,29 @@ fn build_order() -> ProtoArc {
     root.insert(
         2,
         FieldValue::repeated(vec![
-            FieldValue::Message(NodeRef::hot(ProtoNode::new(line0, vec![]))),
-            FieldValue::Message(NodeRef::hot(ProtoNode::new(line1, vec![]))),
+            FieldValue::Message(NodeRef::hot(ProtoNode::new(
+                RedactionMode::None,
+                line0,
+                vec![],
+            ))),
+            FieldValue::Message(NodeRef::hot(ProtoNode::new(
+                RedactionMode::None,
+                line1,
+                vec![],
+            ))),
         ]),
     );
     root.insert(
         3,
-        FieldValue::Message(NodeRef::hot(ProtoNode::new(shipping, vec![]))),
+        FieldValue::Message(NodeRef::hot(ProtoNode::new(
+            RedactionMode::None,
+            shipping,
+            vec![],
+        ))),
     );
     root.insert(4, FieldValue::map(meta));
 
-    ProtoArc::new(root, vec![])
+    ProtoArc::new(RedactionMode::None, root, vec![])
 }
 
 #[test]
@@ -99,7 +111,7 @@ fn fork_shares_untouched_siblings_by_arc_ptr() {
 fn explicit_default_presence_is_preserved_and_distinct_from_remove() {
     let mut base_fields = BTreeMap::new();
     base_fields.insert(1, FieldValue::Scalar(Scalar::Int32(42)));
-    let base = ProtoArc::new(base_fields, vec![]);
+    let base = ProtoArc::new(RedactionMode::None, base_fields, vec![]);
 
     let p1 = FieldPath::fields(&[1]);
     let p2 = FieldPath::fields(&[2]);
@@ -150,14 +162,18 @@ fn explicit_default_presence_is_preserved_and_distinct_from_remove() {
     // Merkle proofs verify for explicitly-present default values.
     let proof = with_defaults.prove(&p1).expect("prove zero scalar");
     assert_eq!(proof.value, ProofValue::Scalar(Scalar::Int32(0)));
-    assert!(verify_proof(with_defaults.tree_hash(), &proof));
+    assert!(verify_proof(
+        with_defaults.tree_hash(),
+        &proof,
+        RedactionMode::None
+    ));
 }
 
 #[test]
 fn hot_and_cold_child_produce_identical_parent_tree_hash() {
     let mut child_fields = BTreeMap::new();
     child_fields.insert(1, FieldValue::string("leaf"));
-    let child_hot = NodeRef::hot(ProtoNode::new(child_fields, vec![]));
+    let child_hot = NodeRef::hot(ProtoNode::new(RedactionMode::None, child_fields, vec![]));
     let child_cold = child_hot.dehydrate();
 
     let mut parent_hot = BTreeMap::new();
@@ -166,8 +182,8 @@ fn hot_and_cold_child_produce_identical_parent_tree_hash() {
     let mut parent_cold = BTreeMap::new();
     parent_cold.insert(1, FieldValue::Message(child_cold));
 
-    let hot_arc = ProtoArc::new(parent_hot, vec![]);
-    let cold_arc = ProtoArc::new(parent_cold, vec![]);
+    let hot_arc = ProtoArc::new(RedactionMode::None, parent_hot, vec![]);
+    let cold_arc = ProtoArc::new(RedactionMode::None, parent_cold, vec![]);
     assert_eq!(hot_arc.tree_hash(), cold_arc.tree_hash());
 
     // Descending into the cold child fails explicitly with ColdNode.
@@ -242,7 +258,7 @@ fn wire_roundtrip_preserves_exact_bytes() {
         0x21, 1, 2, 3, 4, 5, 6, 7, 8, // field 4 fixed64
     ];
 
-    let raw = from_wire_raw(&wire_bytes).expect("decode raw succeeds");
+    let raw = from_wire_raw(&wire_bytes, RedactionMode::None).expect("decode raw succeeds");
     let re_encoded = to_wire_raw(&raw).expect("re-encode succeeds");
     assert_eq!(wire_bytes, re_encoded);
 
@@ -368,8 +384,8 @@ fn descriptor_guided_from_wire_canonicalizes_reordered_wire_bytes() {
     assert_ne!(wire_a, wire_b);
 
     // Descriptor-guided decoding produces identical ProtoNodes and identical TreeHashes.
-    let arc_a = ProtoArc::from_wire(&desc, &wire_a).expect("from_wire A");
-    let arc_b = ProtoArc::from_wire(&desc, &wire_b).expect("from_wire B");
+    let arc_a = ProtoArc::from_wire(&desc, &wire_a, RedactionMode::None).expect("from_wire A");
+    let arc_b = ProtoArc::from_wire(&desc, &wire_b, RedactionMode::None).expect("from_wire B");
     assert_eq!(arc_a.tree_hash(), arc_b.tree_hash());
     assert_eq!(arc_a, arc_b);
 
@@ -395,8 +411,8 @@ fn descriptor_guided_from_wire_canonicalizes_reordered_wire_bytes() {
     );
 
     // Schemaless from_wire_raw preserves wire order and therefore hashes differently.
-    let raw_a = from_wire_raw(&wire_a).unwrap();
-    let raw_b = from_wire_raw(&wire_b).unwrap();
+    let raw_a = from_wire_raw(&wire_a, RedactionMode::None).unwrap();
+    let raw_b = from_wire_raw(&wire_b, RedactionMode::None).unwrap();
     assert_ne!(raw_a.tree_hash(), raw_b.tree_hash());
 }
 
@@ -408,11 +424,11 @@ fn merkle_4ary_tree_256_leaves_forks_in_o_log4_n_and_verifies_proofs() {
             let mut f = BTreeMap::new();
             f.insert(1, FieldValue::Scalar(Scalar::Uint64(i as u64)));
             f.insert(2, FieldValue::string(format!("leaf-{i}")));
-            ProtoNode::new(f, vec![])
+            ProtoNode::new(RedactionMode::None, f, vec![])
         })
         .collect();
 
-    let tree = build_4ary_merkle_tree(leaves);
+    let tree = build_4ary_merkle_tree(leaves).unwrap();
     assert_eq!(tree.len(), N);
 
     // Verify random access across all 256 leaves.
@@ -507,10 +523,10 @@ fn merkle_4ary_tree_256_leaves_forks_in_o_log4_n_and_verifies_proofs() {
         .map(|i| {
             let mut f = BTreeMap::new();
             f.insert(1, FieldValue::Scalar(Scalar::Int32(i)));
-            ProtoNode::new(f, vec![])
+            ProtoNode::new(RedactionMode::None, f, vec![])
         })
         .collect();
-    let odd_tree = build_4ary_merkle_tree(odd_leaves);
+    let odd_tree = build_4ary_merkle_tree(odd_leaves).unwrap();
     for i in 0..17 {
         assert_eq!(
             odd_tree.get(i, &[PathStep::field(1)]).unwrap(),

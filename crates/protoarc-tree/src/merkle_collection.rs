@@ -6,12 +6,12 @@ use std::sync::Arc;
 use protoarc_rule::{
     AlgorithmId, ChunkTreeConfig, CollectionProof, HasherAlg, KeyedMapAbsenceProof,
     KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep, KeyedMapUpdateWitness, MapKey,
-    NodeKind, ProofValue, Sha256Alg, TreeHash, keyed_map_radix,
+    NodeKind, ProofValue, RedactionMode, Sha256Alg, TreeHash, keyed_map_radix,
 };
 
 use crate::diff::{EditOp, FieldDiff, FieldEdit};
 use crate::digest::{hash_collection_root, provisional_chunk_config};
-use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode};
+use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode, check_value_mode};
 use crate::path::{FieldPath, PathStep};
 use crate::proof::proof_value_from_field;
 use crate::value::FieldValue;
@@ -40,8 +40,10 @@ impl MerkleCollection {
         Self { root: None, len: 0 }
     }
 
-    /// Build a balanced 4-ary Merkle collection over `leaves`.
-    pub fn from_leaves(leaves: Vec<ProtoNode>) -> Self {
+    /// Build a balanced 4-ary Merkle collection over `leaves`. The collection is mode
+    /// `NONE` (SPEC §4.2): a leaf of another mode is refused with
+    /// [`ArcError::RedactionModeMismatch`].
+    pub fn from_leaves(leaves: Vec<ProtoNode>) -> Result<Self, ArcError> {
         build_4ary_merkle_tree(leaves)
     }
 
@@ -166,11 +168,19 @@ impl MerkleCollection {
     }
 }
 
-/// Build a balanced 4-ary Merkle collection over `leaves`.
-pub fn build_4ary_merkle_tree(leaves: Vec<ProtoNode>) -> MerkleCollection {
+/// Build a balanced 4-ary Merkle collection over `leaves`. The collection's buckets are mode
+/// `NONE` (SPEC §4.2), so a leaf of another mode is refused with
+/// [`ArcError::RedactionModeMismatch`] rather than put under a root it cannot hash in.
+pub fn build_4ary_merkle_tree(leaves: Vec<ProtoNode>) -> Result<MerkleCollection, ArcError> {
     let len = leaves.len();
     if len == 0 {
-        return MerkleCollection::empty();
+        return Ok(MerkleCollection::empty());
+    }
+    if let Some(leaf) = leaves.iter().find(|l| l.mode() != RedactionMode::None) {
+        return Err(ArcError::RedactionModeMismatch {
+            expected: RedactionMode::None,
+            found: leaf.mode(),
+        });
     }
 
     let mut level: Vec<Arc<ProtoNode>> = leaves.into_iter().map(Arc::new).collect();
@@ -191,15 +201,15 @@ pub fn build_4ary_merkle_tree(leaves: Vec<ProtoNode>) -> MerkleCollection {
             if fields.is_empty() {
                 break;
             }
-            next.push(Arc::new(ProtoNode::new_bucket(fields)));
+            next.push(Arc::new(ProtoNode::new_bucket(RedactionMode::None, fields)));
         }
         level = next;
     }
 
-    MerkleCollection {
+    Ok(MerkleCollection {
         root: Some(ProtoArc::from_node(level.pop().expect("non-empty level"))),
         len,
-    }
+    })
 }
 
 /// Compute the [`FieldPath`] addressing `leaf_tail` inside leaf `index` of a 4-ary
@@ -287,8 +297,14 @@ impl MapTree {
             let mut fields = BTreeMap::new();
             fields.insert(1u32, FieldValue::map(entries.clone()));
             let node = Arc::new(
-                ProtoNode::with_chunk_config(NodeKind::Bucket, fields, Vec::new(), chunk_config)
-                    .expect("valid chunk config"),
+                ProtoNode::with_chunk_config(
+                    NodeKind::Bucket,
+                    RedactionMode::None,
+                    fields,
+                    Vec::new(),
+                    chunk_config,
+                )
+                .expect("valid chunk config"),
             );
             return Some(Arc::new(Self::Leaf { node, entries }));
         }
@@ -311,8 +327,14 @@ impl MapTree {
             }
         }
         let node = Arc::new(
-            ProtoNode::with_chunk_config(NodeKind::Bucket, fields, Vec::new(), chunk_config)
-                .expect("valid chunk config"),
+            ProtoNode::with_chunk_config(
+                NodeKind::Bucket,
+                RedactionMode::None,
+                fields,
+                Vec::new(),
+                chunk_config,
+            )
+            .expect("valid chunk config"),
         );
         Some(Arc::new(Self::Internal {
             node,
@@ -320,6 +342,12 @@ impl MapTree {
             count,
         }))
     }
+}
+
+/// Refuse a value the mode `NONE` buckets of a `MerkleMap` cannot hold (each leaf bucket
+/// keeps its entries in field 1).
+fn check_map_value(value: &FieldValue) -> Result<(), ArcError> {
+    check_value_mode(RedactionMode::None, 1, value)
 }
 
 fn key_nibble(key: &MapKey, depth: usize) -> u8 {
@@ -364,12 +392,18 @@ impl MerkleMap {
         }
     }
 
-    /// Construct a `MerkleMap` from an iterator of `(MapKey, FieldValue)` pairs.
-    pub fn from_entries(entries: impl IntoIterator<Item = (MapKey, FieldValue)>) -> Self {
+    /// Construct a `MerkleMap` from an iterator of `(MapKey, FieldValue)` pairs. The map is
+    /// mode `NONE` (SPEC §4.2): a value holding a hot message of another mode is refused with
+    /// [`ArcError::RedactionModeMismatch`], and a stub `NONE` cannot commit with
+    /// [`ArcError::StubRefused`].
+    pub fn from_entries(
+        entries: impl IntoIterator<Item = (MapKey, FieldValue)>,
+    ) -> Result<Self, ArcError> {
         let map: BTreeMap<MapKey, FieldValue> = entries.into_iter().collect();
+        map.values().try_for_each(check_map_value)?;
         let chunk_config = provisional_chunk_config();
         let root = MapTree::from_entries(map, 0, chunk_config);
-        Self { root, chunk_config }
+        Ok(Self { root, chunk_config })
     }
 
     /// Number of entries in this map.
@@ -412,13 +446,16 @@ impl MerkleMap {
         Ok(alg.hash_collection_root(self.len(), inner)?)
     }
 
-    /// Return a new `MerkleMap` with `key -> value` inserted or updated, sharing untouched branches.
-    pub fn insert(&self, key: MapKey, value: FieldValue) -> Self {
+    /// Return a new `MerkleMap` with `key -> value` inserted or updated, sharing untouched
+    /// branches. A value the mode `NONE` map cannot hold is refused as in
+    /// [`MerkleMap::from_entries`].
+    pub fn insert(&self, key: MapKey, value: FieldValue) -> Result<Self, ArcError> {
+        check_map_value(&value)?;
         let root = insert_tree(self.root.as_deref(), key, value, 0, self.chunk_config);
-        Self {
+        Ok(Self {
             root: Some(root),
             chunk_config: self.chunk_config,
-        }
+        })
     }
 
     /// Return a new `MerkleMap` with `key` removed, sharing untouched branches.
@@ -441,6 +478,9 @@ impl MerkleMap {
         }
         let mut grouped: BTreeMap<MapKey, Option<FieldValue>> = BTreeMap::new();
         for (k, v) in edits {
+            if let Some(v) = v {
+                check_map_value(v)?;
+            }
             grouped.insert(k.clone(), v.clone());
         }
         let next = batch_tree(self.root.as_deref(), grouped, 0, self.chunk_config);
@@ -760,8 +800,14 @@ fn build_internal_from_children(
         );
     }
     let node = Arc::new(
-        ProtoNode::with_chunk_config(NodeKind::Bucket, fields, Vec::new(), chunk_config)
-            .expect("valid chunk config"),
+        ProtoNode::with_chunk_config(
+            NodeKind::Bucket,
+            RedactionMode::None,
+            fields,
+            Vec::new(),
+            chunk_config,
+        )
+        .expect("valid chunk config"),
     );
     Some(Arc::new(MapTree::Internal {
         node,

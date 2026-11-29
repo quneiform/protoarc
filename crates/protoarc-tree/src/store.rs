@@ -6,15 +6,17 @@ use bytes::Bytes;
 
 use protoarc_rule::{
     AlgorithmId, BlockKind, ByteSink, COLLECTION_THRESHOLD, ChunkTreeConfig, CollectionLevels,
-    CollectionShape, DecodedNode, DecodedValue, HasherAlg, LeafKind, NodeKind, RuleError,
-    Sha256Alg, TreeHash, VecSink, decode_list_chunk_body, decode_list_node_body,
-    decode_list_root_body, decode_node_block as rule_decode_node_block, encode_list_chunk_dyn,
-    encode_list_node_block, encode_list_root_block, varint, verify_stored_block,
+    CollectionShape, DecodedNode, DecodedValue, HasherAlg, LeafKind, NodeKind, RedactionMode,
+    RuleError, Sha256Alg, TreeHash, VecSink, decode_hidden_chunk_body, decode_list_chunk_body,
+    decode_list_node_body, decode_list_root_body, decode_node_block as rule_decode_node_block,
+    encode_hidden_chunk_block, encode_list_chunk_dyn, encode_list_node_block,
+    encode_list_root_block, hash_list_chunk_body, hash_node_block_body, hidden_chunk_key, varint,
+    verify_stored_block,
 };
 
 use crate::digest::provisional_chunk_config;
-use crate::node::{ArcError, ColdRef, NodeRef, ProtoNode, ProtoRepeatedView};
-use crate::value::{ColdCollection, FieldValue};
+use crate::node::{ArcError, ColdRef, NodeRef, ProtoNode, ProtoRepeatedView, whole_chunk_stub};
+use crate::value::{ColdCollection, FieldValue, Stub, StubKind};
 
 pub use protoarc_rule::DEFAULT_MAX_DECODE_DEPTH;
 
@@ -344,6 +346,9 @@ pub(crate) const CHUNK_ROOT_MAGIC: &[u8; 4] = BlockKind::ByteChunkRoot.magic();
 pub(crate) fn decode_error(e: RuleError) -> ArcError {
     match e {
         RuleError::UnsupportedFormatVersion { .. } => ArcError::Rule(e),
+        RuleError::RedactionModeMismatch { expected, found } => {
+            ArcError::RedactionModeMismatch { expected, found }
+        }
         other => ArcError::DecodeBlock(other.to_string()),
     }
 }
@@ -424,7 +429,7 @@ pub(crate) fn dehydrate_node_with(
             let levels = node
                 .list_levels(alg, field_number)?
                 .expect("a hot list above the threshold has list levels");
-            dehydrate_list(items, &levels, cfg, alg, store)?;
+            dehydrate_list(node, items, &levels, alg, store)?;
         }
         dehydrate_value(value, cfg, alg, store)?;
     }
@@ -462,12 +467,14 @@ fn dehydrate_value(
                 dehydrate_value(v, cfg, alg, store)?;
             }
         }
+        // A stub has nothing to store: what it hides is not in the arc.
         FieldValue::Scalar(_)
         | FieldValue::Bytes(_)
         | FieldValue::ColdBytes(_)
         | FieldValue::String(_)
         | FieldValue::ColdString(_)
         | FieldValue::ColdRepeated(_)
+        | FieldValue::Stub(_)
         | FieldValue::Message(NodeRef::Cold(_)) => {}
     }
     Ok(())
@@ -490,18 +497,22 @@ fn put_block(
 }
 
 /// Persist a hot list collection's root, node and chunk leaf blocks (message leaves are
-/// node blocks, written by the caller's walk over the elements).
+/// node blocks, written by the caller's walk over the elements). A hidden chunk (a chunk
+/// stub) has no block: the node above it holds its digest, and the store holds only a hidden
+/// chunk marker (`PH3H || digest`, under `H(TAG_PH_HIDDEN_CHUNK || digest)`), so a reader
+/// can tell the hidden chunk from a lost block (SPEC §4.4).
 fn dehydrate_list(
+    node: &ProtoNode,
     items: &[FieldValue],
     levels: &CollectionLevels,
-    cfg: &ChunkTreeConfig,
     alg: &dyn HasherAlg,
     store: &(impl BlockStore + ?Sized),
 ) -> Result<(), ArcError> {
     let shape = levels.shape();
+    let cfg = node.chunk_config();
     put_block(
         levels.root(),
-        encode_list_root_block(shape.kind, shape.len, &levels.inner_root()),
+        encode_list_root_block(shape.mode, shape.kind, shape.len, &levels.inner_root()),
         store,
     )?;
     for (lvl, level) in levels.levels().iter().enumerate().skip(1) {
@@ -509,7 +520,11 @@ fn dehydrate_list(
             let below = &levels.levels()[lvl - 1];
             let start = i * protoarc_rule::COLLECTION_ARITY;
             let end = (start + protoarc_rule::COLLECTION_ARITY).min(below.len());
-            put_block(node_hash, encode_list_node_block(&below[start..end]), store)?;
+            put_block(
+                node_hash,
+                encode_list_node_block(shape.mode, &below[start..end]),
+                store,
+            )?;
         }
     }
     if shape.kind == LeafKind::Values {
@@ -521,13 +536,22 @@ fn dehydrate_list(
                 continue;
             }
             let (start, count) = shape.leaf_elements(leaf);
+            let chunk = &items[start..start + count];
+            if whole_chunk_stub(chunk)?.is_some() {
+                put_block(
+                    hidden_chunk_key(alg, &leaf_hash),
+                    encode_hidden_chunk_block(&leaf_hash),
+                    store,
+                )?;
+                continue;
+            }
             let view = ProtoRepeatedView {
-                items: &items[start..start + count],
+                items: chunk,
                 alg,
                 child_hashes: None,
                 digest: None,
             };
-            let (digest, block) = encode_list_chunk_dyn(alg, cfg, &view)?;
+            let (digest, block) = encode_list_chunk_dyn(alg, cfg, node.mode(), &view)?;
             if digest != leaf_hash {
                 return Err(ArcError::CorruptBlock {
                     expected: leaf_hash,
@@ -650,20 +674,26 @@ pub(crate) fn load_node_with_alg(
     alg: &dyn HasherAlg,
     store: &(impl BlockStore + ?Sized),
     opts: &DecodeOptions,
+    mode: RedactionMode,
 ) -> Result<ProtoNode, ArcError> {
-    load_node_with_alg_and_config(hash, alg, store, opts, provisional_chunk_config())
+    load_node_with_alg_and_config(hash, alg, store, opts, provisional_chunk_config(), mode)
 }
 
-/// Load a single `ProtoNode` from `store` under `alg` and explicit `chunk_config`.
+/// Load a single `ProtoNode` of redaction `mode` from `store` under `alg` and explicit
+/// `chunk_config`.
 ///
-/// When `opts.verify_hash` is `true`, verifies `alg.hash_body(kind, &bytes[4..]) == hash`
-/// **directly before decoding** (zero decoding allocations on corrupt blocks).
+/// The block's magic names its mode; a block of another mode is refused with
+/// [`ArcError::RedactionModeMismatch`] whether or not hashes are verified. When
+/// `opts.verify_hash` is `true`, the block is verified **before decoding**: under mode `NONE`
+/// `alg.hash_body(kind, &bytes[4..]) == hash` with zero decoding allocations, under mode
+/// `PLAIN_HASH` the digest form of the body.
 pub(crate) fn load_node_with_alg_and_config(
     hash: TreeHash,
     alg: &dyn HasherAlg,
     store: &(impl BlockStore + ?Sized),
     opts: &DecodeOptions,
     chunk_config: ChunkTreeConfig,
+    mode: RedactionMode,
 ) -> Result<ProtoNode, ArcError> {
     chunk_config.validate()?;
     if hash.algorithm_id() != alg.algorithm_id() {
@@ -676,12 +706,23 @@ pub(crate) fn load_node_with_alg_and_config(
         .map_err(|e| ArcError::Store(e.to_string()))?
         .ok_or(ArcError::MissingBlock(hash))?;
 
+    if bytes.len() < 4 {
+        return Err(decode_error(RuleError::UnexpectedEof));
+    }
+    let (kind, found) =
+        NodeKind::from_node_block_magic_with_mode(&bytes[..4]).map_err(decode_error)?;
+    if found != mode {
+        return Err(ArcError::RedactionModeMismatch {
+            expected: mode,
+            found,
+        });
+    }
     if opts.verify_hash {
-        match verify_stored_block(hash, &bytes, alg) {
+        match verify_stored_block(hash, &bytes, alg, mode) {
             Ok(_) => {}
             Err(RuleError::BlockDigestMismatch) => {
-                let kind = NodeKind::from_block_magic(&bytes[..4]).expect("magic checked");
-                let actual = alg.hash_body(kind, &bytes[4..]);
+                let actual =
+                    hash_node_block_body(alg, kind, mode, &bytes[4..]).map_err(decode_error)?;
                 return Err(ArcError::CorruptBlock {
                     expected: hash,
                     actual,
@@ -851,6 +892,7 @@ pub(crate) fn hydrate_list_from_store(
     alg: &dyn HasherAlg,
     store: &(impl BlockStore + ?Sized),
     opts: &DecodeOptions,
+    mode: RedactionMode,
 ) -> Result<(Vec<FieldValue>, CollectionLevels), ArcError> {
     let alg_id = alg.algorithm_id();
     let target = cold
@@ -863,13 +905,15 @@ pub(crate) fn hydrate_list_from_store(
             .ok_or(ArcError::MissingBlock(hash))
     };
     let root_block = get(target)?;
-    let (kind, len, inner) =
-        decode_list_root_body(expect_block(&root_block, BlockKind::CollectionRoot)?)
-            .map_err(decode_error)?;
+    let (kind, len, inner) = decode_list_root_body(expect_block(
+        &root_block,
+        BlockKind::collection_root_in(mode),
+    )?)
+    .map_err(decode_error)?;
     let inner = TreeHash::with_algorithm_id(alg_id, inner);
-    let shape = CollectionShape::v3(kind, len).map_err(decode_error)?;
+    let shape = CollectionShape::v3(kind, len, mode).map_err(decode_error)?;
     if opts.verify_hash {
-        let actual = alg.hash_list_root(kind, len, inner)?;
+        let actual = alg.hash_list_root(mode, kind, len, inner)?;
         if actual != target {
             return Err(ArcError::CorruptBlock {
                 expected: target,
@@ -892,8 +936,9 @@ pub(crate) fn hydrate_list_from_store(
         let mut below = Vec::with_capacity(shape.level_len(level - 1));
         for (i, &node_hash) in parents.iter().enumerate() {
             let block = get(node_hash)?;
-            let children = decode_list_node_body(expect_block(&block, BlockKind::CollectionNode)?)
-                .map_err(decode_error)?;
+            let children =
+                decode_list_node_body(expect_block(&block, BlockKind::collection_node_in(mode))?)
+                    .map_err(decode_error)?;
             if children.len() != shape.node_children(level, i) {
                 return Err(decode_error(RuleError::InvalidCollectionShape));
             }
@@ -902,7 +947,7 @@ pub(crate) fn hydrate_list_from_store(
                 .map(|c| TreeHash::with_algorithm_id(alg_id, c))
                 .collect();
             if opts.verify_hash {
-                let actual = alg.hash_list_node(&children);
+                let actual = alg.hash_list_node(mode, &children);
                 if actual != node_hash {
                     return Err(ArcError::CorruptBlock {
                         expected: node_hash,
@@ -930,10 +975,21 @@ pub(crate) fn hydrate_list_from_store(
         }
         LeafKind::Values => {
             for (leaf, &leaf_hash) in leaves.iter().enumerate() {
-                let block = get(leaf_hash)?;
-                let body = expect_block(&block, BlockKind::CollectionChunk)?;
+                let block = match store
+                    .get(&leaf_hash)
+                    .map_err(|e| ArcError::Store(e.to_string()))?
+                {
+                    Some(block) => block,
+                    None => {
+                        let stub = hidden_chunk(alg, store, mode, leaf_hash)?;
+                        let count = shape.leaf_elements(leaf).1;
+                        items.extend(std::iter::repeat_n(FieldValue::Stub(stub), count));
+                        continue;
+                    }
+                };
+                let body = expect_block(&block, BlockKind::collection_chunk_in(mode))?;
                 if opts.verify_hash {
-                    let actual = alg.hash_list_chunk(body);
+                    let actual = hash_list_chunk_body(alg, mode, body).map_err(decode_error)?;
                     if actual != leaf_hash {
                         return Err(ArcError::CorruptBlock {
                             expected: leaf_hash,
@@ -941,7 +997,8 @@ pub(crate) fn hydrate_list_from_store(
                         });
                     }
                 }
-                let values = decode_list_chunk_body(body, opts.max_depth).map_err(decode_error)?;
+                let values =
+                    decode_list_chunk_body(body, opts.max_depth, mode).map_err(decode_error)?;
                 if values.len() != shape.leaf_elements(leaf).1 {
                     return Err(decode_error(RuleError::InvalidCollectionShape));
                 }
@@ -961,6 +1018,35 @@ pub(crate) fn hydrate_list_from_store(
         });
     }
     Ok((items, levels))
+}
+
+/// The chunk stub standing for the value chunk leaf `leaf_hash` of a mode `PLAIN_HASH` list
+/// collection whose block the store does not hold: found by its hidden chunk marker, which
+/// must name `leaf_hash` (SPEC §4.4). Without a marker (or under mode `NONE`, which has no
+/// hidden chunks) the block is missing: [`ArcError::MissingBlock`] naming the leaf.
+pub(crate) fn hidden_chunk(
+    alg: &dyn HasherAlg,
+    store: &(impl BlockStore + ?Sized),
+    mode: RedactionMode,
+    leaf_hash: TreeHash,
+) -> Result<Stub, ArcError> {
+    if mode != RedactionMode::PlainHash {
+        return Err(ArcError::MissingBlock(leaf_hash));
+    }
+    let marker = store
+        .get(&hidden_chunk_key(alg, &leaf_hash))
+        .map_err(|e| ArcError::Store(e.to_string()))?
+        .ok_or(ArcError::MissingBlock(leaf_hash))?;
+    let named = decode_hidden_chunk_body(expect_block(&marker, BlockKind::PlainHashHiddenChunk)?)
+        .map_err(decode_error)?;
+    let named = TreeHash::with_algorithm_id(alg.algorithm_id(), named);
+    if named != leaf_hash {
+        return Err(ArcError::CorruptBlock {
+            expected: leaf_hash,
+            actual: named,
+        });
+    }
+    Ok(Stub::new(StubKind::Chunk, ColdRef::single(leaf_hash)))
 }
 
 /// Decode a `ProtoNode` from block bytes using safe untrusted defaults (`DecodeOptions::untrusted()`).
@@ -985,7 +1071,13 @@ pub fn decode_node_block_with_config(
     for (k, v) in decoded.fields {
         fields.insert(k, field_value_from_decoded(v, AlgorithmId::SHA256));
     }
-    ProtoNode::with_chunk_config(decoded.kind, fields, decoded.unknown, chunk_config)
+    ProtoNode::with_chunk_config(
+        decoded.kind,
+        decoded.mode,
+        fields,
+        decoded.unknown,
+        chunk_config,
+    )
 }
 
 fn node_from_decoded(
@@ -1012,6 +1104,7 @@ fn node_from_decoded(
     };
     ProtoNode::from_parts_unchecked(
         decoded.kind,
+        decoded.mode,
         chunk_config,
         verified_hash,
         fields,
@@ -1049,6 +1142,10 @@ pub(crate) fn field_value_from_decoded(v: DecodedValue, alg_id: AlgorithmId) -> 
         DecodedValue::Collection { len, digest } => FieldValue::ColdRepeated(
             ColdCollection::single(TreeHash::with_algorithm_id(alg_id, digest), len),
         ),
+        DecodedValue::Stub { kind, digest } => FieldValue::Stub(Stub::new(
+            StubKind::Value(kind),
+            ColdRef::single(TreeHash::with_algorithm_id(alg_id, digest)),
+        )),
         other => unreachable!("unexpected DecodedValue variant: {other:?}"),
     }
 }

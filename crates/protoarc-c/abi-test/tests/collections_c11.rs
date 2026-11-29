@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use protoarc_c_abi_test::protoarc_collections_run;
 use protoarc_tree::{
     BlockStore, ChunkTreeConfig, FieldDiff, FieldEdit, FieldPath, FieldValue, HasherAlg, NodeKind,
-    NodeRef, ProtoArc, ProtoNode, Scalar, Sha256Alg, StoreError, TreeHash,
+    NodeRef, ProtoArc, ProtoNode, RedactionMode, Scalar, Sha256Alg, StoreError, TreeHash,
 };
 
 #[derive(Default)]
@@ -45,7 +45,14 @@ fn item(i: i32) -> ProtoNode {
     let mut f = BTreeMap::new();
     f.insert(1, FieldValue::Scalar(Scalar::Int32(i)));
     f.insert(2, FieldValue::string(format!("name-{i}")));
-    ProtoNode::with_chunk_config(NodeKind::Message, f, Vec::new(), config()).unwrap()
+    ProtoNode::with_chunk_config(
+        NodeKind::Message,
+        RedactionMode::None,
+        f,
+        Vec::new(),
+        config(),
+    )
+    .unwrap()
 }
 
 fn fixture() -> ProtoArc {
@@ -77,7 +84,14 @@ fn fixture() -> ProtoArc {
         ),
     );
     ProtoArc::from_node(Arc::new(
-        ProtoNode::with_chunk_config(NodeKind::Message, f, Vec::new(), config()).unwrap(),
+        ProtoNode::with_chunk_config(
+            NodeKind::Message,
+            RedactionMode::None,
+            f,
+            Vec::new(),
+            config(),
+        )
+        .unwrap(),
     ))
 }
 

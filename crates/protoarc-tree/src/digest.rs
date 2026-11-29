@@ -1,6 +1,6 @@
 pub use protoarc_rule::{
-    AlgorithmId, ChunkTreeConfig, HashAlgorithm, HasherAlg, NodeKind, RuleHasher, RuleHasherAlg,
-    Sha256Alg, Sha256Hasher, TreeHash,
+    AlgorithmId, Blake3Alg, Blake3Hasher, ChunkTreeConfig, HashAlgorithm, HasherAlg, NodeKind,
+    RuleHasher, RuleHasherAlg, Sha256Alg, Sha256Hasher, TreeHash,
 };
 
 /// Provisional chunk-tree configuration used by convenience constructors in `protoarc-tree`.

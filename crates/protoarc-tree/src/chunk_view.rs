@@ -13,18 +13,20 @@ use std::sync::Arc;
 use bytes::Bytes;
 use protoarc_rule::{
     AlgorithmId, BlockKind, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, ChunkTreeConfig,
-    CollectionShape, HasherAlg, LeafKind, Sha256Alg, TreeHash, decode_list_chunk_body,
-    decode_list_node_body, decode_list_root_body, varint,
+    CollectionShape, HasherAlg, LeafKind, RedactionMode, Sha256Alg, TreeHash,
+    decode_hidden_chunk_body, decode_list_chunk_body, decode_list_node_body, decode_list_root_body,
+    hash_list_chunk_body, hidden_chunk_key, varint,
 };
 use thiserror::Error;
 
+use crate::node::ColdRef;
 use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode, require_exact};
 use crate::path::{FieldPath, PathStep, Subscript};
 use crate::store::{
     BlockStore, CHUNK_LEAF_MAGIC, DecodeOptions, StoreError, decode_error, expect_block,
     field_value_from_decoded,
 };
-use crate::value::{ColdCollection, FieldValue};
+use crate::value::{ColdCollection, FieldValue, Stub, StubKind};
 
 /// Lends stored blocks by content hash without copying them.
 ///
@@ -76,7 +78,7 @@ pub const TREE_DESC_MAGIC: &[u8; 4] = b"PATD";
 pub const TREE_DESC_VERSION: u8 = 2;
 /// Longest encoding [`TreeDesc::encode`] produces.
 pub const TREE_DESC_MAX_LEN: usize =
-    4 + 1 + 1 + 3 * 10 + varint_len(COLLECTION_THRESHOLD) + varint_len(COLLECTION_CHUNK_SIZE);
+    4 + 1 + 1 + 1 + 3 * 10 + varint_len(COLLECTION_THRESHOLD) + varint_len(COLLECTION_CHUNK_SIZE);
 
 const fn varint_len(v: usize) -> usize {
     let mut v = v;
@@ -88,13 +90,17 @@ const fn varint_len(v: usize) -> usize {
     n
 }
 
-/// The hash algorithm and chunk configuration a dehydrated tree was built with.
+/// The hash algorithm, redaction mode and chunk configuration a dehydrated tree was built
+/// with.
 ///
 /// ```text
-/// desc := "PATD" | u8 version (2) | u8 algorithm_id
+/// desc := "PATD" | u8 version (2) | u8 algorithm_id | u8 redaction_mode
 ///         | varint inline_bytes_threshold | varint chunk_size | varint arity
 ///         | varint list_threshold | varint list_chunk_size
 /// ```
+///
+/// `redaction_mode` is `RedactionMode as u8` (`0` = `NONE`, `1` = `PLAIN_HASH`; core/E5.1.1).
+/// A view opened with a descriptor whose mode differs from the root block's is refused.
 ///
 /// The list collection threshold and chunk size are format v3 constants
 /// ([`COLLECTION_THRESHOLD`], [`COLLECTION_CHUNK_SIZE`]), so they are written but not carried
@@ -103,14 +109,16 @@ const fn varint_len(v: usize) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TreeDesc {
     pub algorithm: AlgorithmId,
+    pub mode: RedactionMode,
     pub chunk_config: ChunkTreeConfig,
 }
 
 impl TreeDesc {
-    /// A SHA-256 descriptor for `chunk_config`.
-    pub const fn sha256(chunk_config: ChunkTreeConfig) -> Self {
+    /// A SHA-256 descriptor for a tree of redaction `mode` built with `chunk_config`.
+    pub const fn sha256(mode: RedactionMode, chunk_config: ChunkTreeConfig) -> Self {
         Self {
             algorithm: AlgorithmId::SHA256,
+            mode,
             chunk_config,
         }
     }
@@ -121,6 +129,7 @@ impl TreeDesc {
         out.extend_from_slice(TREE_DESC_MAGIC);
         out.push(TREE_DESC_VERSION);
         out.push(self.algorithm.as_u8());
+        out.push(self.mode.as_u8());
         for v in [
             self.chunk_config.inline_bytes_threshold,
             self.chunk_config.chunk_size,
@@ -152,8 +161,10 @@ impl TreeDesc {
         if version != TREE_DESC_VERSION {
             return Err(ViewError::BadDesc("version"));
         }
-        let (&alg, mut cur) = rest.split_first().ok_or(ViewError::BadDesc("truncated"))?;
+        let (&alg, rest) = rest.split_first().ok_or(ViewError::BadDesc("truncated"))?;
         let algorithm = AlgorithmId::from_u8(alg).map_err(|_| ViewError::BadDesc("algorithm"))?;
+        let (&mode, mut cur) = rest.split_first().ok_or(ViewError::BadDesc("truncated"))?;
+        let mode = RedactionMode::from_u8(mode).ok_or(ViewError::BadDesc("redaction mode"))?;
         let mut read =
             || varint::read_varint_usize(&mut cur).map_err(|_| ViewError::BadDesc("varint"));
         let inline_bytes_threshold = read()?;
@@ -179,6 +190,7 @@ impl TreeDesc {
             .map_err(|_| ViewError::BadDesc("chunk configuration"))?;
         Ok(Self {
             algorithm,
+            mode,
             chunk_config,
         })
     }
@@ -354,6 +366,7 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
             &ReaderStore::new(reader),
             &DecodeOptions::untrusted(),
             desc.chunk_config,
+            desc.mode,
         )?;
         Ok(Self {
             reader,
@@ -402,6 +415,7 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
             &ReaderStore::new(self.reader),
             &DecodeOptions::untrusted(),
             self.desc.chunk_config,
+            self.desc.mode,
         )?;
         let node = Arc::clone(child.root());
         self.nodes.insert(hash, Arc::clone(&node));
@@ -493,16 +507,17 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
         let target = cold
             .get(alg)
             .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg })?;
+        let mode = self.desc.mode;
         let block = self
             .reader
             .read_chunk(&target)
             .ok_or(ViewError::MissingChunk(target))?;
         let (kind, len, inner) =
-            decode_list_root_body(expect_block(block, BlockKind::CollectionRoot)?)
+            decode_list_root_body(expect_block(block, BlockKind::collection_root_in(mode))?)
                 .map_err(decode_error)?;
         let inner = TreeHash::with_algorithm_id(alg, inner);
         let actual = SHA256
-            .hash_list_root(kind, len, inner)
+            .hash_list_root(mode, kind, len, inner)
             .map_err(ArcError::from)?;
         if actual != target {
             return Err(ViewError::Corrupt {
@@ -515,7 +530,7 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
                 "list collection length differs from its parent's",
             ));
         }
-        let shape = CollectionShape::v3(kind, len).map_err(ArcError::from)?;
+        let shape = CollectionShape::v3(kind, len, mode).map_err(ArcError::from)?;
         let (leaf, offset) = shape.locate(index);
         let mut hash = inner;
         for level in (1..=shape.height()).rev() {
@@ -525,8 +540,9 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
                 .reader
                 .read_chunk(&hash)
                 .ok_or(ViewError::MissingChunk(hash))?;
-            let children = decode_list_node_body(expect_block(block, BlockKind::CollectionNode)?)
-                .map_err(decode_error)?;
+            let children =
+                decode_list_node_body(expect_block(block, BlockKind::collection_node_in(mode))?)
+                    .map_err(decode_error)?;
             if children.len() != shape.node_children(level, node_index) {
                 return Err(ViewError::Malformed(
                     "list collection node has the wrong child count",
@@ -536,7 +552,7 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
                 .into_iter()
                 .map(|c| TreeHash::with_algorithm_id(alg, c))
                 .collect();
-            let actual = SHA256.hash_list_node(&children);
+            let actual = SHA256.hash_list_node(mode, &children);
             if actual != hash {
                 return Err(ViewError::Corrupt {
                     expected: hash,
@@ -548,20 +564,20 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
         match kind {
             LeafKind::Message => Ok(Some(FieldValue::Message(NodeRef::cold(hash)))),
             LeafKind::Values => {
-                let block = self
-                    .reader
-                    .read_chunk(&hash)
-                    .ok_or(ViewError::MissingChunk(hash))?;
-                let body = expect_block(block, BlockKind::CollectionChunk)?;
-                let actual = SHA256.hash_list_chunk(body);
+                let Some(block) = self.reader.read_chunk(&hash) else {
+                    return self.hidden_chunk(mode, hash).map(Some);
+                };
+                let body = expect_block(block, BlockKind::collection_chunk_in(mode))?;
+                let actual = hash_list_chunk_body(&SHA256, mode, body).map_err(decode_error)?;
                 if actual != hash {
                     return Err(ViewError::Corrupt {
                         expected: hash,
                         actual,
                     });
                 }
-                let mut values = decode_list_chunk_body(body, DecodeOptions::untrusted().max_depth)
-                    .map_err(decode_error)?;
+                let mut values =
+                    decode_list_chunk_body(body, DecodeOptions::untrusted().max_depth, mode)
+                        .map_err(decode_error)?;
                 if values.len() != shape.leaf_elements(leaf).1 {
                     return Err(ViewError::Malformed(
                         "list collection chunk has the wrong size",
@@ -573,6 +589,32 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
                 )))
             }
         }
+    }
+
+    /// The chunk stub for the value chunk leaf `hash` the reader does not hold, found by its
+    /// hidden chunk marker under mode `PLAIN_HASH` (SPEC §4.4); otherwise the chunk is missing.
+    fn hidden_chunk(&self, mode: RedactionMode, hash: TreeHash) -> Result<FieldValue, ViewError> {
+        if mode != RedactionMode::PlainHash {
+            return Err(ViewError::MissingChunk(hash));
+        }
+        let marker = self
+            .reader
+            .read_chunk(&hidden_chunk_key(&SHA256, &hash))
+            .ok_or(ViewError::MissingChunk(hash))?;
+        let named =
+            decode_hidden_chunk_body(expect_block(marker, BlockKind::PlainHashHiddenChunk)?)
+                .map_err(decode_error)?;
+        let named = TreeHash::with_algorithm_id(hash.algorithm_id(), named);
+        if named != hash {
+            return Err(ViewError::Corrupt {
+                expected: hash,
+                actual: named,
+            });
+        }
+        Ok(FieldValue::Stub(Stub::new(
+            StubKind::Chunk,
+            ColdRef::single(hash),
+        )))
     }
 
     /// The `bytes` or `string` value at `path`. Chunked values are borrowed from the reader

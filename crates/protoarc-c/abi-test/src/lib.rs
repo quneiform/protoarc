@@ -1,5 +1,6 @@
-//! Binds the strict C11 programs in `c/a3_fork.c` (A3) and `c/collections.c` (core/E5.1.2,
-//! list collections), which use only `protoarc_c.h`.
+//! Binds the strict C11 programs in `c/a3_fork.c` (A3), `c/collections.c` (core/E5.1.2,
+//! list collections) and `c/plain_hash.c` (core/E5.1.1, a PLAIN_HASH tree), which use only
+//! `protoarc_c.h`.
 //!
 //! The C object is linked into this crate, and this crate depends on `protoarc-c`, so the
 //! program's calls resolve against the real exported `protoarc_*` symbols.
@@ -35,6 +36,21 @@ unsafe extern "C" {
         expected_hashes_len: usize,
         expected_diff: *const u8,
         expected_diff_len: usize,
+        new_root_out: *mut u8,
+        report: *mut c_char,
+        report_cap: usize,
+    ) -> i32;
+
+    /// Runs the PLAIN_HASH program over `blocks` (as for `protoarc_a3_run`).
+    /// `expected_hashes` holds the two 32-byte hashes in the order `c/plain_hash.c` names.
+    /// Returns 0 on success, otherwise the failing line, with a message in `report`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn protoarc_plain_hash_run(
+        blocks: *const u8,
+        blocks_len: usize,
+        root: *const u8,
+        expected_hashes: *const u8,
+        expected_hashes_len: usize,
         new_root_out: *mut u8,
         report: *mut c_char,
         report_cap: usize,

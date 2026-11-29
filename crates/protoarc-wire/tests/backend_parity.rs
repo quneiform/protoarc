@@ -16,8 +16,8 @@ use bytes::Bytes;
 use protoarc_rule::{FieldPath, MapKey, PathStep, Scalar, Sha256Alg, TreeHash};
 use protoarc_tree::{
     CountingBlockStore, DecodeOptions, FieldDiff, FieldEdit, FieldValue, NodeRef, ProtoArc,
-    ProtoNode, ProtoTree, ProvableTree, RootedTree, ShardedBlockStore, StoreBackedTree, ValueView,
-    WireCodec, provisional_chunk_config, verify_proof,
+    ProtoNode, ProtoTree, ProvableTree, RedactionMode, RootedTree, ShardedBlockStore,
+    StoreBackedTree, ValueView, WireCodec, provisional_chunk_config, verify_proof,
 };
 use protoarc_wire::{BuffaTree, ProtoSchema};
 
@@ -227,7 +227,11 @@ fn sample_diff() -> FieldDiff {
         ),
         FieldEdit::set(
             FieldPath::new(vec![PathStep::key(3, MapKey::String("acct_new".into()))]),
-            FieldValue::Message(NodeRef::Hot(Arc::new(ProtoNode::new(new_acct, Vec::new())))),
+            FieldValue::Message(NodeRef::Hot(Arc::new(ProtoNode::new(
+                RedactionMode::None,
+                new_acct,
+                Vec::new(),
+            )))),
         ),
         FieldEdit::remove(path_tag()),
     ])
@@ -316,6 +320,7 @@ fn production_backends_match_roots_proofs_and_sparse_store_reads() {
         Arc::clone(&sharded),
         DecodeOptions::default(),
         provisional_chunk_config(),
+        RedactionMode::None,
     );
 
     let total_initial_blocks = sharded.inner().total_blocks();
@@ -350,7 +355,7 @@ fn production_backends_match_roots_proofs_and_sparse_store_reads() {
         total_initial_blocks
     );
     assert!(
-        verify_proof(buffa_init, &proof),
+        verify_proof(buffa_init, &proof, RedactionMode::None),
         "verify remote proof against BuffaTree root"
     );
 
@@ -429,7 +434,7 @@ fn proto_arc_and_buffa_tree_roots_agree_for_every_list_kind_and_length() {
     use protoarc_tree::{COLLECTION_THRESHOLD, TreeDesc};
     let (desc, item_desc) = lists_desc();
     let schema = ProtoSchema(desc.clone());
-    let tree_desc = TreeDesc::sha256(provisional_chunk_config());
+    let tree_desc = TreeDesc::sha256(RedactionMode::None, provisional_chunk_config());
     let sha = Sha256Alg::new();
     let names = ["varints", "fixeds", "names", "blobs", "big_blobs", "items"];
     for n in [COLLECTION_THRESHOLD, COLLECTION_THRESHOLD + 1, 10_000] {
@@ -466,6 +471,86 @@ fn proto_arc_and_buffa_tree_roots_agree_for_every_list_kind_and_length() {
                 n > COLLECTION_THRESHOLD,
                 "{name} x{n}"
             );
+        }
+    }
+}
+
+// ── core/E5.1.1, E5.A5: PLAIN_HASH in every backend ─────────────────────────────────
+
+/// ProtoArc, BuffaTree and StoreBackedTree compute the same PLAIN_HASH roots, under SHA-256
+/// and BLAKE3, for the sample message and every list kind at and above the threshold; and
+/// those roots differ from the NONE roots of the same bytes.
+#[test]
+fn plain_hash_roots_agree_across_backends_under_sha256_and_blake3() {
+    use protoarc_rule::{AlgorithmId, Blake3Alg, HasherAlg};
+    use protoarc_tree::{COLLECTION_THRESHOLD, MemStore, TreeDesc};
+    use protoarc_wire::from_wire;
+
+    let sha = Sha256Alg::new();
+    let blake = Blake3Alg::new();
+    let algs: [&dyn HasherAlg; 2] = [&sha, &blake];
+    let ph = RedactionMode::PlainHash;
+    let tree_desc = TreeDesc::sha256(ph, provisional_chunk_config());
+
+    let check = |desc: &buffa_reflect::MessageDescriptor, wire: &[u8], what: &str| {
+        let arc = from_wire(desc, wire, ph).unwrap();
+        assert_eq!(arc.mode(), ph);
+        let buffa = BuffaTree::decode_wire(&(desc.clone(), tree_desc), wire).unwrap();
+        let roots = arc.roots(&algs).unwrap();
+        for alg in algs {
+            let id = alg.algorithm_id();
+            assert_eq!(
+                buffa.root_hash(alg).unwrap(),
+                roots[&id],
+                "{what}: BuffaTree {id}"
+            );
+        }
+        let store = Arc::new(MemStore::new());
+        let remote = StoreBackedTree::from_proto_arc(&arc, Arc::clone(&store)).unwrap();
+        assert_eq!(remote.mode(), ph);
+        // The stored algorithm's root, and BLAKE3's by rehydrating the whole tree.
+        assert_eq!(
+            remote.root_hash(&sha).unwrap(),
+            roots[&AlgorithmId::SHA256],
+            "{what}"
+        );
+        assert_eq!(
+            remote.root_hash(&blake).unwrap(),
+            roots[&AlgorithmId::BLAKE3],
+            "{what}"
+        );
+        let none = from_wire(desc, wire, RedactionMode::None).unwrap();
+        assert_ne!(none.tree_hash(), roots[&AlgorithmId::SHA256], "{what}");
+    };
+
+    let pool = snapshot_pool();
+    let (desc, wire_bytes) = sample_wire_bytes(&pool);
+    check(&desc, &wire_bytes, "snapshot");
+
+    let (desc, item_desc) = lists_desc();
+    let names = ["varints", "fixeds", "names", "blobs", "big_blobs", "items"];
+    for n in [COLLECTION_THRESHOLD, COLLECTION_THRESHOLD + 1, 1_000] {
+        for name in names {
+            let values: Vec<BuffaValue> = (0..n)
+                .map(|i| match name {
+                    "varints" => BuffaValue::I64(i as i64 * 7919 + 1),
+                    "fixeds" => BuffaValue::U64(i as u64 * 31 + 1),
+                    "names" => BuffaValue::String(format!("line {i}")),
+                    "blobs" => {
+                        BuffaValue::Bytes(Bytes::from((i as u32 + 1).to_le_bytes().to_vec()))
+                    }
+                    "big_blobs" => BuffaValue::Bytes(Bytes::from(vec![(i % 251) as u8 + 1; 300])),
+                    _ => {
+                        let mut item = DynamicMessage::new(item_desc.clone());
+                        item.set_field_by_name("id", BuffaValue::U64(i as u64 + 1));
+                        item.set_field_by_name("name", BuffaValue::String(format!("item-{i}")));
+                        BuffaValue::Message(item)
+                    }
+                })
+                .collect();
+            let mut msg = DynamicMessage::new(desc.clone());
+            msg.set_field_by_name(name, BuffaValue::List(values));
+            check(&desc, &msg.encode_to_vec(), &format!("{name} x{n}"));
         }
     }
 }

@@ -26,6 +26,7 @@ use crate::error::RuleError;
 use crate::hasher::HasherAlg;
 #[cfg(feature = "alloc")]
 use crate::proof::CollectionLevel;
+use crate::types::RedactionMode;
 #[cfg(feature = "alloc")]
 use crate::types::TreeHash;
 
@@ -43,6 +44,40 @@ pub const TAG_LIST_ROOT: &[u8] = b"protoarc:v3:list:t16:c16";
 pub const TAG_LIST_NODE: &[u8] = b"protoarc:v3:list:node";
 /// Domain tag of a list collection chunk leaf; names the chunk size (`c16`).
 pub const TAG_LIST_CHUNK: &[u8] = b"protoarc:v3:list:chunk:c16";
+
+/// Mode `PLAIN_HASH` list collection root tag (core/E5.1.1).
+pub const TAG_PH_LIST_ROOT: &[u8] = b"protoarc:v3:ph:list:t16:c16";
+/// Mode `PLAIN_HASH` list collection internal node tag.
+pub const TAG_PH_LIST_NODE: &[u8] = b"protoarc:v3:ph:list:node";
+/// Mode `PLAIN_HASH` list collection chunk leaf tag: the leaf is over its elements' digests.
+pub const TAG_PH_LIST_CHUNK: &[u8] = b"protoarc:v3:ph:list:chunk:c16";
+/// Store key tag of a mode `PLAIN_HASH` hidden chunk marker: the marker of a chunk stub of
+/// digest `d` is stored under `H(TAG_PH_HIDDEN_CHUNK || d)`. No digest uses this tag.
+pub const TAG_PH_HIDDEN_CHUNK: &[u8] = b"protoarc:v3:ph:list:hidden";
+
+/// The list root tag under `mode`.
+pub const fn list_root_tag(mode: RedactionMode) -> &'static [u8] {
+    match mode {
+        RedactionMode::None => TAG_LIST_ROOT,
+        RedactionMode::PlainHash => TAG_PH_LIST_ROOT,
+    }
+}
+
+/// The list node tag under `mode`.
+pub const fn list_node_tag(mode: RedactionMode) -> &'static [u8] {
+    match mode {
+        RedactionMode::None => TAG_LIST_NODE,
+        RedactionMode::PlainHash => TAG_PH_LIST_NODE,
+    }
+}
+
+/// The list chunk leaf tag under `mode`.
+pub const fn list_chunk_tag(mode: RedactionMode) -> &'static [u8] {
+    match mode {
+        RedactionMode::None => TAG_LIST_CHUNK,
+        RedactionMode::PlainHash => TAG_PH_LIST_CHUNK,
+    }
+}
 
 /// What a list collection's leaves are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,28 +123,37 @@ impl CollectionParams {
 pub struct CollectionShape {
     pub kind: LeafKind,
     pub len: usize,
+    /// The redaction mode, which picks the node and root tags and the chunk leaf rule.
+    pub mode: RedactionMode,
     chunk_size: usize,
 }
 
 impl CollectionShape {
     /// The format v3 shape of a list of `len` elements with leaves of `kind`. Refuses a
     /// length at or below the threshold, which is inline rather than a collection.
-    pub const fn v3(kind: LeafKind, len: usize) -> Result<Self, RuleError> {
+    pub const fn v3(kind: LeafKind, len: usize, mode: RedactionMode) -> Result<Self, RuleError> {
         if len <= COLLECTION_THRESHOLD {
             return Err(RuleError::InvalidCollectionShape);
         }
         Ok(Self {
             kind,
             len,
+            mode,
             chunk_size: COLLECTION_CHUNK_SIZE,
         })
     }
 
     #[doc(hidden)]
-    pub const fn with_params(kind: LeafKind, len: usize, params: CollectionParams) -> Self {
+    pub const fn with_params(
+        kind: LeafKind,
+        len: usize,
+        mode: RedactionMode,
+        params: CollectionParams,
+    ) -> Self {
         Self {
             kind,
             len,
+            mode,
             chunk_size: params.chunk_size,
         }
     }
@@ -203,12 +247,12 @@ impl CollectionLevels {
             let below = levels.last().expect("non-empty");
             let next = below
                 .chunks(COLLECTION_ARITY)
-                .map(|g| alg.hash_list_node(g))
+                .map(|g| alg.hash_list_node(shape.mode, g))
                 .collect();
             levels.push(next);
         }
         let inner = levels.last().expect("non-empty")[0];
-        let root = alg.hash_list_root(shape.kind, shape.len, inner)?;
+        let root = alg.hash_list_root(shape.mode, shape.kind, shape.len, inner)?;
         Ok(Self {
             shape,
             levels,
@@ -244,7 +288,7 @@ impl CollectionLevels {
                 let start = i * COLLECTION_ARITY;
                 let dirty = changed[start..start + group.len()].iter().any(|c| *c);
                 next.push(if dirty {
-                    alg.hash_list_node(group)
+                    alg.hash_list_node(self.shape.mode, group)
                 } else {
                     old_level[i]
                 });
@@ -254,7 +298,7 @@ impl CollectionLevels {
             changed = next_changed;
         }
         let inner = levels.last().expect("non-empty")[0];
-        let root = alg.hash_list_root(self.shape.kind, self.shape.len, inner)?;
+        let root = alg.hash_list_root(self.shape.mode, self.shape.kind, self.shape.len, inner)?;
         Ok(Self {
             shape: self.shape,
             levels,

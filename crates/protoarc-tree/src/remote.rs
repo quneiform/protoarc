@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use protoarc_rule::{
-    AlgorithmId, ChunkTreeConfig, FieldProof, HasherAlg, MapFieldAbsenceProof, MapKey, Sha256Alg,
-    TreeHash, UpdateWitness, WitnessNode,
+    AlgorithmId, Blake3Alg, ChunkTreeConfig, FieldProof, HasherAlg, MapFieldAbsenceProof, MapKey,
+    RedactionMode, Sha256Alg, TreeHash, UpdateWitness, WitnessNode,
 };
 
 use crate::diff::{EditOp, FieldDiff};
@@ -26,6 +26,7 @@ pub struct StoreBackedTree<S: BlockStore + ?Sized> {
     store: Arc<S>,
     opts: DecodeOptions,
     chunk_config: ChunkTreeConfig,
+    mode: RedactionMode,
 }
 
 impl<S: BlockStore + ?Sized> Clone for StoreBackedTree<S> {
@@ -35,28 +36,33 @@ impl<S: BlockStore + ?Sized> Clone for StoreBackedTree<S> {
             store: Arc::clone(&self.store),
             opts: self.opts,
             chunk_config: self.chunk_config,
+            mode: self.mode,
         }
     }
 }
 
 impl<S: BlockStore + ?Sized> StoreBackedTree<S> {
-    /// Wrap an existing root [`TreeHash`] backed by `store` with explicit decode options and
-    /// chunk configuration (no implicit fallback to provisional defaults).
+    /// Wrap an existing root [`TreeHash`] backed by `store` with explicit decode options,
+    /// chunk configuration and redaction mode (no implicit fallback to provisional defaults).
+    /// Every block read is refused if its magic names another mode.
     pub fn new(
         root: TreeHash,
         store: Arc<S>,
         opts: DecodeOptions,
         chunk_config: ChunkTreeConfig,
+        mode: RedactionMode,
     ) -> Self {
         Self {
             root,
             store,
             opts,
             chunk_config,
+            mode,
         }
     }
 
-    /// Dehydrate `arc` into `store` under SHA-256 and return a [`StoreBackedTree`] handle.
+    /// Dehydrate `arc` into `store` under SHA-256 and return a [`StoreBackedTree`] handle in
+    /// `arc`'s redaction mode.
     pub fn from_proto_arc(arc: &ProtoArc, store: Arc<S>) -> Result<Self, ArcError> {
         let root = arc.dehydrate(&*store)?;
         Ok(Self {
@@ -64,7 +70,13 @@ impl<S: BlockStore + ?Sized> StoreBackedTree<S> {
             store,
             opts: DecodeOptions::untrusted(),
             chunk_config: *arc.root().chunk_config(),
+            mode: arc.mode(),
         })
+    }
+
+    /// The redaction mode of the stored tree.
+    pub fn mode(&self) -> RedactionMode {
+        self.mode
     }
 
     /// Current root commitment [`TreeHash`].
@@ -79,8 +91,10 @@ impl<S: BlockStore + ?Sized> StoreBackedTree<S> {
 
     fn alg_for_root(&self) -> Result<&'static dyn HasherAlg, ArcError> {
         static SHA256: Sha256Alg = Sha256Alg::new();
+        static BLAKE3: Blake3Alg = Blake3Alg::new();
         match self.root.algorithm_id() {
             AlgorithmId::SHA256 => Ok(&SHA256),
+            AlgorithmId::BLAKE3 => Ok(&BLAKE3),
             other => Err(ArcError::MissingAlgorithmHash { algorithm: other }),
         }
     }
@@ -96,6 +110,7 @@ impl<S: BlockStore + ?Sized> StoreBackedTree<S> {
             &*self.store,
             &self.opts,
             self.chunk_config,
+            self.mode,
         )?;
         for path in paths {
             if !path.is_empty() {
@@ -123,11 +138,12 @@ fn hydrate_node_recursive(
     for (&k, v) in node.fields() {
         fields.insert(
             k,
-            hydrate_value_recursive(v, alg, store, opts, chunk_config)?,
+            hydrate_value_recursive(v, alg, store, opts, chunk_config, node.mode())?,
         );
     }
     Ok(Arc::new(ProtoNode::with_chunk_config(
         node.kind(),
+        node.mode(),
         fields,
         node.unknown().to_vec(),
         chunk_config,
@@ -140,6 +156,7 @@ fn hydrate_value_recursive(
     store: &(impl BlockStore + ?Sized),
     opts: &DecodeOptions,
     chunk_config: ChunkTreeConfig,
+    mode: RedactionMode,
 ) -> Result<FieldValue, ArcError> {
     let alg_id = alg.algorithm_id();
     match val {
@@ -147,8 +164,14 @@ fn hydrate_value_recursive(
             let target = cold
                 .get(alg_id)
                 .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
-            let child =
-                ProtoArc::from_cold_with_alg_and_config(target, alg, store, opts, chunk_config)?;
+            let child = ProtoArc::from_cold_with_alg_and_config(
+                target,
+                alg,
+                store,
+                opts,
+                chunk_config,
+                mode,
+            )?;
             Ok(FieldValue::Message(NodeRef::Hot(hydrate_node_recursive(
                 child.root(),
                 alg,
@@ -185,12 +208,13 @@ fn hydrate_value_recursive(
                     store,
                     opts,
                     chunk_config,
+                    mode,
                 )?);
             }
             Ok(FieldValue::repeated(out))
         }
         FieldValue::ColdRepeated(cold) => {
-            let (items, _) = hydrate_list_from_store(cold, alg, store, opts)?;
+            let (items, _) = hydrate_list_from_store(cold, alg, store, opts, mode)?;
             let mut out = Vec::with_capacity(items.len());
             for item in &items {
                 out.push(hydrate_value_recursive(
@@ -199,6 +223,7 @@ fn hydrate_value_recursive(
                     store,
                     opts,
                     chunk_config,
+                    mode,
                 )?);
             }
             Ok(FieldValue::repeated(out))
@@ -208,7 +233,7 @@ fn hydrate_value_recursive(
             for (k, v) in entries.iter() {
                 out.insert(
                     k.clone(),
-                    hydrate_value_recursive(v, alg, store, opts, chunk_config)?,
+                    hydrate_value_recursive(v, alg, store, opts, chunk_config, mode)?,
                 );
             }
             Ok(FieldValue::map(out))
@@ -279,6 +304,7 @@ impl<S: BlockStore + ?Sized> ProtoTree for StoreBackedTree<S> {
             store: Arc::clone(&self.store),
             opts: self.opts,
             chunk_config: self.chunk_config,
+            mode: self.mode,
         })
     }
 }
@@ -286,6 +312,9 @@ impl<S: BlockStore + ?Sized> ProtoTree for StoreBackedTree<S> {
 impl<S: BlockStore + ?Sized> RootedTree for StoreBackedTree<S> {
     type Error = ArcError;
 
+    /// The stored root when `alg` is the stored algorithm. A root under another algorithm
+    /// hydrates the whole tree from the store and hashes it (`O(tree)` block reads); the cost
+    /// is recorded with `E5.A5` (g) in core/E5.1.1's effort.
     fn root_hash(&self, alg: &dyn HasherAlg) -> Result<TreeHash, ArcError> {
         if alg.algorithm_id() == self.root.algorithm_id() {
             return Ok(self.root);
@@ -297,6 +326,7 @@ impl<S: BlockStore + ?Sized> RootedTree for StoreBackedTree<S> {
             &*self.store,
             &self.opts,
             self.chunk_config,
+            self.mode,
         )?;
         let full = hydrate_node_recursive(
             arc.root(),
@@ -363,6 +393,7 @@ impl<S: BlockStore + ?Sized> ColdTree for StoreBackedTree<S> {
             &*self.store,
             &self.opts,
             self.chunk_config,
+            self.mode,
         )?;
         let full = hydrate_node_recursive(
             arc.root(),
@@ -380,9 +411,10 @@ impl<S: BlockStore + ?Sized> ColdTree for StoreBackedTree<S> {
         _store: &(impl BlockStore + ?Sized),
         _opts: &DecodeOptions,
         _chunk_config: ChunkTreeConfig,
+        _mode: RedactionMode,
     ) -> Result<Self, ArcError> {
         Err(ArcError::Store(
-            "use StoreBackedTree::new(root, Arc<S>, opts, chunk_config) directly so the handle owns its backing store and profile config"
+            "use StoreBackedTree::new(root, Arc<S>, opts, chunk_config, mode) directly so the handle owns its backing store and profile config"
                 .into(),
         ))
     }
@@ -401,6 +433,7 @@ impl<S: BlockStore + ?Sized> ColdTree for StoreBackedTree<S> {
             &*self.store,
             opts,
             chunk_config,
+            self.mode,
         )?;
         let hydrated =
             arc.hydrate_path_with_alg_and_config(path, alg, &*self.store, opts, chunk_config)?;
@@ -410,6 +443,7 @@ impl<S: BlockStore + ?Sized> ColdTree for StoreBackedTree<S> {
             store: Arc::clone(&self.store),
             opts: *opts,
             chunk_config,
+            mode: self.mode,
         })
     }
 }

@@ -14,8 +14,8 @@ use protoarc_rule::{
     ValueVisitor, hash_node_dyn,
 };
 use protoarc_tree::{
-    EditOp, FieldDiff, FieldValue, NodeRef, ProtoTree, RootedTree, ValueView, WireCodec,
-    provisional_chunk_config,
+    EditOp, FieldDiff, FieldValue, NodeRef, ProtoTree, RedactionMode, RootedTree, ValueView,
+    WireCodec, provisional_chunk_config,
 };
 use thiserror::Error;
 
@@ -306,7 +306,12 @@ impl RootedTree for TypedSnapshot {
     type Error = TypedError;
 
     fn root_hash(&self, alg: &dyn HasherAlg) -> Result<TreeHash, Self::Error> {
-        Ok(hash_node_dyn(alg, &provisional_chunk_config(), self)?)
+        Ok(hash_node_dyn(
+            alg,
+            &provisional_chunk_config(),
+            RedactionMode::None,
+            self,
+        )?)
     }
 }
 

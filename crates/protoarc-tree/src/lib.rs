@@ -29,9 +29,9 @@ pub use chunk_view::{
 pub use diff::{EditOp, FieldDiff, FieldEdit};
 pub use diff_codec::{DiffCodecError, FIELD_DIFF_MAGIC, FIELD_DIFF_VERSION};
 pub use digest::{
-    AlgorithmId, ChunkTreeConfig, HashAlgorithm, HasherAlg, NodeKind, RuleHasher, RuleHasherAlg,
-    Sha256Alg, Sha256Hasher, TreeHash, hash_bytes_leaf, hash_collection_root, hash_string_leaf,
-    provisional_chunk_config,
+    AlgorithmId, Blake3Alg, Blake3Hasher, ChunkTreeConfig, HashAlgorithm, HasherAlg, NodeKind,
+    RuleHasher, RuleHasherAlg, Sha256Alg, Sha256Hasher, TreeHash, hash_bytes_leaf,
+    hash_collection_root, hash_string_leaf, provisional_chunk_config,
 };
 pub use disclose::{FieldKind, FieldKindTable, MessageId, ScalarKind, ValueKind};
 pub use draft::ProtoDraft;
@@ -52,7 +52,7 @@ pub use proof::{
 };
 pub use protoarc_rule::{
     BlockKind, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, CollectionLevels, CollectionShape,
-    LeafKind,
+    FieldKindTag, LeafKind, RedactionMode,
 };
 pub use remote::StoreBackedTree;
 #[cfg(feature = "mmap")]
@@ -63,7 +63,9 @@ pub use store::{
     decode_node_block_with_config, encode_node_block, encode_node_block_with,
 };
 pub use traits::{ColdTree, ProtoTree, ProvableTree, RootedTree, ValueView, WireCodec};
-pub use value::{ColdCollection, FieldValue, MapKey, MapKeyRef, Scalar, UnknownField, WireType};
+pub use value::{
+    ColdCollection, FieldValue, MapKey, MapKeyRef, Scalar, Stub, StubKind, UnknownField, WireType,
+};
 
 #[cfg(feature = "mmap-sealed")]
 pub mod sealed;

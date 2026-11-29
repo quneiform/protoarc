@@ -7,8 +7,9 @@ use std::sync::{Arc, RwLock};
 use protoarc_tree::{
     AlgorithmId, ArcError, BlockStore, Bytes, ChunkReader, ChunkTreeConfig, ColdView,
     DecodeOptions, EditOp, FieldDiff, FieldEdit, FieldPath, FieldValue, MapKey, MemStore, NodeKind,
-    NodeRef, PathStep, ProtoArc, ProtoDraft, ProtoNode, Scalar, Sha256Alg, StoreError, TreeDesc,
-    TreeHash, ViewBytes, ViewError, hash_bytes_leaf, provisional_chunk_config,
+    NodeRef, PathStep, ProtoArc, ProtoDraft, ProtoNode, RedactionMode, Scalar, Sha256Alg,
+    StoreError, TreeDesc, TreeHash, ViewBytes, ViewError, hash_bytes_leaf,
+    provisional_chunk_config,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -41,7 +42,14 @@ fn fixture(cfg: ChunkTreeConfig) -> ProtoArc {
     let mut meta = BTreeMap::new();
     meta.insert(META_NOTE, FieldValue::string("fixture"));
     meta.insert(META_BLOB, FieldValue::from_bytes(blob(64 * 1024, 7)));
-    let meta = ProtoNode::with_chunk_config(NodeKind::Message, meta, Vec::new(), cfg).unwrap();
+    let meta = ProtoNode::with_chunk_config(
+        NodeKind::Message,
+        RedactionMode::None,
+        meta,
+        Vec::new(),
+        cfg,
+    )
+    .unwrap();
 
     let mut labels = BTreeMap::new();
     labels.insert(MapKey::String("lang".into()), FieldValue::string("rust"));
@@ -54,7 +62,14 @@ fn fixture(cfg: ChunkTreeConfig) -> ProtoArc {
     fields.insert(META, FieldValue::Message(NodeRef::hot(meta)));
     fields.insert(SCRATCH, FieldValue::string("tmp"));
     fields.insert(LABELS, FieldValue::map(labels));
-    let root = ProtoNode::with_chunk_config(NodeKind::Message, fields, Vec::new(), cfg).unwrap();
+    let root = ProtoNode::with_chunk_config(
+        NodeKind::Message,
+        RedactionMode::None,
+        fields,
+        Vec::new(),
+        cfg,
+    )
+    .unwrap();
     ProtoArc::from_node(Arc::new(root))
 }
 
@@ -96,8 +111,14 @@ impl BlockStore for CountingStore {
 /// The chunk-tree root hash the stored tree at `root` names for its payload, read from the
 /// root node block without touching the payload chunks.
 fn payload_chunk_root(store: &CountingStore, root: TreeHash, cfg: ChunkTreeConfig) -> TreeHash {
-    let arc = ProtoArc::from_cold_with_config(root, &store.inner, &DecodeOptions::untrusted(), cfg)
-        .unwrap();
+    let arc = ProtoArc::from_cold_with_config(
+        root,
+        &store.inner,
+        &DecodeOptions::untrusted(),
+        cfg,
+        RedactionMode::None,
+    )
+    .unwrap();
     match arc.get(&FieldPath::fields(&[PAYLOAD])).unwrap() {
         Some(FieldValue::ColdBytes(c)) => c.get(AlgorithmId::SHA256).unwrap(),
         other => panic!("payload should be stored as chunks, got {other:?}"),
@@ -204,7 +225,7 @@ fn proto_draft_zero_copy_fork() {
     assert_eq!(base_payload, hash_bytes_leaf(&blob(4 * MIB, 1)));
 
     // The same edits applied from decoded diff bytes give the same tree.
-    let decoded = FieldDiff::decode(&encoded, cfg).unwrap();
+    let decoded = FieldDiff::decode(&encoded, cfg, RedactionMode::None).unwrap();
     assert_eq!(base.fork(&decoded).unwrap().tree_hash(), forked.tree_hash());
 }
 
@@ -470,7 +491,8 @@ fn cold_view_borrows_large_values_without_copying() {
     let reader = MapReader::default();
     let root = fixture(cfg).dehydrate(&reader).unwrap();
 
-    let mut view = ColdView::open(&reader, root, TreeDesc::sha256(cfg)).unwrap();
+    let mut view =
+        ColdView::open(&reader, root, TreeDesc::sha256(RedactionMode::None, cfg)).unwrap();
     let payload_hash = view
         .value_hash(&FieldPath::fields(&[PAYLOAD]))
         .unwrap()
@@ -518,7 +540,8 @@ fn cold_view_refuses_values_spanning_leaves() {
     let cfg = provisional_chunk_config();
     let reader = MapReader::default();
     let root = fixture(cfg).dehydrate(&reader).unwrap();
-    let mut view = ColdView::open(&reader, root, TreeDesc::sha256(cfg)).unwrap();
+    let mut view =
+        ColdView::open(&reader, root, TreeDesc::sha256(RedactionMode::None, cfg)).unwrap();
     assert!(matches!(
         view.get_bytes(&FieldPath::fields(&[PAYLOAD])),
         Err(ViewError::NotContiguous(_))
@@ -530,7 +553,8 @@ fn cold_view_detects_a_corrupt_leaf() {
     let cfg = single_chunk_config();
     let reader = MapReader::default();
     let root = fixture(cfg).dehydrate(&reader).unwrap();
-    let mut view = ColdView::open(&reader, root, TreeDesc::sha256(cfg)).unwrap();
+    let mut view =
+        ColdView::open(&reader, root, TreeDesc::sha256(RedactionMode::None, cfg)).unwrap();
     let payload_hash = view
         .value_hash(&FieldPath::fields(&[PAYLOAD]))
         .unwrap()
@@ -556,7 +580,8 @@ fn cold_view_verifies_again_when_the_reader_lends_another_slice() {
     let cfg = single_chunk_config();
     let reader = MapReader::default();
     let root = fixture(cfg).dehydrate(&reader).unwrap();
-    let mut view = ColdView::open(&reader, root, TreeDesc::sha256(cfg)).unwrap();
+    let mut view =
+        ColdView::open(&reader, root, TreeDesc::sha256(RedactionMode::None, cfg)).unwrap();
     let path = FieldPath::fields(&[PAYLOAD]);
     let payload_hash = view.value_hash(&path).unwrap().unwrap();
     let first = view.get_bytes(&path).unwrap().unwrap().as_slice().as_ptr();
@@ -598,17 +623,20 @@ fn cold_view_verifies_again_when_the_reader_lends_another_slice() {
 
 #[test]
 fn tree_desc_round_trips_and_refuses_bad_bytes() {
-    let desc = TreeDesc::sha256(single_chunk_config());
+    let desc = TreeDesc::sha256(RedactionMode::None, single_chunk_config());
     let bytes = desc.encode();
     assert_eq!(TreeDesc::decode(&bytes).unwrap(), desc);
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(TreeDesc::decode(&trailing).is_err());
-    let zero_arity = TreeDesc::sha256(ChunkTreeConfig {
-        inline_bytes_threshold: 1,
-        chunk_size: 1,
-        arity: 1,
-    })
+    let zero_arity = TreeDesc::sha256(
+        RedactionMode::None,
+        ChunkTreeConfig {
+            inline_bytes_threshold: 1,
+            chunk_size: 1,
+            arity: 1,
+        },
+    )
     .encode();
     assert!(TreeDesc::decode(&zero_arity).is_err());
 }
@@ -618,7 +646,7 @@ fn draft_and_fork_descend_through_cold_messages_without_reading_chunks() {
     let cfg = single_chunk_config();
     let reader = MapReader::default();
     let root = fixture(cfg).dehydrate(&reader).unwrap();
-    let view = ColdView::open(&reader, root, TreeDesc::sha256(cfg)).unwrap();
+    let view = ColdView::open(&reader, root, TreeDesc::sha256(RedactionMode::None, cfg)).unwrap();
     let store = view.store();
     let sha = Sha256Alg::new();
 
@@ -646,8 +674,14 @@ fn draft_and_fork_descend_through_cold_messages_without_reading_chunks() {
     assert!(matches!(diff.edits()[1].op, EditOp::Set(_)));
 
     // Fork the cold root against a store: only node blocks are read, never a chunk.
-    let cold_root =
-        ProtoArc::from_cold_with_config(root, &reader, &DecodeOptions::untrusted(), cfg).unwrap();
+    let cold_root = ProtoArc::from_cold_with_config(
+        root,
+        &reader,
+        &DecodeOptions::untrusted(),
+        cfg,
+        RedactionMode::None,
+    )
+    .unwrap();
     let counting = CountingStore::default();
     for (h, b) in reader.blocks.read().unwrap().iter() {
         counting.inner.put(*h, Arc::clone(b)).unwrap();

@@ -44,7 +44,10 @@ extern "C" {
    ProtoarcPathStep (a layout change), and PROTOARC_ERR_INEXACT_PATH. Extended before the
    commitment format v3 release (core/E5.1.2): protoarc_desc_encode takes the list collection
    threshold and chunk size, protoarc_view_get_hash gives a list collection's root, and reads,
-   hashes and pushes descend into list collections. */
+   hashes and pushes descend into list collections. Extended again (core/E5.1.1):
+   protoarc_desc_encode takes the redaction mode (PROTOARC_REDACTION_*), and views and forks
+   read and build trees of the mode the descriptor names; a root block of another mode is
+   refused with PROTOARC_ERR_BAD_DESC. */
 #define PROTOARC_C_ABI_VERSION 2u
 
 /* The ABI the loaded library implements; equal to PROTOARC_C_ABI_VERSION when the header
@@ -205,19 +208,27 @@ typedef struct ProtoarcValue {
 #define PROTOARC_DESC_MAX_LEN 40u
 #define PROTOARC_ALGORITHM_SHA256 1u
 
+/* The redaction mode a tree was created with, fixed for its life (core/E5.1.1). Node blocks
+   name their mode in their magic, and a view or fork whose descriptor names another mode is
+   refused with PROTOARC_ERR_BAD_DESC. NONE keeps scalars and small values inline; PLAIN_HASH
+   commits every field entry, element, chunk and map entry through its own digest. */
+#define PROTOARC_REDACTION_NONE 0u
+#define PROTOARC_REDACTION_PLAIN_HASH 1u
+
 /* Commitment format v3 keeps a list of at most PROTOARC_LIST_THRESHOLD elements inline in its
    node; a longer list is a list collection whose scalar leaves hold PROTOARC_LIST_CHUNK_SIZE
    elements each. Both are constants of the format. */
 #define PROTOARC_LIST_THRESHOLD 16u
 #define PROTOARC_LIST_CHUNK_SIZE 16u
 
-/* Write the descriptor for (algorithm, inline_bytes_threshold, chunk_size, arity,
-   list_threshold, list_chunk_size) into out[0..out_cap] and its length into *out_len. The
-   descriptor is TreeDesc version 2 (commitment format v3). Requires chunk_size >= 1,
-   arity >= 2, list_threshold == PROTOARC_LIST_THRESHOLD,
-   list_chunk_size == PROTOARC_LIST_CHUNK_SIZE and out_cap >= PROTOARC_DESC_MAX_LEN
-   (otherwise PROTOARC_ERR_INVALID_ARG). */
+/* Write the descriptor for (algorithm, redaction_mode, inline_bytes_threshold, chunk_size,
+   arity, list_threshold, list_chunk_size) into out[0..out_cap] and its length into *out_len.
+   The descriptor is TreeDesc version 2 (commitment format v3). Requires redaction_mode to be
+   a PROTOARC_REDACTION_* value, chunk_size >= 1, arity >= 2,
+   list_threshold == PROTOARC_LIST_THRESHOLD, list_chunk_size == PROTOARC_LIST_CHUNK_SIZE and
+   out_cap >= PROTOARC_DESC_MAX_LEN (otherwise PROTOARC_ERR_INVALID_ARG). */
 int32_t protoarc_desc_encode(uint8_t algorithm,
+                             uint8_t redaction_mode,
                              uint64_t inline_bytes_threshold,
                              uint64_t chunk_size,
                              uint64_t arity,

@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 
 use protoarc_tree::{
     ArcError, FieldMask, FieldPath, FieldValue, MapKey, NodeRef, PathStep, ProtoArc, ProtoNode,
-    Scalar, Sha256Alg,
+    RedactionMode, Scalar, Sha256Alg,
 };
 
 fn order() -> ProtoArc {
     let line = |sku: &str| {
         let mut f = BTreeMap::new();
         f.insert(1, FieldValue::string(sku));
-        FieldValue::Message(NodeRef::hot(ProtoNode::new(f, vec![])))
+        FieldValue::Message(NodeRef::hot(ProtoNode::new(RedactionMode::None, f, vec![])))
     };
     let mut ship = BTreeMap::new();
     ship.insert(1, FieldValue::string("1 Quay Street"));
@@ -27,10 +27,14 @@ fn order() -> ProtoArc {
     );
     root.insert(
         3,
-        FieldValue::Message(NodeRef::hot(ProtoNode::new(ship, vec![]))),
+        FieldValue::Message(NodeRef::hot(ProtoNode::new(
+            RedactionMode::None,
+            ship,
+            vec![],
+        ))),
     );
     root.insert(4, FieldValue::map(tags));
-    ProtoArc::new(root, vec![])
+    ProtoArc::new(RedactionMode::None, root, vec![])
 }
 
 #[test]

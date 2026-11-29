@@ -17,6 +17,7 @@ use bytes::Bytes;
 use protoarc_rule::{
     FieldPath as StructuralFieldPath, IndexRange, MapKey as RMapKey, PathStep, Subscript,
 };
+use protoarc_tree::RedactionMode;
 use protoarc_wire::any::{
     AnyError, canonical_type_url, pack_dynamic_any, pack_message_any, strip_type_url_prefix,
     unpack_dynamic_any, unpack_message_any,
@@ -1716,7 +1717,7 @@ fn buffa_tree_get_and_fork_refuse_inexact_paths() {
     let pool = acme_pool();
     let tree = BuffaTree::new(
         pool.get_message_by_name("acme.Order").unwrap(),
-        TreeDesc::sha256(provisional_chunk_config()),
+        TreeDesc::sha256(RedactionMode::None, provisional_chunk_config()),
     );
     let range = IndexRange {
         start: Some(-10),

@@ -20,6 +20,16 @@ pub const TAG_STRING_CHUNK_LEAF: &[u8] = b"protoarc:v3:string:leaf";
 pub const TAG_STRING_CHUNK_NODE: &[u8] = b"protoarc:v3:string:node";
 pub const TAG_UNKNOWN_SECTION: &[u8] = b"protoarc:v3:unknown";
 
+/// Mode `PLAIN_HASH` message node tag (core/E5.1.1), followed by the node's digest form.
+pub const TAG_PH_MESSAGE: &[u8] = b"protoarc:v3:ph:message";
+/// Mode `PLAIN_HASH` bucket node tag.
+pub const TAG_PH_BUCKET: &[u8] = b"protoarc:v3:ph:bucket";
+/// Mode `PLAIN_HASH` value digest tag: a field entry's value, an inline list element, a map
+/// value, and the digest forms of inline lists and maps.
+pub const TAG_PH_VALUE: &[u8] = b"protoarc:v3:ph:value";
+/// Mode `PLAIN_HASH` map entry digest tag (key and value digest).
+pub const TAG_PH_MAP_ENTRY: &[u8] = b"protoarc:v3:ph:map:entry";
+
 /// Parameterized chunk-tree configuration for large `bytes` and `string` values.
 ///
 /// Deliberately has **no** `Default` implementation in `protoarc-rule`: `inline_bytes_threshold`,

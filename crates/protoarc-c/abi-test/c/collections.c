@@ -233,13 +233,13 @@ int protoarc_collections_run(const uint8_t* blocks,
   /* 1. TreeDesc version 2 names the list collection threshold and chunk size. */
   CHECK(PROTOARC_LIST_THRESHOLD == 16u && PROTOARC_LIST_CHUNK_SIZE == 16u,
         "format v3 list constants");
-  CHECK_STATUS(protoarc_desc_encode(PROTOARC_ALGORITHM_SHA256, 8u, 64u, 4u, 8u,
+  CHECK_STATUS(protoarc_desc_encode(PROTOARC_ALGORITHM_SHA256, PROTOARC_REDACTION_NONE, 8u, 64u, 4u, 8u,
                                     PROTOARC_LIST_CHUNK_SIZE, desc, sizeof desc, &desc_len),
                PROTOARC_ERR_INVALID_ARG);
-  CHECK_STATUS(protoarc_desc_encode(PROTOARC_ALGORITHM_SHA256, 8u, 64u, 4u,
+  CHECK_STATUS(protoarc_desc_encode(PROTOARC_ALGORITHM_SHA256, PROTOARC_REDACTION_NONE, 8u, 64u, 4u,
                                     PROTOARC_LIST_THRESHOLD, 32u, desc, sizeof desc, &desc_len),
                PROTOARC_ERR_INVALID_ARG);
-  CHECK_OK(protoarc_desc_encode(PROTOARC_ALGORITHM_SHA256, 8u, 64u, 4u, PROTOARC_LIST_THRESHOLD,
+  CHECK_OK(protoarc_desc_encode(PROTOARC_ALGORITHM_SHA256, PROTOARC_REDACTION_NONE, 8u, 64u, 4u, PROTOARC_LIST_THRESHOLD,
                                 PROTOARC_LIST_CHUNK_SIZE, desc, sizeof desc, &desc_len));
   CHECK(desc_len >= 7u && memcmp(desc, "PATD\x02", 5) == 0, "descriptor is not version 2");
   CHECK(desc[desc_len - 2u] == 16u && desc[desc_len - 1u] == 16u,

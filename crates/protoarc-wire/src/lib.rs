@@ -17,7 +17,7 @@ pub mod proto {
 }
 
 use buffa_reflect::MessageDescriptor;
-use protoarc_tree::{ProtoArc, WireCodec};
+use protoarc_tree::{ProtoArc, RedactionMode, WireCodec};
 
 pub use buffa_backend::{BuffaBackendError, BuffaTree, ProtoSchema};
 
@@ -41,12 +41,17 @@ pub use wire::{
 
 /// Extension methods adding `buffa` descriptor-guided wire decode/encode onto [`ProtoArc`].
 pub trait ProtoArcWireExt: Sized {
-    fn from_wire(desc: &MessageDescriptor, bytes: &[u8]) -> Result<Self, WireError>;
+    fn from_wire(
+        desc: &MessageDescriptor,
+        bytes: &[u8],
+        mode: RedactionMode,
+    ) -> Result<Self, WireError>;
 
     fn from_wire_with_scheme(
         scheme: &dyn EncodingScheme,
         desc: &MessageDescriptor,
         bytes: &[u8],
+        mode: RedactionMode,
     ) -> Result<Self, WireError>;
 
     fn to_wire_with_scheme(
@@ -55,22 +60,27 @@ pub trait ProtoArcWireExt: Sized {
         desc: &MessageDescriptor,
     ) -> Result<Vec<u8>, WireError>;
 
-    fn from_wire_raw(bytes: &[u8]) -> Result<Self, WireError>;
+    fn from_wire_raw(bytes: &[u8], mode: RedactionMode) -> Result<Self, WireError>;
 
     fn to_wire_raw(&self) -> Result<Vec<u8>, WireError>;
 }
 
 impl ProtoArcWireExt for ProtoArc {
-    fn from_wire(desc: &MessageDescriptor, bytes: &[u8]) -> Result<Self, WireError> {
-        from_wire(desc, bytes)
+    fn from_wire(
+        desc: &MessageDescriptor,
+        bytes: &[u8],
+        mode: RedactionMode,
+    ) -> Result<Self, WireError> {
+        from_wire(desc, bytes, mode)
     }
 
     fn from_wire_with_scheme(
         scheme: &dyn EncodingScheme,
         desc: &MessageDescriptor,
         bytes: &[u8],
+        mode: RedactionMode,
     ) -> Result<Self, WireError> {
-        from_wire_with_scheme(scheme, desc, bytes)
+        from_wire_with_scheme(scheme, desc, bytes, mode)
     }
 
     fn to_wire_with_scheme(
@@ -81,8 +91,8 @@ impl ProtoArcWireExt for ProtoArc {
         to_wire_with_scheme(scheme, desc, self)
     }
 
-    fn from_wire_raw(bytes: &[u8]) -> Result<Self, WireError> {
-        from_wire_raw(bytes)
+    fn from_wire_raw(bytes: &[u8], mode: RedactionMode) -> Result<Self, WireError> {
+        from_wire_raw(bytes, mode)
     }
 
     fn to_wire_raw(&self) -> Result<Vec<u8>, WireError> {
@@ -90,11 +100,13 @@ impl ProtoArcWireExt for ProtoArc {
     }
 }
 
+/// The schema-only codec decodes into a mode `NONE` arc, the profile the schema-only
+/// `BuffaTree` and `ProstTree` codecs hash with; use [`from_wire`] with a mode for another.
 impl WireCodec<ProtoSchema> for ProtoArc {
     type Error = WireError;
 
     fn decode_wire(schema: &ProtoSchema, bytes: &[u8]) -> Result<Self, Self::Error> {
-        from_wire(&schema.0, bytes)
+        from_wire(&schema.0, bytes, RedactionMode::None)
     }
 
     fn encode_wire(&self, schema: &ProtoSchema) -> Result<Vec<u8>, Self::Error> {

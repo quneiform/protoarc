@@ -1,3 +1,4 @@
+use protoarc::{FieldKindTag, RedactionMode};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -214,7 +215,7 @@ fn d1_float_exact_bits_hashing_canonical_and_store_roundtrip() {
     let node_f64 = |v: f64| {
         let mut f = BTreeMap::new();
         f.insert(9, FieldValue::Scalar(Scalar::Double(v)));
-        ProtoArc::new(f, vec![])
+        ProtoArc::new(RedactionMode::None, f, vec![])
     };
     let h_pz = node_f64(pos_zero_f64).tree_hash();
     let h_nz = node_f64(neg_zero_f64).tree_hash();
@@ -227,7 +228,7 @@ fn d1_float_exact_bits_hashing_canonical_and_store_roundtrip() {
     let node_f32 = |v: f32| {
         let mut f = BTreeMap::new();
         f.insert(8, FieldValue::Scalar(Scalar::Float(v)));
-        ProtoArc::new(f, vec![])
+        ProtoArc::new(RedactionMode::None, f, vec![])
     };
     assert_ne!(
         node_f32(pos_zero_f32).tree_hash(),
@@ -250,20 +251,30 @@ fn d1_float_exact_bits_hashing_canonical_and_store_roundtrip() {
         Err(SchemeError::NonCanonical { rule: 4, .. })
     ));
     assert_eq!(
-        from_wire(&desc, &wire_pos_zero).unwrap().tree_hash(),
-        ProtoArc::empty().tree_hash()
+        from_wire(&desc, &wire_pos_zero, RedactionMode::None)
+            .unwrap()
+            .tree_hash(),
+        ProtoArc::empty(RedactionMode::None).tree_hash()
     );
 
     // -0.0 and NaN are non-default -> accepted under Canonical, preserved by from_wire & encode_node.
     CanonicalScheme.check(&desc, &wire_neg_zero).unwrap();
-    let arc_nz = ProtoArc::from_wire_with_scheme(&CanonicalScheme, &desc, &wire_neg_zero).unwrap();
+    let arc_nz = ProtoArc::from_wire_with_scheme(
+        &CanonicalScheme,
+        &desc,
+        &wire_neg_zero,
+        RedactionMode::None,
+    )
+    .unwrap();
     assert_eq!(
         arc_nz.to_wire_with_scheme(&CanonicalScheme, &desc).unwrap(),
         wire_neg_zero
     );
 
     CanonicalScheme.check(&desc, &wire_nan1).unwrap();
-    let arc_nan1 = ProtoArc::from_wire_with_scheme(&CanonicalScheme, &desc, &wire_nan1).unwrap();
+    let arc_nan1 =
+        ProtoArc::from_wire_with_scheme(&CanonicalScheme, &desc, &wire_nan1, RedactionMode::None)
+            .unwrap();
     assert_eq!(
         arc_nan1
             .to_wire_with_scheme(&CanonicalScheme, &desc)
@@ -286,7 +297,7 @@ fn d1_float_exact_bits_hashing_canonical_and_store_roundtrip() {
     // Dehydrate / from_cold preserves -0.0 exact bits.
     let store = MemStore::new();
     let nz_root = arc_nz.dehydrate(&store).unwrap();
-    let loaded = ProtoArc::from_cold(nz_root, &store).unwrap();
+    let loaded = ProtoArc::from_cold(nz_root, &store, RedactionMode::None).unwrap();
     assert_eq!(loaded.tree_hash(), nz_root);
     let Some(FieldValue::Scalar(Scalar::Double(d))) = loaded.get(&FieldPath::fields(&[9])).unwrap()
     else {
@@ -297,9 +308,17 @@ fn d1_float_exact_bits_hashing_canonical_and_store_roundtrip() {
     // FieldProof rejects swapping +0.0 for -0.0.
     let pz_arc = node_f64(pos_zero_f64);
     let mut proof = pz_arc.prove(&FieldPath::fields(&[9])).unwrap();
-    assert!(verify_proof(pz_arc.tree_hash(), &proof));
+    assert!(verify_proof(
+        pz_arc.tree_hash(),
+        &proof,
+        RedactionMode::None
+    ));
     proof.value = ProofValue::Scalar(Scalar::Double(neg_zero_f64));
-    assert!(!verify_proof(pz_arc.tree_hash(), &proof));
+    assert!(!verify_proof(
+        pz_arc.tree_hash(),
+        &proof,
+        RedactionMode::None
+    ));
 }
 
 // ── D2 & §5: sint, fixed, sfixed, float, double fields & map keys ───────────
@@ -312,7 +331,7 @@ fn d2_all_scalar_types_and_map_keys_roundtrip_and_canonical_defaults() {
     // `10 01` (sint32 s32 = -1) must round-trip as `10 01`, never as a 10-byte varint!
     let sint_neg1 = [0x10, 0x01];
     CanonicalScheme.check(&desc, &sint_neg1).unwrap();
-    let arc = ProtoArc::from_wire(&desc, &sint_neg1).unwrap();
+    let arc = ProtoArc::from_wire(&desc, &sint_neg1, RedactionMode::None).unwrap();
     assert_eq!(
         arc.get(&FieldPath::fields(&[2])).unwrap(),
         Some(&FieldValue::Scalar(Scalar::Int32(-1)))
@@ -328,15 +347,17 @@ fn d2_all_scalar_types_and_map_keys_roundtrip_and_canonical_defaults() {
 
     // Empty input, `08 00` (implicit default int32), and `52 00` (empty packed repeated field 10)
     // all pass Exact and produce the exact same TreeHash!
-    let h_empty = ProtoArc::from_wire_with_scheme(&ExactScheme, &desc, &[])
+    let h_empty = ProtoArc::from_wire_with_scheme(&ExactScheme, &desc, &[], RedactionMode::None)
         .unwrap()
         .tree_hash();
-    let h_zero = ProtoArc::from_wire_with_scheme(&ExactScheme, &desc, &[0x08, 0x00])
-        .unwrap()
-        .tree_hash();
-    let h_empty_list = ProtoArc::from_wire_with_scheme(&ExactScheme, &desc, &[0x52, 0x00])
-        .unwrap()
-        .tree_hash();
+    let h_zero =
+        ProtoArc::from_wire_with_scheme(&ExactScheme, &desc, &[0x08, 0x00], RedactionMode::None)
+            .unwrap()
+            .tree_hash();
+    let h_empty_list =
+        ProtoArc::from_wire_with_scheme(&ExactScheme, &desc, &[0x52, 0x00], RedactionMode::None)
+            .unwrap()
+            .tree_hash();
     assert_eq!(h_empty, h_zero);
     assert_eq!(h_empty, h_empty_list);
 
@@ -395,14 +416,14 @@ fn d2_all_scalar_types_and_map_keys_roundtrip_and_canonical_defaults() {
     sf64_map.insert(MapKey::Int(-9), FieldValue::Scalar(Scalar::Double(2.5)));
     fields.insert(18, FieldValue::map(sf64_map));
 
-    let full_arc = ProtoArc::new(fields, vec![]);
+    let full_arc = ProtoArc::new(RedactionMode::None, fields, vec![]);
     let wire = full_arc
         .to_wire_with_scheme(&CanonicalScheme, &desc)
         .unwrap();
     CanonicalScheme.check(&desc, &wire).unwrap();
     ExactScheme.check(&desc, &wire).unwrap();
 
-    let decoded = ProtoArc::from_wire(&desc, &wire).unwrap();
+    let decoded = ProtoArc::from_wire(&desc, &wire, RedactionMode::None).unwrap();
     assert_eq!(decoded.tree_hash(), full_arc.tree_hash());
     assert_eq!(
         decoded
@@ -417,8 +438,9 @@ fn d2_all_scalar_types_and_map_keys_roundtrip_and_canonical_defaults() {
 #[test]
 fn d3_merkle_collection_no_collisions_and_bounds_checked() {
     // 1. [] vs [empty] must have distinct root hashes.
-    let empty_col = build_4ary_merkle_tree(vec![]);
-    let one_empty_leaf = build_4ary_merkle_tree(vec![ProtoNode::empty()]);
+    let empty_col = build_4ary_merkle_tree(vec![]).unwrap();
+    let one_empty_leaf =
+        build_4ary_merkle_tree(vec![ProtoNode::empty(RedactionMode::None)]).unwrap();
     assert_eq!(empty_col.len(), 0);
     assert_eq!(one_empty_leaf.len(), 1);
     assert_ne!(empty_col.tree_hash(), one_empty_leaf.tree_hash());
@@ -428,10 +450,10 @@ fn d3_merkle_collection_no_collisions_and_bounds_checked() {
         .map(|i| {
             let mut f = BTreeMap::new();
             f.insert(1, FieldValue::Scalar(Scalar::Int32(i)));
-            ProtoNode::new(f, vec![])
+            ProtoNode::new(RedactionMode::None, f, vec![])
         })
         .collect();
-    let col5 = build_4ary_merkle_tree(leaves5);
+    let col5 = build_4ary_merkle_tree(leaves5).unwrap();
 
     let root5 = col5.root().unwrap();
     let FieldValue::Message(NodeRef::Hot(b1)) =
@@ -445,9 +467,9 @@ fn d3_merkle_collection_no_collisions_and_bounds_checked() {
         panic!("expected bucket 2");
     };
     // Build a 2-leaf collection whose leaves have the exact same fields as b1 and b2.
-    let leaf_b1 = ProtoNode::new(b1.fields().clone(), vec![]);
-    let leaf_b2 = ProtoNode::new(b2.fields().clone(), vec![]);
-    let col2 = build_4ary_merkle_tree(vec![leaf_b1, leaf_b2]);
+    let leaf_b1 = ProtoNode::new(RedactionMode::None, b1.fields().clone(), vec![]);
+    let leaf_b2 = ProtoNode::new(RedactionMode::None, b2.fields().clone(), vec![]);
+    let col2 = build_4ary_merkle_tree(vec![leaf_b1, leaf_b2]).unwrap();
 
     assert_ne!(col5.tree_hash(), col2.tree_hash());
     assert_ne!(
@@ -487,19 +509,25 @@ fn d4_large_bytes_and_string_siblings_use_32_byte_digest_in_proof() {
     fields.insert(1, FieldValue::Scalar(Scalar::Uint64(42)));
     fields.insert(2, FieldValue::bytes(&big_bytes));
     fields.insert(3, FieldValue::string(&big_str));
-    let arc = ProtoArc::new(fields, vec![]);
+    let arc = ProtoArc::new(RedactionMode::None, fields, vec![]);
 
     let proof = arc.prove(&FieldPath::fields(&[1])).unwrap();
-    assert!(verify_proof(arc.tree_hash(), &proof));
+    assert!(verify_proof(arc.tree_hash(), &proof, RedactionMode::None));
 
     // Sibling fields 2 and 3 in the proof carry 32-byte digests, not raw 256 KiB payloads!
     assert_eq!(
         proof.steps[0].sibling_fields.get(&2),
-        Some(&ProofValue::BytesDigest(hash_bytes_leaf(&big_bytes)))
+        Some(&ProofValue::Stub {
+            kind: FieldKindTag::BytesTree,
+            digest: hash_bytes_leaf(&big_bytes)
+        })
     );
     assert_eq!(
         proof.steps[0].sibling_fields.get(&3),
-        Some(&ProofValue::StringDigest(hash_string_leaf(&big_str)))
+        Some(&ProofValue::Stub {
+            kind: FieldKindTag::StringTree,
+            digest: hash_string_leaf(&big_str)
+        })
     );
 }
 
@@ -507,7 +535,7 @@ fn d4_large_bytes_and_string_siblings_use_32_byte_digest_in_proof() {
 
 #[test]
 fn defect_remove_below_absent_parent_is_noop() {
-    let empty = ProtoArc::empty();
+    let empty = ProtoArc::empty(RedactionMode::None);
     let forked = empty
         .fork(&FieldDiff::new(vec![FieldEdit::remove(FieldPath::fields(
             &[6, 1],
@@ -578,7 +606,7 @@ fn defect_from_wire_rejects_unknown_in_map_entry_and_merges_repeated_singular_su
     // Unknown field 3 inside map entry for field 13 (tag = (13<<3)|2 = 0x6a).
     let map_with_unknown = [0x6a, 0x06, 0x08, 0x02, 0x10, 0x02, 0x18, 0x05];
     assert!(matches!(
-        from_wire(&desc, &map_with_unknown),
+        from_wire(&desc, &map_with_unknown, RedactionMode::None),
         Err(WireError::UnknownFieldInMapEntry {
             field_number: 13,
             entry_field_number: 3
@@ -592,7 +620,7 @@ fn defect_from_wire_rejects_unknown_in_map_entry_and_merges_repeated_singular_su
     // Repeated singular sub-message field 12 (tag = (12<<3)|2 = 0x62):
     // first sets sub.x = 5, second is empty (or sets sub.y = "hi") -> must MERGE, keeping sub.x = 5!
     let merged_wire = [0x62, 0x02, 0x08, 0x05, 0x62, 0x04, 0x12, 0x02, b'h', b'i'];
-    let arc = from_wire(&desc, &merged_wire).unwrap();
+    let arc = from_wire(&desc, &merged_wire, RedactionMode::None).unwrap();
     assert_eq!(
         arc.get(&FieldPath::fields(&[12, 1])).unwrap(),
         Some(&FieldValue::Scalar(Scalar::Int32(5)))
@@ -604,7 +632,7 @@ fn defect_from_wire_rejects_unknown_in_map_entry_and_merges_repeated_singular_su
 
     // Second empty sub-message must NOT wipe sub.x = 5!
     let merged_empty_second = [0x62, 0x02, 0x08, 0x05, 0x62, 0x00];
-    let arc2 = from_wire(&desc, &merged_empty_second).unwrap();
+    let arc2 = from_wire(&desc, &merged_empty_second, RedactionMode::None).unwrap();
     assert_eq!(
         arc2.get(&FieldPath::fields(&[12, 1])).unwrap(),
         Some(&FieldValue::Scalar(Scalar::Int32(5)))
@@ -639,7 +667,7 @@ fn perf_batch_1000_edits_in_one_fork_and_arc_map_sharing() {
     fields.insert(1, FieldValue::Scalar(Scalar::Int64(0)));
     fields.insert(2, FieldValue::bytes(vec![0xABu8; 1024 * 1024])); // 1 MiB leaf
     fields.insert(3, FieldValue::map(big_map));
-    let base = ProtoArc::new(fields, vec![]);
+    let base = ProtoArc::new(RedactionMode::None, fields, vec![]);
 
     // 1,000 edits in a single fork() rebuild and hash the node once.
     let edits: Vec<FieldEdit> = (1..=1000i64)
@@ -720,7 +748,7 @@ fn hygiene_dyn_block_store_fallible_contains_and_field_value_size() {
 
     let mut f = BTreeMap::new();
     f.insert(1, FieldValue::Scalar(Scalar::Int32(7)));
-    let arc = ProtoArc::new(f, vec![]);
+    let arc = ProtoArc::new(RedactionMode::None, f, vec![]);
 
     let root = arc.dehydrate(dyn_store).unwrap();
     assert_eq!(
@@ -730,7 +758,13 @@ fn hygiene_dyn_block_store_fallible_contains_and_field_value_size() {
     );
     assert!(store.contains_calls.load(Ordering::Relaxed) >= 1);
 
-    let loaded = ProtoArc::from_cold_with(root, dyn_store, &DecodeOptions::untrusted()).unwrap();
+    let loaded = ProtoArc::from_cold_with(
+        root,
+        dyn_store,
+        &DecodeOptions::untrusted(),
+        RedactionMode::None,
+    )
+    .unwrap();
     assert_eq!(loaded.tree_hash(), root);
 
     // Fallible store error propagates as ArcError::Store.
@@ -767,7 +801,7 @@ fn check_canonical_fixed_point(desc: &MessageDescriptor, bytes: &[u8]) {
     let canonical_res = CanonicalScheme.check(desc, bytes);
     let exact_res = ExactScheme.check(desc, bytes);
     let _ = CosmosAdr027Scheme.check(desc, bytes);
-    let _ = from_wire(desc, bytes);
+    let _ = from_wire(desc, bytes, RedactionMode::None);
     let _ = decode_node_block(bytes);
 
     if canonical_res.is_ok() {
@@ -777,9 +811,10 @@ fn check_canonical_fixed_point(desc: &MessageDescriptor, bytes: &[u8]) {
             "Canonical accepted bytes that Exact rejected: {bytes:02x?} -> {exact_res:?}"
         );
 
-        // Must be a fixed point of Canonical::encode_node(from_wire(bytes)).
-        let arc = ProtoArc::from_wire_with_scheme(&CanonicalScheme, desc, bytes)
-            .expect("from_wire_with_scheme must succeed when Canonical::check passed");
+        // Must be a fixed point of Canonical::encode_node(from_wire(bytes, RedactionMode::None)).
+        let arc =
+            ProtoArc::from_wire_with_scheme(&CanonicalScheme, desc, bytes, RedactionMode::None)
+                .expect("from_wire_with_scheme must succeed when Canonical::check passed");
         let reencoded_node = CanonicalScheme
             .encode_node(desc, arc.root())
             .expect("Canonical::encode_node must succeed");
@@ -832,6 +867,7 @@ fn property_canonical_accepts_implies_exact_and_fixed_point_under_mutations() {
     f1.insert(
         12,
         FieldValue::Message(NodeRef::hot(ProtoNode::new(
+            RedactionMode::None,
             BTreeMap::from([(1, FieldValue::Scalar(Scalar::Int32(9)))]),
             vec![],
         ))),
@@ -844,13 +880,13 @@ fn property_canonical_accepts_implies_exact_and_fixed_point_under_mutations() {
         ])),
     );
     f1.insert(20, FieldValue::Scalar(Scalar::Int32(0))); // oneof explicit presence
-    let seed1 = ProtoArc::new(f1, vec![])
+    let seed1 = ProtoArc::new(RedactionMode::None, f1, vec![])
         .to_wire_with_scheme(&CanonicalScheme, &desc)
         .unwrap();
     seeds.push(seed1);
 
     // Also include a serialized PA3M message block in the seed corpus for block-decoder fuzzing.
-    let block_seed = encode_node_block(ProtoArc::empty().root());
+    let block_seed = encode_node_block(ProtoArc::empty(RedactionMode::None).root());
     seeds.push(block_seed);
 
     for seed in &seeds {

@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use protoarc_tree::{
     ArcError, BlockStore, ChunkReader, ColdView, DecodeOptions, DiffCodecError, EditOp, FieldDiff,
     FieldEdit, FieldPath, FieldValue, IndexRange, MapKey, MemStore, NodeKind, NodeRef, PathStep,
-    ProtoArc, ProtoDraft, ProtoNode, ProtoTree, Sha256Alg, StoreBackedTree, StoreError,
-    SubscriptKind, TreeDesc, TreeHash, ViewError, provisional_chunk_config,
+    ProtoArc, ProtoDraft, ProtoNode, ProtoTree, RedactionMode, Sha256Alg, StoreBackedTree,
+    StoreError, SubscriptKind, TreeDesc, TreeHash, ViewError, provisional_chunk_config,
 };
 
 const LIST: u32 = 1;
@@ -33,7 +33,14 @@ fn fixture() -> ProtoArc {
         CHILD_LIST,
         FieldValue::repeated(vec![FieldValue::string("c0"), FieldValue::string("c1")]),
     );
-    let child = ProtoNode::with_chunk_config(NodeKind::Message, child, Vec::new(), cfg).unwrap();
+    let child = ProtoNode::with_chunk_config(
+        NodeKind::Message,
+        RedactionMode::None,
+        child,
+        Vec::new(),
+        cfg,
+    )
+    .unwrap();
 
     let mut map = BTreeMap::new();
     map.insert(MapKey::String("k".into()), FieldValue::string("v"));
@@ -49,7 +56,14 @@ fn fixture() -> ProtoArc {
     );
     fields.insert(MAP, FieldValue::map(map));
     fields.insert(CHILD, FieldValue::Message(NodeRef::hot(child)));
-    let root = ProtoNode::with_chunk_config(NodeKind::Message, fields, Vec::new(), cfg).unwrap();
+    let root = ProtoNode::with_chunk_config(
+        NodeKind::Message,
+        RedactionMode::None,
+        fields,
+        Vec::new(),
+        cfg,
+    )
+    .unwrap();
     ProtoArc::from_node(Arc::new(root))
 }
 
@@ -132,7 +146,7 @@ fn diff_codec_decode_refuses_the_reserved_tags() {
         let mut bytes = good.clone();
         bytes[tag_at] = tag;
         assert_eq!(
-            FieldDiff::decode(&bytes, provisional_chunk_config()),
+            FieldDiff::decode(&bytes, provisional_chunk_config(), RedactionMode::None),
             Err(DiffCodecError::InexactSubscript {
                 field_number: LIST,
                 kind
@@ -234,7 +248,7 @@ fn prove_path_refuses() {
 fn hydrate_node_path_refuses() {
     let store = MemStore::new();
     let root = fixture().dehydrate(&store).unwrap();
-    let cold = ProtoArc::from_cold(root, &store).unwrap();
+    let cold = ProtoArc::from_cold(root, &store, RedactionMode::None).unwrap();
     for (path, field, kind) in inexact_paths() {
         assert_eq!(
             cold.hydrate_path(&path, &store).unwrap_err(),
@@ -279,7 +293,8 @@ fn chunk_view_element_access_refuses() {
     let recorder = Recorder::default();
     let root = fixture().dehydrate(&recorder).unwrap();
     let reader = Frozen(recorder.0.into_inner().unwrap());
-    let mut view = ColdView::open(&reader, root, TreeDesc::sha256(cfg)).unwrap();
+    let mut view =
+        ColdView::open(&reader, root, TreeDesc::sha256(RedactionMode::None, cfg)).unwrap();
     for (path, field, kind) in inexact_paths() {
         let expect = ViewError::from(refused(field, kind));
         assert_eq!(view.get(&path).unwrap_err(), expect, "get {path:?}");
@@ -343,7 +358,7 @@ fn proto_tree_backends_refuse() {
 fn refusals_do_not_depend_on_presence() {
     // A path through an absent field still names its wildcard: the refusal is about the path,
     // not the data.
-    let arc = ProtoArc::empty();
+    let arc = ProtoArc::empty(RedactionMode::None);
     let path = FieldPath::new(vec![PathStep::field(9), PathStep::wildcard(4)]);
     assert_eq!(
         arc.get(&path).unwrap_err(),

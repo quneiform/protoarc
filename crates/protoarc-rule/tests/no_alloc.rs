@@ -2,9 +2,9 @@
 
 use protoarc_rule::{
     AlgorithmId, ChunkTreeConfig, FieldVisitor, MapKeyRef, MapView, NodeKind, NodeView,
-    RepeatedView, RuleError, RuleHasher, Scalar, Sha256Hasher, SliceSink, TreeHash, UnknownVisitor,
-    hash_bytes_value, hash_collection_root_with, hash_node, verify_stored_block_sha256,
-    write_node_body,
+    RedactionMode, RepeatedView, RuleError, RuleHasher, Scalar, Sha256Hasher, SliceSink, TreeHash,
+    UnknownVisitor, hash_bytes_value, hash_collection_root_with, hash_node,
+    verify_stored_block_sha256, write_node_body,
 };
 use sha2::Digest as _;
 
@@ -99,7 +99,7 @@ fn no_alloc_sub_message_exact_46b_hash_input_and_31b_message_block() {
 
     let mut body_buf = [0u8; 64];
     let mut sink = SliceSink::new(&mut body_buf);
-    write_node_body::<Sha256Hasher>(&sub, &cfg, &mut sink).unwrap();
+    write_node_body::<Sha256Hasher>(&sub, &cfg, RedactionMode::None, &mut sink).unwrap();
     let body = sink.written();
     assert_eq!(body.len(), 27);
 
@@ -121,20 +121,20 @@ fn no_alloc_sub_message_exact_46b_hash_input_and_31b_message_block() {
         0x3b, 0xa8, 0x28, 0x7c, 0x16, 0x83, 0x8a, 0xfd, 0xa8, 0xb4, 0x9c, 0x03, 0x48, 0xae, 0xc6,
         0xf3, 0x1c,
     ];
-    let digest = hash_node::<Sha256Hasher>(&sub, &cfg).unwrap();
+    let digest = hash_node::<Sha256Hasher>(&sub, &cfg, RedactionMode::None).unwrap();
     assert_eq!(digest, expected);
 
     let raw_sha: [u8; 32] = sha2::Sha256::digest(&hash_input[..46]).into();
     assert_eq!(raw_sha, expected);
 
     assert_eq!(
-        verify_stored_block_sha256(expected, &stored[..31]),
+        verify_stored_block_sha256(expected, &stored[..31], RedactionMode::None),
         Ok(NodeKind::Message)
     );
     let mut tampered = stored;
     tampered[10] ^= 1;
     assert_eq!(
-        verify_stored_block_sha256(expected, &tampered[..31]),
+        verify_stored_block_sha256(expected, &tampered[..31], RedactionMode::None),
         Err(RuleError::BlockDigestMismatch)
     );
 }
@@ -143,7 +143,7 @@ fn no_alloc_sub_message_exact_46b_hash_input_and_31b_message_block() {
 fn no_alloc_hash_rejects_non_ascending_and_runs_chunk_tree_and_collection() {
     let cfg = ChunkTreeConfig::new(8, 4, 2).unwrap();
     assert_eq!(
-        hash_node::<Sha256Hasher>(&NonAscendingNode, &cfg),
+        hash_node::<Sha256Hasher>(&NonAscendingNode, &cfg, RedactionMode::None),
         Err(RuleError::NonAscendingFieldNumber { prev: 2, got: 1 })
     );
 
@@ -204,13 +204,28 @@ impl NodeView<[u8; 32]> for StringMapNode<'_> {
 #[test]
 fn no_alloc_rejects_non_ascending_and_duplicate_string_map_keys() {
     let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
-    assert!(hash_node::<Sha256Hasher>(&StringMapNode(&[("a", 1), ("b", 2)]), &cfg).is_ok());
+    assert!(
+        hash_node::<Sha256Hasher>(
+            &StringMapNode(&[("a", 1), ("b", 2)]),
+            &cfg,
+            RedactionMode::None
+        )
+        .is_ok()
+    );
     assert_eq!(
-        hash_node::<Sha256Hasher>(&StringMapNode(&[("b", 1), ("a", 2)]), &cfg),
+        hash_node::<Sha256Hasher>(
+            &StringMapNode(&[("b", 1), ("a", 2)]),
+            &cfg,
+            RedactionMode::None
+        ),
         Err(RuleError::NonAscendingMapKey)
     );
     assert_eq!(
-        hash_node::<Sha256Hasher>(&StringMapNode(&[("dup", 1), ("dup", 2)]), &cfg),
+        hash_node::<Sha256Hasher>(
+            &StringMapNode(&[("dup", 1), ("dup", 2)]),
+            &cfg,
+            RedactionMode::None
+        ),
         Err(RuleError::NonAscendingMapKey)
     );
 }
@@ -225,14 +240,36 @@ fn no_alloc_string_map_64_byte_prefix_boundary() {
     assert_eq!(k64.len(), 64);
     assert_eq!(k65.len(), 65);
 
-    assert!(hash_node::<Sha256Hasher>(&StringMapNode(&[(k63, 1), (k64, 2)]), &cfg).is_ok());
-    assert!(hash_node::<Sha256Hasher>(&StringMapNode(&[(k64, 1), (k65, 2)]), &cfg).is_ok());
+    assert!(
+        hash_node::<Sha256Hasher>(
+            &StringMapNode(&[(k63, 1), (k64, 2)]),
+            &cfg,
+            RedactionMode::None
+        )
+        .is_ok()
+    );
+    assert!(
+        hash_node::<Sha256Hasher>(
+            &StringMapNode(&[(k64, 1), (k65, 2)]),
+            &cfg,
+            RedactionMode::None
+        )
+        .is_ok()
+    );
     assert_eq!(
-        hash_node::<Sha256Hasher>(&StringMapNode(&[(k64, 1), (k64, 2)]), &cfg),
+        hash_node::<Sha256Hasher>(
+            &StringMapNode(&[(k64, 1), (k64, 2)]),
+            &cfg,
+            RedactionMode::None
+        ),
         Err(RuleError::NonAscendingMapKey)
     );
     assert_eq!(
-        hash_node::<Sha256Hasher>(&StringMapNode(&[(k65, 1), (k64, 2)]), &cfg),
+        hash_node::<Sha256Hasher>(
+            &StringMapNode(&[(k65, 1), (k64, 2)]),
+            &cfg,
+            RedactionMode::None
+        ),
         Err(RuleError::NonAscendingMapKey)
     );
 }
@@ -262,14 +299,15 @@ struct AltTreeHasher(Sha256Hasher);
 
 impl RuleHasher for AltTreeHasher {
     type Digest = TreeHash;
-    const ALGORITHM_ID: AlgorithmId = match AlgorithmId::from_u8(2) {
+    // A stand-in algorithm on an id no algorithm is named for (BLAKE3 took 2, core/E5.1.1).
+    const ALGORITHM_ID: AlgorithmId = match AlgorithmId::from_u8(255) {
         Ok(id) => id,
         Err(_) => unreachable!(),
     };
 
     fn new() -> Self {
         let mut h = Sha256Hasher::new();
-        h.update(b"no-alloc-alt-2:");
+        h.update(b"no-alloc-alt-255:");
         Self(h)
     }
 
@@ -359,7 +397,7 @@ impl NodeView<TreeHash> for NoAllocShape {
 fn no_alloc_rejects_mismatched_child_tree_hash_in_hash_node_and_write_node_body() {
     let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
     let sha_child = TreeHash::sha256([0xAA; 32]);
-    let alt_child = TreeHash::with_algorithm_id(AlgorithmId::from_u8(2).unwrap(), [0xBB; 32]);
+    let alt_child = TreeHash::with_algorithm_id(AlgorithmId::from_u8(255).unwrap(), [0xBB; 32]);
 
     for kind in [
         DigestSlotKind::Message,
@@ -372,14 +410,19 @@ fn no_alloc_rejects_mismatched_child_tree_hash_in_hash_node_and_write_node_body(
             NoAllocShape::Map(kind, alt_child),
         ] {
             assert_eq!(
-                hash_node::<Sha256TreeHasher>(&make_bad_sha, &cfg),
-                Err(RuleError::InvalidAlgorithmId(2))
+                hash_node::<Sha256TreeHasher>(&make_bad_sha, &cfg, RedactionMode::None),
+                Err(RuleError::InvalidAlgorithmId(255))
             );
             let mut buf = [0u8; 128];
             let mut sink = SliceSink::new(&mut buf);
             assert_eq!(
-                write_node_body::<Sha256TreeHasher>(&make_bad_sha, &cfg, &mut sink),
-                Err(RuleError::InvalidAlgorithmId(2))
+                write_node_body::<Sha256TreeHasher>(
+                    &make_bad_sha,
+                    &cfg,
+                    RedactionMode::None,
+                    &mut sink
+                ),
+                Err(RuleError::InvalidAlgorithmId(255))
             );
         }
 
@@ -388,10 +431,20 @@ fn no_alloc_rejects_mismatched_child_tree_hash_in_hash_node_and_write_node_body(
             NoAllocShape::Repeated(kind, sha_child),
             NoAllocShape::Map(kind, sha_child),
         ] {
-            assert!(hash_node::<Sha256TreeHasher>(&make_good_sha, &cfg).is_ok());
+            assert!(
+                hash_node::<Sha256TreeHasher>(&make_good_sha, &cfg, RedactionMode::None).is_ok()
+            );
             let mut buf = [0u8; 128];
             let mut sink = SliceSink::new(&mut buf);
-            assert!(write_node_body::<Sha256TreeHasher>(&make_good_sha, &cfg, &mut sink).is_ok());
+            assert!(
+                write_node_body::<Sha256TreeHasher>(
+                    &make_good_sha,
+                    &cfg,
+                    RedactionMode::None,
+                    &mut sink
+                )
+                .is_ok()
+            );
         }
 
         for make_bad_alt in [
@@ -400,13 +453,18 @@ fn no_alloc_rejects_mismatched_child_tree_hash_in_hash_node_and_write_node_body(
             NoAllocShape::Map(kind, sha_child),
         ] {
             assert_eq!(
-                hash_node::<AltTreeHasher>(&make_bad_alt, &cfg),
+                hash_node::<AltTreeHasher>(&make_bad_alt, &cfg, RedactionMode::None),
                 Err(RuleError::InvalidAlgorithmId(1))
             );
             let mut buf = [0u8; 128];
             let mut sink = SliceSink::new(&mut buf);
             assert_eq!(
-                write_node_body::<AltTreeHasher>(&make_bad_alt, &cfg, &mut sink),
+                write_node_body::<AltTreeHasher>(
+                    &make_bad_alt,
+                    &cfg,
+                    RedactionMode::None,
+                    &mut sink
+                ),
                 Err(RuleError::InvalidAlgorithmId(1))
             );
         }
@@ -416,10 +474,18 @@ fn no_alloc_rejects_mismatched_child_tree_hash_in_hash_node_and_write_node_body(
             NoAllocShape::Repeated(kind, alt_child),
             NoAllocShape::Map(kind, alt_child),
         ] {
-            assert!(hash_node::<AltTreeHasher>(&make_good_alt, &cfg).is_ok());
+            assert!(hash_node::<AltTreeHasher>(&make_good_alt, &cfg, RedactionMode::None).is_ok());
             let mut buf = [0u8; 128];
             let mut sink = SliceSink::new(&mut buf);
-            assert!(write_node_body::<AltTreeHasher>(&make_good_alt, &cfg, &mut sink).is_ok());
+            assert!(
+                write_node_body::<AltTreeHasher>(
+                    &make_good_alt,
+                    &cfg,
+                    RedactionMode::None,
+                    &mut sink
+                )
+                .is_ok()
+            );
         }
     }
 }
@@ -480,6 +546,7 @@ fn no_alloc_list_collection_root_matches_the_spec_vector() {
             messages: false,
         },
         &cfg,
+        RedactionMode::None,
     )
     .unwrap();
     let expected: [u8; 32] = [
@@ -526,14 +593,18 @@ fn streaming_list_builder_matches_level_by_level_build_for_every_shape() {
     for n in sizes {
         for messages in [true, false] {
             let list = NoAllocList { n, messages };
-            let streamed = hash_node::<Sha256Hasher>(&list, &cfg).unwrap();
-            let levels: CollectionLevels = collection_levels_dyn(&alg, &cfg, &Th(&list)).unwrap();
+            let streamed = hash_node::<Sha256Hasher>(&list, &cfg, RedactionMode::None).unwrap();
+            let levels: CollectionLevels =
+                collection_levels_dyn(&alg, &cfg, RedactionMode::None, &Th(&list)).unwrap();
             let kind = if messages {
                 LeafKind::Message
             } else {
                 LeafKind::Values
             };
-            assert_eq!(levels.shape(), CollectionShape::v3(kind, n).unwrap());
+            assert_eq!(
+                levels.shape(),
+                CollectionShape::v3(kind, n, RedactionMode::None).unwrap()
+            );
             // Rebuild the parent body around the level-by-level root and compare.
             let mut body = alloc::vec![1u8, 1, 0x10];
             let mut v = n as u64;

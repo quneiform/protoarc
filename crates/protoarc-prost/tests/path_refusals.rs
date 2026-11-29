@@ -10,12 +10,13 @@ use protoarc::{
     SubscriptKind, TreeDesc, provisional_chunk_config,
 };
 use protoarc_prost::{ProstBackendError, ProstTree};
+use protoarc_tree::RedactionMode;
 
 #[test]
 fn prost_tree_get_and_fork_refuse_inexact_paths() {
     let tree = ProstTree::new(
         common::prost_snapshot_descriptor(),
-        TreeDesc::sha256(provisional_chunk_config()),
+        TreeDesc::sha256(RedactionMode::None, provisional_chunk_config()),
     );
     let last_ten = IndexRange {
         start: Some(-10),

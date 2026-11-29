@@ -7,13 +7,16 @@ use crate::error::RuleError;
 
 /// Named hash algorithm tags.
 ///
-/// Only `Sha256 = 1` is defined; naming of additional algorithms remains open/unsettled.
+/// `Sha256 = 1` and `Blake3 = 2` are defined (BLAKE3's id is proposed on
+/// `quneiform/protoarc#3`, core/E5.F9); other ids stay unnamed [`AlgorithmId`]s.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum HashAlgorithm {
     /// SHA-256 (32-byte output).
     Sha256 = 1,
+    /// BLAKE3 (32-byte output, the default output length).
+    Blake3 = 2,
 }
 
 impl HashAlgorithm {
@@ -21,6 +24,7 @@ impl HashAlgorithm {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::Sha256),
+            2 => Some(Self::Blake3),
             _ => None,
         }
     }
@@ -29,18 +33,74 @@ impl HashAlgorithm {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Sha256 => "sha256",
+            Self::Blake3 => "blake3",
         }
     }
 }
 
+/// How a ProtoArc commits its values, and so what a hidden value becomes (core/E5.1.1).
+///
+/// The mode is chosen when a ProtoArc is created and fixed for its life. It is part of the
+/// root format: every node's domain tag and stored-block magic name it, and `TreeDesc`
+/// records it, so a reader given the wrong mode fails verification instead of computing
+/// another plausible root.
+///
+/// - `None`: format v3's body, scalars and small values inline as plaintext. A hidden value
+///   can only be omitted, which changes the root. A stub is accepted only where the body
+///   already holds a digest (a large `bytes`/`string` value, a message).
+/// - `PlainHash`: every field entry, inline list element, list collection chunk and map
+///   entry is committed through its own digest, so any of them can be replaced by a digest
+///   stub without changing the root. Not private for low-entropy values: the digest of a
+///   short value can be searched.
+///
+/// `SaltedHash` joins in core/E5.3.1.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum RedactionMode {
+    None = 0,
+    PlainHash = 1,
+}
+
+impl RedactionMode {
+    /// Decode a mode from its 1-byte discriminant (as `TreeDesc` stores it).
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::PlainHash),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// The mode's name as the spec writes it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::PlainHash => "PLAIN_HASH",
+        }
+    }
+}
+
+impl fmt::Display for RedactionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Opaque non-zero 1-byte algorithm identifier allowing multi-algorithm parameterization
-/// without prematurely naming algorithms beyond SHA-256.
+/// beyond the named algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AlgorithmId(u8);
 
 impl AlgorithmId {
     /// Identifier for SHA-256 (`1`).
     pub const SHA256: Self = Self(HashAlgorithm::Sha256 as u8);
+    /// Identifier for BLAKE3 (`2`, proposed on `quneiform/protoarc#3`).
+    pub const BLAKE3: Self = Self(HashAlgorithm::Blake3 as u8);
 
     /// Construct an `AlgorithmId` from a non-zero byte.
     pub const fn from_u8(v: u8) -> Result<Self, RuleError> {
@@ -98,38 +158,60 @@ impl NodeKind {
         }
     }
 
-    /// Literal domain-separation tag fed directly into the hasher before `body`.
+    /// Literal domain-separation tag of a mode `NONE` node, fed into the hasher before `body`.
     pub const fn domain_tag(self) -> &'static [u8] {
-        match self {
-            Self::Message => crate::chunk::TAG_MESSAGE,
-            Self::Bucket => crate::chunk::TAG_BUCKET,
+        self.domain_tag_in(RedactionMode::None)
+    }
+
+    /// Literal domain-separation tag of a node under `mode`. Under `PlainHash` the tag is
+    /// followed by the node's digest form, not its stored body (`SPEC.md` §4.4).
+    pub const fn domain_tag_in(self, mode: RedactionMode) -> &'static [u8] {
+        match (self, mode) {
+            (Self::Message, RedactionMode::None) => crate::chunk::TAG_MESSAGE,
+            (Self::Bucket, RedactionMode::None) => crate::chunk::TAG_BUCKET,
+            (Self::Message, RedactionMode::PlainHash) => crate::chunk::TAG_PH_MESSAGE,
+            (Self::Bucket, RedactionMode::PlainHash) => crate::chunk::TAG_PH_BUCKET,
         }
     }
 
-    /// 4-byte stored-block magic prefix preceding the identical `body`.
+    /// 4-byte stored-block magic of a mode `NONE` node, preceding the identical `body`.
     pub const fn block_magic(self) -> &'static [u8; 4] {
-        match self {
-            Self::Message => BlockKind::Message.magic(),
-            Self::Bucket => BlockKind::Bucket.magic(),
+        self.block_kind_in(RedactionMode::None).magic()
+    }
+
+    /// The stored-block kind of this node under `mode`.
+    pub const fn block_kind_in(self, mode: RedactionMode) -> BlockKind {
+        match (self, mode) {
+            (Self::Message, RedactionMode::None) => BlockKind::Message,
+            (Self::Bucket, RedactionMode::None) => BlockKind::Bucket,
+            (Self::Message, RedactionMode::PlainHash) => BlockKind::PlainHashMessage,
+            (Self::Bucket, RedactionMode::PlainHash) => BlockKind::PlainHashBucket,
         }
     }
 
     /// Decode `NodeKind` from a 4-byte stored-block magic prefix (`None` for any other block
     /// kind, a format v2 magic or an unknown magic; [`BlockKind::from_magic`] tells them apart).
     pub fn from_block_magic(magic: &[u8]) -> Option<Self> {
-        match BlockKind::from_magic(magic) {
-            Ok(BlockKind::Message) => Some(Self::Message),
-            Ok(BlockKind::Bucket) => Some(Self::Bucket),
-            _ => None,
-        }
+        Self::from_node_block_magic_with_mode(magic)
+            .ok()
+            .map(|(kind, _)| kind)
     }
 
     /// The node kind a node block's magic names, refusing other block kinds, format v2
     /// magics ([`RuleError::UnsupportedFormatVersion`]) and unknown magics.
     pub fn from_node_block_magic(magic: &[u8]) -> Result<Self, RuleError> {
+        Self::from_node_block_magic_with_mode(magic).map(|(kind, _)| kind)
+    }
+
+    /// The node kind and redaction mode a node block's magic names.
+    pub fn from_node_block_magic_with_mode(
+        magic: &[u8],
+    ) -> Result<(Self, RedactionMode), RuleError> {
         match BlockKind::from_magic(magic)? {
-            BlockKind::Message => Ok(Self::Message),
-            BlockKind::Bucket => Ok(Self::Bucket),
+            BlockKind::Message => Ok((Self::Message, RedactionMode::None)),
+            BlockKind::Bucket => Ok((Self::Bucket, RedactionMode::None)),
+            BlockKind::PlainHashMessage => Ok((Self::Message, RedactionMode::PlainHash)),
+            BlockKind::PlainHashBucket => Ok((Self::Bucket, RedactionMode::PlainHash)),
             _ => Err(RuleError::InvalidMagic),
         }
     }
@@ -161,6 +243,22 @@ pub enum BlockKind {
     ByteChunkNode,
     /// A `bytes`/`string` chunk tree root: `PA3R || varint(total_len) || inner_root[32]`.
     ByteChunkRoot,
+    /// A mode `PLAIN_HASH` message node: `PH3M || body` (core/E5.1.1). Its digest is taken
+    /// over the body's digest form, not the body itself.
+    PlainHashMessage,
+    /// A mode `PLAIN_HASH` bucket node: `PH3B || body`.
+    PlainHashBucket,
+    /// A mode `PLAIN_HASH` list collection root: `PH3C || leaf_kind || varint(len) || inner`.
+    PlainHashCollectionRoot,
+    /// A mode `PLAIN_HASH` list collection node: `PH3N || varint(k) || child[32]{k}`.
+    PlainHashCollectionNode,
+    /// A mode `PLAIN_HASH` list collection chunk leaf: `PH3S || varint(n) || value{n}`, where
+    /// a value may be a stub; its digest is over the elements' digests.
+    PlainHashCollectionChunk,
+    /// A mode `PLAIN_HASH` hidden chunk marker: `PH3H || chunk_digest[32]`, stored under
+    /// `H(TAG_PH_HIDDEN_CHUNK || chunk_digest)` in place of a hidden chunk's block. It is a
+    /// store entry, not part of any digest.
+    PlainHashHiddenChunk,
 }
 
 /// The five stored-block magics of format v2, each refused by a v3 reader.
@@ -178,6 +276,55 @@ impl BlockKind {
             Self::ByteChunkLeaf => b"PA3L",
             Self::ByteChunkNode => b"PA3I",
             Self::ByteChunkRoot => b"PA3R",
+            Self::PlainHashMessage => b"PH3M",
+            Self::PlainHashBucket => b"PH3B",
+            Self::PlainHashCollectionRoot => b"PH3C",
+            Self::PlainHashCollectionNode => b"PH3N",
+            Self::PlainHashCollectionChunk => b"PH3S",
+            Self::PlainHashHiddenChunk => b"PH3H",
+        }
+    }
+
+    /// The redaction mode a block of this kind belongs to. Byte chunk blocks belong to no
+    /// mode (`None` here meaning "any"): a large value's chunk tree is the same in every mode.
+    pub const fn mode(self) -> Option<RedactionMode> {
+        match self {
+            Self::Message
+            | Self::Bucket
+            | Self::CollectionRoot
+            | Self::CollectionNode
+            | Self::CollectionChunk => Some(RedactionMode::None),
+            Self::PlainHashMessage
+            | Self::PlainHashBucket
+            | Self::PlainHashCollectionRoot
+            | Self::PlainHashCollectionNode
+            | Self::PlainHashCollectionChunk
+            | Self::PlainHashHiddenChunk => Some(RedactionMode::PlainHash),
+            Self::ByteChunkLeaf | Self::ByteChunkNode | Self::ByteChunkRoot => None,
+        }
+    }
+
+    /// The list collection root block kind under `mode`.
+    pub const fn collection_root_in(mode: RedactionMode) -> Self {
+        match mode {
+            RedactionMode::None => Self::CollectionRoot,
+            RedactionMode::PlainHash => Self::PlainHashCollectionRoot,
+        }
+    }
+
+    /// The list collection node block kind under `mode`.
+    pub const fn collection_node_in(mode: RedactionMode) -> Self {
+        match mode {
+            RedactionMode::None => Self::CollectionNode,
+            RedactionMode::PlainHash => Self::PlainHashCollectionNode,
+        }
+    }
+
+    /// The list collection chunk leaf block kind under `mode`.
+    pub const fn collection_chunk_in(mode: RedactionMode) -> Self {
+        match mode {
+            RedactionMode::None => Self::CollectionChunk,
+            RedactionMode::PlainHash => Self::PlainHashCollectionChunk,
         }
     }
 
@@ -185,7 +332,7 @@ impl BlockKind {
     /// [`RuleError::UnsupportedFormatVersion`] naming version 2; anything else unknown with
     /// [`RuleError::InvalidMagic`].
     pub fn from_magic(magic: &[u8]) -> Result<Self, RuleError> {
-        const KINDS: [BlockKind; 8] = [
+        const KINDS: [BlockKind; 14] = [
             BlockKind::Message,
             BlockKind::Bucket,
             BlockKind::CollectionRoot,
@@ -194,6 +341,12 @@ impl BlockKind {
             BlockKind::ByteChunkLeaf,
             BlockKind::ByteChunkNode,
             BlockKind::ByteChunkRoot,
+            BlockKind::PlainHashMessage,
+            BlockKind::PlainHashBucket,
+            BlockKind::PlainHashCollectionRoot,
+            BlockKind::PlainHashCollectionNode,
+            BlockKind::PlainHashCollectionChunk,
+            BlockKind::PlainHashHiddenChunk,
         ];
         if let Some(kind) = KINDS.iter().find(|k| k.magic().as_slice() == magic) {
             return Ok(*kind);
@@ -327,8 +480,8 @@ impl Scalar {
     }
 }
 
-/// 1-byte field value kind tag `k` in the unified `body` layout (`0x01..=0x10`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 1-byte field value kind tag `k` in the unified `body` layout (`0x01..=0x11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum FieldKindTag {
     Bool = 0x01,
@@ -349,6 +502,11 @@ pub enum FieldKindTag {
     /// A repeated field above the inline threshold, committed as a 4-ary Merkle collection:
     /// `varint(len) || collection_root[32]` (format v3).
     Collection = 0x10,
+    /// A hidden value in a mode `PLAIN_HASH` stored block: `k:u8 || digest[32]`, where `k` is
+    /// the hidden value's kind and `digest` its value digest (core/E5.1.1). Never in a hash
+    /// preimage, never under mode `NONE`, and never for a kind whose payload is already a
+    /// digest (`BytesTree`, `StringTree`, `Message`), which is written as that kind.
+    Stub = 0x11,
 }
 
 impl FieldKindTag {
@@ -370,8 +528,24 @@ impl FieldKindTag {
             0x0E => Ok(Self::Repeated),
             0x0F => Ok(Self::Map),
             0x10 => Ok(Self::Collection),
+            0x11 => Ok(Self::Stub),
             _ => Err(RuleError::InvalidFieldKindTag(v)),
         }
+    }
+
+    /// `true` for the kinds whose payload is a digest (`BytesTree`, `StringTree`,
+    /// `Message`): a stub of one of these is the same bytes as the value, in every mode.
+    pub const fn is_digest_kind(self) -> bool {
+        matches!(self, Self::BytesTree | Self::StringTree | Self::Message)
+    }
+
+    /// `true` for the kinds a list element or map value can have (no lists, maps,
+    /// collections or stub markers).
+    pub const fn is_element_kind(self) -> bool {
+        !matches!(
+            self,
+            Self::Repeated | Self::Map | Self::Collection | Self::Stub
+        )
     }
 }
 

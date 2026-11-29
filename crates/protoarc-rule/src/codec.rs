@@ -2,12 +2,15 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use crate::chunk::{ChunkTreeConfig, hash_chunk_tree};
+#[cfg(feature = "alloc")]
+use crate::chunk::{TAG_PH_MAP_ENTRY, TAG_PH_VALUE};
 use crate::collection::{
-    COLLECTION_ARITY, CollectionParams, LeafKind, TAG_LIST_CHUNK, TAG_LIST_NODE, TAG_LIST_ROOT,
+    COLLECTION_ARITY, CollectionParams, LeafKind, list_chunk_tag, list_node_tag, list_root_tag,
 };
 #[cfg(feature = "alloc")]
 use crate::collection::{
     COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, CollectionLevels, CollectionShape,
+    TAG_PH_HIDDEN_CHUNK,
 };
 use crate::error::RuleError;
 #[cfg(feature = "alloc")]
@@ -16,7 +19,8 @@ use crate::hasher::{HasherAlg, HasherSink, RuleHasher, Sha256Hasher, encode_vari
 #[cfg(feature = "alloc")]
 use crate::types::BlockKind;
 use crate::types::{
-    AlgorithmId, FieldKindTag, MapKeyRef, MapKeyTag, NodeKind, Scalar, TreeHash, WireType,
+    AlgorithmId, FieldKindTag, MapKeyRef, MapKeyTag, NodeKind, RedactionMode, Scalar, TreeHash,
+    WireType,
 };
 #[cfg(feature = "alloc")]
 use crate::types::{MapKey, UnknownField};
@@ -45,6 +49,8 @@ type ListRootFn<'a, D> = &'a dyn Fn(LeafKind, usize, D) -> Result<D, RuleError>;
 
 struct BodyCallbacks<'a, D> {
     expected_alg: AlgorithmId,
+    /// The redaction mode: which stubs the body accepts and how list chunks are hashed.
+    mode: RedactionMode,
     hash_bytes_tree: BytesHashFn<'a, D>,
     hash_string_tree: StringHashFn<'a, D>,
     hash_child_node: ChildHashFn<'a, D>,
@@ -55,11 +61,13 @@ struct BodyCallbacks<'a, D> {
     list_root: ListRootFn<'a, D>,
 }
 
-/// A streaming hasher for list collection chunk leaves: `begin` starts a leaf (writing
-/// [`TAG_LIST_CHUNK`]), the leaf body is written through [`ByteSink`], `finish` ends it.
+/// A hasher for list collection chunk leaves: `begin` starts a leaf, the leaf body is
+/// written through [`ByteSink`], `finish` ends it. Under mode `NONE` the leaf is the chunk
+/// tag over the body, streamed; under mode `PLAIN_HASH` it is over the elements' digests,
+/// built from the buffered body.
 pub(crate) trait LeafSink<D>: ByteSink {
     fn begin(&mut self) -> Result<(), RuleError>;
-    fn finish(&mut self) -> D;
+    fn finish(&mut self) -> Result<D, RuleError>;
 }
 
 struct HLeafSink<H: RuleHasher>(H);
@@ -75,27 +83,84 @@ impl<H: RuleHasher> ByteSink for HLeafSink<H> {
 impl<H: RuleHasher> LeafSink<H::Digest> for HLeafSink<H> {
     fn begin(&mut self) -> Result<(), RuleError> {
         self.0 = H::new();
-        self.0.update(TAG_LIST_CHUNK);
+        self.0.update(list_chunk_tag(RedactionMode::None));
         Ok(())
     }
 
-    fn finish(&mut self) -> H::Digest {
-        core::mem::replace(&mut self.0, H::new()).finalize()
+    fn finish(&mut self) -> Result<H::Digest, RuleError> {
+        Ok(core::mem::replace(&mut self.0, H::new()).finalize())
     }
 }
 
-fn generic_with_leaf_sink<H: RuleHasher>(
-    f: &mut LeafBuild<'_, H::Digest>,
-) -> Result<H::Digest, RuleError> {
-    let mut sink = HLeafSink::<H>(H::new());
-    f(&mut sink)
+/// A mode `PLAIN_HASH` chunk leaf hasher: buffers the chunk body, then hashes its digest form.
+#[cfg(feature = "alloc")]
+struct PhLeafSink<'a, D> {
+    hash: PhHashFn<'a, D>,
+    buf: Vec<u8>,
 }
 
-fn generic_list_node<H: RuleHasher>(children: &[H::Digest]) -> H::Digest {
+#[cfg(feature = "alloc")]
+impl<D> ByteSink for PhLeafSink<'_, D> {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> Result<(), RuleError> {
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<D: AsRef<[u8]>> LeafSink<D> for PhLeafSink<'_, D> {
+    fn begin(&mut self) -> Result<(), RuleError> {
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<D, RuleError> {
+        ph_chunk_digest(self.hash, &self.buf)
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn generic_hash_parts<H: RuleHasher>(parts: &[&[u8]]) -> H::Digest {
+    let mut h = H::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize()
+}
+
+fn generic_with_leaf_sink<H: RuleHasher>(
+    mode: RedactionMode,
+    f: &mut LeafBuild<'_, H::Digest>,
+) -> Result<H::Digest, RuleError> {
+    match mode {
+        RedactionMode::None => {
+            let mut sink = HLeafSink::<H>(H::new());
+            f(&mut sink)
+        }
+        RedactionMode::PlainHash => {
+            #[cfg(feature = "alloc")]
+            {
+                let mut sink = PhLeafSink {
+                    hash: &generic_hash_parts::<H>,
+                    buf: Vec::new(),
+                };
+                f(&mut sink)
+            }
+            #[cfg(not(feature = "alloc"))]
+            {
+                let _ = f;
+                Err(RuleError::PlainHashNeedsAlloc)
+            }
+        }
+    }
+}
+
+fn generic_list_node<H: RuleHasher>(mode: RedactionMode, children: &[H::Digest]) -> H::Digest {
     let mut hdr = [0u8; 10];
     let n = encode_varint_stack(children.len() as u64, &mut hdr);
     let mut h = H::new();
-    h.update(TAG_LIST_NODE);
+    h.update(list_node_tag(mode));
     h.update(&hdr[..n]);
     for c in children {
         h.update(c.as_ref());
@@ -104,6 +169,7 @@ fn generic_list_node<H: RuleHasher>(children: &[H::Digest]) -> H::Digest {
 }
 
 fn generic_list_root<H: RuleHasher>(
+    mode: RedactionMode,
     kind: LeafKind,
     len: usize,
     inner: H::Digest,
@@ -112,7 +178,7 @@ fn generic_list_root<H: RuleHasher>(
     let mut len_buf = [0u8; 10];
     let n = encode_varint_stack(len as u64, &mut len_buf);
     let mut h = H::new();
-    h.update(TAG_LIST_ROOT);
+    h.update(list_root_tag(mode));
     h.update(&[kind as u8]);
     h.update(&len_buf[..n]);
     h.update(inner.as_ref());
@@ -121,17 +187,19 @@ fn generic_list_root<H: RuleHasher>(
 
 fn with_generic_callbacks<H: RuleHasher, R>(
     params: CollectionParams,
+    mode: RedactionMode,
     f: impl FnOnce(&BodyCallbacks<'_, H::Digest>) -> R,
 ) -> R {
     let cbs = BodyCallbacks {
         expected_alg: H::ALGORITHM_ID,
+        mode,
         hash_bytes_tree: &|bytes, c| hash_chunk_tree::<H>(bytes, c, false),
         hash_string_tree: &|s, c| hash_chunk_tree::<H>(s.as_bytes(), c, true),
-        hash_child_node: &|child, c| hash_child_generic::<H>(child, c, params),
+        hash_child_node: &|child, c| hash_child_generic::<H>(child, c, params, mode),
         params,
-        with_leaf_sink: &generic_with_leaf_sink::<H>,
-        list_node: &generic_list_node::<H>,
-        list_root: &generic_list_root::<H>,
+        with_leaf_sink: &|f| generic_with_leaf_sink::<H>(mode, f),
+        list_node: &|children| generic_list_node::<H>(mode, children),
+        list_root: &|kind, len, inner| generic_list_root::<H>(mode, kind, len, inner),
     };
     f(&cbs)
 }
@@ -139,6 +207,7 @@ fn with_generic_callbacks<H: RuleHasher, R>(
 #[cfg(feature = "alloc")]
 struct AlgLeafSink<'a> {
     alg: &'a dyn HasherAlg,
+    mode: RedactionMode,
     buf: Vec<u8>,
 }
 
@@ -158,8 +227,8 @@ impl LeafSink<TreeHash> for AlgLeafSink<'_> {
         Ok(())
     }
 
-    fn finish(&mut self) -> TreeHash {
-        self.alg.hash_list_chunk(&self.buf)
+    fn finish(&mut self) -> Result<TreeHash, RuleError> {
+        hash_list_chunk_body(self.alg, self.mode, &self.buf)
     }
 }
 
@@ -167,62 +236,96 @@ impl LeafSink<TreeHash> for AlgLeafSink<'_> {
 fn with_alg_callbacks<R>(
     alg: &dyn HasherAlg,
     params: CollectionParams,
+    mode: RedactionMode,
     f: impl FnOnce(&BodyCallbacks<'_, TreeHash>) -> R,
 ) -> R {
     let cbs = BodyCallbacks {
         expected_alg: alg.algorithm_id(),
+        mode,
         hash_bytes_tree: &|bytes, c| crate::chunk::hash_bytes_chunk_tree_dyn(alg, bytes, c),
         hash_string_tree: &|s, c| crate::chunk::hash_string_chunk_tree_dyn(alg, s, c),
-        hash_child_node: &|child, c| hash_child_alg(alg, c, child, params),
+        hash_child_node: &|child, c| hash_child_alg(alg, c, child, params, mode),
         params,
         with_leaf_sink: &|f| {
             let mut sink = AlgLeafSink {
                 alg,
+                mode,
                 buf: Vec::new(),
             };
             f(&mut sink)
         },
-        list_node: &|children| alg.hash_list_node(children),
-        list_root: &|kind, len, inner| alg.hash_list_root(kind, len, inner),
+        list_node: &|children| alg.hash_list_node(mode, children),
+        list_root: &|kind, len, inner| alg.hash_list_root(mode, kind, len, inner),
     };
     f(&cbs)
 }
 
-/// Compute the structural digest of `node` under any [`RuleHasher`].
+/// Compute the structural digest of `node` under any [`RuleHasher`] and redaction `mode`.
+///
+/// Mode `NONE` streams the body into the hasher with no allocation. Mode `PLAIN_HASH` builds
+/// the body, then hashes its digest form, and needs the `alloc` feature
+/// ([`RuleError::PlainHashNeedsAlloc`] without it).
 pub fn hash_node<H: RuleHasher>(
     node: &impl NodeView<H::Digest>,
     cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
 ) -> Result<H::Digest, RuleError> {
     cfg.validate()?;
-    let mut sink = HasherSink::<H>::new();
-    sink.write(node.kind().domain_tag())?;
-    with_generic_callbacks::<H, _>(CollectionParams::V3, |cbs| {
-        write_node_body_generic::<H::Digest, _, _>(node, cfg, &mut sink, cbs)
-    })?;
-    Ok(sink.finalize())
+    hash_node_bridge::<H, _>(node, cfg, CollectionParams::V3, mode)
+}
+
+fn hash_node_bridge<H: RuleHasher, N: NodeViewBridge<H::Digest> + ?Sized>(
+    node: &N,
+    cfg: &ChunkTreeConfig,
+    params: CollectionParams,
+    mode: RedactionMode,
+) -> Result<H::Digest, RuleError> {
+    match mode {
+        RedactionMode::None => {
+            let mut sink = HasherSink::<H>::new();
+            sink.write(node.kind().domain_tag())?;
+            with_generic_callbacks::<H, _>(params, mode, |cbs| {
+                write_node_body_bridge(node, cfg, &mut sink, cbs)
+            })?;
+            Ok(sink.finalize())
+        }
+        RedactionMode::PlainHash => {
+            #[cfg(feature = "alloc")]
+            {
+                let mut body = VecSink(Vec::new());
+                with_generic_callbacks::<H, _>(params, mode, |cbs| {
+                    write_node_body_bridge(node, cfg, &mut body, cbs)
+                })?;
+                ph_node_digest(&generic_hash_parts::<H>, node.kind(), &body.0)
+            }
+            #[cfg(not(feature = "alloc"))]
+            {
+                let _ = (node, cfg, params);
+                Err(RuleError::PlainHashNeedsAlloc)
+            }
+        }
+    }
 }
 
 fn hash_child_generic<H: RuleHasher>(
     child: &dyn NodeViewBridge<H::Digest>,
     cfg: &ChunkTreeConfig,
     params: CollectionParams,
+    mode: RedactionMode,
 ) -> Result<H::Digest, RuleError> {
-    let mut sink = HasherSink::<H>::new();
-    sink.write(child.kind().domain_tag())?;
-    with_generic_callbacks::<H, _>(params, |cbs| {
-        write_node_body_dyn(child, cfg, &mut sink, cbs)
-    })?;
-    Ok(sink.finalize())
+    hash_node_bridge::<H, _>(child, cfg, params, mode)
 }
 
-/// Compute the structural [`TreeHash`] of `node` under any dynamic [`HasherAlg`].
+/// Compute the structural [`TreeHash`] of `node` under any dynamic [`HasherAlg`] and
+/// redaction `mode`.
 #[cfg(feature = "alloc")]
 pub fn hash_node_dyn(
     alg: &dyn HasherAlg,
     cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
     node: &impl NodeView<TreeHash>,
 ) -> Result<TreeHash, RuleError> {
-    hash_node_dyn_with_params(alg, cfg, node, CollectionParams::V3)
+    hash_node_dyn_with_params(alg, cfg, mode, node, CollectionParams::V3)
 }
 
 /// [`hash_node_dyn`] with another list threshold and chunk size. The digests it gives are
@@ -233,15 +336,16 @@ pub fn hash_node_dyn(
 pub fn hash_node_dyn_with_params(
     alg: &dyn HasherAlg,
     cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
     node: &impl NodeView<TreeHash>,
     params: CollectionParams,
 ) -> Result<TreeHash, RuleError> {
     cfg.validate()?;
     let mut sink = VecSink(Vec::new());
-    with_alg_callbacks(alg, params, |cbs| {
+    with_alg_callbacks(alg, params, mode, |cbs| {
         write_node_body_generic(node, cfg, &mut sink, cbs)
     })?;
-    Ok(alg.hash_body(node.kind(), &sink.0))
+    hash_node_block_body(alg, node.kind(), mode, &sink.0)
 }
 
 #[cfg(feature = "alloc")]
@@ -250,12 +354,42 @@ fn hash_child_alg(
     cfg: &ChunkTreeConfig,
     child: &dyn NodeViewBridge<TreeHash>,
     params: CollectionParams,
+    mode: RedactionMode,
 ) -> Result<TreeHash, RuleError> {
     let mut sink = VecSink(Vec::new());
-    with_alg_callbacks(alg, params, |cbs| {
+    with_alg_callbacks(alg, params, mode, |cbs| {
         write_node_body_dyn(child, cfg, &mut sink, cbs)
     })?;
-    Ok(alg.hash_body(child.kind(), &sink.0))
+    hash_node_block_body(alg, child.kind(), mode, &sink.0)
+}
+
+/// The digest of a node from its stored body (the bytes after the magic) under `mode`:
+/// `H(tag || body)` under `NONE`, and the tag over the body's digest form under `PLAIN_HASH`.
+#[cfg(feature = "alloc")]
+pub fn hash_node_block_body(
+    alg: &dyn HasherAlg,
+    kind: NodeKind,
+    mode: RedactionMode,
+    body: &[u8],
+) -> Result<TreeHash, RuleError> {
+    match mode {
+        RedactionMode::None => Ok(alg.hash_body(kind, body)),
+        RedactionMode::PlainHash => ph_node_digest(&|parts| alg.hash_parts(parts), kind, body),
+    }
+}
+
+/// The digest of a list collection chunk leaf from its stored body (`varint(n) || value{n}`)
+/// under `mode`.
+#[cfg(feature = "alloc")]
+pub fn hash_list_chunk_body(
+    alg: &dyn HasherAlg,
+    mode: RedactionMode,
+    body: &[u8],
+) -> Result<TreeHash, RuleError> {
+    match mode {
+        RedactionMode::None => Ok(alg.hash_list_chunk(body)),
+        RedactionMode::PlainHash => ph_chunk_digest(&|parts| alg.hash_parts(parts), body),
+    }
 }
 
 /// Encode the compact unified `body` (`c:varint field{c} u:varint unknown{u}`) of `node` into
@@ -263,35 +397,40 @@ fn hash_child_alg(
 pub fn write_node_body<H: RuleHasher>(
     node: &impl NodeView<H::Digest>,
     cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
     sink: &mut impl ByteSink,
 ) -> Result<(), RuleError> {
     cfg.validate()?;
-    with_generic_callbacks::<H, _>(CollectionParams::V3, |cbs| {
+    with_generic_callbacks::<H, _>(CollectionParams::V3, mode, |cbs| {
         write_node_body_generic::<H::Digest, _, _>(node, cfg, sink, cbs)
     })
 }
 
-/// Encode `node` into stored-block bytes (`b"PA3M" || body` or `b"PA3B" || body`) under SHA-256.
+/// Encode `node` into stored-block bytes (`magic || body`, the magic naming the node kind
+/// and `mode`) under SHA-256.
 #[cfg(feature = "alloc")]
 pub fn encode_node_block(
     node: &impl NodeView<TreeHash>,
     cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
 ) -> Result<Vec<u8>, RuleError> {
     let sha = Sha256Alg::new();
-    encode_node_block_with(&sha, node, cfg)
+    encode_node_block_with(&sha, node, cfg, mode)
 }
 
-/// Encode `node` into stored-block bytes (`b"PA3M" || body` or `b"PA3B" || body`) under `alg`.
+/// Encode `node` into stored-block bytes (`magic || body`, the magic naming the node kind
+/// and `mode`) under `alg`.
 #[cfg(feature = "alloc")]
 pub fn encode_node_block_with(
     alg: &dyn HasherAlg,
     node: &impl NodeView<TreeHash>,
     cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
 ) -> Result<Vec<u8>, RuleError> {
     cfg.validate()?;
     let mut sink = VecSink(Vec::new());
-    sink.write(node.kind().block_magic())?;
-    with_alg_callbacks(alg, CollectionParams::V3, |cbs| {
+    sink.write(node.kind().block_kind_in(mode).magic())?;
+    with_alg_callbacks(alg, CollectionParams::V3, mode, |cbs| {
         write_node_body_generic(node, cfg, &mut sink, cbs)
     })?;
     Ok(sink.0)
@@ -303,30 +442,33 @@ pub fn encode_node_block_with(
 pub fn collection_levels_dyn(
     alg: &dyn HasherAlg,
     cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
     items: &impl RepeatedView<TreeHash>,
 ) -> Result<CollectionLevels, RuleError> {
     cfg.validate()?;
     let len = items.len();
-    with_alg_callbacks(alg, CollectionParams::V3, |cbs| {
+    with_alg_callbacks(alg, CollectionParams::V3, mode, |cbs| {
         let mut sink = AlgLeafSink {
             alg,
+            mode,
             buf: Vec::new(),
         };
         let mut builder = ListBuilder::new(&mut sink, cfg, cbs, len);
         builder.leaves = Some(Vec::new());
         items.visit_items(&mut builder)?;
         let (kind, leaves) = builder.into_leaves()?;
-        CollectionLevels::from_leaves(alg, CollectionShape::v3(kind, len)?, leaves)
+        CollectionLevels::from_leaves(alg, CollectionShape::v3(kind, len, mode)?, leaves)
     })
 }
 
-/// The digest and stored block (`PA3S || varint(n) || value{n}`) of one list collection
-/// chunk leaf holding `chunk`'s elements, at most [`COLLECTION_CHUNK_SIZE`] non-message
-/// values.
+/// The digest and stored block (`PA3S` / `PH3S || varint(n) || value{n}`) of one list
+/// collection chunk leaf holding `chunk`'s elements, at most [`COLLECTION_CHUNK_SIZE`]
+/// non-message values, under `mode`.
 #[cfg(feature = "alloc")]
 pub fn encode_list_chunk_dyn(
     alg: &dyn HasherAlg,
     cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
     chunk: &impl RepeatedView<TreeHash>,
 ) -> Result<(TreeHash, Vec<u8>), RuleError> {
     cfg.validate()?;
@@ -334,9 +476,10 @@ pub fn encode_list_chunk_dyn(
     if n == 0 || n > COLLECTION_CHUNK_SIZE {
         return Err(RuleError::InvalidCollectionShape);
     }
-    with_alg_callbacks(alg, CollectionParams::V3, |cbs| {
+    with_alg_callbacks(alg, CollectionParams::V3, mode, |cbs| {
         let mut sink = AlgLeafSink {
             alg,
+            mode,
             buf: Vec::new(),
         };
         let mut builder = ListBuilder::new(&mut sink, cfg, cbs, n);
@@ -344,33 +487,70 @@ pub fn encode_list_chunk_dyn(
         chunk.visit_items(&mut builder)?;
         let digest = builder.finish_single_chunk()?;
         let mut block = Vec::with_capacity(4 + sink.buf.len());
-        block.extend_from_slice(BlockKind::CollectionChunk.magic());
+        block.extend_from_slice(BlockKind::collection_chunk_in(mode).magic());
         block.extend_from_slice(&sink.buf);
         Ok((digest, block))
     })
 }
 
-/// The stored block of a list collection root: `PA3C || leaf_kind || varint(len) || inner`.
+/// The stored block of a list collection root under `mode`:
+/// `PA3C` / `PH3C || leaf_kind || varint(len) || inner`.
 #[cfg(feature = "alloc")]
-pub fn encode_list_root_block(kind: LeafKind, len: usize, inner_root: &TreeHash) -> Vec<u8> {
+pub fn encode_list_root_block(
+    mode: RedactionMode,
+    kind: LeafKind,
+    len: usize,
+    inner_root: &TreeHash,
+) -> Vec<u8> {
     let mut sink = VecSink(Vec::with_capacity(4 + 1 + 10 + 32));
-    sink.0.extend_from_slice(BlockKind::CollectionRoot.magic());
+    sink.0
+        .extend_from_slice(BlockKind::collection_root_in(mode).magic());
     sink.0.push(kind as u8);
     let _ = write_varint_u64(len as u64, &mut sink);
     sink.0.extend_from_slice(inner_root.as_bytes());
     sink.0
 }
 
-/// The stored block of a list collection node: `PA3N || varint(k) || child[32]{k}`.
+/// The stored block of a list collection node under `mode`:
+/// `PA3N` / `PH3N || varint(k) || child[32]{k}`.
 #[cfg(feature = "alloc")]
-pub fn encode_list_node_block(children: &[TreeHash]) -> Vec<u8> {
+pub fn encode_list_node_block(mode: RedactionMode, children: &[TreeHash]) -> Vec<u8> {
     let mut sink = VecSink(Vec::with_capacity(4 + 1 + 32 * children.len()));
-    sink.0.extend_from_slice(BlockKind::CollectionNode.magic());
+    sink.0
+        .extend_from_slice(BlockKind::collection_node_in(mode).magic());
     let _ = write_varint_u64(children.len() as u64, &mut sink);
     for c in children {
         sink.0.extend_from_slice(c.as_bytes());
     }
     sink.0
+}
+
+/// The store key of the hidden chunk marker of a chunk stub whose digest is `chunk`:
+/// `H(TAG_PH_HIDDEN_CHUNK || chunk)` under `alg`, the algorithm `chunk` was computed with
+/// (SPEC §4.4).
+#[cfg(feature = "alloc")]
+pub fn hidden_chunk_key(alg: &dyn HasherAlg, chunk: &TreeHash) -> TreeHash {
+    alg.hash_parts(&[TAG_PH_HIDDEN_CHUNK, chunk.as_bytes()])
+}
+
+/// The hidden chunk marker block of a chunk stub whose digest is `chunk`:
+/// `PH3H || chunk_digest[32]`.
+#[cfg(feature = "alloc")]
+pub fn encode_hidden_chunk_block(chunk: &TreeHash) -> Vec<u8> {
+    let mut block = Vec::with_capacity(4 + 32);
+    block.extend_from_slice(BlockKind::PlainHashHiddenChunk.magic());
+    block.extend_from_slice(chunk.as_bytes());
+    block
+}
+
+/// Parse the body (after the magic) of a hidden chunk marker block: the chunk digest.
+#[cfg(feature = "alloc")]
+pub fn decode_hidden_chunk_body(mut body: &[u8]) -> Result<[u8; 32], RuleError> {
+    let digest = read_arr32(&mut body)?;
+    if !body.is_empty() {
+        return Err(RuleError::TrailingBytes);
+    }
+    Ok(digest)
 }
 
 /// Parse the body (after the magic) of a list collection root block: the leaf kind, the
@@ -400,11 +580,12 @@ pub fn decode_list_node_body(mut body: &[u8]) -> Result<Vec<[u8; 32]>, RuleError
 }
 
 /// Parse the body of a list collection chunk leaf: one to [`COLLECTION_CHUNK_SIZE`]
-/// non-message values.
+/// non-message values (under mode `PLAIN_HASH`, values or stubs).
 #[cfg(feature = "alloc")]
 pub fn decode_list_chunk_body(
     mut body: &[u8],
     max_depth: Option<usize>,
+    mode: RedactionMode,
 ) -> Result<Vec<DecodedValue>, RuleError> {
     let n = read_varint_usize(&mut body)?;
     if n == 0 || n > COLLECTION_CHUNK_SIZE {
@@ -412,8 +593,22 @@ pub fn decode_list_chunk_body(
     }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let v = decode_value(&mut body, 1, max_depth, true, Some(COLLECTION_THRESHOLD))?;
-        if matches!(v, DecodedValue::Message(_)) {
+        let v = decode_value(
+            &mut body,
+            1,
+            max_depth,
+            true,
+            Some(COLLECTION_THRESHOLD),
+            mode,
+        )?;
+        if matches!(
+            v,
+            DecodedValue::Message(_)
+                | DecodedValue::Stub {
+                    kind: FieldKindTag::Message,
+                    ..
+                }
+        ) {
             return Err(RuleError::MixedCollection);
         }
         out.push(v);
@@ -424,34 +619,83 @@ pub fn decode_list_chunk_body(
     Ok(out)
 }
 
-/// Verify a stored block's digest directly (`alg.hash_body(kind, &block[4..]) == expected`)
-/// with zero decoding or heap allocation.
+/// Verify a stored node block's digest under `alg`, expecting a block of redaction `mode`.
+///
+/// The magic names the node kind and mode; a block of another mode is refused with
+/// [`RuleError::RedactionModeMismatch`] before anything is hashed. Under `NONE` the check is
+/// `alg.hash_body(kind, &block[4..]) == expected`, with no decoding or heap allocation;
+/// under `PLAIN_HASH` the body's digest form is built (needs `alloc`).
 pub fn verify_stored_block(
     expected: TreeHash,
     block: &[u8],
     alg: &dyn HasherAlg,
+    mode: RedactionMode,
 ) -> Result<NodeKind, RuleError> {
     if block.len() < 4 {
         return Err(RuleError::UnexpectedEof);
     }
-    let kind = NodeKind::from_node_block_magic(&block[..4])?;
-    let actual = alg.hash_body(kind, &block[4..]);
+    let (kind, found) = NodeKind::from_node_block_magic_with_mode(&block[..4])?;
+    if found != mode {
+        return Err(RuleError::RedactionModeMismatch {
+            expected: mode,
+            found,
+        });
+    }
+    let actual = match mode {
+        RedactionMode::None => alg.hash_body(kind, &block[4..]),
+        RedactionMode::PlainHash => {
+            #[cfg(feature = "alloc")]
+            {
+                ph_node_digest(&|parts| alg.hash_parts(parts), kind, &block[4..])?
+            }
+            #[cfg(not(feature = "alloc"))]
+            {
+                return Err(RuleError::PlainHashNeedsAlloc);
+            }
+        }
+    };
     if actual != expected {
         return Err(RuleError::BlockDigestMismatch);
     }
     Ok(kind)
 }
 
-/// Verify a SHA-256 stored block directly (`SHA256(tag || &block[4..]) == expected`) without `alloc`.
-pub fn verify_stored_block_sha256(expected: [u8; 32], block: &[u8]) -> Result<NodeKind, RuleError> {
+/// Verify a SHA-256 stored node block of redaction `mode` directly. Mode `NONE` needs no
+/// `alloc` (`SHA256(tag || &block[4..]) == expected`); mode `PLAIN_HASH` does.
+pub fn verify_stored_block_sha256(
+    expected: [u8; 32],
+    block: &[u8],
+    mode: RedactionMode,
+) -> Result<NodeKind, RuleError> {
     if block.len() < 4 {
         return Err(RuleError::UnexpectedEof);
     }
-    let kind = NodeKind::from_node_block_magic(&block[..4])?;
-    let mut h = <Sha256Hasher as RuleHasher>::new();
-    h.update(kind.domain_tag());
-    h.update(&block[4..]);
-    if h.finalize() != expected {
+    let (kind, found) = NodeKind::from_node_block_magic_with_mode(&block[..4])?;
+    if found != mode {
+        return Err(RuleError::RedactionModeMismatch {
+            expected: mode,
+            found,
+        });
+    }
+    let actual = match mode {
+        RedactionMode::None => {
+            let mut h = <Sha256Hasher as RuleHasher>::new();
+            h.update(kind.domain_tag());
+            h.update(&block[4..]);
+            h.finalize()
+        }
+        RedactionMode::PlainHash => {
+            #[cfg(feature = "alloc")]
+            {
+                ph_node_digest(&generic_hash_parts::<Sha256Hasher>, kind, &block[4..])?
+            }
+            #[cfg(not(feature = "alloc"))]
+            {
+                return Err(RuleError::PlainHashNeedsAlloc);
+            }
+        }
+    };
+    if actual != expected {
         return Err(RuleError::BlockDigestMismatch);
     }
     Ok(kind)
@@ -557,6 +801,7 @@ impl<D: DigestBytes, N: NodeView<D>> NodeViewBridge<D> for N {
     }
 }
 
+#[cfg(feature = "alloc")]
 fn write_node_body_dyn<D: DigestBytes>(
     node: &dyn NodeViewBridge<D>,
     cfg: &ChunkTreeConfig,
@@ -746,6 +991,49 @@ impl<D: DigestBytes> FieldVisitor<D> for BodyFieldEncoder<'_, '_, D> {
         }
         Ok(())
     }
+
+    fn visit_stub(
+        &mut self,
+        field_number: u32,
+        kind: FieldKindTag,
+        digest: D,
+    ) -> Result<(), RuleError> {
+        self.check_field_number(field_number)?;
+        write_stub(self.cbs, kind, digest, false, self.sink)
+    }
+}
+
+/// Write a stub of a value of `kind` with value digest `digest`. A kind whose payload is a
+/// digest is written as that kind in every mode; any other kind is written as
+/// `0x11 || kind || digest` under `PLAIN_HASH` and refused under `NONE`.
+fn write_stub<D: DigestBytes>(
+    cbs: &BodyCallbacks<'_, D>,
+    kind: FieldKindTag,
+    digest: D,
+    element: bool,
+    sink: &mut dyn ByteSink,
+) -> Result<(), RuleError> {
+    validate_digest(digest, cbs.expected_alg)?;
+    if kind == FieldKindTag::Stub {
+        return Err(RuleError::InvalidFieldKindTag(kind as u8));
+    }
+    if element && !kind.is_element_kind() {
+        return Err(RuleError::NestedCollection);
+    }
+    if kind.is_digest_kind() {
+        sink.write(&[kind as u8])?;
+        return sink.write(digest.as_digest_bytes());
+    }
+    match cbs.mode {
+        RedactionMode::None => Err(RuleError::StubRefused {
+            mode: cbs.mode,
+            kind: kind as u8,
+        }),
+        RedactionMode::PlainHash => {
+            sink.write(&[FieldKindTag::Stub as u8, kind as u8])?;
+            sink.write(digest.as_digest_bytes())
+        }
+    }
 }
 
 struct BodyValueEncoder<'a, 'b, D> {
@@ -816,6 +1104,16 @@ impl<D: DigestBytes> ValueVisitor<D> for BodyValueEncoder<'_, '_, D> {
         validate_digest(digest, self.cbs.expected_alg)?;
         self.sink.write(&[FieldKindTag::Message as u8])?;
         self.sink.write(digest.as_digest_bytes())
+    }
+
+    fn visit_stub(&mut self, kind: FieldKindTag, digest: D) -> Result<(), RuleError> {
+        self.seen += 1;
+        write_stub(self.cbs, kind, digest, true, self.sink)
+    }
+
+    fn visit_chunk_stub(&mut self, _count: usize, _digest: D) -> Result<(), RuleError> {
+        // An inline list or a map has no chunks.
+        Err(RuleError::InvalidChunkStub)
     }
 }
 
@@ -1076,10 +1374,35 @@ impl<'s, 'b, D: DigestBytes> ListBuilder<'s, 'b, D> {
         self.seen += 1;
         if self.fill == self.target {
             self.fill = 0;
-            let d = self.sink.finish();
+            let d = self.sink.finish()?;
             self.leaf(d)?;
         }
         Ok(())
+    }
+
+    /// A whole chunk given by its leaf digest (mode `PLAIN_HASH` only), standing for the
+    /// `count` elements the next chunk holds.
+    fn chunk_stub(&mut self, count: usize, d: D) -> Result<(), RuleError> {
+        validate_digest(d, self.cbs.expected_alg)?;
+        if self.cbs.mode != RedactionMode::PlainHash {
+            return Err(RuleError::InvalidChunkStub);
+        }
+        #[cfg(feature = "alloc")]
+        if self.single_chunk {
+            // A chunk block is written from its elements; a hidden chunk has none.
+            return Err(RuleError::InvalidChunkStub);
+        }
+        match self.kind {
+            None => self.kind = Some(LeafKind::Values),
+            Some(LeafKind::Message) => return Err(RuleError::MixedCollection),
+            Some(LeafKind::Values) => {}
+        }
+        let expected = (self.len - self.seen).min(self.chunk_size());
+        if self.fill != 0 || count == 0 || count != expected {
+            return Err(RuleError::InvalidChunkStub);
+        }
+        self.seen += count;
+        self.leaf(d)
     }
 
     fn message(&mut self, d: D) -> Result<(), RuleError> {
@@ -1172,6 +1495,23 @@ impl<D: DigestBytes> ValueVisitor<D> for ListBuilder<'_, '_, D> {
         let digest = (self.cbs.hash_child_node)(child, self.cfg)?;
         self.message(digest)
     }
+
+    fn visit_stub(&mut self, kind: FieldKindTag, digest: D) -> Result<(), RuleError> {
+        if kind == FieldKindTag::Message {
+            // A hidden message element is its message digest, as a message leaf is.
+            return self.message(digest);
+        }
+        if !kind.is_element_kind() {
+            return Err(RuleError::NestedCollection);
+        }
+        self.begin_value()?;
+        write_stub(self.cbs, kind, digest, true, &mut *self.sink)?;
+        self.end_value()
+    }
+
+    fn visit_chunk_stub(&mut self, count: usize, digest: D) -> Result<(), RuleError> {
+        self.chunk_stub(count, digest)
+    }
 }
 
 /// Hash one list collection chunk leaf over `chunk` (at most [`COLLECTION_CHUNK_SIZE`]
@@ -1180,34 +1520,420 @@ impl<D: DigestBytes> ValueVisitor<D> for ListBuilder<'_, '_, D> {
 pub(crate) fn hash_list_chunk_generic<H: RuleHasher, R: RepeatedView<H::Digest>>(
     chunk: &R,
     cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
 ) -> Result<H::Digest, RuleError> {
     let n = chunk.len();
     if n == 0 || n > COLLECTION_CHUNK_SIZE {
         return Err(RuleError::InvalidCollectionShape);
     }
-    with_generic_callbacks::<H, _>(CollectionParams::V3, |cbs| {
-        let mut sink = HLeafSink::<H>(H::new());
-        let mut builder = ListBuilder::new(&mut sink, cfg, cbs, n);
-        builder.single_chunk = true;
-        chunk.visit_items(&mut builder)?;
-        builder.finish_single_chunk()
+    with_generic_callbacks::<H, _>(CollectionParams::V3, mode, |cbs| {
+        (cbs.with_leaf_sink)(&mut |sink: &mut dyn LeafSink<H::Digest>| {
+            let mut builder = ListBuilder::new(sink, cfg, cbs, n);
+            builder.single_chunk = true;
+            chunk.visit_items(&mut builder)?;
+            builder.finish_single_chunk()
+        })
     })
 }
 
 /// Hash a list collection node under `H`, for proof verification.
 #[cfg(feature = "alloc")]
-pub(crate) fn hash_list_node_generic<H: RuleHasher>(children: &[H::Digest]) -> H::Digest {
-    generic_list_node::<H>(children)
+pub(crate) fn hash_list_node_generic<H: RuleHasher>(
+    mode: RedactionMode,
+    children: &[H::Digest],
+) -> H::Digest {
+    generic_list_node::<H>(mode, children)
 }
 
 /// Hash a list collection root under `H`, for proof verification.
 #[cfg(feature = "alloc")]
 pub(crate) fn hash_list_root_generic<H: RuleHasher>(
+    mode: RedactionMode,
     kind: LeafKind,
     len: usize,
     inner: H::Digest,
 ) -> Result<H::Digest, RuleError> {
-    generic_list_root::<H>(kind, len, inner)
+    generic_list_root::<H>(mode, kind, len, inner)
+}
+
+/// The mode `PLAIN_HASH` kind and value digest of the single element `item` holds, as a
+/// proof verifier needs them for a map entry: the element's stored encoding, then its digest.
+#[cfg(feature = "alloc")]
+pub(crate) fn ph_element_digest_generic<H: RuleHasher, R: RepeatedView<H::Digest>>(
+    item: &R,
+    cfg: &ChunkTreeConfig,
+) -> Result<(FieldKindTag, [u8; 32]), RuleError> {
+    if item.len() != 1 {
+        return Err(RuleError::CountMismatch);
+    }
+    with_generic_callbacks::<H, _>(CollectionParams::V3, RedactionMode::PlainHash, |cbs| {
+        let mut sink = VecSink(Vec::new());
+        let mut enc = BodyValueEncoder {
+            sink: &mut sink,
+            cfg,
+            cbs,
+            seen: 0,
+            prev_key_rank: None,
+            prev_key_encoded: None,
+        };
+        item.visit_items(&mut enc)?;
+        if enc.seen != 1 {
+            return Err(RuleError::CountMismatch);
+        }
+        let mut input = sink.0.as_slice();
+        let (kind, digest) = ph_value_digest(&generic_hash_parts::<H>, &mut input, true)?;
+        if !input.is_empty() {
+            return Err(RuleError::TrailingBytes);
+        }
+        Ok((kind, digest))
+    })
+}
+
+/// The mode `PLAIN_HASH` map entry digest
+/// `H(TAG_PH_MAP_ENTRY || map_key || value_kind || value_digest)`.
+#[cfg(feature = "alloc")]
+pub(crate) fn ph_map_entry_digest_generic<H: RuleHasher>(
+    key: MapKeyRef<'_>,
+    value_kind: FieldKindTag,
+    value_digest: &[u8; 32],
+) -> Result<H::Digest, RuleError> {
+    let mut key_bytes = VecSink(Vec::new());
+    write_map_key(key, &mut key_bytes)?;
+    Ok(generic_hash_parts::<H>(&[
+        TAG_PH_MAP_ENTRY,
+        &key_bytes.0,
+        &[value_kind as u8],
+        value_digest,
+    ]))
+}
+
+/// The mode `PLAIN_HASH` digest form of a map from its entry digests, in key order.
+#[cfg(feature = "alloc")]
+pub(crate) fn ph_map_digest_generic<H: RuleHasher>(entries: &[H::Digest]) -> H::Digest {
+    let mut pre = Vec::with_capacity(TAG_PH_VALUE.len() + 11 + 32 * entries.len());
+    pre.extend_from_slice(TAG_PH_VALUE);
+    pre.push(FieldKindTag::Map as u8);
+    push_varint(&mut pre, entries.len());
+    for e in entries {
+        pre.extend_from_slice(e.as_ref());
+    }
+    generic_hash_parts::<H>(&[&pre])
+}
+
+/// A digest hasher over concatenated parts, for the `PLAIN_HASH` digest form.
+#[cfg(feature = "alloc")]
+pub(crate) type PhHashFn<'a, D> = &'a dyn Fn(&[&[u8]]) -> D;
+
+#[cfg(feature = "alloc")]
+fn digest_arr<D: AsRef<[u8]>>(d: &D) -> Result<[u8; 32], RuleError> {
+    let b = d.as_ref();
+    b.try_into().map_err(|_| RuleError::InvalidDigestLength {
+        expected: 32,
+        got: b.len(),
+    })
+}
+
+/// The mode `PLAIN_HASH` digest of one stored value at the front of `input` (its kind byte
+/// and payload, or a stub), consuming it. Returns the value's kind (a stub's kind is the
+/// kind it hides) and its value digest:
+///
+/// - a kind whose payload is a digest (`BytesTree`, `StringTree`, `Message`): that digest;
+/// - a stub: its digest;
+/// - an inline list: `H(TAG_PH_VALUE || 0x0E || varint(n) || (k || element_digest){n})`;
+/// - a map: `H(TAG_PH_VALUE || 0x0F || varint(n) || entry_digest{n})`, each entry
+///   `H(TAG_PH_MAP_ENTRY || map_key || k || value_digest)`, keys strictly ascending;
+/// - anything else: `H(TAG_PH_VALUE || k || payload)`, the value's stored bytes.
+#[cfg(feature = "alloc")]
+pub(crate) fn ph_value_digest<D: AsRef<[u8]>>(
+    hash: PhHashFn<'_, D>,
+    input: &mut &[u8],
+    element: bool,
+) -> Result<(FieldKindTag, [u8; 32]), RuleError> {
+    ph_value_digest_with(hash, input, element, None)
+}
+
+/// The digests inside one inline list or map value, collected by [`ph_value_digest_with`].
+#[cfg(feature = "alloc")]
+#[derive(Default)]
+struct ValueParts {
+    elements: Vec<(FieldKindTag, [u8; 32])>,
+    /// Key, value kind, value digest, entry digest.
+    map_entries: Vec<(MapKey, FieldKindTag, [u8; 32], [u8; 32])>,
+}
+
+#[cfg(feature = "alloc")]
+fn ph_value_digest_with<D: AsRef<[u8]>>(
+    hash: PhHashFn<'_, D>,
+    input: &mut &[u8],
+    element: bool,
+    mut parts: Option<&mut ValueParts>,
+) -> Result<(FieldKindTag, [u8; 32]), RuleError> {
+    let start = *input;
+    let kind = FieldKindTag::from_u8(read_u8(input)?)?;
+    match kind {
+        FieldKindTag::Bool => {
+            let b = read_u8(input)?;
+            if b > 1 {
+                return Err(RuleError::InvalidBoolByte(b));
+            }
+        }
+        FieldKindTag::Int32 | FieldKindTag::Uint32 | FieldKindTag::Float | FieldKindTag::Enum => {
+            take_exact(input, 4)?;
+        }
+        FieldKindTag::Int64 | FieldKindTag::Uint64 | FieldKindTag::Double => {
+            take_exact(input, 8)?;
+        }
+        FieldKindTag::BytesInline | FieldKindTag::StringInline => {
+            read_len_bytes(input)?;
+        }
+        FieldKindTag::BytesTree | FieldKindTag::StringTree | FieldKindTag::Message => {
+            return Ok((kind, read_arr32(input)?));
+        }
+        FieldKindTag::Collection => {
+            if element {
+                return Err(RuleError::NestedCollection);
+            }
+            read_varint_usize(input)?;
+            read_arr32(input)?;
+        }
+        FieldKindTag::Repeated => {
+            if element {
+                return Err(RuleError::NestedCollection);
+            }
+            let count = read_varint_usize(input)?;
+            if count > input.len() {
+                return Err(RuleError::LengthOverflow);
+            }
+            let mut pre = Vec::with_capacity(TAG_PH_VALUE.len() + 11 + 33 * count);
+            pre.extend_from_slice(TAG_PH_VALUE);
+            pre.push(FieldKindTag::Repeated as u8);
+            push_varint(&mut pre, count);
+            for _ in 0..count {
+                let (k, e) = ph_value_digest(hash, input, true)?;
+                if let Some(parts) = parts.as_deref_mut() {
+                    parts.elements.push((k, e));
+                }
+                pre.push(k as u8);
+                pre.extend_from_slice(&e);
+            }
+            return Ok((kind, digest_arr(&hash(&[&pre]))?));
+        }
+        FieldKindTag::Map => {
+            if element {
+                return Err(RuleError::NestedCollection);
+            }
+            let count = read_varint_usize(input)?;
+            if count > input.len() {
+                return Err(RuleError::LengthOverflow);
+            }
+            let mut pre = Vec::with_capacity(TAG_PH_VALUE.len() + 11 + 32 * count);
+            pre.extend_from_slice(TAG_PH_VALUE);
+            pre.push(FieldKindTag::Map as u8);
+            push_varint(&mut pre, count);
+            let mut prev_key: Option<MapKey> = None;
+            for _ in 0..count {
+                let key_start = *input;
+                let map_key = decode_map_key(input)?;
+                // The digest form commits the keys in order, as the decoder reads them: a
+                // body with keys out of order or repeated has no digest (core/E5.1.1).
+                if let Some(ref prev) = prev_key {
+                    if core::mem::discriminant(&map_key) != core::mem::discriminant(prev) {
+                        return Err(RuleError::NonUniformMapKeyType);
+                    }
+                    if &map_key <= prev {
+                        return Err(RuleError::NonAscendingMapKey);
+                    }
+                }
+                prev_key = Some(map_key.clone());
+                let key = &key_start[..key_start.len() - input.len()];
+                let (vk, v) = ph_value_digest(hash, input, true)?;
+                let m = hash(&[TAG_PH_MAP_ENTRY, key, &[vk as u8], &v]);
+                if let Some(parts) = parts.as_deref_mut() {
+                    parts.map_entries.push((map_key, vk, v, digest_arr(&m)?));
+                }
+                pre.extend_from_slice(m.as_ref());
+            }
+            return Ok((kind, digest_arr(&hash(&[&pre]))?));
+        }
+        FieldKindTag::Stub => {
+            let hidden = FieldKindTag::from_u8(read_u8(input)?)?;
+            if hidden == FieldKindTag::Stub || hidden.is_digest_kind() {
+                // A digest kind's stub is written as that kind (canonical form).
+                return Err(RuleError::InvalidFieldKindTag(hidden as u8));
+            }
+            if element && !hidden.is_element_kind() {
+                return Err(RuleError::NestedCollection);
+            }
+            return Ok((hidden, read_arr32(input)?));
+        }
+    }
+    let consumed = &start[..start.len() - input.len()];
+    Ok((kind, digest_arr(&hash(&[TAG_PH_VALUE, consumed]))?))
+}
+
+/// The mode `PLAIN_HASH` digest of a node from its stored body:
+/// `H(node_tag || varint(c) || (varint(n) || k || value_digest){c} || unknown_section)`, the
+/// unknown section copied as stored. Each entry is fixed-size, so a stub (which holds `n`,
+/// `k` and the value digest) stands for its entry without changing the digest.
+#[cfg(feature = "alloc")]
+pub(crate) fn ph_node_digest<D: AsRef<[u8]>>(
+    hash: PhHashFn<'_, D>,
+    kind: NodeKind,
+    body: &[u8],
+) -> Result<D, RuleError> {
+    let mut input = body;
+    let count = read_varint_usize(&mut input)?;
+    if count > input.len() {
+        return Err(RuleError::LengthOverflow);
+    }
+    let tag = kind.domain_tag_in(RedactionMode::PlainHash);
+    let mut pre = Vec::with_capacity(tag.len() + 10 + count * 40 + 16);
+    pre.extend_from_slice(tag);
+    push_varint(&mut pre, count);
+    for _ in 0..count {
+        let n_start = input;
+        read_varint_u32(&mut input)?;
+        pre.extend_from_slice(&n_start[..n_start.len() - input.len()]);
+        let (k, v) = ph_value_digest(hash, &mut input, false)?;
+        pre.push(k as u8);
+        pre.extend_from_slice(&v);
+    }
+    pre.extend_from_slice(input);
+    Ok(hash(&[&pre]))
+}
+
+/// The mode `PLAIN_HASH` digest of a list collection chunk leaf from its stored body:
+/// `H(TAG_PH_LIST_CHUNK || varint(n) || (k || value_digest){n})`.
+#[cfg(feature = "alloc")]
+pub(crate) fn ph_chunk_digest<D: AsRef<[u8]>>(
+    hash: PhHashFn<'_, D>,
+    body: &[u8],
+) -> Result<D, RuleError> {
+    let mut input = body;
+    let n = read_varint_usize(&mut input)?;
+    if n == 0 || n > COLLECTION_CHUNK_SIZE {
+        return Err(RuleError::InvalidCollectionShape);
+    }
+    let tag = list_chunk_tag(RedactionMode::PlainHash);
+    let mut pre = Vec::with_capacity(tag.len() + 1 + 33 * n);
+    pre.extend_from_slice(tag);
+    push_varint(&mut pre, n);
+    for _ in 0..n {
+        let (k, e) = ph_value_digest(hash, &mut input, true)?;
+        if k == FieldKindTag::Message {
+            return Err(RuleError::MixedCollection);
+        }
+        pre.push(k as u8);
+        pre.extend_from_slice(&e);
+    }
+    if !input.is_empty() {
+        return Err(RuleError::TrailingBytes);
+    }
+    Ok(hash(&[&pre]))
+}
+
+/// One field entry of a node's stored body with the digests a mode `PLAIN_HASH` stub or
+/// proof needs: the entry's value kind and value digest, and for an inline list or a map the
+/// digests inside it (core/E5.1.1).
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryDigests {
+    pub field_number: u32,
+    /// The value's kind (a stub's hidden kind).
+    pub kind: FieldKindTag,
+    /// The value digest: what a stub of the whole entry holds.
+    pub digest: TreeHash,
+    /// An inline list's elements: kind and value digest of each.
+    pub elements: Vec<(FieldKindTag, TreeHash)>,
+    /// A map's entries in key order.
+    pub map_entries: Vec<MapEntryDigests>,
+}
+
+/// One entry of a map, with its value digest and its entry digest.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapEntryDigests {
+    pub key: MapKey,
+    pub kind: FieldKindTag,
+    pub value_digest: TreeHash,
+    /// `H(TAG_PH_MAP_ENTRY || map_key || k || value_digest)`.
+    pub entry_digest: TreeHash,
+}
+
+/// Every field entry of a node's stored body (the bytes after the magic) with its mode
+/// `PLAIN_HASH` digests under `alg`. The body may be of either mode: under mode `NONE` the
+/// digests are what the same values would commit to under `PLAIN_HASH`, and for the kinds
+/// whose payload is a digest they are that payload.
+#[cfg(feature = "alloc")]
+pub fn plain_hash_entry_digests(
+    alg: &dyn HasherAlg,
+    body: &[u8],
+) -> Result<Vec<EntryDigests>, RuleError> {
+    let hash = |parts: &[&[u8]]| alg.hash_parts(parts);
+    let th = |d: [u8; 32]| TreeHash::with_algorithm_id(alg.algorithm_id(), d);
+    let mut input = body;
+    let count = read_varint_usize(&mut input)?;
+    if count > input.len() {
+        return Err(RuleError::LengthOverflow);
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let field_number = read_varint_u32(&mut input)?;
+        let mut parts = ValueParts::default();
+        let (kind, v) = ph_value_digest_with(&hash, &mut input, false, Some(&mut parts))?;
+        out.push(EntryDigests {
+            field_number,
+            kind,
+            digest: th(v),
+            elements: parts
+                .elements
+                .into_iter()
+                .map(|(k, e)| (k, th(e)))
+                .collect(),
+            map_entries: parts
+                .map_entries
+                .into_iter()
+                .map(|(key, kind, v, m)| MapEntryDigests {
+                    key,
+                    kind,
+                    value_digest: th(v),
+                    entry_digest: th(m),
+                })
+                .collect(),
+        });
+    }
+    Ok(out)
+}
+
+/// The kind and mode `PLAIN_HASH` value digest under `alg` of every element of a list
+/// collection chunk, from the chunk's stored body (`varint(n) || value{n}`).
+#[cfg(feature = "alloc")]
+pub fn plain_hash_chunk_digests(
+    alg: &dyn HasherAlg,
+    body: &[u8],
+) -> Result<Vec<(FieldKindTag, TreeHash)>, RuleError> {
+    let hash = |parts: &[&[u8]]| alg.hash_parts(parts);
+    let mut input = body;
+    let n = read_varint_usize(&mut input)?;
+    if n == 0 || n > COLLECTION_CHUNK_SIZE {
+        return Err(RuleError::InvalidCollectionShape);
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (k, e) = ph_value_digest(&hash, &mut input, true)?;
+        out.push((k, TreeHash::with_algorithm_id(alg.algorithm_id(), e)));
+    }
+    if !input.is_empty() {
+        return Err(RuleError::TrailingBytes);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "alloc")]
+fn push_varint(out: &mut Vec<u8>, v: usize) {
+    let mut buf = [0u8; 10];
+    let n = encode_varint_stack(v as u64, &mut buf);
+    out.extend_from_slice(&buf[..n]);
 }
 
 pub(crate) fn write_map_key(key: MapKeyRef<'_>, sink: &mut dyn ByteSink) -> Result<(), RuleError> {
@@ -1360,36 +2086,47 @@ pub enum DecodedValue {
         len: usize,
         digest: [u8; 32],
     },
+    /// A hidden value in a mode `PLAIN_HASH` block (`0x11 || k || digest`): the kind it
+    /// hides and its value digest (core/E5.1.1).
+    Stub {
+        kind: FieldKindTag,
+        digest: [u8; 32],
+    },
 }
 
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedNode {
     pub kind: NodeKind,
+    /// The redaction mode the block's magic names.
+    pub mode: RedactionMode,
     pub fields: BTreeMap<u32, DecodedValue>,
     pub unknown: Vec<UnknownField>,
 }
 
-/// Decode a node block (`PA3M` / `PA3B` || `body`), enforcing canonical varints, strictly
-/// ascending field numbers and map keys, valid UTF-8, and depth bounds.
+/// Decode a node block (`magic || body`, the magic naming the node kind and redaction mode),
+/// enforcing canonical varints, strictly ascending field numbers and map keys, valid UTF-8,
+/// and depth bounds.
 #[cfg(feature = "alloc")]
 pub fn decode_node_block(input: &[u8], max_depth: Option<usize>) -> Result<DecodedNode, RuleError> {
     if input.len() < 4 {
         return Err(RuleError::UnexpectedEof);
     }
-    let kind = NodeKind::from_node_block_magic(&input[..4])?;
-    decode_node_body(kind, &input[4..], max_depth)
+    let (kind, mode) = NodeKind::from_node_block_magic_with_mode(&input[..4])?;
+    decode_node_body(kind, mode, &input[4..], max_depth)
 }
 
-/// Decode a compact format v3 `body` slice for a known [`NodeKind`]. An inline list (`0x0E`)
-/// holds at most [`COLLECTION_THRESHOLD`] elements; a longer one is a collection (`0x10`).
+/// Decode a compact format v3 `body` slice for a known [`NodeKind`] and redaction mode. An
+/// inline list (`0x0E`) holds at most [`COLLECTION_THRESHOLD`] elements; a longer one is a
+/// collection (`0x10`). A stub (`0x11`) is accepted only under mode `PLAIN_HASH`.
 #[cfg(feature = "alloc")]
 pub fn decode_node_body(
     kind: NodeKind,
+    mode: RedactionMode,
     input: &[u8],
     max_depth: Option<usize>,
 ) -> Result<DecodedNode, RuleError> {
-    decode_node_body_bounded(kind, input, max_depth, Some(COLLECTION_THRESHOLD))
+    decode_node_body_bounded(kind, mode, input, max_depth, Some(COLLECTION_THRESHOLD))
 }
 
 /// Decode a node body without format v3's bound on inline lists: an inline list (`0x0E`) of
@@ -1404,13 +2141,14 @@ pub fn decode_node_body_lists_unbounded(
     input: &[u8],
     max_depth: Option<usize>,
 ) -> Result<DecodedNode, RuleError> {
-    decode_node_body_bounded(kind, input, max_depth, None)
+    decode_node_body_bounded(kind, RedactionMode::None, input, max_depth, None)
 }
 
 /// Decode a node body, refusing an inline list longer than `inline_list_max` when it is set.
 #[cfg(feature = "alloc")]
 fn decode_node_body_bounded(
     kind: NodeKind,
+    mode: RedactionMode,
     mut input: &[u8],
     max_depth: Option<usize>,
     inline_list_max: Option<usize>,
@@ -1436,7 +2174,7 @@ fn decode_node_body_bounded(
             });
         }
         prev_field = Some(field_number);
-        let val = decode_value(&mut input, 0, max_depth, false, inline_list_max)?;
+        let val = decode_value(&mut input, 0, max_depth, false, inline_list_max, mode)?;
         fields.insert(field_number, val);
     }
 
@@ -1467,6 +2205,7 @@ fn decode_node_body_bounded(
 
     Ok(DecodedNode {
         kind,
+        mode,
         fields,
         unknown,
     })
@@ -1479,6 +2218,7 @@ fn decode_value(
     max_depth: Option<usize>,
     in_collection: bool,
     inline_list_max: Option<usize>,
+    mode: RedactionMode,
 ) -> Result<DecodedValue, RuleError> {
     if let Some(limit) = max_depth
         && depth >= limit
@@ -1543,6 +2283,7 @@ fn decode_value(
                     max_depth,
                     true,
                     inline_list_max,
+                    mode,
                 )?);
             }
             Ok(DecodedValue::Repeated(items))
@@ -1568,7 +2309,7 @@ fn decode_value(
                     }
                 }
                 prev_key = Some(k.clone());
-                let v = decode_value(input, depth + 1, max_depth, true, inline_list_max)?;
+                let v = decode_value(input, depth + 1, max_depth, true, inline_list_max, mode)?;
                 entries.insert(k, v);
             }
             Ok(DecodedValue::Map(entries))
@@ -1583,6 +2324,25 @@ fn decode_value(
             }
             Ok(DecodedValue::Collection {
                 len,
+                digest: read_arr32(input)?,
+            })
+        }
+        FieldKindTag::Stub => {
+            let hidden = FieldKindTag::from_u8(read_u8(input)?)?;
+            if mode != RedactionMode::PlainHash {
+                return Err(RuleError::StubRefused {
+                    mode,
+                    kind: hidden as u8,
+                });
+            }
+            if hidden == FieldKindTag::Stub || hidden.is_digest_kind() {
+                return Err(RuleError::InvalidFieldKindTag(hidden as u8));
+            }
+            if in_collection && !hidden.is_element_kind() {
+                return Err(RuleError::NestedCollection);
+            }
+            Ok(DecodedValue::Stub {
+                kind: hidden,
                 digest: read_arr32(input)?,
             })
         }
@@ -1657,29 +2417,33 @@ mod tests {
 
     use super::*;
 
-    /// The list root commits its own length, under both hashers, for both leaf kinds; and
-    /// both hashers agree with the SPEC preimage. A proof's tampered length is also caught
-    /// by the parent body's `varint(len)`, so this is the check that the root binds it.
+    /// The list root commits its own length, under both hashers, for both leaf kinds and
+    /// both redaction modes; and both hashers agree with the SPEC preimage. A proof's tampered
+    /// length is also caught by the parent body's `varint(len)`, so this is the check that
+    /// the root binds it.
     #[test]
     fn the_list_root_commits_its_length_under_both_hashers() {
         let alg = Sha256Alg::new();
         let inner = [0x11u8; 32];
-        for kind in [LeafKind::Message, LeafKind::Values] {
-            let mut preimage = TAG_LIST_ROOT.to_vec();
-            preimage.push(kind as u8);
-            preimage.push(17);
-            preimage.extend_from_slice(&inner);
-            let expected: [u8; 32] = sha2::Sha256::digest(&preimage).into();
+        for mode in [RedactionMode::None, RedactionMode::PlainHash] {
+            for kind in [LeafKind::Message, LeafKind::Values] {
+                let mut preimage = list_root_tag(mode).to_vec();
+                preimage.push(kind as u8);
+                preimage.push(17);
+                preimage.extend_from_slice(&inner);
+                let expected: [u8; 32] = sha2::Sha256::digest(&preimage).into();
 
-            let generic = |len| hash_list_root_generic::<Sha256Hasher>(kind, len, inner).unwrap();
-            let dyn_root = |len| {
-                alg.hash_list_root(kind, len, TreeHash::sha256(inner))
-                    .unwrap()
-            };
-            assert_eq!(generic(17), expected);
-            assert_eq!(dyn_root(17), TreeHash::sha256(expected));
-            assert_ne!(generic(17), generic(18));
-            assert_ne!(dyn_root(17), dyn_root(18));
+                let generic =
+                    |len| hash_list_root_generic::<Sha256Hasher>(mode, kind, len, inner).unwrap();
+                let dyn_root = |len| {
+                    alg.hash_list_root(mode, kind, len, TreeHash::sha256(inner))
+                        .unwrap()
+                };
+                assert_eq!(generic(17), expected);
+                assert_eq!(dyn_root(17), TreeHash::sha256(expected));
+                assert_ne!(generic(17), generic(18));
+                assert_ne!(dyn_root(17), dyn_root(18));
+            }
         }
     }
 }

@@ -48,7 +48,8 @@ See [`crates/protoarc-rule/SPEC.md`](crates/protoarc-rule/SPEC.md) for the norma
 - A repeated field with more than `COLLECTION_THRESHOLD` (16) elements enters its parent's body as `0x10 || varint(len) || list_root`, a 4-ary Merkle collection over message digests or chunks of 16 scalar/small elements (`crates/protoarc-rule/SPEC.md` §4.3, with the measurement that chose 16 and 16).
 - Exact-bit floats (`f32::to_bits()`, `f64::to_bits()`).
 - Values `<= inline_bytes_threshold` stay inline in `body`; larger `bytes`/`string` values enter as a 32-byte chunk-tree root (`BytesTree`/`StringTree`) with distinct leaf (`:leaf`), internal node (`:node`), and length-committed root tags.
-- Within a single root calculation, all child messages, chunk trees, and collections use the same algorithm.
+- Within a single root calculation, all child messages, chunk trees, and collections use the same algorithm. SHA-256 (`AlgorithmId` 1) and BLAKE3 (`AlgorithmId` 2, proposed on `quneiform/protoarc#3`) are named.
+- Every tree has a redaction mode, fixed when it is created and named in each node's domain tag, block magic and `TreeDesc` (core/E5.1.1): `NONE` (the format above) or `PLAIN_HASH`, which commits every field entry, inline list element, collection chunk and map entry through its own digest so that any of them can become a stub (`FieldValue::Stub`) without changing the root, and proofs carry siblings as digests only (`crates/protoarc-rule/SPEC.md` §4.4).
 
 ---
 
@@ -67,5 +68,5 @@ See [`crates/protoarc-rule/SPEC.md`](crates/protoarc-rule/SPEC.md) for the norma
 The following four design items remain explicitly unsettled and parameterized rather than frozen in `protoarc-rule`:
 1. Chunk size, chunk-tree arity, and inline-bytes threshold (`ChunkTreeConfig` has no `Default` in `protoarc-rule`).
 2. Keyed map internal structure (`MerkleMap` and `KeyedMap*` proofs are encapsulated and provisional).
-3. Naming of hash algorithms beyond SHA-256 (`HashAlgorithm` defines only `Sha256 = 1`).
+3. Naming of hash algorithms beyond SHA-256 and BLAKE3 (`HashAlgorithm` defines `Sha256 = 1` and `Blake3 = 2`; BLAKE3's id is proposed on `quneiform/protoarc#3`).
 4. Wire layout of proofs and witnesses (Rust structs only; no serialized wire format frozen).

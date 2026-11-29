@@ -4,10 +4,11 @@ use std::sync::{Arc, OnceLock, RwLock};
 use thiserror::Error;
 
 use protoarc_rule::{
-    AlgorithmId, COLLECTION_THRESHOLD, ChunkTreeConfig, CollectionLevels, FieldProof, FieldVisitor,
-    HasherAlg, LeafKind, MapEntryVisitor, MapKey, MapView, NodeKind, NodeView, RepeatedView,
-    RuleError, Scalar, Sha256Alg, SubscriptKind, TreeHash, UnknownField, UnknownVisitor,
-    UpdateWitness, ValueVisitor, WitnessNode, collection_levels_dyn, encode_list_chunk_dyn,
+    AlgorithmId, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, ChunkTreeConfig, CollectionLevels,
+    FieldKindTag, FieldProof, FieldVisitor, HasherAlg, LeafKind, MapEntryVisitor, MapKey, MapView,
+    NodeKind, NodeView, RedactionMode, RepeatedView, RuleError, Scalar, Sha256Alg, SubscriptKind,
+    TreeHash, UnknownField, UnknownVisitor, UpdateWitness, ValueVisitor, WitnessNode,
+    collection_levels_dyn, encode_list_chunk_dyn,
     encode_node_block_with as rule_encode_node_block_with, hash_bytes_chunk_tree_dyn,
     hash_node_dyn, hash_string_chunk_tree_dyn,
 };
@@ -20,7 +21,7 @@ use crate::store::{
     BlockStore, DecodeOptions, dehydrate_node_with, hydrate_bytes_from_store,
     hydrate_list_from_store, hydrate_string_from_store, load_node_with_alg_and_config,
 };
-use crate::value::{ColdCollection, FieldValue};
+use crate::value::{ColdCollection, FieldValue, Stub, StubKind};
 
 /// Errors returned by `ProtoArc`, `MerkleCollection`, and `MerkleMap` operations.
 #[non_exhaustive]
@@ -93,6 +94,35 @@ pub enum ArcError {
     InexactSubscript {
         field_number: u32,
         kind: SubscriptKind,
+    },
+    /// A node, block or descriptor of one redaction mode met where the arc's mode was
+    /// expected (core/E5.1.1): a fork or draft that would place a node of one mode inside an
+    /// arc of another, or a cold load whose root block names another mode than asked for.
+    #[error("redaction mode mismatch: expected {expected}, found {found}")]
+    RedactionModeMismatch {
+        expected: RedactionMode,
+        found: RedactionMode,
+    },
+    /// A stub was asked for or given where the arc's redaction mode cannot commit it: mode
+    /// `NONE` keeps scalars and small values inline as plaintext, so their stubs, element
+    /// stubs, map entry stubs and chunk stubs are refused. A message or a large
+    /// `bytes`/`string` value (whose body payload is already a digest) can be a stub in
+    /// every mode.
+    #[error("field {field_number}: a stub of {kind:?} is refused under redaction mode {mode}")]
+    StubRefused {
+        mode: RedactionMode,
+        field_number: u32,
+        kind: StubKind,
+    },
+    /// A path reached a hidden value (a stub) and needed what it hides.
+    #[error("field {field_number} is hidden (a stub); its value is not here")]
+    HiddenValue { field_number: u32 },
+    /// An operation not built for this redaction mode yet (update witnesses and map
+    /// absence proofs are mode `NONE` only).
+    #[error("{operation} is not supported under redaction mode {mode}")]
+    UnsupportedInMode {
+        mode: RedactionMode,
+        operation: &'static str,
     },
 }
 
@@ -380,6 +410,8 @@ impl Clone for NodeHashCache {
 #[derive(Debug, Clone)]
 pub struct ProtoNode {
     kind: NodeKind,
+    /// The redaction mode, fixed for the arc this node belongs to (core/E5.1.1).
+    mode: RedactionMode,
     chunk_config: ChunkTreeConfig,
     fields: BTreeMap<u32, FieldValue>,
     unknown: Vec<UnknownField>,
@@ -387,19 +419,25 @@ pub struct ProtoNode {
 }
 
 impl ProtoNode {
-    pub fn empty() -> Self {
-        Self::new(BTreeMap::new(), Vec::new())
+    pub fn empty(mode: RedactionMode) -> Self {
+        Self::new(mode, BTreeMap::new(), Vec::new())
     }
 
-    /// Construct a message `ProtoNode` using [`provisional_chunk_config`], preserving all
-    /// explicitly present fields. Hashes are computed lazily on demand.
-    pub fn new(fields: BTreeMap<u32, FieldValue>, unknown: Vec<UnknownField>) -> Self {
-        Self::new_with_kind(NodeKind::Message, fields, unknown)
+    /// Construct a message `ProtoNode` of redaction `mode` using [`provisional_chunk_config`],
+    /// preserving all explicitly present fields. Hashes are computed lazily on demand.
+    pub fn new(
+        mode: RedactionMode,
+        fields: BTreeMap<u32, FieldValue>,
+        unknown: Vec<UnknownField>,
+    ) -> Self {
+        Self::new_with_kind(NodeKind::Message, mode, fields, unknown)
     }
 
-    /// Construct a `ProtoNode` with an explicit [`NodeKind`] and [`ChunkTreeConfig`].
+    /// Construct a `ProtoNode` with an explicit [`NodeKind`], redaction mode and
+    /// [`ChunkTreeConfig`].
     pub fn with_chunk_config(
         kind: NodeKind,
+        mode: RedactionMode,
         fields: BTreeMap<u32, FieldValue>,
         unknown: Vec<UnknownField>,
         chunk_config: ChunkTreeConfig,
@@ -407,6 +445,7 @@ impl ProtoNode {
         chunk_config.validate()?;
         Ok(Self {
             kind,
+            mode,
             chunk_config,
             fields,
             unknown,
@@ -415,17 +454,19 @@ impl ProtoNode {
     }
 
     /// Construct an internal Merkle bucket `ProtoNode` (`NodeKind::Bucket`).
-    pub fn new_bucket(fields: BTreeMap<u32, FieldValue>) -> Self {
-        Self::new_with_kind(NodeKind::Bucket, fields, Vec::new())
+    pub fn new_bucket(mode: RedactionMode, fields: BTreeMap<u32, FieldValue>) -> Self {
+        Self::new_with_kind(NodeKind::Bucket, mode, fields, Vec::new())
     }
 
     pub fn new_with_kind(
         kind: NodeKind,
+        mode: RedactionMode,
         fields: BTreeMap<u32, FieldValue>,
         unknown: Vec<UnknownField>,
     ) -> Self {
         Self {
             kind,
+            mode,
             chunk_config: provisional_chunk_config(),
             fields,
             unknown,
@@ -433,6 +474,8 @@ impl ProtoNode {
         }
     }
 
+    /// A node like `prev` (same redaction mode) with new fields, reusing `prev`'s cached
+    /// digests for unchanged values when the chunk configuration matches.
     fn new_reusing_cache(
         kind: NodeKind,
         chunk_config: ChunkTreeConfig,
@@ -440,6 +483,7 @@ impl ProtoNode {
         unknown: Vec<UnknownField>,
         prev: &ProtoNode,
     ) -> Self {
+        let mode = prev.mode;
         let mut seed_leaf_digests = BTreeMap::new();
         if prev.chunk_config == chunk_config {
             for (alg_id, prev_leaves) in prev.all_leaf_digest_maps() {
@@ -494,6 +538,7 @@ impl ProtoNode {
         }
         Self {
             kind,
+            mode,
             chunk_config,
             fields,
             unknown,
@@ -510,6 +555,7 @@ impl ProtoNode {
     /// Construct a `ProtoNode` with a caller-supplied verified/trusted `node_hash`, skipping hashing.
     pub(crate) fn from_parts_unchecked(
         kind: NodeKind,
+        mode: RedactionMode,
         chunk_config: ChunkTreeConfig,
         node_hash: TreeHash,
         fields: BTreeMap<u32, FieldValue>,
@@ -532,6 +578,7 @@ impl ProtoNode {
         }
         Self {
             kind,
+            mode,
             chunk_config,
             fields,
             unknown,
@@ -542,6 +589,11 @@ impl ProtoNode {
     /// Structural kind of this node (`Message` or `Bucket`).
     pub fn kind(&self) -> NodeKind {
         self.kind
+    }
+
+    /// The redaction mode this node is committed under.
+    pub fn mode(&self) -> RedactionMode {
+        self.mode
     }
 
     /// Chunk-tree configuration attached to this node.
@@ -581,7 +633,7 @@ impl ProtoNode {
         }
 
         let parts = self.resolve_parts(alg)?;
-        let node_hash = hash_node_dyn(alg, &self.chunk_config, &parts.view(self, alg))?;
+        let node_hash = hash_node_dyn(alg, &self.chunk_config, self.mode, &parts.view(self, alg))?;
         let leaf_digests = parts.leaf_digests;
         let entry = AlgCacheEntry {
             node_hash,
@@ -646,8 +698,12 @@ impl ProtoNode {
                     parts.leaf_digests.insert(field_number, h);
                 }
                 FieldValue::Message(nref) => {
+                    self.require_same_mode(nref)?;
                     let ptr_key = (nref as *const NodeRef) as usize;
                     parts.child_hashes.insert(ptr_key, nref.hash_for(alg)?);
+                }
+                FieldValue::Stub(stub) => {
+                    stub_digest(stub, alg)?;
                 }
                 FieldValue::Repeated(items) if items.len() > COLLECTION_THRESHOLD => {
                     let levels = self.list_levels_for(alg, field_number, items)?;
@@ -661,17 +717,58 @@ impl ProtoNode {
                 }
                 FieldValue::Repeated(items) => {
                     for item in items.iter() {
-                        resolve_element(item, alg, &mut parts.child_hashes)?;
+                        self.resolve_element(item, alg, &mut parts.child_hashes)?;
                     }
                 }
                 FieldValue::Map(entries) => {
                     for v in entries.values() {
-                        resolve_element(v, alg, &mut parts.child_hashes)?;
+                        self.resolve_element(v, alg, &mut parts.child_hashes)?;
                     }
                 }
             }
         }
         Ok(parts)
+    }
+
+    /// Refuse a hot child of another redaction mode: a node's mode is part of its digest, so
+    /// a child of another mode would put two formats under one root.
+    pub(crate) fn require_same_mode(&self, nref: &NodeRef) -> Result<(), ArcError> {
+        if let NodeRef::Hot(child) = nref
+            && child.mode != self.mode
+        {
+            return Err(ArcError::RedactionModeMismatch {
+                expected: self.mode,
+                found: child.mode,
+            });
+        }
+        Ok(())
+    }
+
+    /// Resolve the child message digest of one list element or map value under `alg`.
+    fn resolve_element(
+        &self,
+        val: &FieldValue,
+        alg: &dyn HasherAlg,
+        child_hashes: &mut BTreeMap<usize, TreeHash>,
+    ) -> Result<(), ArcError> {
+        let alg_id = alg.algorithm_id();
+        match val {
+            FieldValue::Message(nref) => {
+                self.require_same_mode(nref)?;
+                let ptr_key = (nref as *const NodeRef) as usize;
+                child_hashes.insert(ptr_key, nref.hash_for(alg)?);
+            }
+            FieldValue::ColdBytes(cold) | FieldValue::ColdString(cold)
+                if cold.get(alg_id).is_none() =>
+            {
+                return Err(ArcError::MissingAlgorithmHash { algorithm: alg_id });
+            }
+            FieldValue::Stub(stub) => {
+                stub_digest(stub, alg)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Encode this node's stored block under `alg`.
@@ -681,6 +778,7 @@ impl ProtoNode {
             alg,
             &parts.view(self, alg),
             &self.chunk_config,
+            self.mode,
         )?)
     }
 
@@ -741,13 +839,23 @@ impl ProtoNode {
         alg: &dyn HasherAlg,
         items: &[FieldValue],
     ) -> Result<CollectionLevels, ArcError> {
+        for item in items {
+            if let FieldValue::Message(nref) = item {
+                self.require_same_mode(nref)?;
+            }
+        }
         let view = ProtoRepeatedView {
             items,
             alg,
             child_hashes: None,
             digest: None,
         };
-        Ok(collection_levels_dyn(alg, &self.chunk_config, &view)?)
+        Ok(collection_levels_dyn(
+            alg,
+            &self.chunk_config,
+            self.mode,
+            &view,
+        )?)
     }
 
     /// The list's digests after a fork kept its length: unchanged leaves are reused
@@ -765,18 +873,24 @@ impl ProtoNode {
         match shape.kind {
             LeafKind::Message => {
                 for item in items {
-                    let FieldValue::Message(nref) = item else {
+                    let leaf = match item {
+                        FieldValue::Message(nref) => {
+                            self.require_same_mode(nref)?;
+                            nref.hash_for(alg)?
+                        }
+                        FieldValue::Stub(stub)
+                            if stub.kind() == StubKind::Value(FieldKindTag::Message) =>
+                        {
+                            stub_digest(stub, alg)?
+                        }
                         // The new list is mixed or of another kind; the full build reports it.
-                        return self.list_levels_full(alg, items);
+                        _ => return self.list_levels_full(alg, items),
                     };
-                    leaves.push(nref.hash_for(alg)?);
+                    leaves.push(leaf);
                 }
             }
             LeafKind::Values => {
-                if items
-                    .iter()
-                    .any(|item| matches!(item, FieldValue::Message(_)))
-                {
+                if items.iter().any(is_message_element) {
                     // The new list is mixed or all messages; the full build commits or
                     // refuses it as a fresh node would.
                     return self.list_levels_full(alg, items);
@@ -787,19 +901,35 @@ impl ProtoNode {
                     if same_chunk_encoding(new, &old_items[start..start + count]) {
                         leaves.push(old.leaves()[leaf]);
                     } else {
-                        let view = ProtoRepeatedView {
-                            items: new,
-                            alg,
-                            child_hashes: None,
-                            digest: None,
-                        };
-                        let (digest, _) = encode_list_chunk_dyn(alg, &self.chunk_config, &view)?;
-                        leaves.push(digest);
+                        leaves.push(self.chunk_leaf(alg, new)?);
                     }
                 }
             }
         }
         Ok(old.with_leaves(alg, leaves)?)
+    }
+
+    /// The leaf digest of one list collection chunk holding `chunk`'s elements: a chunk stub's
+    /// digest when the chunk is hidden, else the chunk hashed from its elements.
+    pub(crate) fn chunk_leaf(
+        &self,
+        alg: &dyn HasherAlg,
+        chunk: &[FieldValue],
+    ) -> Result<TreeHash, ArcError> {
+        if let Some(stub) = whole_chunk_stub(chunk)? {
+            if self.mode != RedactionMode::PlainHash {
+                return Err(ArcError::Rule(RuleError::InvalidChunkStub));
+            }
+            return stub_digest(stub, alg);
+        }
+        let view = ProtoRepeatedView {
+            items: chunk,
+            alg,
+            child_hashes: None,
+            digest: None,
+        };
+        let (digest, _) = encode_list_chunk_dyn(alg, &self.chunk_config, self.mode, &view)?;
+        Ok(digest)
     }
 
     /// Keep list digests already verified elsewhere (hydration from a store).
@@ -937,22 +1067,42 @@ impl ResolvedParts {
     }
 }
 
-/// Resolve the child message digest of one list element or map value under `alg`.
-fn resolve_element(
-    val: &FieldValue,
-    alg: &dyn HasherAlg,
-    child_hashes: &mut BTreeMap<usize, TreeHash>,
-) -> Result<(), ArcError> {
+/// A stub's digest under `alg`.
+pub(crate) fn stub_digest(stub: &Stub, alg: &dyn HasherAlg) -> Result<TreeHash, ArcError> {
     let alg_id = alg.algorithm_id();
-    if let FieldValue::Message(nref) = val {
-        let ptr_key = (nref as *const NodeRef) as usize;
-        child_hashes.insert(ptr_key, nref.hash_for(alg)?);
-    } else if let FieldValue::ColdBytes(cold) | FieldValue::ColdString(cold) = val
-        && cold.get(alg_id).is_none()
-    {
-        return Err(ArcError::MissingAlgorithmHash { algorithm: alg_id });
+    stub.get(alg_id)
+        .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })
+}
+
+/// `true` for a message list element or a stub of one.
+pub(crate) fn is_message_element(item: &FieldValue) -> bool {
+    match item {
+        FieldValue::Message(_) => true,
+        FieldValue::Stub(stub) => stub.kind() == StubKind::Value(FieldKindTag::Message),
+        _ => false,
     }
-    Ok(())
+}
+
+/// The chunk stub standing for the whole of `chunk` (one list collection chunk), if the
+/// chunk is hidden. Every position of a hidden chunk holds the same chunk stub; a chunk with
+/// a chunk stub at some positions and not others, or two different chunk stubs, is refused.
+pub(crate) fn whole_chunk_stub(chunk: &[FieldValue]) -> Result<Option<&Stub>, ArcError> {
+    let is_chunk =
+        |v: &FieldValue| matches!(v, FieldValue::Stub(stub) if stub.kind() == StubKind::Chunk);
+    let Some(FieldValue::Stub(first)) = chunk.first().filter(|v| is_chunk(v)) else {
+        if chunk.iter().any(is_chunk) {
+            return Err(ArcError::Rule(RuleError::InvalidChunkStub));
+        }
+        return Ok(None);
+    };
+    if chunk
+        .iter()
+        .all(|v| matches!(v, FieldValue::Stub(stub) if stub == first))
+    {
+        Ok(Some(first))
+    } else {
+        Err(ArcError::Rule(RuleError::InvalidChunkStub))
+    }
 }
 
 /// [`NodeView`] implementation over [`ProtoNode`] for any active [`HasherAlg`].
@@ -1032,6 +1182,7 @@ impl NodeView<TreeHash> for ProtoNode {
                         },
                     )?;
                 }
+                FieldValue::Stub(stub) => visit_field_stub(visitor, field_number, stub, &sha)?,
             }
         }
         Ok(())
@@ -1136,6 +1287,9 @@ impl NodeView<TreeHash> for ProtoNodeView<'_> {
                         },
                     )?;
                 }
+                FieldValue::Stub(stub) => {
+                    visit_field_stub(visitor, field_number, stub, self.alg)?;
+                }
             }
         }
         Ok(())
@@ -1193,8 +1347,30 @@ impl RepeatedView<TreeHash> for ProtoRepeatedView<'_> {
     }
 
     fn visit_items<V: ValueVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
-        for item in self.items {
+        let mut i = 0;
+        while i < self.items.len() {
+            let item = &self.items[i];
+            if let FieldValue::Stub(stub) = item
+                && stub.kind() == StubKind::Chunk
+            {
+                // A hidden chunk: one digest for the positions of the chunk starting here.
+                let end = (i + COLLECTION_CHUNK_SIZE).min(self.items.len());
+                let whole = whole_chunk_stub(&self.items[i..end])
+                    .map_err(|_| RuleError::InvalidChunkStub)?;
+                if i % COLLECTION_CHUNK_SIZE != 0 || whole != Some(stub) {
+                    return Err(RuleError::InvalidChunkStub.into());
+                }
+                let digest =
+                    stub.get(self.alg.algorithm_id())
+                        .ok_or(RuleError::InvalidAlgorithmId(
+                            self.alg.algorithm_id().as_u8(),
+                        ))?;
+                visitor.visit_chunk_stub(end - i, digest)?;
+                i = end;
+                continue;
+            }
             visit_tree_value(item, self.alg, self.child_hashes, visitor)?;
+            i += 1;
         }
         Ok(())
     }
@@ -1252,22 +1428,41 @@ fn visit_tree_value<V: ValueVisitor<TreeHash>>(
             };
             visitor.visit_message_digest(h)
         }
+        FieldValue::Stub(stub) => match stub.kind() {
+            StubKind::Value(kind) => {
+                let h = stub
+                    .get(alg.algorithm_id())
+                    .ok_or(RuleError::InvalidAlgorithmId(alg.algorithm_id().as_u8()))?;
+                visitor.visit_stub(kind, h)
+            }
+            StubKind::Chunk => Err(RuleError::InvalidChunkStub.into()),
+        },
         FieldValue::Repeated(_) | FieldValue::Map(_) | FieldValue::ColdRepeated(_) => {
             Err(RuleError::NestedCollection.into())
         }
     }
 }
 
+/// Hand a field entry's stub to `visitor` under `alg` (a chunk stub is not a field entry).
+fn visit_field_stub<V: FieldVisitor<TreeHash>>(
+    visitor: &mut V,
+    field_number: u32,
+    stub: &Stub,
+    alg: &dyn HasherAlg,
+) -> Result<(), V::Error> {
+    let StubKind::Value(kind) = stub.kind() else {
+        return Err(RuleError::InvalidChunkStub.into());
+    };
+    let h = stub
+        .get(alg.algorithm_id())
+        .ok_or(RuleError::InvalidAlgorithmId(alg.algorithm_id().as_u8()))?;
+    visitor.visit_stub(field_number, kind, h)
+}
+
 /// Persistent, `O(1)`-cloneable handle to an immutable `ProtoNode` tree.
 #[derive(Debug, Clone)]
 pub struct ProtoArc {
     root: Arc<ProtoNode>,
-}
-
-impl Default for ProtoArc {
-    fn default() -> Self {
-        Self::empty()
-    }
 }
 
 impl PartialEq for ProtoArc {
@@ -1277,24 +1472,36 @@ impl PartialEq for ProtoArc {
 }
 
 impl ProtoArc {
-    pub fn empty() -> Self {
+    /// An empty arc of redaction `mode`. The mode is fixed for the arc's life (core/E5.1.1).
+    pub fn empty(mode: RedactionMode) -> Self {
         Self {
-            root: Arc::new(ProtoNode::empty()),
+            root: Arc::new(ProtoNode::empty(mode)),
         }
     }
 
-    pub fn new(fields: BTreeMap<u32, FieldValue>, unknown: Vec<UnknownField>) -> Self {
+    /// An arc of redaction `mode` over `fields`.
+    pub fn new(
+        mode: RedactionMode,
+        fields: BTreeMap<u32, FieldValue>,
+        unknown: Vec<UnknownField>,
+    ) -> Self {
         Self {
-            root: Arc::new(ProtoNode::new(fields, unknown)),
+            root: Arc::new(ProtoNode::new(mode, fields, unknown)),
         }
     }
 
+    /// An arc over `node`, in the redaction mode `node` was built with.
     pub fn from_node(node: Arc<ProtoNode>) -> Self {
         Self { root: node }
     }
 
     pub fn root(&self) -> &Arc<ProtoNode> {
         &self.root
+    }
+
+    /// The redaction mode this arc was created with.
+    pub fn mode(&self) -> RedactionMode {
+        self.root.mode
     }
 
     /// Structural SHA-256 [`TreeHash`] of the root node (computed lazily on demand),
@@ -1425,49 +1632,80 @@ impl ProtoArc {
         Ok(roots)
     }
 
-    /// Load a root `ProtoNode` from `store` with default (untrusted) SHA-256 options.
-    pub fn from_cold(root: TreeHash, store: &(impl BlockStore + ?Sized)) -> Result<Self, ArcError> {
-        Self::from_cold_with(root, store, &DecodeOptions::untrusted())
+    /// Load a root `ProtoNode` of redaction `mode` from `store` with default (untrusted)
+    /// SHA-256 options.
+    ///
+    /// Every cold load takes the mode the caller expects: the root block's magic names the
+    /// mode it was written in, and a block of another mode is refused with
+    /// [`ArcError::RedactionModeMismatch`] (core/E5.1.1).
+    pub fn from_cold(
+        root: TreeHash,
+        store: &(impl BlockStore + ?Sized),
+        mode: RedactionMode,
+    ) -> Result<Self, ArcError> {
+        Self::from_cold_with(root, store, &DecodeOptions::untrusted(), mode)
     }
 
-    /// Load a root `ProtoNode` from `store` using explicit `DecodeOptions` (SHA-256).
+    /// Load a root `ProtoNode` of redaction `mode` from `store` using explicit
+    /// `DecodeOptions` (SHA-256).
     pub fn from_cold_with(
         root: TreeHash,
         store: &(impl BlockStore + ?Sized),
         opts: &DecodeOptions,
+        mode: RedactionMode,
     ) -> Result<Self, ArcError> {
-        Self::from_cold_with_alg(root, &Sha256Alg::new(), store, opts)
+        Self::from_cold_with_alg(root, &Sha256Alg::new(), store, opts, mode)
     }
 
-    /// Load a root `ProtoNode` from `store` verifying/decoding under `alg` (`provisional_chunk_config`).
+    /// Load a root `ProtoNode` of redaction `mode` from `store` verifying/decoding under
+    /// `alg` (`provisional_chunk_config`).
     pub fn from_cold_with_alg(
         root: TreeHash,
         alg: &dyn HasherAlg,
         store: &(impl BlockStore + ?Sized),
         opts: &DecodeOptions,
+        mode: RedactionMode,
     ) -> Result<Self, ArcError> {
-        Self::from_cold_with_alg_and_config(root, alg, store, opts, provisional_chunk_config())
+        Self::from_cold_with_alg_and_config(
+            root,
+            alg,
+            store,
+            opts,
+            provisional_chunk_config(),
+            mode,
+        )
     }
 
-    /// Load a root `ProtoNode` from `store` using explicit `DecodeOptions` and `chunk_config` (SHA-256).
+    /// Load a root `ProtoNode` of redaction `mode` from `store` using explicit
+    /// `DecodeOptions` and `chunk_config` (SHA-256).
     pub fn from_cold_with_config(
         root: TreeHash,
         store: &(impl BlockStore + ?Sized),
         opts: &DecodeOptions,
         chunk_config: ChunkTreeConfig,
+        mode: RedactionMode,
     ) -> Result<Self, ArcError> {
-        Self::from_cold_with_alg_and_config(root, &Sha256Alg::new(), store, opts, chunk_config)
+        Self::from_cold_with_alg_and_config(
+            root,
+            &Sha256Alg::new(),
+            store,
+            opts,
+            chunk_config,
+            mode,
+        )
     }
 
-    /// Load a root `ProtoNode` from `store` verifying/decoding under `alg` and explicit `chunk_config`.
+    /// Load a root `ProtoNode` of redaction `mode` from `store` verifying/decoding under
+    /// `alg` and explicit `chunk_config`.
     pub fn from_cold_with_alg_and_config(
         root: TreeHash,
         alg: &dyn HasherAlg,
         store: &(impl BlockStore + ?Sized),
         opts: &DecodeOptions,
         chunk_config: ChunkTreeConfig,
+        mode: RedactionMode,
     ) -> Result<Self, ArcError> {
-        let node = load_node_with_alg_and_config(root, alg, store, opts, chunk_config)?;
+        let node = load_node_with_alg_and_config(root, alg, store, opts, chunk_config, mode)?;
         Ok(Self {
             root: Arc::new(node),
         })
@@ -1551,37 +1789,358 @@ impl ProtoArc {
     }
 
     /// Construct a key-absence proof for a protobuf `map<K, V>` field at `path_to_map`.
+    ///
+    /// Mode `NONE` only ([`ArcError::UnsupportedInMode`] otherwise): the proof carries every
+    /// entry of the map, which a `PLAIN_HASH` proof would have to carry as digests.
     pub fn prove_map_absence(
         &self,
         path_to_map: &FieldPath,
         target_key: &MapKey,
         alg: &dyn HasherAlg,
     ) -> Result<protoarc_rule::MapFieldAbsenceProof<TreeHash>, ArcError> {
+        self.require_none_mode("map absence proofs")?;
         require_exact(path_to_map)?;
         prove_map_field_absence(&self.root, path_to_map, target_key, alg)
     }
 
     /// Construct a single-path update witness for applying `(path, op)` to this tree.
+    ///
+    /// Mode `NONE` only ([`ArcError::UnsupportedInMode`] otherwise).
     pub fn witness_update(
         &self,
         path: &FieldPath,
         op: &EditOp,
         alg: &dyn HasherAlg,
     ) -> Result<UpdateWitness<TreeHash>, ArcError> {
+        self.require_none_mode("update witnesses")?;
         require_exact(path)?;
         witness_for_update(&self.root, path, op, alg)
     }
 
     /// Construct a batched sparse update witness for applying `diff` to this tree.
+    ///
+    /// Mode `NONE` only ([`ArcError::UnsupportedInMode`] otherwise).
     pub fn witness_batch(
         &self,
         diff: &FieldDiff,
         alg: &dyn HasherAlg,
     ) -> Result<WitnessNode<TreeHash>, ArcError> {
+        self.require_none_mode("update witnesses")?;
         for edit in diff.edits() {
             require_exact(&edit.path)?;
         }
         witness_for_batch(&self.root, diff, alg)
+    }
+
+    fn require_none_mode(&self, operation: &'static str) -> Result<(), ArcError> {
+        match self.mode() {
+            RedactionMode::None => Ok(()),
+            mode => Err(ArcError::UnsupportedInMode { mode, operation }),
+        }
+    }
+
+    /// The stub of the value at `path`: its kind and value digest under each of `algs`
+    /// (core/E5.1.1). `path` names a field entry, a list element (`[i]`) or a map entry
+    /// (`["k"]`; the key stays and its value becomes the stub).
+    ///
+    /// Under mode `PLAIN_HASH` any value can be stubbed. Under mode `NONE` only a value whose
+    /// body payload is already a digest (a message, a large `bytes`/`string`) can be, and
+    /// anything else is refused with [`ArcError::StubRefused`]. A `Cold` message reference is
+    /// storage, not redaction, and works in every mode as before.
+    pub fn stub_of(&self, path: &FieldPath, algs: &[&dyn HasherAlg]) -> Result<Stub, ArcError> {
+        if path.is_empty() {
+            return Err(ArcError::EmptyPath);
+        }
+        require_exact(path)?;
+        if algs.is_empty() {
+            return Err(ArcError::EmptyColdRef);
+        }
+        let (last, parents) = path.steps().split_last().expect("non-empty path");
+        let parent = node_at(&self.root, parents)?;
+        let value = parent
+            .fields
+            .get(&last.field_number)
+            .ok_or(ArcError::FieldNotFound {
+                field_number: last.field_number,
+            })?;
+        let mut kind = None;
+        let mut digests = Vec::with_capacity(algs.len());
+        for &alg in algs {
+            let (k, d) = parent.value_digest(alg, last, value)?;
+            kind = Some(k);
+            digests.push(d);
+        }
+        let kind = kind.expect("at least one algorithm");
+        let stub = Stub::new(StubKind::Value(kind), ColdRef::multi(digests)?);
+        check_stub_mode(self.mode(), last.field_number, &stub)?;
+        Ok(stub)
+    }
+
+    /// This arc with the value at `path` replaced by its stub ([`ProtoArc::stub_of`]), with
+    /// digests under each of `algs`. The root under each of `algs` is unchanged.
+    pub fn stub(&self, path: &FieldPath, algs: &[&dyn HasherAlg]) -> Result<Self, ArcError> {
+        let stub = self.stub_of(path, algs)?;
+        self.fork(&FieldDiff::new(vec![crate::diff::FieldEdit::set(
+            path.clone(),
+            FieldValue::Stub(stub),
+        )]))
+    }
+
+    /// This arc with chunk `chunk` of the list collection at `path` (a list of scalar or
+    /// small values above the inline threshold) replaced by one chunk stub, with digests under
+    /// each of `algs`. Every position of the chunk then holds that stub, so the list keeps its
+    /// length. Mode `PLAIN_HASH` only; mode `NONE` refuses with [`ArcError::StubRefused`].
+    pub fn stub_chunk(
+        &self,
+        path: &FieldPath,
+        chunk: usize,
+        algs: &[&dyn HasherAlg],
+    ) -> Result<Self, ArcError> {
+        if path.is_empty() {
+            return Err(ArcError::EmptyPath);
+        }
+        require_exact(path)?;
+        let (last, parents) = path.steps().split_last().expect("non-empty path");
+        if last.subscript.is_some() {
+            return Err(ArcError::NotRepeated {
+                field_number: last.field_number,
+            });
+        }
+        if self.mode() != RedactionMode::PlainHash {
+            return Err(ArcError::StubRefused {
+                mode: self.mode(),
+                field_number: last.field_number,
+                kind: StubKind::Chunk,
+            });
+        }
+        let parent = node_at(&self.root, parents)?;
+        let items = match parent.fields.get(&last.field_number) {
+            Some(FieldValue::Repeated(items)) => Arc::clone(items),
+            Some(FieldValue::ColdRepeated(cold)) => {
+                return Err(ArcError::ColdList(cold.root().primary()));
+            }
+            Some(FieldValue::Stub(_)) => {
+                return Err(ArcError::HiddenValue {
+                    field_number: last.field_number,
+                });
+            }
+            Some(_) => {
+                return Err(ArcError::NotRepeated {
+                    field_number: last.field_number,
+                });
+            }
+            None => {
+                return Err(ArcError::FieldNotFound {
+                    field_number: last.field_number,
+                });
+            }
+        };
+        let mut digests = Vec::with_capacity(algs.len());
+        let mut range = None;
+        for &alg in algs {
+            let levels =
+                parent
+                    .list_levels(alg, last.field_number)?
+                    .ok_or(ArcError::NotRepeated {
+                        field_number: last.field_number,
+                    })?;
+            let shape = levels.shape();
+            if shape.kind != LeafKind::Values {
+                return Err(ArcError::Rule(RuleError::InvalidChunkStub));
+            }
+            let leaf = *levels
+                .leaves()
+                .get(chunk)
+                .ok_or(ArcError::IndexOutOfBounds {
+                    index: chunk,
+                    len: shape.leaf_count(),
+                })?;
+            range = Some(shape.leaf_elements(chunk));
+            digests.push(leaf);
+        }
+        let (start, count) = range.ok_or(ArcError::EmptyColdRef)?;
+        let stub = FieldValue::Stub(Stub::new(StubKind::Chunk, ColdRef::multi(digests)?));
+        let mut new_items = items.to_vec();
+        for item in &mut new_items[start..start + count] {
+            *item = stub.clone();
+        }
+        self.fork(&FieldDiff::new(vec![crate::diff::FieldEdit::set(
+            path.clone(),
+            FieldValue::repeated(new_items),
+        )]))
+    }
+}
+
+impl ProtoArc {
+    /// A new arc of redaction `mode` holding the same values: every node is rebuilt in
+    /// `mode`, so the new arc has its own roots (core/E5.1.1). This is how a value moves
+    /// between modes; an arc never changes its own. Only values held in the tree can be
+    /// rebuilt: a `Cold` message or list collection (whose digests belong to this arc's mode)
+    /// is refused with [`ArcError::ColdNode`] / [`ArcError::ColdList`], and a stub with
+    /// [`ArcError::HiddenValue`]. A `Cold` large `bytes`/`string` value is kept, since a chunk
+    /// tree is the same in every mode.
+    pub fn rebuilt_in(&self, mode: RedactionMode) -> Result<Self, ArcError> {
+        if mode == self.mode() {
+            return Ok(self.clone());
+        }
+        Ok(Self {
+            root: rebuild_node(&self.root, mode)?,
+        })
+    }
+}
+
+fn rebuild_node(node: &ProtoNode, mode: RedactionMode) -> Result<Arc<ProtoNode>, ArcError> {
+    let mut fields = BTreeMap::new();
+    for (&field_number, value) in &node.fields {
+        fields.insert(field_number, rebuild_value(field_number, value, mode)?);
+    }
+    Ok(Arc::new(ProtoNode::with_chunk_config(
+        node.kind,
+        mode,
+        fields,
+        node.unknown.clone(),
+        node.chunk_config,
+    )?))
+}
+
+fn rebuild_value(
+    field_number: u32,
+    value: &FieldValue,
+    mode: RedactionMode,
+) -> Result<FieldValue, ArcError> {
+    Ok(match value {
+        FieldValue::Message(NodeRef::Hot(child)) => {
+            FieldValue::Message(NodeRef::Hot(rebuild_node(child, mode)?))
+        }
+        FieldValue::Message(NodeRef::Cold(cold)) => {
+            return Err(ArcError::ColdNode(cold.primary()));
+        }
+        FieldValue::ColdRepeated(cold) => return Err(ArcError::ColdList(cold.root().primary())),
+        FieldValue::Stub(_) => return Err(ArcError::HiddenValue { field_number }),
+        FieldValue::Repeated(items) => FieldValue::repeated(
+            items
+                .iter()
+                .map(|item| rebuild_value(field_number, item, mode))
+                .collect::<Result<_, _>>()?,
+        ),
+        FieldValue::Map(entries) => FieldValue::map(
+            entries
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), rebuild_value(field_number, v, mode)?)))
+                .collect::<Result<_, ArcError>>()?,
+        ),
+        other => other.clone(),
+    })
+}
+
+/// The hot node reached by following `steps` (each naming a message) from `node`.
+fn node_at<'a>(node: &'a ProtoNode, steps: &[PathStep]) -> Result<&'a ProtoNode, ArcError> {
+    let Some((head, tail)) = steps.split_first() else {
+        return Ok(node);
+    };
+    match get_in_node(node, std::slice::from_ref(head))? {
+        Some(FieldValue::Message(NodeRef::Hot(child))) => node_at(child, tail),
+        Some(FieldValue::Message(NodeRef::Cold(cold))) => Err(ArcError::ColdNode(cold.primary())),
+        Some(FieldValue::Stub(_)) => Err(ArcError::HiddenValue {
+            field_number: head.field_number,
+        }),
+        Some(_) => Err(ArcError::NotAMessage {
+            field_number: head.field_number,
+        }),
+        None => Err(ArcError::FieldNotFound {
+            field_number: head.field_number,
+        }),
+    }
+}
+
+impl ProtoNode {
+    /// The kind and value digest under `alg` of the value `step` names in this node: the
+    /// field entry, one list element or one map value (core/E5.1.1).
+    fn value_digest(
+        &self,
+        alg: &dyn HasherAlg,
+        step: &PathStep,
+        value: &FieldValue,
+    ) -> Result<(FieldKindTag, TreeHash), ArcError> {
+        let block = self.encode_block_with(alg)?;
+        let entries = protoarc_rule::plain_hash_entry_digests(alg, &block[4..])?;
+        let entry = entries
+            .into_iter()
+            .find(|e| e.field_number == step.field_number)
+            .ok_or(ArcError::FieldNotFound {
+                field_number: step.field_number,
+            })?;
+        match (&step.subscript, value) {
+            (None, _) => Ok((entry.kind, entry.digest)),
+            (Some(_), FieldValue::Stub(_)) => Err(ArcError::HiddenValue {
+                field_number: step.field_number,
+            }),
+            (Some(Subscript::Index(idx)), FieldValue::Repeated(items))
+                if items.len() <= COLLECTION_THRESHOLD =>
+            {
+                entry
+                    .elements
+                    .get(*idx)
+                    .copied()
+                    .ok_or(ArcError::IndexOutOfBounds {
+                        index: *idx,
+                        len: items.len(),
+                    })
+            }
+            (Some(Subscript::Index(idx)), FieldValue::Repeated(items)) => {
+                let item = items.get(*idx).ok_or(ArcError::IndexOutOfBounds {
+                    index: *idx,
+                    len: items.len(),
+                })?;
+                if let FieldValue::Message(nref) = item {
+                    return Ok((FieldKindTag::Message, nref.hash_for(alg)?));
+                }
+                if let FieldValue::Stub(stub) = item {
+                    return match stub.kind() {
+                        StubKind::Value(kind) => Ok((kind, stub_digest(stub, alg)?)),
+                        StubKind::Chunk => Err(ArcError::HiddenValue {
+                            field_number: step.field_number,
+                        }),
+                    };
+                }
+                let levels =
+                    self.list_levels(alg, step.field_number)?
+                        .ok_or(ArcError::NotRepeated {
+                            field_number: step.field_number,
+                        })?;
+                let shape = levels.shape();
+                let (leaf, offset) = shape.locate(*idx);
+                let (start, count) = shape.leaf_elements(leaf);
+                let view = ProtoRepeatedView {
+                    items: &items[start..start + count],
+                    alg,
+                    child_hashes: None,
+                    digest: None,
+                };
+                let (_, chunk_block) =
+                    encode_list_chunk_dyn(alg, &self.chunk_config, self.mode, &view)?;
+                let digests = protoarc_rule::plain_hash_chunk_digests(alg, &chunk_block[4..])?;
+                Ok(digests[offset])
+            }
+            (Some(Subscript::Index(_)), FieldValue::ColdRepeated(cold)) => {
+                Err(ArcError::ColdList(cold.root().primary()))
+            }
+            (Some(Subscript::Key(k)), FieldValue::Map(_)) => entry
+                .map_entries
+                .iter()
+                .find(|e| &e.key == k)
+                .map(|e| (e.kind, e.value_digest))
+                .ok_or_else(|| ArcError::MissingMapKey { key: k.clone() }),
+            (Some(Subscript::Index(_)), _) => Err(ArcError::NotRepeated {
+                field_number: step.field_number,
+            }),
+            (Some(Subscript::Key(_)), _) => Err(ArcError::NotAMap {
+                field_number: step.field_number,
+            }),
+            (Some(s @ (Subscript::Wildcard | Subscript::Range(_))), _) => {
+                Err(ArcError::inexact(step.field_number, s))
+            }
+        }
     }
 }
 
@@ -1603,6 +2162,11 @@ fn get_in_node<'a>(
             FieldValue::ColdRepeated(cold) => {
                 return Err(ArcError::ColdList(cold.root().primary()));
             }
+            FieldValue::Stub(_) => {
+                return Err(ArcError::HiddenValue {
+                    field_number: head.field_number,
+                });
+            }
             _ => {
                 return Err(ArcError::NotRepeated {
                     field_number: head.field_number,
@@ -1614,6 +2178,11 @@ fn get_in_node<'a>(
                 Some(v) => v,
                 None => return Ok(None),
             },
+            FieldValue::Stub(_) => {
+                return Err(ArcError::HiddenValue {
+                    field_number: head.field_number,
+                });
+            }
             _ => {
                 return Err(ArcError::NotAMap {
                     field_number: head.field_number,
@@ -1632,6 +2201,9 @@ fn get_in_node<'a>(
     match selected {
         FieldValue::Message(NodeRef::Hot(child)) => get_in_node(child, tail),
         FieldValue::Message(NodeRef::Cold(cold)) => Err(ArcError::ColdNode(cold.primary())),
+        FieldValue::Stub(_) => Err(ArcError::HiddenValue {
+            field_number: head.field_number,
+        }),
         _ => Err(ArcError::NotAMessage {
             field_number: head.field_number,
         }),
@@ -1643,6 +2215,7 @@ fn get_in_node<'a>(
 struct NodeDraft {
     original: Option<Arc<ProtoNode>>,
     kind: NodeKind,
+    mode: RedactionMode,
     chunk_config: ChunkTreeConfig,
     fields: BTreeMap<u32, ValueDraft>,
     unknown: Vec<UnknownField>,
@@ -1726,6 +2299,61 @@ impl ValueDraft {
     }
 }
 
+/// Refuse a value an arc of redaction `mode` cannot hold: a hot message of another mode, or
+/// a stub `mode` cannot commit (under `NONE`, a stub of anything but a message or a large
+/// `bytes`/`string` value). List elements and map values are checked as well.
+pub(crate) fn check_value_mode(
+    mode: RedactionMode,
+    field_number: u32,
+    value: &FieldValue,
+) -> Result<(), ArcError> {
+    match value {
+        FieldValue::Message(NodeRef::Hot(child)) if child.mode != mode => {
+            Err(ArcError::RedactionModeMismatch {
+                expected: mode,
+                found: child.mode,
+            })
+        }
+        FieldValue::Stub(stub) => check_stub_mode(mode, field_number, stub),
+        FieldValue::Repeated(items) => items
+            .iter()
+            .try_for_each(|item| check_value_mode(mode, field_number, item)),
+        FieldValue::Map(entries) => entries
+            .values()
+            .try_for_each(|item| check_value_mode(mode, field_number, item)),
+        _ => Ok(()),
+    }
+}
+
+/// Refuse a stub `mode` cannot commit.
+pub(crate) fn check_stub_mode(
+    mode: RedactionMode,
+    field_number: u32,
+    stub: &Stub,
+) -> Result<(), ArcError> {
+    let allowed = match (mode, stub.kind()) {
+        (RedactionMode::PlainHash, StubKind::Value(kind)) => kind != FieldKindTag::Stub,
+        (RedactionMode::PlainHash, StubKind::Chunk) => true,
+        (RedactionMode::None, StubKind::Value(kind)) => kind.is_digest_kind(),
+        (RedactionMode::None, StubKind::Chunk) => false,
+        (other, _) => {
+            return Err(ArcError::UnsupportedInMode {
+                mode: other,
+                operation: "stubs",
+            });
+        }
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(ArcError::StubRefused {
+            mode,
+            field_number,
+            kind: stub.kind(),
+        })
+    }
+}
+
 fn is_empty_collection(v: &FieldValue) -> bool {
     match v {
         FieldValue::Repeated(items) => items.is_empty(),
@@ -1742,11 +2370,13 @@ impl NodeDraft {
             .map(|(&k, v)| (k, ValueDraft::Ready(v.clone())))
             .collect();
         let kind = node.kind;
+        let mode = node.mode;
         let chunk_config = node.chunk_config;
         let unknown = node.unknown.clone();
         Self {
             original: Some(node),
             kind,
+            mode,
             chunk_config,
             fields,
             unknown,
@@ -1754,10 +2384,11 @@ impl NodeDraft {
         }
     }
 
-    fn empty_message(chunk_config: ChunkTreeConfig) -> Self {
+    fn empty_message(mode: RedactionMode, chunk_config: ChunkTreeConfig) -> Self {
         Self {
             original: None,
             kind: NodeKind::Message,
+            mode,
             chunk_config,
             fields: BTreeMap::new(),
             unknown: Vec::new(),
@@ -1769,6 +2400,9 @@ impl NodeDraft {
         let (head, tail) = steps.split_first().ok_or(ArcError::EmptyPath)?;
 
         if tail.is_empty() {
+            if let EditOp::Set(v) = op {
+                check_value_mode(self.mode, head.field_number, v)?;
+            }
             match &head.subscript {
                 None => match op {
                     EditOp::Set(v) => {
@@ -1851,7 +2485,7 @@ impl NodeDraft {
                     if matches!(op, EditOp::Remove) {
                         return Ok(());
                     }
-                    let mut child = NodeDraft::empty_message(self.chunk_config);
+                    let mut child = NodeDraft::empty_message(self.mode, self.chunk_config);
                     child.apply(tail, op)?;
                     if child.dirty {
                         vacant.insert(ValueDraft::Message(Box::new(child)));
@@ -1933,6 +2567,7 @@ impl NodeDraft {
             ),
             None => ProtoNode {
                 kind: self.kind,
+                mode: self.mode,
                 chunk_config: self.chunk_config,
                 fields,
                 unknown: self.unknown,
@@ -1999,8 +2634,16 @@ fn hydrate_node_path(
     let mut hydrated_levels = Vec::new();
     match &head.subscript {
         None => {
-            let (hydrated, levels) =
-                hydrate_value(val, head.field_number, tail, alg, store, opts, chunk_config)?;
+            let (hydrated, levels) = hydrate_value(
+                val,
+                head.field_number,
+                tail,
+                alg,
+                store,
+                opts,
+                chunk_config,
+                node.mode,
+            )?;
             if let Some(levels) = levels {
                 hydrated_levels.push((head.field_number, levels));
             }
@@ -2011,7 +2654,7 @@ fn hydrate_node_path(
             let items = match val {
                 FieldValue::Repeated(items) => items,
                 FieldValue::ColdRepeated(cold) => {
-                    let (items, levels) = hydrate_list(cold, alg, store, opts)?;
+                    let (items, levels) = hydrate_list(cold, alg, store, opts, node.mode)?;
                     hydrated_levels.push((head.field_number, levels));
                     hydrated_list = items;
                     &hydrated_list
@@ -2040,6 +2683,7 @@ fn hydrate_node_path(
                 store,
                 opts,
                 chunk_config,
+                node.mode,
             )?;
             let mut vec = items.to_vec();
             vec[*idx] = hydrated_item;
@@ -2062,6 +2706,7 @@ fn hydrate_node_path(
                 store,
                 opts,
                 chunk_config,
+                node.mode,
             )?;
             let mut map = entries.as_ref().clone();
             map.insert(k.clone(), hydrated_item);
@@ -2098,6 +2743,7 @@ fn rebuilt_after_hydration(
     {
         ProtoNode::from_parts_unchecked(
             node.kind,
+            node.mode,
             chunk_config,
             cached,
             fields,
@@ -2135,11 +2781,13 @@ fn hydrate_list(
     alg: &dyn HasherAlg,
     store: &(impl BlockStore + ?Sized),
     opts: &DecodeOptions,
+    mode: RedactionMode,
 ) -> Result<(Arc<[FieldValue]>, Arc<CollectionLevels>), ArcError> {
-    let (items, levels) = hydrate_list_from_store(cold, alg, store, opts)?;
+    let (items, levels) = hydrate_list_from_store(cold, alg, store, opts, mode)?;
     Ok((Arc::from(items), Arc::new(levels)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hydrate_value(
     val: &FieldValue,
     field_number: u32,
@@ -2148,6 +2796,7 @@ fn hydrate_value(
     store: &(impl BlockStore + ?Sized),
     opts: &DecodeOptions,
     chunk_config: ChunkTreeConfig,
+    mode: RedactionMode,
 ) -> Result<(FieldValue, Option<Arc<CollectionLevels>>), ArcError> {
     let alg_id = alg.algorithm_id();
     match val {
@@ -2161,6 +2810,7 @@ fn hydrate_value(
                 store,
                 opts,
                 chunk_config,
+                mode,
             )?);
             let child = if tail.is_empty() {
                 loaded
@@ -2201,7 +2851,7 @@ fn hydrate_value(
             if !tail.is_empty() {
                 return Err(ArcError::NotAMessage { field_number });
             }
-            let (items, levels) = hydrate_list(cold, alg, store, opts)?;
+            let (items, levels) = hydrate_list(cold, alg, store, opts, mode)?;
             Ok((FieldValue::Repeated(items), Some(levels)))
         }
         other => {
@@ -2285,8 +2935,9 @@ impl crate::traits::ColdTree for ProtoArc {
         store: &(impl BlockStore + ?Sized),
         opts: &DecodeOptions,
         chunk_config: ChunkTreeConfig,
+        mode: RedactionMode,
     ) -> Result<Self, ArcError> {
-        ProtoArc::from_cold_with_alg_and_config(root, alg, store, opts, chunk_config)
+        ProtoArc::from_cold_with_alg_and_config(root, alg, store, opts, chunk_config, mode)
     }
 
     fn hydrate_path_with_alg_and_config(

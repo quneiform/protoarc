@@ -24,7 +24,7 @@ mod v2;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use protoarc_rule::{ChunkTreeConfig, DecodedValue, HasherAlg, RuleError, TreeHash};
+use protoarc_rule::{ChunkTreeConfig, DecodedValue, HasherAlg, RedactionMode, RuleError, TreeHash};
 use thiserror::Error;
 
 use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode};
@@ -140,7 +140,14 @@ impl<S: BlockStore + ?Sized, D: BlockStore + ?Sized> Walk<'_, S, D> {
         for (number, value) in decoded.fields {
             fields.insert(number, self.value(hash, value, depth)?);
         }
-        let node = ProtoNode::with_chunk_config(decoded.kind, fields, decoded.unknown, self.cfg)?;
+        // Format v2 had no redaction modes; a migrated tree is mode NONE, v3's v2-equivalent.
+        let node = ProtoNode::with_chunk_config(
+            decoded.kind,
+            RedactionMode::None,
+            fields,
+            decoded.unknown,
+            self.cfg,
+        )?;
         let roots = ProtoArc::from_node(Arc::new(node)).dehydrate_with(&[self.alg], self.dst)?;
         let new = roots[&self.alg.algorithm_id()];
         self.done.insert(hash, new);

@@ -1,8 +1,9 @@
 # `protoarc-rule` Specification (commitment format v3)
 
-Status: **v3, unreleased** (`#![no_std]`, `sha2`-only core rule crate; MSRV `1.88`). Format v3
-is released once, as protoarc `0.2.0`, after core/E5.3.1; until then the crate is `0.2.0-pre.1`
-and the format may still change (core/E5.1.1 and core/E5.3.1 add redaction modes).
+Status: **v3, unreleased** (`#![no_std]` core rule crate over `sha2` and `blake3`; MSRV `1.88`).
+Format v3 is released once, as protoarc `0.2.0`, after core/E5.3.1; until then the crate is
+`0.2.0-pre.1` and the format may still change. core/E5.1.1 added the redaction modes `NONE` and
+`PLAIN_HASH` (§4.4) and BLAKE3; core/E5.3.1 adds `SALTED_HASH`.
 
 ---
 
@@ -13,18 +14,19 @@ and the format may still change (core/E5.1.1 and core/E5.3.1 add redaction modes
 ### Ruled Items
 1. **Exact-bit floats**: `Float` (`f32`) and `Double` (`f64`) scalars are hashed by exact IEEE-754 bits (`to_bits()`). Neither `-0.0` nor NaN payloads are folded.
 2. **Literal domain tags in hasher input only**: Domain-separation tags are fed literally into the hasher and never written into stored blocks or onto the protobuf wire.
-3. **Compact unified body**: The stored block body equals the hash input body:
+3. **Compact unified body**: Under mode `NONE` the stored block body equals the hash input body (mode `PLAIN_HASH` hashes the body's digest form instead, §4.4):
    - `NodeKind::Message`: `hash_input = b"protoarc:v3:message" || body`, `stored_block = b"PA3M" || body`
    - `NodeKind::Bucket`: `hash_input = b"protoarc:v3:bucket" || body`, `stored_block = b"PA3B" || body`
 4. **Large `bytes` (and `string`) chunk trees**: Values exceeding `inline_bytes_threshold` enter the parent node by their 32-byte chunk-tree root digest, computed with distinct leaf, internal-node, and length-committed outer-root domain tags.
-5. **Multi-algorithm roots**: The rule is parameterized over `RuleHasher` / `HasherAlg` and `AlgorithmId`. Within a single root calculation, every nested child `Message`, `BytesTree`, `StringTree`, and `Collection` digest is computed under that same algorithm. One cut may carry multiple roots across algorithms.
+5. **Multi-algorithm roots**: The rule is parameterized over `RuleHasher` / `HasherAlg` and `AlgorithmId`. Within a single root calculation, every nested child `Message`, `BytesTree`, `StringTree`, and `Collection` digest is computed under that same algorithm. One cut may carry multiple roots across algorithms. Two algorithms are named: SHA-256 (`AlgorithmId` 1, `Sha256Hasher` / `Sha256Alg`) and BLAKE3 (`AlgorithmId` 2, `Blake3Hasher` / `Blake3Alg`, 32-byte output; the id is proposed on `quneiform/protoarc#3`, core/E5.F9).
 6. **List collections** (format v3, §4.3): a repeated field with more than `COLLECTION_THRESHOLD` elements is committed as a 4-ary Merkle collection with its length; at or below the threshold it stays inline. The threshold and the chunk size are format constants, written into the list domain tags.
 7. **Every block kind has a v3 magic** (§3.3). A v3 reader refuses the five format v2 magics (`PAB3`, `PABB`, `PABL`, `PABN`, `PABR`) with `RuleError::UnsupportedFormatVersion { version: 2 }`, naming the version.
+8. **Redaction modes** (§4.4, core/E5.1.1): `RedactionMode::None` and `RedactionMode::PlainHash`, chosen when a tree is created and part of its root format. Every hashing and encoding entry point takes the mode; a node's domain tag and block magic name it, so a node verified under the other mode fails (`RuleError::RedactionModeMismatch` from the magic, or a digest mismatch if the magic is rewritten). Mode `NONE` is the format of §3 and §4.3 unchanged. Mode `PLAIN_HASH` commits every field entry, inline list element, list collection chunk and map entry through its own digest, so each can be replaced by a stub without changing the root; it needs the `alloc` feature (`RuleError::PlainHashNeedsAlloc` without it).
 
 ### Explicitly Open / Unsettled Items (Not Frozen in Code)
 1. **Chunk-tree constants** (`inline_bytes_threshold`, `chunk_size`, `arity`): `ChunkTreeConfig` has **no** `Default` implementation in `protoarc-rule`; all three parameters are caller-supplied.
 2. **Keyed map structure**: The internal radix-bucket representation of `MerkleMap` and `KeyedMap*` proofs is encapsulated and provisional.
-3. **Naming of hash algorithms beyond SHA-256**: `HashAlgorithm` (`#[non_exhaustive]`) defines **only** `Sha256 = 1`; additional algorithms are referenced by opaque non-zero `AlgorithmId(u8)` without naming.
+3. **Naming of hash algorithms**: `HashAlgorithm` (`#[non_exhaustive]`) names `Sha256 = 1` and `Blake3 = 2`. BLAKE3's id is a proposal on `quneiform/protoarc#3` (core/E5.F9) until that issue records it; the vectors of §5 use it. Any other algorithm is an opaque non-zero `AlgorithmId(u8)` (tests use 255 for a stand-in).
 4. **Wire layout of proofs and witnesses**: Proofs and update witnesses are defined as Rust structs only; no binary/protobuf wire layout is frozen.
 
 ---
@@ -48,6 +50,14 @@ All domain tags are literal ASCII byte slices fed into the hasher only:
 | `TAG_STRING_CHUNK_LEAF` | `b"protoarc:v3:string:leaf"` | 23 B | String chunk leaf |
 | `TAG_STRING_CHUNK_NODE` | `b"protoarc:v3:string:node"` | 23 B | String chunk internal node |
 | `TAG_UNKNOWN_SECTION` | `b"protoarc:v3:unknown"` | 19 B | Reserved unknown-field section tag |
+| `TAG_PH_MESSAGE` | `b"protoarc:v3:ph:message"` | 22 B | Mode `PLAIN_HASH` message node, over its digest form (§4.4) |
+| `TAG_PH_BUCKET` | `b"protoarc:v3:ph:bucket"` | 21 B | Mode `PLAIN_HASH` bucket node |
+| `TAG_PH_VALUE` | `b"protoarc:v3:ph:value"` | 20 B | Mode `PLAIN_HASH` value digest (field entry value, list element, map value, inline list, map) |
+| `TAG_PH_MAP_ENTRY` | `b"protoarc:v3:ph:map:entry"` | 24 B | Mode `PLAIN_HASH` map entry digest |
+| `TAG_PH_LIST_ROOT` | `b"protoarc:v3:ph:list:t16:c16"` | 27 B | Mode `PLAIN_HASH` list collection root |
+| `TAG_PH_LIST_NODE` | `b"protoarc:v3:ph:list:node"` | 24 B | Mode `PLAIN_HASH` list collection node |
+| `TAG_PH_LIST_CHUNK` | `b"protoarc:v3:ph:list:chunk:c16"` | 29 B | Mode `PLAIN_HASH` list collection chunk leaf, over its elements' kinds and digests |
+| `TAG_PH_HIDDEN_CHUNK` | `b"protoarc:v3:ph:list:hidden"` | 26 B | Store key of a mode `PLAIN_HASH` hidden chunk marker (§4.4); no digest uses it |
 | (keyed map radix) | `b"protoarc:v3:mapkey"` | 18 B | Provisional `MerkleMap` key radix |
 
 ---
@@ -85,6 +95,7 @@ Where `wt` is `WireType as u8` (`0 = Varint`, `1 = Fixed64`, `2 = LengthDelimite
 | `0x0E` | `Repeated` | `count:varint(u64) || value{count}` | Only for `count <= COLLECTION_THRESHOLD`, a larger `count` rejected (`InvalidCollectionShape`); nested `0x0E`/`0x0F`/`0x10` rejected |
 | `0x0F` | `Map` | `count:varint(u64) || (map_key value){count}` | Uniform strictly ascending `map_key`; nested `0x0E`/`0x0F`/`0x10` rejected |
 | `0x10` | `Collection` | `len:varint(u64) || list_root[32]` | A list with `len > COLLECTION_THRESHOLD` (§4.3); rejected at or below the threshold and when nested |
+| `0x11` | `Stub` | `k:u8 || digest[32]` | Mode `PLAIN_HASH` only (refused under `NONE` with `RuleError::StubRefused`): a hidden value of kind `k` with its value digest (§4.4). `k` is never `0x11` and never a digest kind (`0x0A`, `0x0C`, `0x0D`), whose stub is written as that kind; inside a list or map `k` is never `0x0E`/`0x0F`/`0x10` |
 
 ### 3.2 `map_key` Encoding (`MapKeyTag`)
 
@@ -111,6 +122,14 @@ Every stored block is `magic[4] || bytes`; for node, list and chunk blocks the b
 | `PA3L` | Byte chunk leaf | `varint(l) || bytes[l]` | `H(TAG_BYTES_CHUNK_LEAF || ...)` / string |
 | `PA3I` | Byte chunk node | `varint(k) || child[32]{k}` | `H(TAG_BYTES_CHUNK_NODE || ...)` / string |
 | `PA3R` | Byte chunk root | `varint(total_len) || inner_root[32]` | `H(TAG_BYTES_ROOT || ...)` / string |
+| `PH3M` | Mode `PLAIN_HASH` message node | `body` (stubs allowed) | `H(TAG_PH_MESSAGE || digest form of body)` (§4.4) |
+| `PH3B` | Mode `PLAIN_HASH` bucket node | `body` (stubs allowed) | `H(TAG_PH_BUCKET || digest form of body)` |
+| `PH3C` | Mode `PLAIN_HASH` list collection root | as `PA3C` | `H(TAG_PH_LIST_ROOT || ...)` |
+| `PH3N` | Mode `PLAIN_HASH` list collection node | as `PA3N` | `H(TAG_PH_LIST_NODE || ...)` |
+| `PH3S` | Mode `PLAIN_HASH` list collection chunk leaf | as `PA3S`, values may be stubs | `H(TAG_PH_LIST_CHUNK || varint(n) || (k || value_digest){n})` |
+| `PH3H` | Mode `PLAIN_HASH` hidden chunk marker | `chunk_digest[32]` | stored under `H(TAG_PH_HIDDEN_CHUNK || chunk_digest)`; not part of any digest (§4.4) |
+
+The byte chunk blocks (`PA3L`, `PA3I`, `PA3R`) belong to no mode: a large value's chunk tree is the same in both. A mode `PLAIN_HASH` node or chunk block is no longer `magic || hashed bytes`: its stored body holds the values (or their stubs), and verification builds the digest form from it (§4.4). `verify_stored_block` takes the mode it expects and refuses a block whose magic names the other.
 
 The format v2 magics `PAB3` (v2 message, despite its name), `PABB`, `PABL`, `PABN` and `PABR` are refused with `RuleError::UnsupportedFormatVersion { version: 2 }` by `BlockKind::from_magic`, the node block decoder, `verify_stored_block` and every store reader in `protoarc-tree`. Only the v2 → v3 migration reads format v2 (`protoarc_tree::migrate_v2_to_v3`, core/E5.1.2): its tags, magics and block readers are private to `protoarc-tree`'s `migrate` module, and the one item it takes from this crate, `decode_node_body_lists_unbounded`, is the body grammar without format v3's bound on inline lists; it verifies no digest and reads no magic.
 
@@ -133,7 +152,7 @@ The format v2 magics `PAB3` (v2 message, despite its name), `PABB`, `PABL`, `PAB
 - `len == 0`: `H(b"protoarc:v3:collection" || varint(0))`
 - `len > 0`: `H(b"protoarc:v3:collection" || varint(len) || inner_root[32])`
 
-The standalone `MerkleCollection` and the provisional `MerkleMap` keep their bucket-node structure under this root. List fields use §4.3.
+The standalone `MerkleCollection` and the provisional `MerkleMap` keep their bucket-node structure under this root. List fields use §4.3. Both stay mode `NONE` (core/E5.1.1 did not change them; see the open question below), and they refuse content of another mode rather than building it: `MerkleCollection::from_leaves` and `build_4ary_merkle_tree` refuse a leaf whose mode is not `NONE` with `ArcError::RedactionModeMismatch`, and `MerkleMap::from_entries`, `insert` and `fork_batch` refuse a value holding a hot message of another mode (`RedactionModeMismatch`) or a stub `NONE` cannot commit (`StubRefused`). Building their buckets in the leaves' mode was the other choice; it was not taken because the bucket proofs (`verify_collection_proof`, the keyed-map proofs) are mode `NONE` only, and whether these structures move onto §4.3 is the open question below.
 
 So format v3 has two 4-ary length-committed collection commitments: this bucket-node root and the list rule of §4.3. The plan for core/E5.0.2 said list fields would use `MerkleCollection` generalized; they use a new rule instead, and `MerkleCollection` was not moved onto it. Whether to move it (message leaves by digest, the §4.3 tags and blocks) or keep both is open, and is to be recorded as an owner decision before core/E5.1.1 builds on this format. Nothing in hashing, the store, proofs, the wire codec, C or CEL uses the standalone `MerkleCollection` today.
 
@@ -148,6 +167,43 @@ A repeated field with `len <= COLLECTION_THRESHOLD` elements is encoded inline (
 3. **Root.** `list_root = H(TAG_LIST_ROOT || leaf_kind:u8 || varint(len) || inner_root)`.
 
 So the shape is fixed by `len` and `leaf_kind`: `leaves = len` (messages) or `ceil(len / 16)` (values), and `height = ceil(log4(leaves))` node levels. An element inclusion proof (`CollectionSiblings::Collection`) carries, per node level, the other digests of its group (at most three), so at most `3 × height` sibling digests, plus for a value chunk the other elements of that chunk; message elements carry no other element's value. A reader using another threshold or chunk size computes other tags, so it fails verification rather than computing a plausible root. `RepeatedView::collection_digest` lets a view hand over an already computed `list_root`, as `visit_bytes_digest` does for a chunked value.
+
+### 4.4 Redaction mode `PLAIN_HASH` (core/E5.1.1)
+
+The stored body of a `PLAIN_HASH` node is the §3 body, in which any value may be a stub (`0x11 || k || digest`). The node's digest is taken over the body's **digest form**, in which every field entry is fixed-size:
+
+```text
+node        = H(TAG_PH_MESSAGE || varint(c) || (varint(n) || k || v){c} || unknown_section)
+v           = value digest of the entry's value (k its kind; a stub's k and digest as given)
+```
+
+The unknown section is copied as stored: it has no digest form and no stub. Under `PLAIN_HASH` it therefore stays plaintext in every stored block and in every proof step at its node's level (`ProofStep::unknown`), whatever else is stubbed. Unknown fields come from `ExactScheme` wire input or from a caller passing them to `ProtoNode::new`, so a caller hiding data must not carry it in unknown fields. Giving the section a digest form is a format change, not made in core/E5.1.1.
+
+The value digest `v` of one value (a field entry's value, a list element, a map value):
+
+| Value | `v` |
+|---|---|
+| `0x0A` `BytesTree`, `0x0C` `StringTree`, `0x0D` `Message` | the payload digest itself (a chunk-tree root or message digest), unwrapped |
+| `0x0E` inline list of `n` elements | `H(TAG_PH_VALUE || 0x0E || varint(n) || k_0 || e_0 || ... || k_{n-1} || e_{n-1})`, `k_i` and `e_i` each element's kind and value digest |
+| `0x0F` map of `n` entries | `H(TAG_PH_VALUE || 0x0F || varint(n) || m_0 || ... )`, `m_j = H(TAG_PH_MAP_ENTRY || map_key_j || k_j || v_j)` (`k_j` the value's kind), keys strictly ascending; a body with keys out of order or repeated has no digest |
+| `0x11` stub | its digest (its kind is `k`) |
+| any other (scalars, inline `bytes`/`string`, `0x10` `Collection`) | `H(TAG_PH_VALUE || k || payload)`, the value's stored bytes |
+
+List collections (§4.3) under `PLAIN_HASH` keep their shape with the `TAG_PH_LIST_*` tags. A message leaf is the element's message digest; a value chunk leaf is `H(TAG_PH_LIST_CHUNK || varint(n) || k_0 || e_0 || ... || k_{n-1} || e_{n-1})` over its elements' kinds and value digests, so one element can be a stub inside its chunk, and a wholly hidden chunk is one digest (a *chunk stub*, `ValueVisitor::visit_chunk_stub`) with no chunk block stored. In its place the store holds a *hidden chunk marker* (`PH3H || chunk_digest`, §3.3) under the key `H(TAG_PH_HIDDEN_CHUNK || chunk_digest)`, so a reader can tell a hidden chunk (it rebuilds the chunk's positions as the chunk stub) from a lost block (`MissingBlock`). The marker holds only the digest the list node already commits; it is a store entry, not part of any digest. A stored stub (in a block, or a hidden chunk's marker) carries only the digest under the algorithm its block is stored under, so a tree holding stubs, read back from a store, has no root under another algorithm: the hidden values are not there to hash again, and a digest the store supplied for them would not be checked by anything (a `StoreBackedTree` asked for such a root returns an error).
+
+Every place a value's digest enters a parent's digest form commits its kind beside it (a field entry's `k`, an element's `k_i`, a map value's `k_j`), so a stub cannot be relabelled with another kind, and neither can a `0x0A`/`0x0C`/`0x0D` value whose `v` is its bare payload digest.
+
+So a stub of a field entry holds its field number (in the body), kind and value digest, and nothing else; the same stub form stands for a scalar, an inline value, an inline list or map, a collection, a large `bytes`/`string` value (by its chunk-tree root) and a message. A map entry stub at this level keeps its key (`map_key || 0x11 || k || v`); proofs carry other entries by `m_j` alone (`CollectionSiblings::MapEntries`). Such a proof shows that the entry is in the committed map, not that its key appears in it once: the verifier sees no other key, so it cannot check their order. The hasher refuses a map body whose keys are not strictly ascending, so a root built by protoarc has unique keys, but a root hashed by hand is not checked; a verifier who did not build the root takes key uniqueness on trust from whoever did. Mode `NONE` map proofs (`CollectionSiblings::Map`) carry every key and are checked for order. The rule refuses stubs under `NONE` except where the body already holds a digest (`0x0A`, `0x0C`, `0x0D`, written as that kind).
+
+**Cost against `NONE`** (`E5.A5` (g); `qm unit protoarc protoarc-tree test --target redaction_modes --filter redaction_mode_cost --ignored`, debug build, SHA-256, Apple silicon, 28 Nov 2026; hash time is the median over fresh builds, stored bytes are every block of one dehydration):
+
+| Value | `NONE` hash µs | `PLAIN_HASH` hash µs | ratio | `NONE` stored B (blocks) | `PLAIN_HASH` stored B (blocks) |
+|---|---|---|---|---|---|
+| Reference message, 301 fields (scalars, strings, child messages, small lists, a map) | 660 | 1,516 | 2.3 | 7,428 (51) | 7,428 (51) |
+| 10,000-element `int64` list | 3,097 | 25,322 | 8.2 | 120,981 (838) | 120,981 (838) |
+| 10,000-element message list | 38,161 | 116,436 | 3.1 | 732,371 (13,338) | 732,371 (13,338) |
+
+Stored bytes are the same: a `PLAIN_HASH` block stores the same body under another magic, and only a stub changes it (34 bytes in place of the value, plus the field number; a hidden chunk stores a 36-byte marker in place of its block). The hash cost is one extra hash per entry, element and map entry, plus building the digest form from the buffered body; it is largest for long scalar lists, where `NONE` hashes a chunk of 16 values in one call and `PLAIN_HASH` hashes each value. A second root on a `StoreBackedTree` (a root under an algorithm other than the stored one) hydrates the whole tree: 51 block reads and 4,078 µs for the reference message, 838 block reads and 54,250 µs for the `int64` list, against no reads for the stored algorithm's root.
 
 **Threshold measurement** (`E5.A3` (f); `qm unit protoarc protoarc-tree test --target collections --filter collection_threshold_measure --ignored`, debug build, SHA-256, Apple silicon, 27 Nov 2026). Hash time is the list's share of hashing its parent with the element digests already cached; proof size is the worst-case bytes an element proof carries for the list (inline: every other element; collection: sibling digests plus chunk neighbours).
 
@@ -166,9 +222,9 @@ Reading: an inline list's element proof grows with the list (every other element
 
 ---
 
-## 5. Normative Deterministic Test Vectors (SHA-256)
+## 5. Normative Deterministic Test Vectors (SHA-256, and BLAKE3 for 10–11)
 
-All vectors below are cross-checked in `crates/protoarc-rule/tests/spec_vectors.rs`; the list collection vectors (7–9) were computed by an independent implementation of §4.3.
+All vectors below are cross-checked in `crates/protoarc-rule/tests/spec_vectors.rs`; the list collection vectors (7–9) were computed by an independent implementation of §4.3, and vectors 10 and 11 are checked against their preimages hashed directly with `sha2` and `blake3`.
 
 1. **Empty `Message`**:
    - `body` (2 B): `00 00`
@@ -210,3 +266,13 @@ All vectors below are cross-checked in `crates/protoarc-rule/tests/spec_vectors.
    - `list_root`: `699af0dff19ca4a0faccb1869029560f1601131c6fd8971d7c43f912e38b843a`
    - `stored_block`: `5041334d01011011 || list_root || 00`
    - SHA-256: `fe05e3451d8ad6080dc529cb863916ecfd626425045d0c999a474630bb0c59a4`
+
+10. **Mode `PLAIN_HASH` node** (`{ 1: int32 7, 2: "0123456789abcdef", 3: [int32 1, 2], 4: { "a": true } }`, §4.4; built from its preimages by hand in the test):
+   - stored block: `PH3M` followed by the same body as under `NONE`
+   - SHA-256: `a9d8c4a0a4715c1f14fe1cc0354c1c1a98fe7fd8709dbaa4b706954bd521af49`
+   - BLAKE3: `fda297174c30c323820df803f997cf3f17c3926bb6fdf710a98bf2a151d6d4ad`
+   - A stub of field 2, of element 0 of field 3 or of the map value gives the same digest; the same stub with another kind does not, at a field entry, a list element or a map value; the same stub under `NONE` is refused.
+
+11. **Mode `PLAIN_HASH` list collection** (`{ 1: [int32 0, 1, ..., 16] }`, two chunk leaves over element kinds and digests; a chunk element stub with another kind changes the digest):
+   - SHA-256: `44a3d84a26cd5bf240ee4811db7e328e122a00cb284134ce9ba4e943f3dafddd`
+   - BLAKE3: `bec5c93f404bd3ef5e002c08334d1260ba2717efb3e758cc1865169872a6474b`

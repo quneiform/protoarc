@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use protoarc_rule::{AlgorithmId, TreeHash};
+use protoarc_rule::{AlgorithmId, FieldKindTag, TreeHash};
 pub use protoarc_rule::{MapKey, MapKeyRef, Scalar, UnknownField, WireType};
 
 use crate::node::{ColdRef, NodeRef};
@@ -27,6 +27,59 @@ pub enum FieldValue {
     /// A list above the inline threshold, stored as a list collection and not yet hydrated:
     /// its collection root and length (format v3). Reading an element hydrates it.
     ColdRepeated(ColdCollection),
+    /// A hidden value: what it was and its digest, without the value (core/E5.1.1). Under
+    /// mode `PLAIN_HASH` any field entry, list element, map value or list collection chunk
+    /// can be a stub, and the root does not change. Under mode `NONE` only a value whose
+    /// body payload is already a digest (a message, a large `bytes`/`string`) can be.
+    Stub(Stub),
+}
+
+/// What a [`Stub`] stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StubKind {
+    /// One value of this kind: a field entry, a list element or a map value. For a list
+    /// field (`Repeated`, `Collection`) or a map field (`Map`) the stub stands for the whole
+    /// field.
+    Value(FieldKindTag),
+    /// One whole chunk of a mode `PLAIN_HASH` list collection of scalar or small values: the
+    /// chunk's leaf digest. Every position of the chunk holds the same chunk stub, so the
+    /// list keeps its length and every other element keeps its index.
+    Chunk,
+}
+
+/// A hidden value's kind and its digest under each algorithm in use (core/E5.1.1).
+///
+/// The digest is the value digest of `SPEC.md` §4.4 (for a message, a large `bytes`/`string`
+/// value or a chunk, the digest the parent already commits). A stub holds no plaintext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stub {
+    kind: StubKind,
+    digest: ColdRef,
+}
+
+impl Stub {
+    pub fn new(kind: StubKind, digest: ColdRef) -> Self {
+        Self { kind, digest }
+    }
+
+    /// A stub of one value of `kind` with one digest.
+    pub fn value(kind: FieldKindTag, digest: TreeHash) -> Self {
+        Self::new(StubKind::Value(kind), ColdRef::single(digest))
+    }
+
+    pub fn kind(&self) -> StubKind {
+        self.kind
+    }
+
+    /// The digest under each algorithm in use.
+    pub fn digest(&self) -> &ColdRef {
+        &self.digest
+    }
+
+    /// The digest under `alg`, if carried.
+    pub fn get(&self, alg: AlgorithmId) -> Option<TreeHash> {
+        self.digest.get(alg)
+    }
 }
 
 /// A dehydrated list collection: one root per algorithm in use, and the list's length.

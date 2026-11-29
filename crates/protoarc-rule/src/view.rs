@@ -2,7 +2,7 @@
 use alloc::vec::Vec;
 
 use crate::error::RuleError;
-use crate::types::{MapKeyRef, NodeKind, Scalar, WireType};
+use crate::types::{FieldKindTag, MapKeyRef, NodeKind, Scalar, WireType};
 
 /// Fallible byte sink unifying hashing and stored-block serialization.
 pub trait ByteSink {
@@ -90,6 +90,16 @@ pub trait FieldVisitor<D> {
         field_number: u32,
         entries: &M,
     ) -> Result<(), Self::Error>;
+    /// A hidden field entry: its value's kind and value digest (core/E5.1.1). Mode
+    /// `PLAIN_HASH` accepts a stub of any kind; mode `NONE` only of a kind whose payload is
+    /// already a digest (`BytesTree`, `StringTree`, `Message`) and refuses the rest with
+    /// [`RuleError::StubRefused`].
+    fn visit_stub(
+        &mut self,
+        field_number: u32,
+        kind: FieldKindTag,
+        digest: D,
+    ) -> Result<(), Self::Error>;
 }
 
 /// Read-only view over a repeated field's elements.
@@ -131,6 +141,13 @@ pub trait ValueVisitor<D> {
     fn visit_string_digest(&mut self, digest: D) -> Result<(), Self::Error>;
     fn visit_message_digest(&mut self, digest: D) -> Result<(), Self::Error>;
     fn visit_message_node<N: NodeView<D>>(&mut self, child: &N) -> Result<(), Self::Error>;
+    /// A hidden list element or map value: its kind and value digest, under the same rule
+    /// as [`FieldVisitor::visit_stub`] (a list or map kind is refused).
+    fn visit_stub(&mut self, kind: FieldKindTag, digest: D) -> Result<(), Self::Error>;
+    /// A whole hidden chunk of a mode `PLAIN_HASH` list collection: its leaf digest, standing
+    /// for the next `count` elements. Accepted only at the start of a chunk and for exactly
+    /// the elements that chunk holds ([`RuleError::InvalidChunkStub`] otherwise).
+    fn visit_chunk_stub(&mut self, count: usize, digest: D) -> Result<(), Self::Error>;
 }
 
 /// Visitor receiving `(key, value)` pairs inside a `Map` field.

@@ -19,8 +19,8 @@ use protoarc_tree::{AlgorithmId, Subscript};
 use protoarc_tree::{
     ArcError, BlockStore, Bytes, ChunkReader, ChunkTreeConfig, ColdView, DecodeOptions,
     DiffCodecError, FieldDiff, FieldPath, FieldValue, IndexRange, MapKey, PathStep, ProtoArc,
-    ProtoDraft, ProtoNode, ReaderStore, Scalar, Sha256Alg, StoreError, TREE_DESC_MAX_LEN, TreeDesc,
-    TreeHash, ViewBytes, ViewError,
+    ProtoDraft, ProtoNode, ReaderStore, RedactionMode, Scalar, Sha256Alg, StoreError,
+    TREE_DESC_MAX_LEN, TreeDesc, TreeHash, ViewBytes, ViewError,
 };
 
 // ---- Status codes (mirrors protoarc_c.h) ---------------------------------------------------
@@ -63,6 +63,10 @@ pub const PROTOARC_VALUE_BYTES: u32 = 16;
 pub const PROTOARC_VALUE_STRING: u32 = 17;
 
 pub const PROTOARC_ALGORITHM_SHA256: u8 = 1;
+/// Redaction mode `NONE` in a descriptor (core/E5.1.1).
+pub const PROTOARC_REDACTION_NONE: u8 = 0;
+/// Redaction mode `PLAIN_HASH` in a descriptor (core/E5.1.1).
+pub const PROTOARC_REDACTION_PLAIN_HASH: u8 = 1;
 pub const PROTOARC_DESC_MAX_LEN: usize = 40;
 const _: () = assert!(TREE_DESC_MAX_LEN <= PROTOARC_DESC_MAX_LEN);
 /// Format v3's list collection threshold and scalar chunk size, as `protoarc_c.h` names them.
@@ -214,6 +218,15 @@ fn arc_status(e: &ArcError, op: Op) -> i32 {
         // reaching an undecoded one is a protoarc bug.
         ArcError::ColdNode(_) => PROTOARC_ERR_INTERNAL,
         ArcError::InexactSubscript { .. } => PROTOARC_ERR_INEXACT_PATH,
+        // core/E5.1.1: a block of another redaction mode than the descriptor names.
+        ArcError::RedactionModeMismatch { .. } => PROTOARC_ERR_BAD_DESC,
+        // A hidden value (a stub) read through a path, or a stub the mode cannot commit.
+        ArcError::HiddenValue { .. }
+        | ArcError::StubRefused { .. }
+        | ArcError::UnsupportedInMode { .. } => match op {
+            Op::Read => PROTOARC_ERR_WRONG_KIND,
+            Op::Edit => PROTOARC_ERR_EDIT_REFUSED,
+        },
         // `ArcError` is non-exhaustive: a variant added later reads as a protoarc bug until
         // this mapping names it.
         _ => PROTOARC_ERR_INTERNAL,
@@ -448,6 +461,7 @@ pub extern "C" fn protoarc_status_name(status: i32) -> *const c_char {
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn protoarc_desc_encode(
     algorithm: u8,
+    redaction_mode: u8,
     inline_bytes_threshold: u64,
     chunk_size: u64,
     arity: u64,
@@ -476,8 +490,11 @@ pub unsafe extern "C" fn protoarc_desc_encode(
             return Err(PROTOARC_ERR_INVALID_ARG);
         }
         let algorithm = AlgorithmId::from_u8(algorithm).map_err(|_| PROTOARC_ERR_INVALID_ARG)?;
+        // core/E5.1.1: the redaction mode the tree was created with.
+        let mode = RedactionMode::from_u8(redaction_mode).ok_or(PROTOARC_ERR_INVALID_ARG)?;
         let bytes = TreeDesc {
             algorithm,
+            mode,
             chunk_config,
         }
         .encode();
@@ -1122,7 +1139,7 @@ pub unsafe extern "C" fn protoarc_fork(
         // SAFETY: readable for the call as the header requires.
         let diff_bytes = unsafe { bytes_arg(diff_bytes.ptr, diff_bytes.len)? };
         let cfg = desc.chunk_config;
-        let diff = FieldDiff::decode(diff_bytes, cfg).map_err(|e| diff_status(&e))?;
+        let diff = FieldDiff::decode(diff_bytes, cfg, desc.mode).map_err(|e| diff_status(&e))?;
 
         let cstore = CStore {
             reader: CReader { ctx: s.ctx, read },
@@ -1130,8 +1147,9 @@ pub unsafe extern "C" fn protoarc_fork(
             put,
         };
         let opts = DecodeOptions::untrusted();
-        let base = ProtoArc::from_cold_with_alg_and_config(root, &SHA256, &cstore, &opts, cfg)
-            .map_err(|e| arc_status(&e, Op::Read))?;
+        let base =
+            ProtoArc::from_cold_with_alg_and_config(root, &SHA256, &cstore, &opts, cfg, desc.mode)
+                .map_err(|e| arc_status(&e, Op::Read))?;
         let forked = base
             .fork_with_store(&diff, &SHA256, &cstore, &opts)
             .map_err(edit_status)?;
@@ -1169,7 +1187,7 @@ mod tests {
     fn edit_errors_map_by_operation() {
         // A list nested directly in a list is a value the tree refuses when it hashes the
         // edited tree, as protoarc_fork does when it stores the fork: a rule error.
-        let base = ProtoArc::from_node(Arc::new(ProtoNode::empty()));
+        let base = ProtoArc::from_node(Arc::new(ProtoNode::empty(RedactionMode::None)));
         let nested =
             FieldValue::repeated(vec![FieldValue::repeated(vec![FieldValue::string("x")])]);
         let edited = base
@@ -1231,11 +1249,33 @@ mod tests {
         // SAFETY: valid buffers; the calls are expected to refuse before writing.
         unsafe {
             assert_eq!(
-                protoarc_desc_encode(1, 256, 0, 4, 16, 16, out.as_mut_ptr(), out.len(), &mut len),
+                protoarc_desc_encode(
+                    1,
+                    PROTOARC_REDACTION_NONE,
+                    256,
+                    0,
+                    4,
+                    16,
+                    16,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut len
+                ),
                 PROTOARC_ERR_INVALID_ARG
             );
             assert_eq!(
-                protoarc_desc_encode(1, 256, 4096, 4, 16, 16, out.as_mut_ptr(), 8, &mut len),
+                protoarc_desc_encode(
+                    1,
+                    PROTOARC_REDACTION_NONE,
+                    256,
+                    4096,
+                    4,
+                    16,
+                    16,
+                    out.as_mut_ptr(),
+                    8,
+                    &mut len
+                ),
                 PROTOARC_ERR_INVALID_ARG
             );
             // core/E5.1.2: the list collection threshold and chunk size are format v3's.
@@ -1243,6 +1283,7 @@ mod tests {
                 assert_eq!(
                     protoarc_desc_encode(
                         1,
+                        PROTOARC_REDACTION_NONE,
                         256,
                         4096,
                         4,
@@ -1259,6 +1300,7 @@ mod tests {
             assert_eq!(
                 protoarc_desc_encode(
                     1,
+                    PROTOARC_REDACTION_NONE,
                     256,
                     4096,
                     4,
@@ -1364,7 +1406,11 @@ mod tests {
 
     #[test]
     fn fork_reports_bad_diff_and_missing_root() {
-        let desc = TreeDesc::sha256(protoarc_tree::provisional_chunk_config()).encode();
+        let desc = TreeDesc::sha256(
+            RedactionMode::None,
+            protoarc_tree::provisional_chunk_config(),
+        )
+        .encode();
         let store = ProtoarcChunkStore {
             ctx: std::ptr::null_mut(),
             read_chunk: Some(no_chunks),

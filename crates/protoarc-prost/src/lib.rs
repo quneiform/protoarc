@@ -17,8 +17,8 @@ use thiserror::Error;
 
 use protoarc_rule::{
     FieldPath, FieldVisitor, HasherAlg, MapEntryVisitor, MapKey, MapKeyRef, MapView, NodeKind,
-    NodeView, PathStep, RepeatedView, RuleError, Scalar, Subscript, SubscriptKind, TreeHash,
-    UnknownVisitor, ValueVisitor, WireType, hash_node_dyn,
+    NodeView, PathStep, RedactionMode, RepeatedView, RuleError, Scalar, Subscript, SubscriptKind,
+    TreeHash, UnknownVisitor, ValueVisitor, WireType, hash_node_dyn,
 };
 use protoarc_tree::{
     EditOp, FieldDiff, FieldValue, NodeRef, ProtoTree, RootedTree, TreeDesc, ValueView, WireCodec,
@@ -84,7 +84,7 @@ pub struct ProstTree {
 /// The descriptor the schema-only [`WireCodec`] decode uses: SHA-256 with the provisional
 /// chunk configuration, as `ProtoArc`'s `WireCodec` decode builds its nodes with.
 fn wire_codec_tree_desc() -> TreeDesc {
-    TreeDesc::sha256(provisional_chunk_config())
+    TreeDesc::sha256(RedactionMode::None, provisional_chunk_config())
 }
 
 impl ProstTree {
@@ -191,7 +191,12 @@ impl RootedTree for ProstTree {
 
     fn root_hash(&self, alg: &dyn HasherAlg) -> Result<TreeHash, Self::Error> {
         let view = ProstNodeView(&self.msg);
-        Ok(hash_node_dyn(alg, &self.tree.chunk_config, &view)?)
+        Ok(hash_node_dyn(
+            alg,
+            &self.tree.chunk_config,
+            self.tree.mode,
+            &view,
+        )?)
     }
 }
 

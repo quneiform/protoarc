@@ -30,26 +30,32 @@
 //!   23 map            varint count | (map_key, value)* strictly ascending keys
 //!   24 cold list      varint len (above the list collection threshold) | cold_ref
 //!                     (a list collection by its root, format v3)
+//!   25 stub           u8 0 | u8 value kind (`FieldKindTag`) | cold_ref    a hidden value
+//!                     u8 1 | cold_ref                                    a hidden list chunk
+//!                     (core/E5.1.1)
 //! cold_ref  := varint count (>= 1) | (u8 algorithm_id, 32 bytes)* strictly ascending ids
 //! ```
 //!
-//! Inline messages (tag 21) carry no chunk configuration: the decoder gives each one the
-//! [`ChunkTreeConfig`] it is called with, which must be the configuration of the tree the diff
-//! is applied to.
+//! Inline messages (tag 21) carry no chunk configuration or redaction mode: the decoder gives
+//! each one the [`ChunkTreeConfig`] and [`RedactionMode`] it is called with, which must be
+//! those of the tree the diff is applied to (`ProtoArc::fork` refuses a node of another mode).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use protoarc_rule::{
-    AlgorithmId, ChunkTreeConfig, NodeKind, RuleError, SubscriptKind, TreeHash, varint,
+    AlgorithmId, ChunkTreeConfig, FieldKindTag, NodeKind, RedactionMode, RuleError, SubscriptKind,
+    TreeHash, varint,
 };
 use thiserror::Error;
 
 use crate::diff::{EditOp, FieldDiff, FieldEdit};
 use crate::node::{ArcError, ColdRef, NodeRef, ProtoNode};
 use crate::path::{FieldPath, PathStep, Subscript};
-use crate::value::{ColdCollection, FieldValue, MapKey, Scalar, UnknownField, WireType};
+use crate::value::{
+    ColdCollection, FieldValue, MapKey, Scalar, Stub, StubKind, UnknownField, WireType,
+};
 
 /// Leading magic of an encoded [`FieldDiff`].
 pub const FIELD_DIFF_MAGIC: &[u8; 4] = b"PAFD";
@@ -153,6 +159,9 @@ const V_MESSAGE: u8 = 21;
 const V_REPEATED: u8 = 22;
 const V_MAP: u8 = 23;
 const V_COLD_LIST: u8 = 24;
+const V_STUB: u8 = 25;
+const STUB_VALUE: u8 = 0;
+const STUB_CHUNK: u8 = 1;
 
 impl FieldDiff {
     /// Encode this diff into its canonical bytes.
@@ -179,9 +188,14 @@ impl FieldDiff {
 
     /// Decode canonical diff bytes produced by [`FieldDiff::encode`].
     ///
-    /// Inline messages in the diff are built with `chunk_config`. Every non-canonical form
-    /// (non-minimal varints, unsorted fields or keys, trailing bytes) is refused.
-    pub fn decode(bytes: &[u8], chunk_config: ChunkTreeConfig) -> Result<Self, DiffCodecError> {
+    /// Inline messages in the diff are built with `chunk_config` and redaction `mode`. Every
+    /// non-canonical form (non-minimal varints, unsorted fields or keys, trailing bytes) is
+    /// refused.
+    pub fn decode(
+        bytes: &[u8],
+        chunk_config: ChunkTreeConfig,
+        mode: RedactionMode,
+    ) -> Result<Self, DiffCodecError> {
         chunk_config.validate()?;
         let mut cur = bytes;
         let magic = take(&mut cur, 4)?;
@@ -198,7 +212,7 @@ impl FieldDiff {
             let path = decode_path(&mut cur)?;
             let op = match take_u8(&mut cur)? {
                 OP_REMOVE => EditOp::Remove,
-                OP_SET => EditOp::Set(decode_value(&mut cur, chunk_config, 0)?),
+                OP_SET => EditOp::Set(decode_value(&mut cur, chunk_config, mode, 0)?),
                 tag => return Err(DiffCodecError::UnknownTag { what: "op", tag }),
             };
             edits.push(FieldEdit { path, op });
@@ -381,6 +395,17 @@ fn encode_value(out: &mut Vec<u8>, value: &FieldValue) -> Result<(), DiffCodecEr
                 encode_value(out, v)?;
             }
         }
+        FieldValue::Stub(stub) => {
+            out.push(V_STUB);
+            match stub.kind() {
+                StubKind::Value(kind) => {
+                    out.push(STUB_VALUE);
+                    out.push(kind as u8);
+                }
+                StubKind::Chunk => out.push(STUB_CHUNK),
+            }
+            encode_cold_ref(out, stub.digest());
+        }
     }
     Ok(())
 }
@@ -503,6 +528,7 @@ fn decode_cold_ref(cur: &mut &[u8]) -> Result<ColdRef, DiffCodecError> {
 fn decode_value(
     cur: &mut &[u8],
     chunk_config: ChunkTreeConfig,
+    mode: RedactionMode,
     depth: usize,
 ) -> Result<FieldValue, DiffCodecError> {
     if depth >= FIELD_DIFF_MAX_DEPTH {
@@ -537,7 +563,7 @@ fn decode_value(
                     return Err(DiffCodecError::NotAscending("message fields"));
                 }
                 prev = number;
-                fields.insert(number, decode_value(cur, chunk_config, depth + 1)?);
+                fields.insert(number, decode_value(cur, chunk_config, mode, depth + 1)?);
             }
             let unknown_count = varint::read_varint_usize(cur)?;
             let mut unknown = Vec::with_capacity(unknown_count.min(64));
@@ -551,15 +577,20 @@ fn decode_value(
                 let raw = take_len_bytes(cur)?;
                 unknown.push(UnknownField::new(field_number, wire_type, raw));
             }
-            let node =
-                ProtoNode::with_chunk_config(NodeKind::Message, fields, unknown, chunk_config)?;
+            let node = ProtoNode::with_chunk_config(
+                NodeKind::Message,
+                mode,
+                fields,
+                unknown,
+                chunk_config,
+            )?;
             FieldValue::Message(NodeRef::hot(node))
         }
         V_REPEATED => {
             let count = varint::read_varint_usize(cur)?;
             let mut items = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
-                items.push(decode_value(cur, chunk_config, depth + 1)?);
+                items.push(decode_value(cur, chunk_config, mode, depth + 1)?);
             }
             FieldValue::repeated(items)
         }
@@ -573,7 +604,7 @@ fn decode_value(
                     return Err(DiffCodecError::NotAscending("map keys"));
                 }
                 prev = Some(key.clone());
-                entries.insert(key, decode_value(cur, chunk_config, depth + 1)?);
+                entries.insert(key, decode_value(cur, chunk_config, mode, depth + 1)?);
             }
             FieldValue::map(entries)
         }
@@ -585,6 +616,29 @@ fn decode_value(
                 ));
             }
             FieldValue::ColdRepeated(ColdCollection::new(decode_cold_ref(cur)?, len))
+        }
+        V_STUB => {
+            let kind = match take_u8(cur)? {
+                STUB_VALUE => {
+                    let raw = take_u8(cur)?;
+                    let kind = FieldKindTag::from_u8(raw)?;
+                    if kind == FieldKindTag::Stub {
+                        return Err(DiffCodecError::UnknownTag {
+                            what: "stub value kind",
+                            tag: raw,
+                        });
+                    }
+                    StubKind::Value(kind)
+                }
+                STUB_CHUNK => StubKind::Chunk,
+                tag => {
+                    return Err(DiffCodecError::UnknownTag {
+                        what: "stub kind",
+                        tag,
+                    });
+                }
+            };
+            FieldValue::Stub(Stub::new(kind, decode_cold_ref(cur)?))
         }
         tag => return Err(DiffCodecError::UnknownTag { what: "value", tag }),
     };
@@ -621,7 +675,11 @@ mod tests {
             ])),
             FieldEdit::set(
                 FieldPath::fields(&[5]),
-                FieldValue::Message(NodeRef::hot(ProtoNode::new(child, Vec::new()))),
+                FieldValue::Message(NodeRef::hot(ProtoNode::new(
+                    RedactionMode::None,
+                    child,
+                    Vec::new(),
+                ))),
             ),
             FieldEdit::set(
                 FieldPath::fields(&[6]),
@@ -639,7 +697,8 @@ mod tests {
     fn field_diff_round_trips_canonically() {
         let diff = sample();
         let bytes = diff.encode().unwrap();
-        let back = FieldDiff::decode(&bytes, provisional_chunk_config()).unwrap();
+        let back =
+            FieldDiff::decode(&bytes, provisional_chunk_config(), RedactionMode::None).unwrap();
         assert_eq!(back, diff);
         assert_eq!(back.encode().unwrap(), bytes);
     }
@@ -656,20 +715,20 @@ mod tests {
         let mut bytes = sample().encode().unwrap();
         bytes.push(0);
         assert_eq!(
-            FieldDiff::decode(&bytes, cfg),
+            FieldDiff::decode(&bytes, cfg, RedactionMode::None),
             Err(DiffCodecError::TrailingBytes(1))
         );
         assert_eq!(
-            FieldDiff::decode(b"PAFX\x01\x00", cfg),
+            FieldDiff::decode(b"PAFX\x01\x00", cfg, RedactionMode::None),
             Err(DiffCodecError::BadMagic)
         );
         assert_eq!(
-            FieldDiff::decode(b"PAFD\x02\x00", cfg),
+            FieldDiff::decode(b"PAFD\x02\x00", cfg, RedactionMode::None),
             Err(DiffCodecError::UnsupportedVersion(2))
         );
         // Non-minimal varint for the edit count.
         assert!(matches!(
-            FieldDiff::decode(b"PAFD\x01\x80\x00", cfg),
+            FieldDiff::decode(b"PAFD\x01\x80\x00", cfg, RedactionMode::None),
             Err(DiffCodecError::Rule(RuleError::NonCanonicalVarint))
         ));
         // Map with keys out of order: set field 1 to map {uint 2: bool, uint 1: bool}.
@@ -677,12 +736,16 @@ mod tests {
         unsorted.extend_from_slice(&[KEY_UINT, 2, 0, 0, 0, 0, 0, 0, 0, V_BOOL, 1]);
         unsorted.extend_from_slice(&[KEY_UINT, 1, 0, 0, 0, 0, 0, 0, 0, V_BOOL, 1]);
         assert_eq!(
-            FieldDiff::decode(&unsorted, cfg),
+            FieldDiff::decode(&unsorted, cfg, RedactionMode::None),
             Err(DiffCodecError::NotAscending("map keys"))
         );
         // Bool byte outside 0/1.
         assert_eq!(
-            FieldDiff::decode(b"PAFD\x01\x01\x01\x01\x00\x01\x01\x02", cfg),
+            FieldDiff::decode(
+                b"PAFD\x01\x01\x01\x01\x00\x01\x01\x02",
+                cfg,
+                RedactionMode::None
+            ),
             Err(DiffCodecError::BadBool(2))
         );
     }
@@ -695,6 +758,9 @@ mod tests {
             bytes.extend_from_slice(&[V_REPEATED, 1]);
         }
         bytes.extend_from_slice(&[V_BOOL, 1]);
-        assert_eq!(FieldDiff::decode(&bytes, cfg), Err(DiffCodecError::TooDeep));
+        assert_eq!(
+            FieldDiff::decode(&bytes, cfg, RedactionMode::None),
+            Err(DiffCodecError::TooDeep)
+        );
     }
 }

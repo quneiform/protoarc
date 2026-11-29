@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use protoarc::{
     ArcError, BlockStore, CollectionSiblings, FieldPath, FieldValue, MapKey, MemStore, NodeRef,
-    PathStep, ProofValue, ProtoArc, ProtoNode, Scalar, TreeHash, UnknownField, WireType,
-    verify_proof,
+    PathStep, ProofValue, ProtoArc, ProtoNode, RedactionMode, Scalar, TreeHash, UnknownField,
+    WireType, verify_proof,
 };
 
 fn build_deep_tree() -> ProtoArc {
@@ -14,7 +14,11 @@ fn build_deep_tree() -> ProtoArc {
     let mut shipping = BTreeMap::new();
     shipping.insert(
         1,
-        FieldValue::Message(NodeRef::hot(ProtoNode::new(address, vec![]))),
+        FieldValue::Message(NodeRef::hot(ProtoNode::new(
+            RedactionMode::None,
+            address,
+            vec![],
+        ))),
     );
     shipping.insert(2, FieldValue::Scalar(Scalar::Int64(500)));
 
@@ -39,28 +43,52 @@ fn build_deep_tree() -> ProtoArc {
     let mut accounts = BTreeMap::new();
     accounts.insert(
         MapKey::from("primary"),
-        FieldValue::Message(NodeRef::hot(ProtoNode::new(acct_primary, vec![]))),
+        FieldValue::Message(NodeRef::hot(ProtoNode::new(
+            RedactionMode::None,
+            acct_primary,
+            vec![],
+        ))),
     );
     accounts.insert(
         MapKey::from("backup"),
-        FieldValue::Message(NodeRef::hot(ProtoNode::new(acct_backup, vec![]))),
+        FieldValue::Message(NodeRef::hot(ProtoNode::new(
+            RedactionMode::None,
+            acct_backup,
+            vec![],
+        ))),
     );
 
     let mut root = BTreeMap::new();
     root.insert(1, FieldValue::string("ORD-200"));
     root.insert(
         2,
-        FieldValue::Message(NodeRef::hot(ProtoNode::new(shipping, vec![]))),
+        FieldValue::Message(NodeRef::hot(ProtoNode::new(
+            RedactionMode::None,
+            shipping,
+            vec![],
+        ))),
     );
     root.insert(
         3,
-        FieldValue::Message(NodeRef::hot(ProtoNode::new(billing, vec![]))),
+        FieldValue::Message(NodeRef::hot(ProtoNode::new(
+            RedactionMode::None,
+            billing,
+            vec![],
+        ))),
     );
     root.insert(
         4,
         FieldValue::repeated(vec![
-            FieldValue::Message(NodeRef::hot(ProtoNode::new(line0, vec![]))),
-            FieldValue::Message(NodeRef::hot(ProtoNode::new(line1, vec![]))),
+            FieldValue::Message(NodeRef::hot(ProtoNode::new(
+                RedactionMode::None,
+                line0,
+                vec![],
+            ))),
+            FieldValue::Message(NodeRef::hot(ProtoNode::new(
+                RedactionMode::None,
+                line1,
+                vec![],
+            ))),
         ]),
     );
     root.insert(5, FieldValue::map(accounts));
@@ -71,7 +99,7 @@ fn build_deep_tree() -> ProtoArc {
         raw_bytes: vec![0x2a_u8],
     }];
 
-    ProtoArc::new(root, unknown)
+    ProtoArc::new(RedactionMode::None, root, unknown)
 }
 
 #[test]
@@ -85,7 +113,8 @@ fn dehydrate_from_cold_and_hydrate_path_preserves_tree_hash_and_keeps_siblings_c
     assert_eq!(store.len(), 8);
 
     // Load only the root node from cold storage.
-    let cold_root = ProtoArc::from_cold(root_hash, &store).expect("from_cold succeeds");
+    let cold_root =
+        ProtoArc::from_cold(root_hash, &store, RedactionMode::None).expect("from_cold succeeds");
     assert_eq!(cold_root.tree_hash(), original.tree_hash());
 
     // Direct scalar/string on root is immediately readable.
@@ -162,7 +191,7 @@ fn from_cold_and_hydrate_path_detect_missing_and_corrupt_blocks() {
     let store = MemStore::new();
     let missing = TreeHash::sha256([0xaa; 32]);
     assert_eq!(
-        ProtoArc::from_cold(missing, &store).unwrap_err(),
+        ProtoArc::from_cold(missing, &store, RedactionMode::None).unwrap_err(),
         ArcError::MissingBlock(missing)
     );
 
@@ -172,7 +201,7 @@ fn from_cold_and_hydrate_path_detect_missing_and_corrupt_blocks() {
     let real_bytes = store.get(&real_root).unwrap().unwrap();
     store.put(missing, real_bytes).unwrap();
     assert!(matches!(
-        ProtoArc::from_cold(missing, &store),
+        ProtoArc::from_cold(missing, &store, RedactionMode::None),
         Err(ArcError::CorruptBlock { expected, actual })
             if expected == missing && actual == real_root
     ));
@@ -198,7 +227,10 @@ fn field_proof_verifies_scalar_nested_message_repeated_and_map() {
 
     for path in &paths {
         let proof = tree.prove(path).expect("prove succeeds");
-        assert!(verify_proof(root, &proof), "proof failed for {path:?}");
+        assert!(
+            verify_proof(root, &proof, RedactionMode::None),
+            "proof failed for {path:?}"
+        );
     }
 
     // Verify exact proven value for nested zip.
@@ -214,33 +246,33 @@ fn field_proof_rejects_tampering_and_wrong_root() {
 
     let zip_path = FieldPath::fields(&[2, 1, 2]);
     let valid = tree.prove(&zip_path).unwrap();
-    assert!(verify_proof(root, &valid));
+    assert!(verify_proof(root, &valid, RedactionMode::None));
 
     // Wrong root tree hash.
     let wrong_root = TreeHash::sha256([0x11; 32]);
-    assert!(!verify_proof(wrong_root, &valid));
+    assert!(!verify_proof(wrong_root, &valid, RedactionMode::None));
 
     // Tampered leaf value.
     let mut bad_val = valid.clone();
     bad_val.value = ProofValue::Scalar(Scalar::Uint32(99999));
-    assert!(!verify_proof(root, &bad_val));
+    assert!(!verify_proof(root, &bad_val, RedactionMode::None));
 
     // Tampered path step field number.
     let mut bad_path = valid.clone();
     bad_path.path = FieldPath::fields(&[2, 1, 9]);
-    assert!(!verify_proof(root, &bad_path));
+    assert!(!verify_proof(root, &bad_path, RedactionMode::None));
 
     // Tampered sibling field.
     let mut bad_sibling = valid.clone();
     bad_sibling.steps[0]
         .sibling_fields
         .insert(1, ProofValue::StringInline("ORD-TAMPERED".into()));
-    assert!(!verify_proof(root, &bad_sibling));
+    assert!(!verify_proof(root, &bad_sibling, RedactionMode::None));
 
     // Tampered repeated index in collection_siblings.
     let line_path = FieldPath::new(vec![PathStep::index(4, 1), PathStep::field(2)]);
     let line_proof = tree.prove(&line_path).unwrap();
-    assert!(verify_proof(root, &line_proof));
+    assert!(verify_proof(root, &line_proof, RedactionMode::None));
 
     let mut bad_idx = line_proof.clone();
     if let CollectionSiblings::Repeated { prefix, suffix } =
@@ -248,12 +280,12 @@ fn field_proof_rejects_tampering_and_wrong_root() {
     {
         std::mem::swap(prefix, suffix);
     }
-    assert!(!verify_proof(root, &bad_idx));
+    assert!(!verify_proof(root, &bad_idx, RedactionMode::None));
 
     // Empty steps must fail.
     let mut empty = valid;
     empty.steps.clear();
-    assert!(!verify_proof(root, &empty));
+    assert!(!verify_proof(root, &empty, RedactionMode::None));
 }
 
 #[test]
@@ -262,7 +294,7 @@ fn prove_requires_hydrated_path_and_succeeds_after_hydrate_path() {
     let store = MemStore::new();
     let root = tree.dehydrate(&store).unwrap();
 
-    let cold = ProtoArc::from_cold(root, &store).unwrap();
+    let cold = ProtoArc::from_cold(root, &store, RedactionMode::None).unwrap();
     let zip_path = FieldPath::fields(&[2, 1, 2]);
 
     // Proving through a cold intermediate node fails with ColdNode.
@@ -277,7 +309,7 @@ fn prove_requires_hydrated_path_and_succeeds_after_hydrate_path() {
     // Hydrating only the target path allows proving it while siblings stay Cold.
     let hydrated = cold.hydrate_path(&zip_path, &store).unwrap();
     let proof = hydrated.prove(&zip_path).unwrap();
-    assert!(verify_proof(root, &proof));
+    assert!(verify_proof(root, &proof, RedactionMode::None));
 }
 
 #[test]
@@ -354,18 +386,28 @@ fn decode_options_controls_max_depth_and_trusted_vs_untrusted_while_always_check
 
     // Trusted vs untrusted BlockStore verification check.
     let store = MemStore::new();
-    let empty_bytes = protoarc::encode_node_block(&ProtoNode::empty());
+    let empty_bytes = protoarc::encode_node_block(&ProtoNode::empty(RedactionMode::None));
     let wrong_key = TreeHash::sha256([0xAB; 32]);
     store
         .put(wrong_key, std::sync::Arc::from(empty_bytes))
         .unwrap();
 
     assert!(matches!(
-        ProtoArc::from_cold_with(wrong_key, &store, &DecodeOptions::untrusted()),
+        ProtoArc::from_cold_with(
+            wrong_key,
+            &store,
+            &DecodeOptions::untrusted(),
+            RedactionMode::None
+        ),
         Err(ArcError::CorruptBlock { .. })
     ));
-    let trusted_arc =
-        ProtoArc::from_cold_with(wrong_key, &store, &DecodeOptions::trusted()).unwrap();
+    let trusted_arc = ProtoArc::from_cold_with(
+        wrong_key,
+        &store,
+        &DecodeOptions::trusted(),
+        RedactionMode::None,
+    )
+    .unwrap();
     // Trusted mode skips hashing and preserves the requested hash.
     assert_eq!(trusted_arc.tree_hash(), wrong_key);
 }

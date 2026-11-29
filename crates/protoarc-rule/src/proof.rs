@@ -3,13 +3,15 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use crate::chunk::{ChunkTreeConfig, hash_collection_root_with};
 use crate::codec::{
     hash_list_chunk_generic, hash_list_node_generic, hash_list_root_generic, hash_node,
-    validate_digest, write_map_key,
+    ph_element_digest_generic, ph_map_digest_generic, ph_map_entry_digest_generic, validate_digest,
+    write_map_key,
 };
 use crate::collection::{COLLECTION_ARITY, CollectionShape, LeafKind};
 use crate::error::RuleError;
-use crate::hasher::{HasherSink, RuleHasher, Sha256Hasher};
+use crate::hasher::{Blake3Hasher, HasherSink, RuleHasher, Sha256Hasher};
 use crate::types::{
-    AlgorithmId, FieldPath, MapKey, NodeKind, PathStep, Scalar, Subscript, TreeHash, UnknownField,
+    AlgorithmId, FieldKindTag, FieldPath, MapKey, NodeKind, PathStep, RedactionMode, Scalar,
+    Subscript, TreeHash, UnknownField,
 };
 use crate::view::{
     FieldVisitor, MapEntryVisitor, MapView, NodeView, RepeatedView, UnknownVisitor, ValueVisitor,
@@ -20,17 +22,24 @@ const TAG_MAP_KEY: &[u8] = b"protoarc:v3:mapkey";
 
 /// Compact value representation inside a [`FieldProof`] or [`UpdateWitness`].
 ///
-/// `Message` siblings and large `Bytes`/`String` siblings (`> inline_bytes_threshold`)
-/// collapse to 32-byte digests without salting.
+/// `Message` siblings collapse to their digest. Any other value can be a [`ProofValue::Stub`]:
+/// its kind and value digest. Under mode `NONE` that is only possible for large
+/// `bytes`/`string` values (`> inline_bytes_threshold`), whose payload is already their
+/// chunk-tree digest; under mode `PLAIN_HASH` every sibling is a stub, so a proof carries no
+/// sibling's plaintext. Digests are unsalted.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProofValue<D = TreeHash> {
     Scalar(Scalar),
     BytesInline(Vec<u8>),
-    BytesDigest(D),
     StringInline(String),
-    StringDigest(D),
     MessageDigest(D),
+    /// A hidden value: its kind and value digest (core/E5.1.1). Replaces format v3's
+    /// `BytesDigest` and `StringDigest`, which are `Stub { kind: BytesTree | StringTree, .. }`.
+    Stub {
+        kind: FieldKindTag,
+        digest: D,
+    },
     Repeated(Vec<ProofValue<D>>),
     Map(BTreeMap<MapKey, ProofValue<D>>),
     /// A list above the inline threshold, by its length and list collection root (format
@@ -106,6 +115,16 @@ pub enum CollectionSiblings<D = TreeHash> {
     },
     /// An element of a list collection (a list above the inline threshold, format v3).
     Collection(CollectionPath<D>),
+    /// An entry of a map under mode `PLAIN_HASH`: the entry digests before and after the
+    /// proven entry, in key order. Neither the other keys nor their values are carried, so
+    /// the proof shows the entry is in the committed map, not that its key appears once.
+    /// The hasher refuses a map body whose keys are not strictly ascending, but a root
+    /// hashed by hand is not checked, so key uniqueness rests on whoever built the root
+    /// (SPEC §4.4).
+    MapEntries {
+        before: Vec<D>,
+        after: Vec<D>,
+    },
 }
 
 /// One level of a Merkle field-inclusion proof, corresponding to one node along `FieldPath`.
@@ -342,9 +361,10 @@ impl<D: AsRef<[u8]> + Copy> NodeView<D> for ProofNodeView<'_, D> {
             match value {
                 ProofValue::Scalar(s) => visitor.visit_scalar(field_number, *s)?,
                 ProofValue::BytesInline(b) => visitor.visit_bytes(field_number, b)?,
-                ProofValue::BytesDigest(d) => visitor.visit_bytes_digest(field_number, *d)?,
                 ProofValue::StringInline(s) => visitor.visit_string(field_number, s)?,
-                ProofValue::StringDigest(d) => visitor.visit_string_digest(field_number, *d)?,
+                ProofValue::Stub { kind, digest } => {
+                    visitor.visit_stub(field_number, *kind, *digest)?;
+                }
                 ProofValue::MessageDigest(d) => visitor.visit_message_digest(field_number, *d)?,
                 ProofValue::Repeated(items) => {
                     visitor.visit_repeated(field_number, &ProofRepeatedView(items))?;
@@ -433,9 +453,8 @@ fn visit_proof_value<D: AsRef<[u8]> + Copy, V: ValueVisitor<D>>(
     match value {
         ProofValue::Scalar(s) => visitor.visit_scalar(*s),
         ProofValue::BytesInline(b) => visitor.visit_bytes(b),
-        ProofValue::BytesDigest(d) => visitor.visit_bytes_digest(*d),
         ProofValue::StringInline(s) => visitor.visit_string(s),
-        ProofValue::StringDigest(d) => visitor.visit_string_digest(*d),
+        ProofValue::Stub { kind, digest } => visitor.visit_stub(*kind, *digest),
         ProofValue::MessageDigest(d) => visitor.visit_message_digest(*d),
         ProofValue::Repeated(_) | ProofValue::Map(_) | ProofValue::Collection { .. } => {
             Err(RuleError::NestedCollection.into())
@@ -449,11 +468,12 @@ fn list_root_from_path<H: RuleHasher>(
     element: ProofValue<H::Digest>,
     path: &CollectionPath<H::Digest>,
     cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
 ) -> Result<H::Digest, RuleError>
 where
     H::Digest: AsRef<[u8]> + Copy,
 {
-    let shape = CollectionShape::v3(path.kind, path.len)?;
+    let shape = CollectionShape::v3(path.kind, path.len, mode)?;
     if index >= path.len || path.levels.len() != shape.height() {
         return Err(RuleError::InvalidCollectionShape);
     }
@@ -464,7 +484,11 @@ where
                 return Err(RuleError::InvalidCollectionShape);
             }
             match element {
-                ProofValue::MessageDigest(d) => {
+                ProofValue::MessageDigest(d)
+                | ProofValue::Stub {
+                    kind: FieldKindTag::Message,
+                    digest: d,
+                } => {
                     validate_digest(d, H::ALGORITHM_ID)?;
                     d
                 }
@@ -480,7 +504,7 @@ where
             items.extend(path.chunk_before.iter().cloned());
             items.push(element);
             items.extend(path.chunk_after.iter().cloned());
-            hash_list_chunk_generic::<H, _>(&ProofRepeatedView(&items), cfg)?
+            hash_list_chunk_generic::<H, _>(&ProofRepeatedView(&items), cfg, mode)?
         }
     };
     let mut cur = leaf;
@@ -501,24 +525,64 @@ where
         group.extend(level.left.iter().copied());
         group.push(cur);
         group.extend(level.right.iter().copied());
-        cur = hash_list_node_generic::<H>(&group);
+        cur = hash_list_node_generic::<H>(mode, &group);
         pos /= COLLECTION_ARITY;
     }
-    hash_list_root_generic::<H>(path.kind, path.len, cur)
+    hash_list_root_generic::<H>(mode, path.kind, path.len, cur)
 }
 
+/// Recompute a mode `PLAIN_HASH` map's digest form from one entry and the other entries'
+/// digests, as the stub that stands for the whole map field.
+fn ph_map_from_entries<H: RuleHasher>(
+    key: &MapKey,
+    value: ProofValue<H::Digest>,
+    before: &[H::Digest],
+    after: &[H::Digest],
+    cfg: &ChunkTreeConfig,
+) -> Result<ProofValue<H::Digest>, RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    for d in before.iter().chain(after) {
+        validate_digest(*d, H::ALGORITHM_ID)?;
+    }
+    let item = [value];
+    let (k, v) = ph_element_digest_generic::<H, _>(&ProofRepeatedView(&item), cfg)?;
+    let own = ph_map_entry_digest_generic::<H>(key.as_ref(), k, &v)?;
+    let mut entries = Vec::with_capacity(before.len() + 1 + after.len());
+    entries.extend_from_slice(before);
+    entries.push(own);
+    entries.extend_from_slice(after);
+    Ok(ProofValue::Stub {
+        kind: FieldKindTag::Map,
+        digest: ph_map_digest_generic::<H>(&entries),
+    })
+}
+
+/// The digest of a mode `NONE` node rebuilt from proof values (the update witnesses and the
+/// bucket structures are mode `NONE` only).
 pub(crate) fn hash_proof_node<H: RuleHasher>(
     kind: NodeKind,
     fields: &BTreeMap<u32, ProofValue<H::Digest>>,
     unknown: &[UnknownField],
     cfg: &ChunkTreeConfig,
 ) -> Result<H::Digest, RuleError> {
+    hash_proof_node_in::<H>(kind, fields, unknown, cfg, RedactionMode::None)
+}
+
+pub(crate) fn hash_proof_node_in<H: RuleHasher>(
+    kind: NodeKind,
+    fields: &BTreeMap<u32, ProofValue<H::Digest>>,
+    unknown: &[UnknownField],
+    cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
+) -> Result<H::Digest, RuleError> {
     let view = ProofNodeView {
         kind,
         fields,
         unknown,
     };
-    hash_node::<H>(&view, cfg)
+    hash_node::<H>(&view, cfg, mode)
 }
 
 fn has_uniform_map_keys<D>(entries: &BTreeMap<MapKey, ProofValue<D>>) -> bool {
@@ -536,17 +600,22 @@ fn has_uniform_map_keys<D>(entries: &BTreeMap<MapKey, ProofValue<D>>) -> bool {
 
 // ── Inclusion Proof Verifiers ──────────────────────────────────────────────
 
-/// Verify a SHA-256 [`FieldProof`] against an expected structural root [`TreeHash`].
-pub fn verify_proof(root: TreeHash, proof: &FieldProof<TreeHash>, cfg: &ChunkTreeConfig) -> bool {
-    let Ok(root_bytes) = sha256_bytes(root) else {
-        return false;
-    };
+/// Verify a [`FieldProof`] against an expected structural root [`TreeHash`] of a tree of
+/// redaction `mode`. The root's algorithm picks the hasher (SHA-256 or BLAKE3); every digest
+/// in the proof must carry the same algorithm.
+pub fn verify_proof(
+    root: TreeHash,
+    proof: &FieldProof<TreeHash>,
+    cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
+) -> bool {
+    let alg = root.algorithm_id();
     let (Ok(value), Ok(steps)) = (
-        try_convert_proof_value(&proof.value),
+        try_convert_proof_value_for(&proof.value, alg),
         proof
             .steps
             .iter()
-            .map(try_convert_proof_step)
+            .map(|s| try_convert_proof_step_for(s, alg))
             .collect::<Result<Vec<_>, _>>(),
     ) else {
         return false;
@@ -556,14 +625,23 @@ pub fn verify_proof(root: TreeHash, proof: &FieldProof<TreeHash>, cfg: &ChunkTre
         value,
         steps,
     };
-    verify_proof_with::<Sha256Hasher>(root_bytes, &converted, cfg)
+    let root_bytes = *root.as_bytes();
+    if alg == AlgorithmId::SHA256 {
+        verify_proof_with::<Sha256Hasher>(root_bytes, &converted, cfg, mode)
+    } else if alg == AlgorithmId::BLAKE3 {
+        verify_proof_with::<Blake3Hasher>(root_bytes, &converted, cfg, mode)
+    } else {
+        false
+    }
 }
 
-/// Verify a [`FieldProof`] against an expected structural root under any [`RuleHasher`].
+/// Verify a [`FieldProof`] against an expected structural root of a tree of redaction
+/// `mode`, under any [`RuleHasher`].
 pub fn verify_proof_with<H: RuleHasher>(
     root: H::Digest,
     proof: &FieldProof<H::Digest>,
     cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
 ) -> bool
 where
     H::Digest: AsRef<[u8]> + Copy,
@@ -611,7 +689,7 @@ where
                 ProofValue::Map(map)
             }
             (Some(Subscript::Index(idx)), CollectionSiblings::Collection(path)) => {
-                let Ok(digest) = list_root_from_path::<H>(*idx, current, path, cfg) else {
+                let Ok(digest) = list_root_from_path::<H>(*idx, current, path, cfg, mode) else {
                     return false;
                 };
                 ProofValue::Collection {
@@ -619,12 +697,21 @@ where
                     digest,
                 }
             }
+            (Some(Subscript::Key(k)), CollectionSiblings::MapEntries { before, after })
+                if mode == RedactionMode::PlainHash =>
+            {
+                let Ok(stub) = ph_map_from_entries::<H>(k, current, before, after, cfg) else {
+                    return false;
+                };
+                stub
+            }
             _ => return false,
         };
 
         let mut fields = pstep.sibling_fields.clone();
         fields.insert(pstep.step.field_number, reconstructed);
-        let Ok(node_hash) = hash_proof_node::<H>(pstep.kind, &fields, &pstep.unknown, cfg) else {
+        let Ok(node_hash) = hash_proof_node_in::<H>(pstep.kind, &fields, &pstep.unknown, cfg, mode)
+        else {
             return false;
         };
         current = ProofValue::MessageDigest(node_hash);
@@ -686,7 +773,7 @@ where
     if expected != collection_root {
         return false;
     }
-    verify_proof_with::<H>(proof.root_hash, &proof.proof, cfg)
+    verify_proof_with::<H>(proof.root_hash, &proof.proof, cfg, RedactionMode::None)
 }
 
 // ── Map Field Absence Proof Verifier ───────────────────────────────────────
@@ -794,7 +881,7 @@ where
                 value: ProofValue::MessageDigest(parent_hash),
                 steps: parent_steps.clone(),
             };
-            verify_proof_with::<H>(root, &fp, cfg)
+            verify_proof_with::<H>(root, &fp, cfg, RedactionMode::None)
         }
         MapFieldAbsenceProof::EntryAbsent {
             path_to_map,
@@ -822,7 +909,7 @@ where
                 value: ProofValue::Map(entries.clone()),
                 steps: steps.clone(),
             };
-            verify_proof_with::<H>(root, &fp, cfg)
+            verify_proof_with::<H>(root, &fp, cfg, RedactionMode::None)
         }
     }
 }
@@ -1862,91 +1949,102 @@ where
 
 #[inline]
 fn sha256_bytes(h: TreeHash) -> Result<[u8; 32], RuleError> {
-    if h.algorithm_id() != AlgorithmId::SHA256 {
+    tree_bytes(h, AlgorithmId::SHA256)
+}
+
+#[inline]
+fn tree_bytes(h: TreeHash, alg: AlgorithmId) -> Result<[u8; 32], RuleError> {
+    if h.algorithm_id() != alg {
         return Err(RuleError::InvalidAlgorithmId(h.algorithm_id().as_u8()));
     }
     Ok(*h.as_bytes())
 }
 
 fn try_convert_proof_value(v: &ProofValue<TreeHash>) -> Result<ProofValue<[u8; 32]>, RuleError> {
+    try_convert_proof_value_for(v, AlgorithmId::SHA256)
+}
+
+fn try_convert_proof_value_for(
+    v: &ProofValue<TreeHash>,
+    alg: AlgorithmId,
+) -> Result<ProofValue<[u8; 32]>, RuleError> {
+    let conv = |v: &ProofValue<TreeHash>| try_convert_proof_value_for(v, alg);
     match v {
         ProofValue::Scalar(s) => Ok(ProofValue::Scalar(*s)),
         ProofValue::BytesInline(b) => Ok(ProofValue::BytesInline(b.clone())),
-        ProofValue::BytesDigest(d) => Ok(ProofValue::BytesDigest(sha256_bytes(*d)?)),
         ProofValue::StringInline(s) => Ok(ProofValue::StringInline(s.clone())),
-        ProofValue::StringDigest(d) => Ok(ProofValue::StringDigest(sha256_bytes(*d)?)),
-        ProofValue::MessageDigest(d) => Ok(ProofValue::MessageDigest(sha256_bytes(*d)?)),
+        ProofValue::MessageDigest(d) => Ok(ProofValue::MessageDigest(tree_bytes(*d, alg)?)),
+        ProofValue::Stub { kind, digest } => Ok(ProofValue::Stub {
+            kind: *kind,
+            digest: tree_bytes(*digest, alg)?,
+        }),
         ProofValue::Repeated(items) => Ok(ProofValue::Repeated(
-            items
-                .iter()
-                .map(try_convert_proof_value)
-                .collect::<Result<Vec<_>, _>>()?,
+            items.iter().map(conv).collect::<Result<Vec<_>, _>>()?,
         )),
         ProofValue::Map(entries) => Ok(ProofValue::Map(
             entries
                 .iter()
-                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                .map(|(k, v)| Ok((k.clone(), conv(v)?)))
                 .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
         )),
         ProofValue::Collection { len, digest } => Ok(ProofValue::Collection {
             len: *len,
-            digest: sha256_bytes(*digest)?,
+            digest: tree_bytes(*digest, alg)?,
         }),
     }
 }
 
-fn try_convert_digests(ds: &[TreeHash]) -> Result<Vec<[u8; 32]>, RuleError> {
-    ds.iter().map(|d| sha256_bytes(*d)).collect()
+fn try_convert_digests_for(ds: &[TreeHash], alg: AlgorithmId) -> Result<Vec<[u8; 32]>, RuleError> {
+    ds.iter().map(|d| tree_bytes(*d, alg)).collect()
 }
 
 fn try_convert_proof_step(s: &ProofStep<TreeHash>) -> Result<ProofStep<[u8; 32]>, RuleError> {
+    try_convert_proof_step_for(s, AlgorithmId::SHA256)
+}
+
+fn try_convert_proof_step_for(
+    s: &ProofStep<TreeHash>,
+    alg: AlgorithmId,
+) -> Result<ProofStep<[u8; 32]>, RuleError> {
+    let conv = |v: &ProofValue<TreeHash>| try_convert_proof_value_for(v, alg);
+    let conv_all = |vs: &[ProofValue<TreeHash>]| vs.iter().map(conv).collect::<Result<Vec<_>, _>>();
     Ok(ProofStep {
         kind: s.kind,
         step: s.step.clone(),
         sibling_fields: s
             .sibling_fields
             .iter()
-            .map(|(k, v)| Ok((*k, try_convert_proof_value(v)?)))
+            .map(|(k, v)| Ok((*k, conv(v)?)))
             .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
         collection_siblings: match &s.collection_siblings {
             CollectionSiblings::None => CollectionSiblings::None,
             CollectionSiblings::Repeated { prefix, suffix } => CollectionSiblings::Repeated {
-                prefix: prefix
-                    .iter()
-                    .map(try_convert_proof_value)
-                    .collect::<Result<Vec<_>, _>>()?,
-                suffix: suffix
-                    .iter()
-                    .map(try_convert_proof_value)
-                    .collect::<Result<Vec<_>, _>>()?,
+                prefix: conv_all(prefix)?,
+                suffix: conv_all(suffix)?,
             },
             CollectionSiblings::Map { entries } => CollectionSiblings::Map {
                 entries: entries
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                    .map(|(k, v)| Ok((k.clone(), conv(v)?)))
                     .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+            },
+            CollectionSiblings::MapEntries { before, after } => CollectionSiblings::MapEntries {
+                before: try_convert_digests_for(before, alg)?,
+                after: try_convert_digests_for(after, alg)?,
             },
             CollectionSiblings::Collection(path) => {
                 CollectionSiblings::Collection(CollectionPath {
                     kind: path.kind,
                     len: path.len,
-                    chunk_before: path
-                        .chunk_before
-                        .iter()
-                        .map(try_convert_proof_value)
-                        .collect::<Result<Vec<_>, _>>()?,
-                    chunk_after: path
-                        .chunk_after
-                        .iter()
-                        .map(try_convert_proof_value)
-                        .collect::<Result<Vec<_>, _>>()?,
+                    chunk_before: conv_all(&path.chunk_before)?,
+                    chunk_after: conv_all(&path.chunk_after)?,
                     levels: path
                         .levels
                         .iter()
                         .map(|l| {
                             Ok(CollectionLevel {
-                                left: try_convert_digests(&l.left)?,
-                                right: try_convert_digests(&l.right)?,
+                                left: try_convert_digests_for(&l.left, alg)?,
+                                right: try_convert_digests_for(&l.right, alg)?,
                             })
                         })
                         .collect::<Result<Vec<_>, RuleError>>()?,
