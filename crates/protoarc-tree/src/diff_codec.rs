@@ -28,6 +28,8 @@
 //!                     varint len, bytes)*
 //!   22 repeated       varint count | value*
 //!   23 map            varint count | (map_key, value)* strictly ascending keys
+//!   24 cold list      varint len (above the list collection threshold) | cold_ref
+//!                     (a list collection by its root, format v3)
 //! cold_ref  := varint count (>= 1) | (u8 algorithm_id, 32 bytes)* strictly ascending ids
 //! ```
 //!
@@ -47,7 +49,7 @@ use thiserror::Error;
 use crate::diff::{EditOp, FieldDiff, FieldEdit};
 use crate::node::{ArcError, ColdRef, NodeRef, ProtoNode};
 use crate::path::{FieldPath, PathStep, Subscript};
-use crate::value::{FieldValue, MapKey, Scalar, UnknownField, WireType};
+use crate::value::{ColdCollection, FieldValue, MapKey, Scalar, UnknownField, WireType};
 
 /// Leading magic of an encoded [`FieldDiff`].
 pub const FIELD_DIFF_MAGIC: &[u8; 4] = b"PAFD";
@@ -150,6 +152,7 @@ const V_COLD_MESSAGE: u8 = 20;
 const V_MESSAGE: u8 = 21;
 const V_REPEATED: u8 = 22;
 const V_MAP: u8 = 23;
+const V_COLD_LIST: u8 = 24;
 
 impl FieldDiff {
     /// Encode this diff into its canonical bytes.
@@ -365,6 +368,11 @@ fn encode_value(out: &mut Vec<u8>, value: &FieldValue) -> Result<(), DiffCodecEr
                 encode_value(out, item)?;
             }
         }
+        FieldValue::ColdRepeated(cold) => {
+            out.push(V_COLD_LIST);
+            put_varint(out, cold.len() as u64);
+            encode_cold_ref(out, cold.root());
+        }
         FieldValue::Map(entries) => {
             out.push(V_MAP);
             put_varint(out, entries.len() as u64);
@@ -568,6 +576,15 @@ fn decode_value(
                 entries.insert(key, decode_value(cur, chunk_config, depth + 1)?);
             }
             FieldValue::map(entries)
+        }
+        V_COLD_LIST => {
+            let len = varint::read_varint_usize(cur)?;
+            if len <= protoarc_rule::COLLECTION_THRESHOLD {
+                return Err(DiffCodecError::UnsupportedValue(
+                    "cold list at or below the list collection threshold",
+                ));
+            }
+            FieldValue::ColdRepeated(ColdCollection::new(decode_cold_ref(cur)?, len))
         }
         tag => return Err(DiffCodecError::UnknownTag { what: "value", tag }),
     };

@@ -46,6 +46,7 @@ impl<'a> ValueView<'a> {
             FieldValue::Message(NodeRef::Hot(_)) => Self::Message,
             FieldValue::Message(NodeRef::Cold(c)) => Self::ColdMessage(c.primary()),
             FieldValue::Repeated(items) => Self::Repeated(items.len()),
+            FieldValue::ColdRepeated(cold) => Self::Repeated(cold.len()),
             FieldValue::Map(entries) => Self::Map(entries.len()),
         }
     }

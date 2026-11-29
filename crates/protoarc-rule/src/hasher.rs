@@ -6,6 +6,7 @@ use crate::chunk::{
     TAG_BYTES_CHUNK_LEAF, TAG_BYTES_CHUNK_NODE, TAG_BYTES_ROOT, TAG_COLLECTION,
     TAG_STRING_CHUNK_LEAF, TAG_STRING_CHUNK_NODE, TAG_STRING_ROOT,
 };
+use crate::collection::{LeafKind, TAG_LIST_CHUNK, TAG_LIST_NODE, TAG_LIST_ROOT};
 use crate::error::RuleError;
 use crate::types::{AlgorithmId, NodeKind, TreeHash};
 use crate::varint::write_varint_u64;
@@ -130,7 +131,8 @@ pub trait HasherAlg: Send + Sync {
         self.hash_parts(&[tag, &len_buf[..len_len], inner_root.as_bytes()])
     }
 
-    /// Hash a collection root (`protoarc:v2:collection || varint(len) || [inner_root]`).
+    /// Hash a collection root (`protoarc:v3:collection || varint(len) || [inner_root]`), the
+    /// length-committed root of the bucket-node structures (`MerkleCollection`, `MerkleMap`).
     fn hash_collection_root(
         &self,
         len: usize,
@@ -148,6 +150,41 @@ pub trait HasherAlg: Send + Sync {
             }
             _ => Err(RuleError::InvalidCollectionRoot),
         }
+    }
+
+    /// Hash a list collection node (`protoarc:v3:list:node || varint(k) || child_0 || ...`).
+    fn hash_list_node(&self, children: &[TreeHash]) -> TreeHash {
+        let mut hdr = [0u8; 10];
+        let hdr_len = encode_varint_stack(children.len() as u64, &mut hdr);
+        self.hash_chunk_node_raw(TAG_LIST_NODE, &hdr[..hdr_len], children)
+    }
+
+    /// Hash a list collection chunk leaf from its body (`varint(n) || value{n}`).
+    fn hash_list_chunk(&self, body: &[u8]) -> TreeHash {
+        self.hash_parts(&[TAG_LIST_CHUNK, body])
+    }
+
+    /// Hash a list collection root
+    /// (`protoarc:v3:list:t16:c16 || leaf_kind || varint(len) || inner_root`).
+    fn hash_list_root(
+        &self,
+        kind: LeafKind,
+        len: usize,
+        inner_root: TreeHash,
+    ) -> Result<TreeHash, RuleError> {
+        if inner_root.algorithm_id() != self.algorithm_id() {
+            return Err(RuleError::InvalidAlgorithmId(
+                inner_root.algorithm_id().as_u8(),
+            ));
+        }
+        let mut len_buf = [0u8; 10];
+        let len_len = encode_varint_stack(len as u64, &mut len_buf);
+        Ok(self.hash_parts(&[
+            TAG_LIST_ROOT,
+            &[kind as u8],
+            &len_buf[..len_len],
+            inner_root.as_bytes(),
+        ]))
     }
 }
 

@@ -217,12 +217,12 @@ fn large_bytes_and_string_chunk_tree_dehydrate_from_cold_and_hydrate_path() {
 }
 
 #[test]
-fn untrusted_load_verifies_pab3_body_directly_before_decode() {
+fn untrusted_load_verifies_message_block_body_directly_before_decode() {
     let store = MemStore::new();
     let fake_hash = TreeHash::sha256([0x42; 32]);
     // Corrupt block with invalid/descending field numbers: untrusted load catches hash mismatch
     // directly before decoding, returning CorruptBlock rather than DecodeBlock!
-    let bad_order_block = b"PAB3\x02\x02\x01\x01\x01\x01\x01\x00".to_vec();
+    let bad_order_block = b"PA3M\x02\x02\x01\x01\x01\x01\x01\x00".to_vec();
     store
         .put(fake_hash, Arc::from(bad_order_block.clone()))
         .unwrap();

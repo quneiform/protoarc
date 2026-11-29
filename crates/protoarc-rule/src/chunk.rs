@@ -5,17 +5,20 @@ use crate::error::RuleError;
 use crate::hasher::{HasherAlg, RuleHasher, Sha256Hasher, encode_varint_stack};
 use crate::types::{AlgorithmId, TreeHash};
 
-/// Literal domain-separation tags (fed to the hasher only; never stored in `PAB3` or on the wire).
-pub const TAG_MESSAGE: &[u8] = b"protoarc:v2:message";
-pub const TAG_BUCKET: &[u8] = b"protoarc:v2:bucket";
-pub const TAG_COLLECTION: &[u8] = b"protoarc:v2:collection";
-pub const TAG_BYTES_ROOT: &[u8] = b"protoarc:v2:bytes";
-pub const TAG_BYTES_CHUNK_LEAF: &[u8] = b"protoarc:v2:bytes:leaf";
-pub const TAG_BYTES_CHUNK_NODE: &[u8] = b"protoarc:v2:bytes:node";
-pub const TAG_STRING_ROOT: &[u8] = b"protoarc:v2:string";
-pub const TAG_STRING_CHUNK_LEAF: &[u8] = b"protoarc:v2:string:leaf";
-pub const TAG_STRING_CHUNK_NODE: &[u8] = b"protoarc:v2:string:node";
-pub const TAG_UNKNOWN_SECTION: &[u8] = b"protoarc:v2:unknown";
+/// Literal domain-separation tags (fed to the hasher only; never stored in a block or on the
+/// wire). Commitment format v3; the list collection tags are in [`crate::collection`].
+pub const TAG_MESSAGE: &[u8] = b"protoarc:v3:message";
+pub const TAG_BUCKET: &[u8] = b"protoarc:v3:bucket";
+/// Length-committed root of the bucket-node structures (`MerkleCollection`, `MerkleMap`);
+/// list fields use [`crate::collection::TAG_LIST_ROOT`].
+pub const TAG_COLLECTION: &[u8] = b"protoarc:v3:collection";
+pub const TAG_BYTES_ROOT: &[u8] = b"protoarc:v3:bytes";
+pub const TAG_BYTES_CHUNK_LEAF: &[u8] = b"protoarc:v3:bytes:leaf";
+pub const TAG_BYTES_CHUNK_NODE: &[u8] = b"protoarc:v3:bytes:node";
+pub const TAG_STRING_ROOT: &[u8] = b"protoarc:v3:string";
+pub const TAG_STRING_CHUNK_LEAF: &[u8] = b"protoarc:v3:string:leaf";
+pub const TAG_STRING_CHUNK_NODE: &[u8] = b"protoarc:v3:string:node";
+pub const TAG_UNKNOWN_SECTION: &[u8] = b"protoarc:v3:unknown";
 
 /// Parameterized chunk-tree configuration for large `bytes` and `string` values.
 ///
@@ -56,7 +59,7 @@ impl ChunkTreeConfig {
     }
 }
 
-/// Compute a standalone domain-separated bytes digest (`protoarc:v2:bytes`) under `H` for
+/// Compute a standalone domain-separated bytes digest (`protoarc:v3:bytes`) under `H` for
 /// arbitrary byte slices (inline or chunk tree depending on `cfg`).
 pub fn hash_bytes_value<H: RuleHasher>(
     bytes: &[u8],
@@ -70,7 +73,7 @@ pub fn hash_bytes_value<H: RuleHasher>(
     }
 }
 
-/// Compute a standalone domain-separated string digest (`protoarc:v2:string`) under `H` for
+/// Compute a standalone domain-separated string digest (`protoarc:v3:string`) under `H` for
 /// arbitrary UTF-8 strings (inline or chunk tree depending on `cfg`).
 pub fn hash_string_value<H: RuleHasher>(
     s: &str,

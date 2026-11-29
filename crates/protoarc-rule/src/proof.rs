@@ -1,7 +1,11 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use crate::chunk::{ChunkTreeConfig, hash_collection_root_with};
-use crate::codec::{hash_node, write_map_key};
+use crate::codec::{
+    hash_list_chunk_generic, hash_list_node_generic, hash_list_root_generic, hash_node,
+    validate_digest, write_map_key,
+};
+use crate::collection::{COLLECTION_ARITY, CollectionShape, LeafKind};
 use crate::error::RuleError;
 use crate::hasher::{HasherSink, RuleHasher, Sha256Hasher};
 use crate::types::{
@@ -12,7 +16,7 @@ use crate::view::{
 };
 
 /// Domain tag for deterministic keyed-map radix key derivation (internal; structure unsettled).
-const TAG_MAP_KEY: &[u8] = b"protoarc:v2:mapkey";
+const TAG_MAP_KEY: &[u8] = b"protoarc:v3:mapkey";
 
 /// Compact value representation inside a [`FieldProof`] or [`UpdateWitness`].
 ///
@@ -29,6 +33,12 @@ pub enum ProofValue<D = TreeHash> {
     MessageDigest(D),
     Repeated(Vec<ProofValue<D>>),
     Map(BTreeMap<MapKey, ProofValue<D>>),
+    /// A list above the inline threshold, by its length and list collection root (format
+    /// v3): what its parent body commits, so a sibling list costs one digest.
+    Collection {
+        len: usize,
+        digest: D,
+    },
 }
 
 impl<D> ProofValue<D> {
@@ -38,6 +48,47 @@ impl<D> ProofValue<D> {
             Self::Map(entries) => entries.is_empty(),
             _ => false,
         }
+    }
+}
+
+/// The sibling digests of one node level on the path from a list collection leaf to its
+/// inner root: the digests before and after the path's own position in its group of four.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectionLevel<D = TreeHash> {
+    pub left: Vec<D>,
+    pub right: Vec<D>,
+}
+
+impl<D> CollectionLevel<D> {
+    /// Sibling digests at this level (at most three).
+    pub fn len(&self) -> usize {
+        self.left.len() + self.right.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The path from one element of a list collection to the collection root (format v3).
+///
+/// For message leaves the element's own digest is the leaf, so `chunk_before` and
+/// `chunk_after` are empty and no other element's value is carried. For value chunks they
+/// hold the other elements of the element's chunk. `levels` holds one entry per node level,
+/// leaves first, so a proof carries at most `3 × height` sibling digests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectionPath<D = TreeHash> {
+    pub kind: LeafKind,
+    pub len: usize,
+    pub chunk_before: Vec<ProofValue<D>>,
+    pub chunk_after: Vec<ProofValue<D>>,
+    pub levels: Vec<CollectionLevel<D>>,
+}
+
+impl<D> CollectionPath<D> {
+    /// Sibling digests across every level.
+    pub fn sibling_digests(&self) -> usize {
+        self.levels.iter().map(CollectionLevel::len).sum()
     }
 }
 
@@ -53,6 +104,8 @@ pub enum CollectionSiblings<D = TreeHash> {
     Map {
         entries: BTreeMap<MapKey, ProofValue<D>>,
     },
+    /// An element of a list collection (a list above the inline threshold, format v3).
+    Collection(CollectionPath<D>),
 }
 
 /// One level of a Merkle field-inclusion proof, corresponding to one node along `FieldPath`.
@@ -299,6 +352,15 @@ impl<D: AsRef<[u8]> + Copy> NodeView<D> for ProofNodeView<'_, D> {
                 ProofValue::Map(entries) => {
                     visitor.visit_map(field_number, &ProofMapView(entries))?;
                 }
+                ProofValue::Collection { len, digest } => {
+                    visitor.visit_repeated(
+                        field_number,
+                        &ProofCollectionView {
+                            len: *len,
+                            digest: *digest,
+                        },
+                    )?;
+                }
             }
         }
         Ok(())
@@ -329,6 +391,27 @@ impl<D: AsRef<[u8]> + Copy> RepeatedView<D> for ProofRepeatedView<'_, D> {
     }
 }
 
+/// A list known only by its collection root: the encoder takes the digest and never visits
+/// elements, so a list at or below the inline threshold given this way fails to encode.
+struct ProofCollectionView<D> {
+    len: usize,
+    digest: D,
+}
+
+impl<D: AsRef<[u8]> + Copy> RepeatedView<D> for ProofCollectionView<D> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn visit_items<V: ValueVisitor<D>>(&self, _visitor: &mut V) -> Result<(), V::Error> {
+        Err(RuleError::InvalidCollectionShape.into())
+    }
+
+    fn collection_digest(&self) -> Option<D> {
+        Some(self.digest)
+    }
+}
+
 impl<D: AsRef<[u8]> + Copy> MapView<D> for ProofMapView<'_, D> {
     fn len(&self) -> usize {
         self.0.len()
@@ -354,8 +437,74 @@ fn visit_proof_value<D: AsRef<[u8]> + Copy, V: ValueVisitor<D>>(
         ProofValue::StringInline(s) => visitor.visit_string(s),
         ProofValue::StringDigest(d) => visitor.visit_string_digest(*d),
         ProofValue::MessageDigest(d) => visitor.visit_message_digest(*d),
-        ProofValue::Repeated(_) | ProofValue::Map(_) => Err(RuleError::NestedCollection.into()),
+        ProofValue::Repeated(_) | ProofValue::Map(_) | ProofValue::Collection { .. } => {
+            Err(RuleError::NestedCollection.into())
+        }
     }
+}
+
+/// Recompute a list collection root from one element and its [`CollectionPath`].
+fn list_root_from_path<H: RuleHasher>(
+    index: usize,
+    element: ProofValue<H::Digest>,
+    path: &CollectionPath<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> Result<H::Digest, RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    let shape = CollectionShape::v3(path.kind, path.len)?;
+    if index >= path.len || path.levels.len() != shape.height() {
+        return Err(RuleError::InvalidCollectionShape);
+    }
+    let (leaf_index, offset) = shape.locate(index);
+    let leaf = match path.kind {
+        LeafKind::Message => {
+            if !path.chunk_before.is_empty() || !path.chunk_after.is_empty() {
+                return Err(RuleError::InvalidCollectionShape);
+            }
+            match element {
+                ProofValue::MessageDigest(d) => {
+                    validate_digest(d, H::ALGORITHM_ID)?;
+                    d
+                }
+                _ => return Err(RuleError::MixedCollection),
+            }
+        }
+        LeafKind::Values => {
+            let (_, count) = shape.leaf_elements(leaf_index);
+            if path.chunk_before.len() != offset || offset + 1 + path.chunk_after.len() != count {
+                return Err(RuleError::InvalidCollectionShape);
+            }
+            let mut items = Vec::with_capacity(count);
+            items.extend(path.chunk_before.iter().cloned());
+            items.push(element);
+            items.extend(path.chunk_after.iter().cloned());
+            hash_list_chunk_generic::<H, _>(&ProofRepeatedView(&items), cfg)?
+        }
+    };
+    let mut cur = leaf;
+    let mut pos = leaf_index;
+    for (lvl, level) in path.levels.iter().enumerate() {
+        let level_len = shape.level_len(lvl);
+        let start = pos - pos % COLLECTION_ARITY;
+        let size = (level_len - start).min(COLLECTION_ARITY);
+        if level.left.len() != pos % COLLECTION_ARITY
+            || level.left.len() + 1 + level.right.len() != size
+        {
+            return Err(RuleError::InvalidCollectionShape);
+        }
+        let mut group = Vec::with_capacity(size);
+        for d in level.left.iter().chain(level.right.iter()) {
+            validate_digest(*d, H::ALGORITHM_ID)?;
+        }
+        group.extend(level.left.iter().copied());
+        group.push(cur);
+        group.extend(level.right.iter().copied());
+        cur = hash_list_node_generic::<H>(&group);
+        pos /= COLLECTION_ARITY;
+    }
+    hash_list_root_generic::<H>(path.kind, path.len, cur)
 }
 
 pub(crate) fn hash_proof_node<H: RuleHasher>(
@@ -460,6 +609,15 @@ where
                     return false;
                 }
                 ProofValue::Map(map)
+            }
+            (Some(Subscript::Index(idx)), CollectionSiblings::Collection(path)) => {
+                let Ok(digest) = list_root_from_path::<H>(*idx, current, path, cfg) else {
+                    return false;
+                };
+                ProofValue::Collection {
+                    len: path.len,
+                    digest,
+                }
             }
             _ => return false,
         };
@@ -1730,7 +1888,15 @@ fn try_convert_proof_value(v: &ProofValue<TreeHash>) -> Result<ProofValue<[u8; 3
                 .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
                 .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
         )),
+        ProofValue::Collection { len, digest } => Ok(ProofValue::Collection {
+            len: *len,
+            digest: sha256_bytes(*digest)?,
+        }),
     }
+}
+
+fn try_convert_digests(ds: &[TreeHash]) -> Result<Vec<[u8; 32]>, RuleError> {
+    ds.iter().map(|d| sha256_bytes(*d)).collect()
 }
 
 fn try_convert_proof_step(s: &ProofStep<TreeHash>) -> Result<ProofStep<[u8; 32]>, RuleError> {
@@ -1760,6 +1926,32 @@ fn try_convert_proof_step(s: &ProofStep<TreeHash>) -> Result<ProofStep<[u8; 32]>
                     .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
                     .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
             },
+            CollectionSiblings::Collection(path) => {
+                CollectionSiblings::Collection(CollectionPath {
+                    kind: path.kind,
+                    len: path.len,
+                    chunk_before: path
+                        .chunk_before
+                        .iter()
+                        .map(try_convert_proof_value)
+                        .collect::<Result<Vec<_>, _>>()?,
+                    chunk_after: path
+                        .chunk_after
+                        .iter()
+                        .map(try_convert_proof_value)
+                        .collect::<Result<Vec<_>, _>>()?,
+                    levels: path
+                        .levels
+                        .iter()
+                        .map(|l| {
+                            Ok(CollectionLevel {
+                                left: try_convert_digests(&l.left)?,
+                                right: try_convert_digests(&l.right)?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, RuleError>>()?,
+                })
+            }
         },
         unknown: s.unknown.clone(),
     })

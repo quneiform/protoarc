@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use protoarc_rule::{AlgorithmId, TreeHash};
 pub use protoarc_rule::{MapKey, MapKeyRef, Scalar, UnknownField, WireType};
 
 use crate::node::{ColdRef, NodeRef};
@@ -23,6 +24,46 @@ pub enum FieldValue {
     Message(NodeRef),
     Repeated(Arc<[FieldValue]>),
     Map(Arc<BTreeMap<MapKey, FieldValue>>),
+    /// A list above the inline threshold, stored as a list collection and not yet hydrated:
+    /// its collection root and length (format v3). Reading an element hydrates it.
+    ColdRepeated(ColdCollection),
+}
+
+/// A dehydrated list collection: one root per algorithm in use, and the list's length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColdCollection {
+    root: ColdRef,
+    len: usize,
+}
+
+impl ColdCollection {
+    /// A cold list collection of `len` elements (more than the inline threshold).
+    pub fn new(root: ColdRef, len: usize) -> Self {
+        Self { root, len }
+    }
+
+    /// A cold list collection with one root.
+    pub fn single(root: TreeHash, len: usize) -> Self {
+        Self::new(ColdRef::single(root), len)
+    }
+
+    /// The collection root under each algorithm in use.
+    pub fn root(&self) -> &ColdRef {
+        &self.root
+    }
+
+    /// The collection root under `alg`, if carried.
+    pub fn get(&self, alg: AlgorithmId) -> Option<TreeHash> {
+        self.root.get(alg)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 impl FieldValue {

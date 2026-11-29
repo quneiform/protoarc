@@ -15,7 +15,7 @@ use protoarc_rule::{
     UnknownVisitor, ValueVisitor, WireType, hash_node_dyn,
 };
 use protoarc_tree::{
-    EditOp, FieldDiff, FieldValue, NodeRef, ProtoTree, RootedTree, ValueView, WireCodec,
+    EditOp, FieldDiff, FieldValue, NodeRef, ProtoTree, RootedTree, TreeDesc, ValueView, WireCodec,
     provisional_chunk_config,
 };
 
@@ -82,17 +82,39 @@ pub struct RawWireSchema;
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuffaTree {
     msg: DynamicMessage,
+    /// The hash algorithm and chunk configuration roots are computed with (the list
+    /// collection threshold and chunk size are format constants; core/E5.0.2).
+    tree: TreeDesc,
+}
+
+/// The descriptor the schema-only [`WireCodec`] decode uses: SHA-256 with the provisional
+/// chunk configuration, as `ProtoArc`'s `WireCodec` decode builds its nodes with.
+fn wire_codec_tree_desc() -> TreeDesc {
+    TreeDesc::sha256(provisional_chunk_config())
 }
 
 impl BuffaTree {
-    pub fn new(desc: MessageDescriptor) -> Self {
+    /// An empty message of `desc`, hashed under `tree`.
+    pub fn new(desc: MessageDescriptor, tree: TreeDesc) -> Self {
         Self {
             msg: DynamicMessage::new(desc),
+            tree,
         }
     }
 
-    pub fn from_dynamic(msg: DynamicMessage) -> Self {
-        Self { msg }
+    /// `msg`, hashed under `tree`.
+    pub fn from_dynamic(msg: DynamicMessage, tree: TreeDesc) -> Self {
+        Self { msg, tree }
+    }
+
+    /// The descriptor this tree's roots are computed under.
+    pub fn tree_desc(&self) -> TreeDesc {
+        self.tree
+    }
+
+    /// This tree, hashed under `tree` instead.
+    pub fn with_tree_desc(self, tree: TreeDesc) -> Self {
+        Self { tree, ..self }
     }
 
     pub fn into_inner(self) -> DynamicMessage {
@@ -113,7 +135,10 @@ impl WireCodec<MessageDescriptor> for BuffaTree {
 
     fn decode_wire(schema: &MessageDescriptor, bytes: &[u8]) -> Result<Self, Self::Error> {
         let msg = DynamicMessage::decode(schema.clone(), bytes)?;
-        Ok(Self { msg })
+        Ok(Self {
+            msg,
+            tree: wire_codec_tree_desc(),
+        })
     }
 
     fn encode_wire(&self, _schema: &MessageDescriptor) -> Result<Vec<u8>, Self::Error> {
@@ -130,6 +155,25 @@ impl WireCodec<ProtoSchema> for BuffaTree {
 
     fn encode_wire(&self, schema: &ProtoSchema) -> Result<Vec<u8>, Self::Error> {
         self.encode_wire(&schema.0)
+    }
+}
+
+impl WireCodec<(MessageDescriptor, TreeDesc)> for BuffaTree {
+    type Error = BuffaBackendError;
+
+    fn decode_wire(
+        schema: &(MessageDescriptor, TreeDesc),
+        bytes: &[u8],
+    ) -> Result<Self, Self::Error> {
+        let msg = DynamicMessage::decode(schema.0.clone(), bytes)?;
+        Ok(Self {
+            msg,
+            tree: schema.1,
+        })
+    }
+
+    fn encode_wire(&self, _schema: &(MessageDescriptor, TreeDesc)) -> Result<Vec<u8>, Self::Error> {
+        Ok(self.msg.encode_to_vec())
     }
 }
 
@@ -153,7 +197,10 @@ impl ProtoTree for BuffaTree {
             require_exact(&edit.path)?;
             apply_steps_buffa(&mut cloned, edit.path.steps(), &edit.op)?;
         }
-        Ok(Self { msg: cloned })
+        Ok(Self {
+            msg: cloned,
+            tree: self.tree,
+        })
     }
 }
 
@@ -162,7 +209,7 @@ impl RootedTree for BuffaTree {
 
     fn root_hash(&self, alg: &dyn HasherAlg) -> Result<TreeHash, Self::Error> {
         let view = BuffaNodeView(&self.msg);
-        Ok(hash_node_dyn(alg, &provisional_chunk_config(), &view)?)
+        Ok(hash_node_dyn(alg, &self.tree.chunk_config, &view)?)
     }
 }
 

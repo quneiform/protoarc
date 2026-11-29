@@ -1,5 +1,6 @@
 //! `protoarc-rule` — `#![no_std]` structural tree-hash rules, compact block layout,
-//! proof/witness verification, and specification test vectors for ProtoArc v2.
+//! proof/witness verification, and specification test vectors for ProtoArc commitment
+//! format v3.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -10,11 +11,13 @@ extern crate alloc;
 
 pub mod chunk;
 pub mod codec;
+pub mod collection;
 pub mod error;
 pub mod hasher;
 #[cfg(feature = "alloc")]
 pub mod proof;
 pub mod types;
+mod v2;
 pub mod varint;
 pub mod view;
 
@@ -31,26 +34,34 @@ pub use codec::{
 };
 #[cfg(feature = "alloc")]
 pub use codec::{
-    DecodedNode, DecodedValue, decode_node_block, decode_node_body, encode_node_block,
+    DecodedNode, DecodedValue, collection_levels_dyn, decode_list_chunk_body,
+    decode_list_node_body, decode_list_root_body, decode_node_block, decode_node_body,
+    encode_list_chunk_dyn, encode_list_node_block, encode_list_root_block, encode_node_block,
     encode_node_block_with, hash_node_dyn,
+};
+#[cfg(feature = "alloc")]
+pub use collection::CollectionLevels;
+pub use collection::{
+    COLLECTION_ARITY, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, CollectionShape, LeafKind,
+    TAG_LIST_CHUNK, TAG_LIST_NODE, TAG_LIST_ROOT,
 };
 pub use error::RuleError;
 pub use hasher::{HasherAlg, HasherSink, RuleHasher, RuleHasherAlg, Sha256Alg, Sha256Hasher};
 #[cfg(feature = "alloc")]
 pub use proof::{
-    CollectionProof, CollectionSiblings, FieldProof, KeyedMapAbsenceProof, KeyedMapInclusionProof,
-    KeyedMapSiblingProof, KeyedMapStep, KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep,
-    ProofValue, UpdateWitness, WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode,
-    WitnessOp, keyed_map_radix, verify_and_update_batch, verify_and_update_batch_sha256,
-    verify_and_update_keyed_map, verify_and_update_keyed_map_sha256, verify_and_update_root,
-    verify_and_update_root_sha256, verify_collection_proof, verify_collection_proof_with,
-    verify_keyed_map_absence, verify_keyed_map_absence_with, verify_keyed_map_inclusion,
-    verify_keyed_map_inclusion_with, verify_map_field_absence, verify_map_field_absence_with,
-    verify_proof, verify_proof_with,
+    CollectionLevel, CollectionPath, CollectionProof, CollectionSiblings, FieldProof,
+    KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
+    KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue, UpdateWitness,
+    WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp, keyed_map_radix,
+    verify_and_update_batch, verify_and_update_batch_sha256, verify_and_update_keyed_map,
+    verify_and_update_keyed_map_sha256, verify_and_update_root, verify_and_update_root_sha256,
+    verify_collection_proof, verify_collection_proof_with, verify_keyed_map_absence,
+    verify_keyed_map_absence_with, verify_keyed_map_inclusion, verify_keyed_map_inclusion_with,
+    verify_map_field_absence, verify_map_field_absence_with, verify_proof, verify_proof_with,
 };
 pub use types::{
-    AlgorithmId, FieldKindTag, HashAlgorithm, IndexRange, MapKeyRef, MapKeyTag, NodeKind, Scalar,
-    SubscriptKind, TreeHash, WireType,
+    AlgorithmId, BlockKind, FieldKindTag, HashAlgorithm, IndexRange, MapKeyRef, MapKeyTag,
+    NodeKind, Scalar, SubscriptKind, TreeHash, WireType,
 };
 #[cfg(feature = "alloc")]
 pub use types::{FieldPath, MapKey, PathStep, Subscript, UnknownField};

@@ -151,7 +151,7 @@ pub(crate) fn encode_tag(field_number: u32, wire_type: WireType, out: &mut Vec<u
     );
 }
 
-// ── One-pass raw-bytes + MessageDescriptor v2 root computation ──────────────
+// ── One-pass raw-bytes + MessageDescriptor v3 root computation ──────────────
 
 /// Compute the SHA-256 structural [`TreeHash`] directly from raw wire bytes and `desc`
 /// without allocating a `ProtoNode` tree (bit-exact with `from_wire(desc, bytes)?.tree_hash()`).

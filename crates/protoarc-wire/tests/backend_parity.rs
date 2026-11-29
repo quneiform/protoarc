@@ -371,3 +371,101 @@ fn production_backends_match_roots_proofs_and_sparse_store_reads() {
         arc_init
     );
 }
+
+// ── core/E5.0.2, E5.A3 (b): list collections, ProtoArc and BuffaTree ─────────
+
+fn lists_desc() -> (
+    buffa_reflect::MessageDescriptor,
+    buffa_reflect::MessageDescriptor,
+) {
+    let item = DescriptorProto {
+        name: Some("Item".to_string()),
+        field: vec![
+            opt("id", 1, FType::TYPE_UINT64),
+            opt("name", 2, FType::TYPE_STRING),
+        ],
+        ..Default::default()
+    };
+    let rep =
+        |name: &str, number: i32, ty: FType| field(name, number, Label::LABEL_REPEATED, ty, None);
+    let lists = DescriptorProto {
+        name: Some("Lists".to_string()),
+        field: vec![
+            rep("varints", 1, FType::TYPE_INT64),
+            rep("fixeds", 2, FType::TYPE_FIXED64),
+            rep("names", 3, FType::TYPE_STRING),
+            rep("blobs", 4, FType::TYPE_BYTES),
+            rep("big_blobs", 5, FType::TYPE_BYTES),
+            field(
+                "items",
+                6,
+                Label::LABEL_REPEATED,
+                FType::TYPE_MESSAGE,
+                Some(".lists.Item"),
+            ),
+        ],
+        ..Default::default()
+    };
+    let fds = FileDescriptorSet {
+        file: vec![FileDescriptorProto {
+            name: Some("lists.proto".to_string()),
+            package: Some("lists".to_string()),
+            syntax: Some("proto3".to_string()),
+            message_type: vec![item, lists],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut pool = DescriptorPool::new();
+    pool.add_file_descriptor_set(fds).expect("descriptor pool");
+    (
+        pool.get_message_by_name("lists.Lists").unwrap().clone(),
+        pool.get_message_by_name("lists.Item").unwrap().clone(),
+    )
+}
+
+#[test]
+fn proto_arc_and_buffa_tree_roots_agree_for_every_list_kind_and_length() {
+    use protoarc_tree::{COLLECTION_THRESHOLD, TreeDesc};
+    let (desc, item_desc) = lists_desc();
+    let schema = ProtoSchema(desc.clone());
+    let tree_desc = TreeDesc::sha256(provisional_chunk_config());
+    let sha = Sha256Alg::new();
+    let names = ["varints", "fixeds", "names", "blobs", "big_blobs", "items"];
+    for n in [COLLECTION_THRESHOLD, COLLECTION_THRESHOLD + 1, 10_000] {
+        for (k, name) in names.iter().enumerate() {
+            let values: Vec<BuffaValue> = (0..n)
+                .map(|i| match *name {
+                    "varints" => BuffaValue::I64(i as i64 * 7919 + 1),
+                    "fixeds" => BuffaValue::U64(i as u64 * 31 + 1),
+                    "names" => BuffaValue::String(format!("line {i}")),
+                    "blobs" => {
+                        BuffaValue::Bytes(Bytes::from((i as u32 + 1).to_le_bytes().to_vec()))
+                    }
+                    "big_blobs" => BuffaValue::Bytes(Bytes::from(vec![(i % 251) as u8 + 1; 300])),
+                    _ => {
+                        let mut item = DynamicMessage::new(item_desc.clone());
+                        item.set_field_by_name("id", BuffaValue::U64(i as u64 + 1));
+                        item.set_field_by_name("name", BuffaValue::String(format!("item-{i}")));
+                        BuffaValue::Message(item)
+                    }
+                })
+                .collect();
+            let mut msg = DynamicMessage::new(desc.clone());
+            msg.set_field_by_name(name, BuffaValue::List(values));
+            let wire = msg.encode_to_vec();
+            let arc = ProtoArc::decode_wire(&schema, &wire).unwrap();
+            let buffa = BuffaTree::from_dynamic(msg, tree_desc);
+            let root = arc.root_hash(&sha).unwrap();
+            assert_eq!(buffa.root_hash(&sha).unwrap(), root, "{name} x{n}");
+            assert_eq!(
+                arc.root()
+                    .list_levels(&sha, k as u32 + 1)
+                    .unwrap()
+                    .is_some(),
+                n > COLLECTION_THRESHOLD,
+                "{name} x{n}"
+            );
+        }
+    }
+}

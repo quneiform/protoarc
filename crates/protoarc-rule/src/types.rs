@@ -82,10 +82,10 @@ impl fmt::Display for AlgorithmId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(u8)]
 pub enum NodeKind {
-    /// A protobuf message node (domain tag `protoarc:v2:message`, magic `PAB3`).
+    /// A protobuf message node (domain tag `protoarc:v3:message`, magic `PA3M`).
     #[default]
     Message = 0,
-    /// An internal Merkle bucket node (domain tag `protoarc:v2:bucket`, magic `PABB`).
+    /// An internal Merkle bucket node (domain tag `protoarc:v3:bucket`, magic `PA3B`).
     Bucket = 1,
 }
 
@@ -101,28 +101,116 @@ impl NodeKind {
     /// Literal domain-separation tag fed directly into the hasher before `body`.
     pub const fn domain_tag(self) -> &'static [u8] {
         match self {
-            Self::Message => b"protoarc:v2:message",
-            Self::Bucket => b"protoarc:v2:bucket",
+            Self::Message => crate::chunk::TAG_MESSAGE,
+            Self::Bucket => crate::chunk::TAG_BUCKET,
         }
     }
 
     /// 4-byte stored-block magic prefix preceding the identical `body`.
     pub const fn block_magic(self) -> &'static [u8; 4] {
         match self {
-            Self::Message => b"PAB3",
-            Self::Bucket => b"PABB",
+            Self::Message => BlockKind::Message.magic(),
+            Self::Bucket => BlockKind::Bucket.magic(),
         }
     }
 
-    /// Decode `NodeKind` from a 4-byte stored-block magic prefix.
+    /// Decode `NodeKind` from a 4-byte stored-block magic prefix (`None` for any other block
+    /// kind, a format v2 magic or an unknown magic; [`BlockKind::from_magic`] tells them apart).
     pub fn from_block_magic(magic: &[u8]) -> Option<Self> {
-        if magic == b"PAB3" {
-            Some(Self::Message)
-        } else if magic == b"PABB" {
-            Some(Self::Bucket)
-        } else {
-            None
+        match BlockKind::from_magic(magic) {
+            Ok(BlockKind::Message) => Some(Self::Message),
+            Ok(BlockKind::Bucket) => Some(Self::Bucket),
+            _ => None,
         }
+    }
+
+    /// The node kind a node block's magic names, refusing other block kinds, format v2
+    /// magics ([`RuleError::UnsupportedFormatVersion`]) and unknown magics.
+    pub fn from_node_block_magic(magic: &[u8]) -> Result<Self, RuleError> {
+        match BlockKind::from_magic(magic)? {
+            BlockKind::Message => Ok(Self::Message),
+            BlockKind::Bucket => Ok(Self::Bucket),
+            _ => Err(RuleError::InvalidMagic),
+        }
+    }
+}
+
+/// Every kind of stored block in commitment format v3, each with its own 4-byte magic.
+///
+/// Format v3 gave every block kind a new magic (`PA3` and a kind letter), so a v3 reader
+/// recognises a format v2 block (`PAB3`, `PABB`, `PABL`, `PABN`, `PABR`) by its magic and
+/// refuses it with [`RuleError::UnsupportedFormatVersion`]. The byte chunk blocks keep their
+/// v2 layout; their hashes still moved, with the v3 domain tags.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockKind {
+    /// A message node: `PA3M || body`.
+    Message,
+    /// A bucket node: `PA3B || body`.
+    Bucket,
+    /// A list collection root: `PA3C || leaf_kind:u8 || varint(len) || inner_root[32]`.
+    CollectionRoot,
+    /// A list collection internal node: `PA3N || varint(k) || child[32]{k}`, `1 <= k <= 4`.
+    CollectionNode,
+    /// A list collection chunk leaf of scalar and small elements:
+    /// `PA3S || varint(n) || value{n}`.
+    CollectionChunk,
+    /// A `bytes`/`string` chunk leaf: `PA3L || varint(l) || bytes[l]`.
+    ByteChunkLeaf,
+    /// A `bytes`/`string` chunk internal node: `PA3I || varint(k) || child[32]{k}`.
+    ByteChunkNode,
+    /// A `bytes`/`string` chunk tree root: `PA3R || varint(total_len) || inner_root[32]`.
+    ByteChunkRoot,
+}
+
+/// The five stored-block magics of format v2, each refused by a v3 reader.
+pub const V2_BLOCK_MAGICS: [&[u8; 4]; 5] = [b"PAB3", b"PABB", b"PABL", b"PABN", b"PABR"];
+
+impl BlockKind {
+    /// The 4-byte stored-block magic of this block kind.
+    pub const fn magic(self) -> &'static [u8; 4] {
+        match self {
+            Self::Message => b"PA3M",
+            Self::Bucket => b"PA3B",
+            Self::CollectionRoot => b"PA3C",
+            Self::CollectionNode => b"PA3N",
+            Self::CollectionChunk => b"PA3S",
+            Self::ByteChunkLeaf => b"PA3L",
+            Self::ByteChunkNode => b"PA3I",
+            Self::ByteChunkRoot => b"PA3R",
+        }
+    }
+
+    /// The block kind a 4-byte magic names. A format v2 magic is refused with
+    /// [`RuleError::UnsupportedFormatVersion`] naming version 2; anything else unknown with
+    /// [`RuleError::InvalidMagic`].
+    pub fn from_magic(magic: &[u8]) -> Result<Self, RuleError> {
+        const KINDS: [BlockKind; 8] = [
+            BlockKind::Message,
+            BlockKind::Bucket,
+            BlockKind::CollectionRoot,
+            BlockKind::CollectionNode,
+            BlockKind::CollectionChunk,
+            BlockKind::ByteChunkLeaf,
+            BlockKind::ByteChunkNode,
+            BlockKind::ByteChunkRoot,
+        ];
+        if let Some(kind) = KINDS.iter().find(|k| k.magic().as_slice() == magic) {
+            return Ok(*kind);
+        }
+        if V2_BLOCK_MAGICS.iter().any(|m| m.as_slice() == magic) {
+            return Err(RuleError::UnsupportedFormatVersion { version: 2 });
+        }
+        Err(RuleError::InvalidMagic)
+    }
+
+    /// Split a stored block into its kind and the bytes after the magic.
+    pub fn split(block: &[u8]) -> Result<(Self, &[u8]), RuleError> {
+        if block.len() < 4 {
+            return Err(RuleError::UnexpectedEof);
+        }
+        let (magic, body) = block.split_at(4);
+        Ok((Self::from_magic(magic)?, body))
     }
 }
 
@@ -239,7 +327,7 @@ impl Scalar {
     }
 }
 
-/// 1-byte field value kind tag `k` in the unified `body` layout (`0x01..=0x0F`).
+/// 1-byte field value kind tag `k` in the unified `body` layout (`0x01..=0x10`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FieldKindTag {
@@ -258,6 +346,9 @@ pub enum FieldKindTag {
     Message = 0x0D,
     Repeated = 0x0E,
     Map = 0x0F,
+    /// A repeated field above the inline threshold, committed as a 4-ary Merkle collection:
+    /// `varint(len) || collection_root[32]` (format v3).
+    Collection = 0x10,
 }
 
 impl FieldKindTag {
@@ -278,6 +369,7 @@ impl FieldKindTag {
             0x0D => Ok(Self::Message),
             0x0E => Ok(Self::Repeated),
             0x0F => Ok(Self::Map),
+            0x10 => Ok(Self::Collection),
             _ => Err(RuleError::InvalidFieldKindTag(v)),
         }
     }

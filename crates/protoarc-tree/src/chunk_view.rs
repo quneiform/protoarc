@@ -1,24 +1,30 @@
 //! Zero-copy reads of a dehydrated `ProtoArc` tree out of chunks a caller already holds.
 //!
 //! A [`ChunkReader`] lends stored blocks by hash. [`ColdView`] opens a tree root from one,
-//! walks message paths by decoding only the node blocks it passes through, and returns large
-//! `bytes`/`string` values as slices borrowed straight from the reader: no copy of the value
-//! is ever made. [`TreeDesc`] names the hash algorithm and chunk configuration a tree was
+//! walks message paths by decoding only the node blocks it passes through (and, for an
+//! element of a list collection, only the collection blocks from its root to that element's
+//! leaf), and returns large `bytes`/`string` values as slices borrowed straight from the
+//! reader: no copy of the value is ever made. [`TreeDesc`] names the hash algorithm and chunk configuration a tree was
 //! built with, since stored blocks do not carry them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use protoarc_rule::{AlgorithmId, ChunkTreeConfig, HasherAlg, Sha256Alg, TreeHash, varint};
+use protoarc_rule::{
+    AlgorithmId, BlockKind, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, ChunkTreeConfig,
+    CollectionShape, HasherAlg, LeafKind, Sha256Alg, TreeHash, decode_list_chunk_body,
+    decode_list_node_body, decode_list_root_body, varint,
+};
 use thiserror::Error;
 
 use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode, require_exact};
 use crate::path::{FieldPath, PathStep, Subscript};
 use crate::store::{
-    BlockStore, CHUNK_LEAF_MAGIC, CHUNK_NODE_MAGIC, CHUNK_ROOT_MAGIC, DecodeOptions, StoreError,
+    BlockStore, CHUNK_LEAF_MAGIC, DecodeOptions, StoreError, decode_error, expect_block,
+    field_value_from_decoded,
 };
-use crate::value::FieldValue;
+use crate::value::{ColdCollection, FieldValue};
 
 /// Lends stored blocks by content hash without copying them.
 ///
@@ -65,17 +71,35 @@ pub enum ViewError {
 
 /// Leading magic of an encoded [`TreeDesc`].
 pub const TREE_DESC_MAGIC: &[u8; 4] = b"PATD";
-/// Encoding version written after [`TREE_DESC_MAGIC`].
-pub const TREE_DESC_VERSION: u8 = 1;
+/// Encoding version written after [`TREE_DESC_MAGIC`]: version 2 describes a commitment
+/// format v3 tree and records the list collection threshold and chunk size.
+pub const TREE_DESC_VERSION: u8 = 2;
 /// Longest encoding [`TreeDesc::encode`] produces.
-pub const TREE_DESC_MAX_LEN: usize = 4 + 1 + 1 + 3 * 10;
+pub const TREE_DESC_MAX_LEN: usize =
+    4 + 1 + 1 + 3 * 10 + varint_len(COLLECTION_THRESHOLD) + varint_len(COLLECTION_CHUNK_SIZE);
+
+const fn varint_len(v: usize) -> usize {
+    let mut v = v;
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
 
 /// The hash algorithm and chunk configuration a dehydrated tree was built with.
 ///
 /// ```text
-/// desc := "PATD" | u8 version (1) | u8 algorithm_id
+/// desc := "PATD" | u8 version (2) | u8 algorithm_id
 ///         | varint inline_bytes_threshold | varint chunk_size | varint arity
+///         | varint list_threshold | varint list_chunk_size
 /// ```
+///
+/// The list collection threshold and chunk size are format v3 constants
+/// ([`COLLECTION_THRESHOLD`], [`COLLECTION_CHUNK_SIZE`]), so they are written but not carried
+/// in the struct; decoding refuses any other value, and refuses version 1, which describes a
+/// format v2 tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TreeDesc {
     pub algorithm: AlgorithmId,
@@ -101,6 +125,8 @@ impl TreeDesc {
             self.chunk_config.inline_bytes_threshold,
             self.chunk_config.chunk_size,
             self.chunk_config.arity,
+            COLLECTION_THRESHOLD,
+            COLLECTION_CHUNK_SIZE,
         ] {
             let mut v = v as u64;
             while v >= 0x80 {
@@ -118,6 +144,11 @@ impl TreeDesc {
             .strip_prefix(TREE_DESC_MAGIC.as_slice())
             .ok_or(ViewError::BadDesc("magic"))?;
         let (&version, rest) = rest.split_first().ok_or(ViewError::BadDesc("truncated"))?;
+        if version == 1 {
+            return Err(ViewError::BadDesc(
+                "version 1 describes a commitment format v2 tree; this reader reads format v3",
+            ));
+        }
         if version != TREE_DESC_VERSION {
             return Err(ViewError::BadDesc("version"));
         }
@@ -128,6 +159,13 @@ impl TreeDesc {
         let inline_bytes_threshold = read()?;
         let chunk_size = read()?;
         let arity = read()?;
+        let list_threshold = read()?;
+        let list_chunk_size = read()?;
+        if list_threshold != COLLECTION_THRESHOLD || list_chunk_size != COLLECTION_CHUNK_SIZE {
+            return Err(ViewError::BadDesc(
+                "list collection threshold or chunk size is not format v3's",
+            ));
+        }
         if !cur.is_empty() {
             return Err(ViewError::BadDesc("trailing bytes"));
         }
@@ -158,7 +196,7 @@ fn chunk_root<R: ChunkReader + ?Sized>(
     let root = reader
         .read_chunk(&target)
         .ok_or(ViewError::MissingChunk(target))?;
-    let mut cur = split_magic(root, CHUNK_ROOT_MAGIC).ok_or(ViewError::Malformed("root magic"))?;
+    let mut cur = expect_block(root, BlockKind::ByteChunkRoot)?;
     let total_len =
         varint::read_varint_usize(&mut cur).map_err(|_| ViewError::Malformed("root length"))?;
     let inner: [u8; 32] = cur
@@ -194,10 +232,12 @@ pub fn borrow_contiguous<'r, R: ChunkReader + ?Sized>(
     let leaf = reader
         .read_chunk(&inner)
         .ok_or(ViewError::MissingChunk(inner))?;
-    if split_magic(leaf, CHUNK_NODE_MAGIC).is_some() {
-        return Err(ViewError::NotContiguous(target));
+    let (kind, mut cur) = BlockKind::split(leaf).map_err(decode_error)?;
+    match kind {
+        BlockKind::ByteChunkLeaf => {}
+        BlockKind::ByteChunkNode => return Err(ViewError::NotContiguous(target)),
+        _ => return Err(ViewError::Malformed("leaf magic")),
     }
-    let mut cur = split_magic(leaf, CHUNK_LEAF_MAGIC).ok_or(ViewError::Malformed("leaf magic"))?;
     let len =
         varint::read_varint_usize(&mut cur).map_err(|_| ViewError::Malformed("leaf length"))?;
     if cur.len() != len || len != total_len {
@@ -371,7 +411,9 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
     /// The value at `path`, decoding `Cold` messages along the way. `Ok(None)` when absent.
     ///
     /// The returned value shares its storage with the view (no value bytes are copied);
-    /// large values come back as `ColdBytes`/`ColdString`. A wildcard or range subscript is
+    /// large values come back as `ColdBytes`/`ColdString`. An element of a list collection
+    /// is read by walking the collection's blocks from its root to that element's leaf, each
+    /// verified: `height + 2` blocks, never the whole list. A wildcard or range subscript is
     /// refused with [`ArcError::InexactSubscript`] before any chunk is read; `get_bytes`,
     /// `value_len` and `value_hash` go through here.
     pub fn get(&mut self, path: &FieldPath) -> Result<Option<FieldValue>, ViewError> {
@@ -379,11 +421,11 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
         require_exact(path)?;
         let mut node = Arc::clone(self.root.root());
         for step in parents {
-            let Some(value) = select(&node, step)? else {
+            let Some(value) = self.select(&node, step)? else {
                 return Ok(None);
             };
             node = match value {
-                FieldValue::Message(NodeRef::Hot(child)) => Arc::clone(child),
+                FieldValue::Message(NodeRef::Hot(child)) => child,
                 FieldValue::Message(NodeRef::Cold(cold)) => {
                     let hash =
                         cold.get(self.desc.algorithm)
@@ -400,7 +442,137 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
                 }
             };
         }
-        Ok(select(&node, last)?.cloned())
+        self.select(&node, last)
+    }
+
+    fn select(
+        &mut self,
+        node: &ProtoNode,
+        step: &PathStep,
+    ) -> Result<Option<FieldValue>, ViewError> {
+        let Some(value) = node.get_field(step.field_number) else {
+            return Ok(None);
+        };
+        Ok(match &step.subscript {
+            None => Some(value.clone()),
+            Some(Subscript::Index(i)) => match value {
+                FieldValue::Repeated(items) => items.get(*i).cloned(),
+                FieldValue::ColdRepeated(cold) => self.list_element(cold, *i)?,
+                _ => {
+                    return Err(ArcError::NotRepeated {
+                        field_number: step.field_number,
+                    }
+                    .into());
+                }
+            },
+            Some(Subscript::Key(k)) => match value {
+                FieldValue::Map(entries) => entries.get(k).cloned(),
+                _ => {
+                    return Err(ArcError::NotAMap {
+                        field_number: step.field_number,
+                    }
+                    .into());
+                }
+            },
+            Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                return Err(ArcError::inexact(step.field_number, s).into());
+            }
+        })
+    }
+
+    /// Element `index` of a list collection, read from the root down to its leaf.
+    fn list_element(
+        &mut self,
+        cold: &ColdCollection,
+        index: usize,
+    ) -> Result<Option<FieldValue>, ViewError> {
+        if index >= cold.len() {
+            return Ok(None);
+        }
+        let alg = self.desc.algorithm;
+        let target = cold
+            .get(alg)
+            .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg })?;
+        let block = self
+            .reader
+            .read_chunk(&target)
+            .ok_or(ViewError::MissingChunk(target))?;
+        let (kind, len, inner) =
+            decode_list_root_body(expect_block(block, BlockKind::CollectionRoot)?)
+                .map_err(decode_error)?;
+        let inner = TreeHash::with_algorithm_id(alg, inner);
+        let actual = SHA256
+            .hash_list_root(kind, len, inner)
+            .map_err(ArcError::from)?;
+        if actual != target {
+            return Err(ViewError::Corrupt {
+                expected: target,
+                actual,
+            });
+        }
+        if len != cold.len() {
+            return Err(ViewError::Malformed(
+                "list collection length differs from its parent's",
+            ));
+        }
+        let shape = CollectionShape::v3(kind, len).map_err(ArcError::from)?;
+        let (leaf, offset) = shape.locate(index);
+        let mut hash = inner;
+        for level in (1..=shape.height()).rev() {
+            let node_index = leaf >> (2 * level);
+            let position = (leaf >> (2 * (level - 1))) & 3;
+            let block = self
+                .reader
+                .read_chunk(&hash)
+                .ok_or(ViewError::MissingChunk(hash))?;
+            let children = decode_list_node_body(expect_block(block, BlockKind::CollectionNode)?)
+                .map_err(decode_error)?;
+            if children.len() != shape.node_children(level, node_index) {
+                return Err(ViewError::Malformed(
+                    "list collection node has the wrong child count",
+                ));
+            }
+            let children: Vec<TreeHash> = children
+                .into_iter()
+                .map(|c| TreeHash::with_algorithm_id(alg, c))
+                .collect();
+            let actual = SHA256.hash_list_node(&children);
+            if actual != hash {
+                return Err(ViewError::Corrupt {
+                    expected: hash,
+                    actual,
+                });
+            }
+            hash = children[position];
+        }
+        match kind {
+            LeafKind::Message => Ok(Some(FieldValue::Message(NodeRef::cold(hash)))),
+            LeafKind::Values => {
+                let block = self
+                    .reader
+                    .read_chunk(&hash)
+                    .ok_or(ViewError::MissingChunk(hash))?;
+                let body = expect_block(block, BlockKind::CollectionChunk)?;
+                let actual = SHA256.hash_list_chunk(body);
+                if actual != hash {
+                    return Err(ViewError::Corrupt {
+                        expected: hash,
+                        actual,
+                    });
+                }
+                let mut values = decode_list_chunk_body(body, DecodeOptions::untrusted().max_depth)
+                    .map_err(decode_error)?;
+                if values.len() != shape.leaf_elements(leaf).1 {
+                    return Err(ViewError::Malformed(
+                        "list collection chunk has the wrong size",
+                    ));
+                }
+                Ok(Some(field_value_from_decoded(
+                    values.swap_remove(offset),
+                    alg,
+                )))
+            }
+        }
     }
 
     /// The `bytes` or `string` value at `path`. Chunked values are borrowed from the reader
@@ -454,6 +626,7 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
         };
         let len = match &value {
             FieldValue::Repeated(items) => items.len(),
+            FieldValue::ColdRepeated(cold) => cold.len(),
             FieldValue::Map(entries) => entries.len(),
             FieldValue::Bytes(b) => b.len(),
             FieldValue::String(s) => s.len(),
@@ -529,34 +702,4 @@ fn relend<R: ChunkReader + ?Sized>(reader: &R, target: TreeHash) -> Option<&[u8]
     let mut cur = split_magic(leaf, CHUNK_LEAF_MAGIC)?;
     let len = varint::read_varint_usize(&mut cur).ok()?;
     (cur.len() == len && len == total_len).then_some(cur)
-}
-
-fn select<'n>(node: &'n ProtoNode, step: &PathStep) -> Result<Option<&'n FieldValue>, ViewError> {
-    let Some(value) = node.get_field(step.field_number) else {
-        return Ok(None);
-    };
-    Ok(match &step.subscript {
-        None => Some(value),
-        Some(Subscript::Index(i)) => match value {
-            FieldValue::Repeated(items) => items.get(*i),
-            _ => {
-                return Err(ArcError::NotRepeated {
-                    field_number: step.field_number,
-                }
-                .into());
-            }
-        },
-        Some(Subscript::Key(k)) => match value {
-            FieldValue::Map(entries) => entries.get(k),
-            _ => {
-                return Err(ArcError::NotAMap {
-                    field_number: step.field_number,
-                }
-                .into());
-            }
-        },
-        Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
-            return Err(ArcError::inexact(step.field_number, s).into());
-        }
-    })
 }

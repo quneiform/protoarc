@@ -41,10 +41,10 @@ use protoarc_rule::{AlgorithmId, ChunkTreeConfig, MapKey, Scalar, Sha256Alg};
 use crate::node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
 use crate::path::{FieldMask, PathStep, Subscript};
 use crate::store::{
-    BlockStore, DecodeOptions, hydrate_bytes_from_store, hydrate_string_from_store,
-    load_node_with_alg_and_config,
+    BlockStore, DecodeOptions, hydrate_bytes_from_store, hydrate_list_from_store,
+    hydrate_string_from_store, load_node_with_alg_and_config,
 };
-use crate::value::FieldValue;
+use crate::value::{ColdCollection, FieldValue};
 
 /// The protobuf scalar type of a field, used to build default placeholders in lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +254,25 @@ impl Source<'_> {
         )?))
     }
 
+    fn load_list(&self, cold: &ColdCollection) -> Result<Arc<[FieldValue]>, ArcError> {
+        let target = sha256_of(cold.root())?;
+        let Some((store, opts)) = self.store else {
+            return Err(ArcError::ColdList(target));
+        };
+        let (items, _) = hydrate_list_from_store(cold, &Sha256Alg::new(), store, opts)?;
+        Ok(Arc::from(items))
+    }
+
+    /// The elements of a list value, loading a cold list collection; `None` when `value` is
+    /// not a list.
+    fn list(&self, value: &FieldValue) -> Result<Option<Arc<[FieldValue]>>, ArcError> {
+        match value {
+            FieldValue::Repeated(items) => Ok(Some(Arc::clone(items))),
+            FieldValue::ColdRepeated(cold) => self.load_list(cold).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// The hot node behind a message value, loading it if it is `Cold`.
     fn message(&self, nref: &NodeRef) -> Result<Arc<ProtoNode>, ArcError> {
         match nref {
@@ -430,7 +449,7 @@ fn disclose_field(
                 return whole_field(value, kind, field_number, kinds, source, Unknown::Drop)
                     .map(Some);
             }
-            let FieldValue::Repeated(items) = value else {
+            let Some(items) = source.list(value)? else {
                 return Err(ArcError::NotRepeated { field_number });
             };
             let mut by_index: BTreeMap<usize, Vec<&[PathStep]>> = BTreeMap::new();
@@ -550,7 +569,7 @@ fn whole_field(
             whole_value(value, vk, field_number, kinds, source, unknown)
         }
         FieldKind::List(vk) => {
-            let FieldValue::Repeated(items) = value else {
+            let Some(items) = source.list(value)? else {
                 return Err(ArcError::FieldKindMismatch { field_number });
             };
             let mut out = Vec::with_capacity(items.len());

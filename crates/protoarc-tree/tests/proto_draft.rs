@@ -82,7 +82,7 @@ impl BlockStore for CountingStore {
 
     fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
         match &bytes[..4] {
-            b"PABL" | b"PABN" | b"PABR" => self.chunk_puts.fetch_add(1, Ordering::SeqCst),
+            b"PA3L" | b"PA3I" | b"PA3R" => self.chunk_puts.fetch_add(1, Ordering::SeqCst),
             _ => self.node_puts.fetch_add(1, Ordering::SeqCst),
         };
         self.inner.put(hash, bytes)

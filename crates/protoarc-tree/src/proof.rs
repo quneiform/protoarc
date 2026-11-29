@@ -1,19 +1,19 @@
 use std::collections::BTreeMap;
 
 use protoarc_rule::{
-    ChunkTreeConfig, HasherAlg, MapKey, Sha256Alg, Subscript, TreeHash, hash_bytes_chunk_tree_dyn,
-    hash_string_chunk_tree_dyn,
+    COLLECTION_THRESHOLD, ChunkTreeConfig, HasherAlg, MapKey, Sha256Alg, Subscript, TreeHash,
+    collection_levels_dyn, hash_bytes_chunk_tree_dyn, hash_string_chunk_tree_dyn,
 };
 pub use protoarc_rule::{
-    CollectionProof, CollectionSiblings, FieldProof, KeyedMapAbsenceProof, KeyedMapInclusionProof,
-    KeyedMapSiblingProof, KeyedMapStep, KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep,
-    ProofValue, UpdateWitness, WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode,
-    WitnessOp,
+    CollectionLevel, CollectionPath, CollectionProof, CollectionSiblings, FieldProof,
+    KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
+    KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue, UpdateWitness,
+    WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
 };
 
 use crate::diff::{EditOp, FieldDiff};
 use crate::digest::provisional_chunk_config;
-use crate::node::{ArcError, NodeRef, ProtoNode};
+use crate::node::{ArcError, NodeRef, ProtoNode, ProtoRepeatedView};
 use crate::path::{FieldPath, PathStep};
 use crate::value::FieldValue;
 
@@ -76,6 +76,18 @@ pub(crate) fn proof_value_from_field(
             Ok(ProofValue::StringDigest(h))
         }
         FieldValue::Message(nref) => Ok(ProofValue::MessageDigest(nref.hash_for(alg)?)),
+        FieldValue::Repeated(items) if items.len() > COLLECTION_THRESHOLD => {
+            let view = ProtoRepeatedView {
+                items,
+                alg,
+                child_hashes: None,
+                digest: None,
+            };
+            Ok(ProofValue::Collection {
+                len: items.len(),
+                digest: collection_levels_dyn(alg, cfg, &view)?.root(),
+            })
+        }
         FieldValue::Repeated(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items.iter() {
@@ -83,6 +95,12 @@ pub(crate) fn proof_value_from_field(
             }
             Ok(ProofValue::Repeated(out))
         }
+        FieldValue::ColdRepeated(cold) => Ok(ProofValue::Collection {
+            len: cold.len(),
+            digest: cold
+                .get(alg_id)
+                .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?,
+        }),
         FieldValue::Map(entries) => {
             let mut out = BTreeMap::new();
             for (k, v) in entries.iter() {
@@ -91,6 +109,64 @@ pub(crate) fn proof_value_from_field(
             Ok(ProofValue::Map(out))
         }
     }
+}
+
+/// The [`ProofValue`] of field `field_number` of `node`, reusing the node's cached digests:
+/// a list above the inline threshold is its collection root and length.
+pub(crate) fn field_proof_value(
+    node: &ProtoNode,
+    field_number: u32,
+    value: &FieldValue,
+    alg: &dyn HasherAlg,
+) -> Result<ProofValue<TreeHash>, ArcError> {
+    if let Some(levels) = node.list_levels(alg, field_number)? {
+        return Ok(ProofValue::Collection {
+            len: levels.shape().len,
+            digest: levels.root(),
+        });
+    }
+    let cached = node.cached_leaf_digest(alg.algorithm_id(), field_number);
+    proof_value_from_field(value, cached, node.chunk_config(), alg)
+}
+
+/// The path from element `index` of the hot list collection at `field_number` of `node` to
+/// its root: at most three sibling digests per level, and for a value chunk the other
+/// elements of that chunk.
+fn list_element_path(
+    node: &ProtoNode,
+    field_number: u32,
+    items: &[FieldValue],
+    index: usize,
+    alg: &dyn HasherAlg,
+) -> Result<CollectionSiblings<TreeHash>, ArcError> {
+    let levels = node
+        .list_levels(alg, field_number)?
+        .expect("a hot list above the threshold has list levels");
+    let shape = levels.shape();
+    let (leaf, offset) = shape.locate(index);
+    let (start, count) = shape.leaf_elements(leaf);
+    let cfg = node.chunk_config();
+    let (chunk_before, chunk_after) = match shape.kind {
+        protoarc_rule::LeafKind::Message => (Vec::new(), Vec::new()),
+        protoarc_rule::LeafKind::Values => {
+            let mut before = Vec::with_capacity(offset);
+            for it in &items[start..index] {
+                before.push(proof_value_from_field(it, None, cfg, alg)?);
+            }
+            let mut after = Vec::with_capacity(count - offset - 1);
+            for it in &items[index + 1..start + count] {
+                after.push(proof_value_from_field(it, None, cfg, alg)?);
+            }
+            (before, after)
+        }
+    };
+    Ok(CollectionSiblings::Collection(CollectionPath {
+        kind: shape.kind,
+        len: shape.len,
+        chunk_before,
+        chunk_after,
+        levels: levels.siblings(leaf)?,
+    }))
 }
 
 /// Convert the proven target [`FieldValue`] into [`ProofValue`], preserving inline `Bytes`/`String`
@@ -124,6 +200,12 @@ fn proven_target_value(
             }
             Ok(ProofValue::Repeated(out))
         }
+        FieldValue::ColdRepeated(cold) => Ok(ProofValue::Collection {
+            len: cold.len(),
+            digest: cold
+                .get(alg_id)
+                .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?,
+        }),
         FieldValue::Map(entries) => {
             let mut out = BTreeMap::new();
             for (k, v) in entries.iter() {
@@ -158,18 +240,31 @@ pub(crate) fn prove_path(
             })?;
 
         let cfg = current_node.chunk_config();
-        let alg_id = alg.algorithm_id();
         let mut sibling_fields = BTreeMap::new();
         for (&k, v) in current_node.fields() {
             if k != head.field_number {
-                let cached = current_node.cached_leaf_digest(alg_id, k);
-                sibling_fields.insert(k, proof_value_from_field(v, cached, cfg, alg)?);
+                sibling_fields.insert(k, field_proof_value(current_node, k, v, alg)?);
             }
         }
 
         let (selected, collection_siblings) = match &head.subscript {
             None => (val, CollectionSiblings::None),
             Some(Subscript::Index(idx)) => match val {
+                FieldValue::Repeated(items) if items.len() > COLLECTION_THRESHOLD => {
+                    let Some(item) = items.get(*idx) else {
+                        return Err(ArcError::IndexOutOfBounds {
+                            index: *idx,
+                            len: items.len(),
+                        });
+                    };
+                    (
+                        item,
+                        list_element_path(current_node, head.field_number, items, *idx, alg)?,
+                    )
+                }
+                FieldValue::ColdRepeated(cold) => {
+                    return Err(ArcError::ColdList(cold.root().primary()));
+                }
                 FieldValue::Repeated(items) => {
                     let Some(item) = items.get(*idx) else {
                         return Err(ArcError::IndexOutOfBounds {
@@ -292,6 +387,9 @@ pub(crate) fn prove_map_field_absence(
                             len: items.len(),
                         })?
                     }
+                    FieldValue::ColdRepeated(cold) => {
+                        return Err(ArcError::ColdList(cold.root().primary()));
+                    }
                     _ => {
                         return Err(ArcError::NotRepeated {
                             field_number: step.field_number,
@@ -328,14 +426,11 @@ pub(crate) fn prove_map_field_absence(
         (cur, p_proof.steps)
     };
 
-    let cfg = parent_node.chunk_config();
-    let alg_id = alg.algorithm_id();
     match parent_node.fields().get(&last.field_number) {
         None => {
             let mut sibling_fields = BTreeMap::new();
             for (&k, v) in parent_node.fields() {
-                let cached = parent_node.cached_leaf_digest(alg_id, k);
-                sibling_fields.insert(k, proof_value_from_field(v, cached, cfg, alg)?);
+                sibling_fields.insert(k, field_proof_value(parent_node, k, v, alg)?);
             }
             Ok(MapFieldAbsenceProof::FieldAbsent {
                 parent_path,
@@ -387,13 +482,11 @@ pub(crate) fn witness_for_update(
     loop {
         let (head, tail) = remaining.split_first().ok_or(ArcError::EmptyPath)?;
         let cfg = current_node.chunk_config();
-        let alg_id = alg.algorithm_id();
 
         let mut sibling_fields = BTreeMap::new();
         for (&k, v) in current_node.fields() {
             if k != head.field_number {
-                let cached = current_node.cached_leaf_digest(alg_id, k);
-                sibling_fields.insert(k, proof_value_from_field(v, cached, cfg, alg)?);
+                sibling_fields.insert(k, field_proof_value(current_node, k, v, alg)?);
             }
         }
 
@@ -403,13 +496,10 @@ pub(crate) fn witness_for_update(
             // Leaf edit point.
             let (old_pv, col_sibs) = match (&head.subscript, val_opt) {
                 (None, None) => (None, CollectionSiblings::None),
-                (None, Some(v)) => {
-                    let cached = current_node.cached_leaf_digest(alg_id, head.field_number);
-                    (
-                        Some(proof_value_from_field(v, cached, cfg, alg)?),
-                        CollectionSiblings::None,
-                    )
-                }
+                (None, Some(v)) => (
+                    Some(field_proof_value(current_node, head.field_number, v, alg)?),
+                    CollectionSiblings::None,
+                ),
                 (Some(Subscript::Index(idx)), Some(FieldValue::Repeated(items))) => {
                     if *idx > items.len() {
                         return Err(ArcError::IndexOutOfBounds {
@@ -440,6 +530,9 @@ pub(crate) fn witness_for_update(
                         suffix.push(proof_value_from_field(it, None, cfg, alg)?);
                     }
                     (old_pv, CollectionSiblings::Repeated { prefix, suffix })
+                }
+                (Some(Subscript::Index(_)), Some(FieldValue::ColdRepeated(cold))) => {
+                    return Err(ArcError::ColdList(cold.root().primary()));
                 }
                 (Some(Subscript::Index(_)), _) => {
                     return Err(ArcError::NotRepeated {
@@ -531,6 +624,9 @@ pub(crate) fn witness_for_update(
                         suffix.push(proof_value_from_field(it, None, cfg, alg)?);
                     }
                     (item, CollectionSiblings::Repeated { prefix, suffix })
+                }
+                FieldValue::ColdRepeated(cold) => {
+                    return Err(ArcError::ColdList(cold.root().primary()));
                 }
                 _ => {
                     return Err(ArcError::NotRepeated {
@@ -657,6 +753,9 @@ impl OwnedValueDraft {
         &mut self,
         field_number: u32,
     ) -> Result<&mut Vec<OwnedValueDraft>, ArcError> {
+        if let Self::Ready(FieldValue::ColdRepeated(cold)) = self {
+            return Err(ArcError::ColdList(cold.root().primary()));
+        }
         if let Self::Ready(FieldValue::Repeated(items)) = self {
             let vec = items.iter().cloned().map(OwnedValueDraft::Ready).collect();
             *self = Self::Repeated(vec);
@@ -1347,14 +1446,12 @@ impl<'a> BatchWitnessDraft<'a> {
     }
 
     fn into_witness(mut self, alg: &dyn HasherAlg) -> Result<WitnessNode<TreeHash>, ArcError> {
-        let alg_id = alg.algorithm_id();
         let cfg = self.orig.chunk_config();
         let mut untouched_fields = BTreeMap::new();
         let mut edited_fields = BTreeMap::new();
 
         for (&field_number, orig_val) in self.orig.fields() {
-            let cached = self.orig.cached_leaf_digest(alg_id, field_number);
-            let orig_pv = || proof_value_from_field(orig_val, cached, cfg, alg);
+            let orig_pv = || field_proof_value(self.orig, field_number, orig_val, alg);
             let Some(state) = self.fields.remove(&field_number) else {
                 edited_fields.insert(
                     field_number,

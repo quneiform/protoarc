@@ -8,8 +8,8 @@ use protoarc_rule::{
 
 use crate::diff::{EditOp, FieldDiff};
 use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode, require_exact};
-use crate::path::FieldPath;
-use crate::store::{BlockStore, DecodeOptions, dehydrate_node_with};
+use crate::path::{FieldPath, PathStep, Subscript};
+use crate::store::{BlockStore, DecodeOptions, dehydrate_node_with, hydrate_list_from_store};
 use crate::traits::{ColdTree, ProtoTree, ProvableTree, RootedTree, ValueView};
 use crate::value::FieldValue;
 
@@ -17,7 +17,9 @@ use crate::value::FieldValue;
 ///
 /// Cloning is `O(1)` (`TreeHash` copy + `Arc::clone`). Reads, forks, selections, projections,
 /// and proofs lazily hydrate only the blocks along touched paths from `S`, and mutations write back
-/// only newly created dirty blocks.
+/// only newly created dirty blocks. A path that indexes into a list collection hydrates that
+/// whole list (its collection blocks, with message elements left `Cold`); `ColdView` reads a
+/// single element through its leaf path alone.
 #[derive(Debug)]
 pub struct StoreBackedTree<S: BlockStore + ?Sized> {
     root: TreeHash,
@@ -187,6 +189,20 @@ fn hydrate_value_recursive(
             }
             Ok(FieldValue::repeated(out))
         }
+        FieldValue::ColdRepeated(cold) => {
+            let (items, _) = hydrate_list_from_store(cold, alg, store, opts)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in &items {
+                out.push(hydrate_value_recursive(
+                    item,
+                    alg,
+                    store,
+                    opts,
+                    chunk_config,
+                )?);
+            }
+            Ok(FieldValue::repeated(out))
+        }
         FieldValue::Map(entries) => {
             let mut out = BTreeMap::new();
             for (k, v) in entries.iter() {
@@ -239,19 +255,22 @@ impl<S: BlockStore + ?Sized> ProtoTree for StoreBackedTree<S> {
         }
         let alg = self.alg_for_root()?;
         // Hydrate only ancestor message paths so overwritten ColdBytes/ColdString leaves
-        // do not incur remote reads before replacement.
-        let parent_paths: Vec<FieldPath> = diff
-            .edits()
-            .iter()
-            .filter_map(|edit| {
-                let steps = edit.path.steps();
-                if steps.len() > 1 {
-                    Some(FieldPath::new(steps[..steps.len() - 1].to_vec()))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        // do not incur remote reads before replacement. An edit of one list element needs
+        // its list's elements, so a last step with an index also hydrates that list (the
+        // list itself, not the element).
+        let mut parent_paths: Vec<FieldPath> = Vec::new();
+        for edit in diff.edits() {
+            let steps = edit.path.steps();
+            let (last, parents) = steps.split_last().ok_or(ArcError::EmptyPath)?;
+            if !parents.is_empty() {
+                parent_paths.push(FieldPath::new(parents.to_vec()));
+            }
+            if matches!(last.subscript, Some(Subscript::Index(_))) {
+                let mut list = parents.to_vec();
+                list.push(PathStep::field(last.field_number));
+                parent_paths.push(FieldPath::new(list));
+            }
+        }
         let arc = self.load_sparse(parent_paths.iter(), alg)?;
         let forked = arc.fork(diff)?;
         let new_root = dehydrate_node_with(forked.root(), alg, &*self.store)?;

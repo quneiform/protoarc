@@ -236,11 +236,11 @@ fn spec_vector_empty_and_sub_message_exact_bytes() {
         unknown: Vec::new(),
     };
     let empty_block = encode_node_block(&empty, &cfg).unwrap();
-    assert_eq!(empty_block, b"PAB3\x00\x00");
+    assert_eq!(empty_block, b"PA3M\x00\x00");
     let empty_hash = hash_node::<Sha256Hasher>(&empty, &cfg).unwrap();
     assert_eq!(
         empty_hash,
-        <[u8; 32]>::from(sha2::Sha256::digest(b"protoarc:v2:message\x00\x00"))
+        <[u8; 32]>::from(sha2::Sha256::digest(b"protoarc:v3:message\x00\x00"))
     );
     assert_eq!(
         verify_stored_block(
@@ -275,13 +275,13 @@ fn spec_vector_empty_and_sub_message_exact_bytes() {
 
     let block = encode_node_block(&sub, &cfg).unwrap();
     assert_eq!(block.len(), 31);
-    assert_eq!(&block[..4], b"PAB3");
+    assert_eq!(&block[..4], b"PA3M");
     assert_eq!(&block[4..], &sink.0[..]);
 
     let sub_hash = hash_node::<Sha256Hasher>(&sub, &cfg).unwrap();
     assert_eq!(
         to_hex(&sub_hash),
-        "29c2e0658b22189c8df3bd792f5da0eef4f55aaa6c3e0ef1cbbc22c43b970585"
+        "270688feb86868768859e3cd20d7353ba8287c16838afda8b49c0348aec6f31c"
     );
     assert_eq!(
         hash_node_dyn(&Sha256Alg::new(), &cfg, &sub).unwrap(),
@@ -306,7 +306,7 @@ fn spec_vector_empty_and_sub_message_exact_bytes() {
 fn spec_vector_bucket_magic_and_exact_bit_floats() {
     let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
 
-    // Bucket block uses PABB magic and protoarc:v2:bucket domain tag.
+    // Bucket block uses PA3B magic and protoarc:v3:bucket domain tag.
     let mut fields = BTreeMap::new();
     fields.insert(1, OwnedValue::MessageDigest([0x11; 32]));
     let bucket = OwnedNode {
@@ -315,7 +315,7 @@ fn spec_vector_bucket_magic_and_exact_bit_floats() {
         unknown: Vec::new(),
     };
     let bblock = encode_node_block(&bucket, &cfg).unwrap();
-    assert_eq!(&bblock[..4], b"PABB");
+    assert_eq!(&bblock[..4], b"PA3B");
     let bhash = hash_node::<Sha256Hasher>(&bucket, &cfg).unwrap();
     assert_eq!(
         verify_stored_block(TreeHash::sha256(bhash), &bblock, &Sha256Alg::new()),
@@ -435,7 +435,7 @@ fn spec_vector_all_types_chunk_trees_and_multi_algorithm_roots() {
     );
     assert_eq!(decoded.unknown.len(), 1);
 
-    // Multi-algorithm root differs from SHA-256 and encodes its own PABB/PAB3 block.
+    // Multi-algorithm root differs from SHA-256 and encodes its own PA3B/PA3M block.
     let alt_alg = RuleHasherAlg::<AltTestHasher>::new();
     let alt_root = hash_node_dyn(&alt_alg, &cfg_small, &node).unwrap();
     assert_eq!(alt_root.algorithm_id().as_u8(), 2);
@@ -1319,7 +1319,7 @@ impl RuleHasher for CollidingRadixHasher {
     fn finalize(self) -> [u8; 32] {
         // Make Int(10) and Int(20) collide on all 64 radix nibbles (`0x11..11`), while Int(30)
         // diverges at nibble 63 (`0x11..12`), forcing a depth-64 MultiLeaf sibling!
-        if self.prefix_len >= 18 && &self.prefix[..18] == b"protoarc:v2:mapkey" {
+        if self.prefix_len >= 18 && &self.prefix[..18] == b"protoarc:v3:mapkey" {
             let mut out = [0x11u8; 32];
             if self.prefix_len >= 20 && self.prefix[19] == 30 {
                 out[31] = 0x12;
@@ -1746,5 +1746,536 @@ fn t2_f02_05_rejects_mismatched_child_tree_hash_algorithm_and_accepts_matching()
     assert_eq!(
         verify_and_update_root_sha256(h_sha, &bad_witness, &cfg),
         Err(RuleError::InvalidAlgorithmId(2))
+    );
+}
+
+// ── Format v3 list collections (core/E5.0.2, E5.A3 (e)) ─────────────────────
+//
+// The hex below was first computed by an independent Python implementation of `SPEC.md`
+// §4.3 (tags, chunking, grouping, root), which is not checked in. So that the vectors can be
+// checked here, `spec_list` re-derives every pinned list digest from the SPEC preimages with
+// `sha2` alone, sharing no code with this crate (no `CollectionShape`, no `ListBuilder`).
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn int32_list(n: i32) -> OwnedNode {
+    OwnedNode {
+        kind: NodeKind::Message,
+        fields: BTreeMap::from([(
+            1,
+            OwnedValue::Repeated(
+                (0..n)
+                    .map(|i| OwnedValue::Scalar(Scalar::Int32(i)))
+                    .collect(),
+            ),
+        )]),
+        unknown: Vec::new(),
+    }
+}
+
+#[test]
+fn spec_vector_v3_list_tags_name_the_threshold_and_chunk_size() {
+    use protoarc_rule::{
+        COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, TAG_LIST_CHUNK, TAG_LIST_NODE, TAG_LIST_ROOT,
+    };
+    assert_eq!(COLLECTION_THRESHOLD, 16);
+    assert_eq!(COLLECTION_CHUNK_SIZE, 16);
+    let root = core::str::from_utf8(TAG_LIST_ROOT).unwrap();
+    assert_eq!(
+        root,
+        format!("protoarc:v3:list:t{COLLECTION_THRESHOLD}:c{COLLECTION_CHUNK_SIZE}")
+    );
+    let chunk = core::str::from_utf8(TAG_LIST_CHUNK).unwrap();
+    assert_eq!(
+        chunk,
+        format!("protoarc:v3:list:chunk:c{COLLECTION_CHUNK_SIZE}")
+    );
+    assert_eq!(TAG_LIST_NODE, b"protoarc:v3:list:node");
+
+    let spec = include_str!("../SPEC.md");
+    for needle in [
+        "protoarc:v3:list:t16:c16",
+        "protoarc:v3:list:node",
+        "protoarc:v3:list:chunk:c16",
+        "`COLLECTION_THRESHOLD` = 16",
+        "`COLLECTION_CHUNK_SIZE` = 16",
+    ] {
+        assert!(spec.contains(needle), "SPEC.md states {needle}");
+    }
+}
+
+#[test]
+fn spec_vector_v3_inline_list_at_the_threshold() {
+    let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
+    let node = int32_list(16);
+    let block = encode_node_block(&node, &cfg).unwrap();
+    assert_eq!(
+        to_hex(&block),
+        "5041334d01010e100200000000020100000002020000000203000000020400000002050000000206000000020700000002080000000209000000020a000000020b000000020c000000020d000000020e000000020f00000000"
+    );
+    let h = hash_node::<Sha256Hasher>(&node, &cfg).unwrap();
+    assert_eq!(
+        to_hex(&h),
+        "376207c0293a064754733dd920cad1a93e4b802fdae62617df451b27f76c6011"
+    );
+    assert_eq!(
+        verify_stored_block(TreeHash::sha256(h), &block, &Sha256Alg::new()),
+        Ok(NodeKind::Message)
+    );
+}
+
+#[test]
+fn spec_vector_v3_collection_list_of_scalars() {
+    use protoarc_rule::{LeafKind, collection_levels_dyn, encode_list_chunk_dyn};
+    let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
+    let node = int32_list(17);
+    let block = encode_node_block(&node, &cfg).unwrap();
+    assert_eq!(
+        to_hex(&block),
+        "5041334d0101101147e0eafde2bb632c294561ce053cf20519dec56f8807d0267aec41c86fb0dae900"
+    );
+    let h = hash_node::<Sha256Hasher>(&node, &cfg).unwrap();
+    assert_eq!(
+        to_hex(&h),
+        "c0cc8d9aaa260860fcfb6dab93e0abc2c31a829509b8012591051a0f2fc71fa4"
+    );
+    assert_eq!(
+        hash_node_dyn(&Sha256Alg::new(), &cfg, &node).unwrap(),
+        TreeHash::sha256(h)
+    );
+    assert_eq!(
+        decode_node_block(&block, Some(64)).unwrap().fields.get(&1),
+        Some(&DecodedValue::Collection {
+            len: 17,
+            digest: unhex("47e0eafde2bb632c294561ce053cf20519dec56f8807d0267aec41c86fb0dae9")
+                .try_into()
+                .unwrap(),
+        })
+    );
+
+    let OwnedValue::Repeated(items) = &node.fields[&1] else {
+        unreachable!()
+    };
+    let alg = Sha256Alg::new();
+    let levels = collection_levels_dyn(&alg, &cfg, &OwnedRepeated(items)).unwrap();
+    assert_eq!(levels.shape().kind, LeafKind::Values);
+    assert_eq!(
+        to_hex(levels.root().as_bytes()),
+        "47e0eafde2bb632c294561ce053cf20519dec56f8807d0267aec41c86fb0dae9"
+    );
+    assert_eq!(
+        to_hex(&protoarc_rule::encode_list_root_block(
+            LeafKind::Values,
+            17,
+            &levels.inner_root()
+        )),
+        "504133430211f9833f499a41af66c955317410d590ecacc4cfb82a656d82addc76dc75fbd3e4"
+    );
+    let (chunk_hash, chunk_block) =
+        encode_list_chunk_dyn(&alg, &cfg, &OwnedRepeated(&items[16..])).unwrap();
+    assert_eq!(to_hex(&chunk_block), "50413353010210000000");
+    assert_eq!(
+        to_hex(chunk_hash.as_bytes()),
+        "1aa12e0e0fab4629bab051d0790a03c145767115cea404542717a14eace91acb"
+    );
+    assert_eq!(levels.leaves()[1], chunk_hash);
+}
+
+#[test]
+fn spec_vector_v3_collection_list_of_messages() {
+    use protoarc_rule::{LeafKind, collection_levels_dyn};
+    let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
+    let node = OwnedNode {
+        kind: NodeKind::Message,
+        fields: BTreeMap::from([(
+            1,
+            OwnedValue::Repeated(
+                (0..17u8)
+                    .map(|i| OwnedValue::MessageDigest([i; 32]))
+                    .collect(),
+            ),
+        )]),
+        unknown: Vec::new(),
+    };
+    let block = encode_node_block(&node, &cfg).unwrap();
+    assert_eq!(
+        to_hex(&block),
+        "5041334d01011011699af0dff19ca4a0faccb1869029560f1601131c6fd8971d7c43f912e38b843a00"
+    );
+    let h = hash_node::<Sha256Hasher>(&node, &cfg).unwrap();
+    assert_eq!(
+        to_hex(&h),
+        "fe05e3451d8ad6080dc529cb863916ecfd626425045d0c999a474630bb0c59a4"
+    );
+    let OwnedValue::Repeated(items) = &node.fields[&1] else {
+        unreachable!()
+    };
+    let levels = collection_levels_dyn(&Sha256Alg::new(), &cfg, &OwnedRepeated(items)).unwrap();
+    assert_eq!(levels.shape().kind, LeafKind::Message);
+    // 17 leaves -> 5 nodes -> 2 nodes -> the inner root.
+    assert_eq!(
+        levels.levels().iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![17, 5, 2, 1]
+    );
+    assert_eq!(
+        to_hex(&protoarc_rule::encode_list_root_block(
+            LeafKind::Message,
+            17,
+            &levels.inner_root()
+        )),
+        "5041334301110cc575e02a34a4dd5a1c0ce2a1f232e41972a7ff7b5556bc87d27429c252141c"
+    );
+}
+
+/// `SPEC.md` §3.1 and §4.3 read directly: element encodings, chunk leaves, the grouping of
+/// four, the list root and a parent holding one list. Written from the SPEC text.
+mod spec_list {
+    use sha2::{Digest as _, Sha256};
+
+    pub const TAG_MESSAGE: &[u8] = b"protoarc:v3:message";
+    pub const TAG_ROOT: &[u8] = b"protoarc:v3:list:t16:c16";
+    pub const TAG_NODE: &[u8] = b"protoarc:v3:list:node";
+    pub const TAG_CHUNK: &[u8] = b"protoarc:v3:list:chunk:c16";
+    pub const TAG_BYTES_ROOT: &[u8] = b"protoarc:v3:bytes";
+    pub const TAG_BYTES_LEAF: &[u8] = b"protoarc:v3:bytes:leaf";
+    pub const TAG_BYTES_NODE: &[u8] = b"protoarc:v3:bytes:node";
+
+    pub fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(byte);
+                return out;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    pub fn h(parts: &[&[u8]]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        for p in parts {
+            hasher.update(p);
+        }
+        hasher.finalize().into()
+    }
+
+    /// `0x02 || i32 LE`.
+    pub fn int32(v: i32) -> Vec<u8> {
+        let mut out = vec![0x02];
+        out.extend_from_slice(&v.to_le_bytes());
+        out
+    }
+
+    /// `0x09 || varint(len) || bytes`, for `bytes` at or below `inline_bytes_threshold`.
+    pub fn bytes_inline(b: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x09];
+        out.extend(varint(b.len() as u64));
+        out.extend_from_slice(b);
+        out
+    }
+
+    /// `0x0B || varint(len) || utf8`.
+    pub fn string_inline(s: &str) -> Vec<u8> {
+        let mut out = vec![0x0B];
+        out.extend(varint(s.len() as u64));
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+
+    /// `0x0A || chunk_tree_root`, for `bytes` above `inline_bytes_threshold` (§4.1).
+    pub fn bytes_tree(b: &[u8], chunk_size: usize, arity: usize) -> Vec<u8> {
+        let mut level: Vec<[u8; 32]> = b
+            .chunks(chunk_size)
+            .map(|c| h(&[TAG_BYTES_LEAF, &varint(c.len() as u64), c]))
+            .collect();
+        while level.len() > 1 {
+            level = level
+                .chunks(arity)
+                .map(|g| h(&[TAG_BYTES_NODE, &varint(g.len() as u64), &g.concat()]))
+                .collect();
+        }
+        let root = h(&[TAG_BYTES_ROOT, &varint(b.len() as u64), &level[0]]);
+        let mut out = vec![0x0A];
+        out.extend_from_slice(&root);
+        out
+    }
+
+    /// `H(TAG_LIST_CHUNK || varint(n) || value{n})`.
+    pub fn chunk_leaf(values: &[Vec<u8>]) -> [u8; 32] {
+        h(&[TAG_CHUNK, &varint(values.len() as u64), &values.concat()])
+    }
+
+    /// Every level of the tree over `leaves`, leaves first, the inner root last.
+    pub fn levels(leaves: Vec<[u8; 32]>) -> Vec<Vec<[u8; 32]>> {
+        let mut out = vec![leaves];
+        while out.last().unwrap().len() > 1 {
+            let next = out
+                .last()
+                .unwrap()
+                .chunks(4)
+                .map(|g| h(&[TAG_NODE, &varint(g.len() as u64), &g.concat()]))
+                .collect();
+            out.push(next);
+        }
+        out
+    }
+
+    /// `H(TAG_LIST_ROOT || leaf_kind || varint(len) || inner_root)`.
+    pub fn list_root(leaf_kind: u8, len: usize, inner: [u8; 32]) -> [u8; 32] {
+        h(&[TAG_ROOT, &[leaf_kind], &varint(len as u64), &inner])
+    }
+
+    pub fn value_leaves(values: &[Vec<u8>]) -> Vec<[u8; 32]> {
+        values.chunks(16).map(chunk_leaf).collect()
+    }
+
+    pub fn value_list_root(values: &[Vec<u8>]) -> [u8; 32] {
+        let levels = levels(value_leaves(values));
+        list_root(2, values.len(), levels.last().unwrap()[0])
+    }
+
+    pub fn message_list_root(digests: &[[u8; 32]]) -> [u8; 32] {
+        let levels = levels(digests.to_vec());
+        list_root(1, digests.len(), levels.last().unwrap()[0])
+    }
+
+    /// The message digest of a node whose only field, `field`, is a list collection.
+    pub fn parent(field: u32, len: usize, root: [u8; 32]) -> [u8; 32] {
+        let mut body = varint(1);
+        body.extend(varint(field as u64));
+        body.push(0x10);
+        body.extend(varint(len as u64));
+        body.extend_from_slice(&root);
+        body.extend(varint(0));
+        h(&[TAG_MESSAGE, &body])
+    }
+}
+
+fn list_node(items: Vec<OwnedValue>) -> OwnedNode {
+    OwnedNode {
+        kind: NodeKind::Message,
+        fields: BTreeMap::from([(1, OwnedValue::Repeated(items))]),
+        unknown: Vec::new(),
+    }
+}
+
+#[test]
+fn spec_vector_v3_lists_rederive_from_the_spec_preimages() {
+    let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
+
+    // 17 int32 values: two chunk leaves under one node.
+    let values: Vec<Vec<u8>> = (0..17).map(spec_list::int32).collect();
+    assert_eq!(
+        to_hex(&spec_list::chunk_leaf(&values[16..])),
+        "1aa12e0e0fab4629bab051d0790a03c145767115cea404542717a14eace91acb"
+    );
+    let root = spec_list::value_list_root(&values);
+    assert_eq!(
+        to_hex(&root),
+        "47e0eafde2bb632c294561ce053cf20519dec56f8807d0267aec41c86fb0dae9"
+    );
+    assert_eq!(
+        to_hex(&spec_list::parent(1, 17, root)),
+        "c0cc8d9aaa260860fcfb6dab93e0abc2c31a829509b8012591051a0f2fc71fa4"
+    );
+
+    // 17 message digests: 17 leaves -> 5 -> 2 -> the inner root.
+    let digests: Vec<[u8; 32]> = (0..17u8).map(|i| [i; 32]).collect();
+    let root = spec_list::message_list_root(&digests);
+    assert_eq!(
+        to_hex(&root),
+        "699af0dff19ca4a0faccb1869029560f1601131c6fd8971d7c43f912e38b843a"
+    );
+    assert_eq!(
+        to_hex(&spec_list::parent(1, 17, root)),
+        "fe05e3451d8ad6080dc529cb863916ecfd626425045d0c999a474630bb0c59a4"
+    );
+
+    // 65 int32 values: five chunk leaves, so level 1 holds a full group and a group of one.
+    let values: Vec<Vec<u8>> = (0..65).map(spec_list::int32).collect();
+    let levels = spec_list::levels(spec_list::value_leaves(&values));
+    assert_eq!(
+        levels.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![5, 2, 1]
+    );
+    let root = spec_list::value_list_root(&values);
+    let node = list_node(
+        (0..65)
+            .map(|i| OwnedValue::Scalar(Scalar::Int32(i)))
+            .collect(),
+    );
+    assert_eq!(
+        hash_node::<Sha256Hasher>(&node, &cfg).unwrap(),
+        spec_list::parent(1, 65, root)
+    );
+    assert_eq!(to_hex(&root), V3_LIST_65_VALUES_ROOT);
+
+    // 257 message digests: 257 -> 65 -> 17 -> 5 -> 2 -> 1, a group of one at every level.
+    let digests: Vec<[u8; 32]> = (0..257u32)
+        .map(|i| spec_list::h(&[&i.to_le_bytes()]))
+        .collect();
+    let levels = spec_list::levels(digests.clone());
+    assert_eq!(
+        levels.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![257, 65, 17, 5, 2, 1]
+    );
+    let root = spec_list::message_list_root(&digests);
+    let node = list_node(
+        digests
+            .iter()
+            .map(|d| OwnedValue::MessageDigest(*d))
+            .collect(),
+    );
+    assert_eq!(
+        hash_node::<Sha256Hasher>(&node, &cfg).unwrap(),
+        spec_list::parent(1, 257, root)
+    );
+    assert_eq!(to_hex(&root), V3_LIST_257_MESSAGES_ROOT);
+
+    // A chunk mixing inline bytes, strings and a chunked bytes value (above the 64-byte
+    // inline threshold, so it enters by its chunk-tree digest, tag 0x0A).
+    let (owned, encoded) = mixed_values();
+    let root = spec_list::value_list_root(&encoded);
+    assert_eq!(
+        hash_node::<Sha256Hasher>(&list_node(owned), &cfg).unwrap(),
+        spec_list::parent(1, encoded.len(), root)
+    );
+    assert_eq!(to_hex(&root), V3_LIST_MIXED_VALUES_ROOT);
+}
+
+const V3_LIST_65_VALUES_ROOT: &str =
+    "4e1c6283eff9848fae86b66e15b1f03c9a9f2bd35e7d15cae710761c2442ae17";
+const V3_LIST_257_MESSAGES_ROOT: &str =
+    "1e862be8f120bae028a17e4617769b93136fe56a8b44f1b80ad6e5298c882c3d";
+const V3_LIST_MIXED_VALUES_ROOT: &str =
+    "d23b6464bb6b3396094094214dd78c4275054ce8a3162ef83eba829a9bfc526a";
+
+/// 17 values: inline bytes, inline strings and one 100-byte value (chunked at 32 bytes).
+fn mixed_values() -> (Vec<OwnedValue>, Vec<Vec<u8>>) {
+    let mut owned = Vec::new();
+    let mut encoded = Vec::new();
+    for i in 0..17u8 {
+        match i % 3 {
+            0 => {
+                owned.push(OwnedValue::Bytes(vec![i; i as usize]));
+                encoded.push(spec_list::bytes_inline(&vec![i; i as usize]));
+            }
+            1 => {
+                let s = format!("s{i}");
+                encoded.push(spec_list::string_inline(&s));
+                owned.push(OwnedValue::String(s));
+            }
+            _ if i == 5 => {
+                let big: Vec<u8> = (0..100u8).collect();
+                encoded.push(spec_list::bytes_tree(&big, 32, 4));
+                owned.push(OwnedValue::Bytes(big));
+            }
+            _ => {
+                owned.push(OwnedValue::Scalar(Scalar::Int32(i as i32)));
+                encoded.push(spec_list::int32(i as i32));
+            }
+        }
+    }
+    (owned, encoded)
+}
+
+/// An element proof assembled from `spec_list`'s digests alone verifies against the
+/// SPEC-derived parent digest: element 40 of 65 int32 values sits at offset 8 of chunk 2,
+/// whose group at level 0 is chunks 0..4 and whose group at level 1 is both nodes.
+#[test]
+fn spec_vector_v3_element_proof_from_the_spec_preimages_verifies() {
+    let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
+    let values: Vec<Vec<u8>> = (0..65).map(spec_list::int32).collect();
+    let levels = spec_list::levels(spec_list::value_leaves(&values));
+    let parent = spec_list::parent(1, 65, spec_list::value_list_root(&values));
+    let sha = |d: [u8; 32]| TreeHash::sha256(d);
+    let int = |i: i32| ProofValue::Scalar(Scalar::Int32(i));
+    let path = protoarc_rule::CollectionPath {
+        kind: protoarc_rule::LeafKind::Values,
+        len: 65,
+        chunk_before: (32..40).map(int).collect(),
+        chunk_after: (41..48).map(int).collect(),
+        levels: vec![
+            protoarc_rule::CollectionLevel {
+                left: vec![sha(levels[0][0]), sha(levels[0][1])],
+                right: vec![sha(levels[0][3])],
+            },
+            protoarc_rule::CollectionLevel {
+                left: vec![],
+                right: vec![sha(levels[1][1])],
+            },
+        ],
+    };
+    let proof = FieldProof {
+        path: FieldPath::new(vec![PathStep::index(1, 40)]),
+        value: int(40),
+        steps: vec![ProofStep {
+            kind: NodeKind::Message,
+            step: PathStep::index(1, 40),
+            sibling_fields: BTreeMap::new(),
+            collection_siblings: CollectionSiblings::Collection(path.clone()),
+            unknown: Vec::new(),
+        }],
+    };
+    assert!(verify_proof(sha(parent), &proof, &cfg));
+
+    // Another value at index 40 does not verify.
+    let mut wrong = proof.clone();
+    wrong.value = int(41);
+    assert!(!verify_proof(sha(parent), &wrong, &cfg));
+}
+
+#[test]
+fn v3_decoder_refuses_an_inline_list_above_the_threshold() {
+    // `0x0E` is only for count <= COLLECTION_THRESHOLD (SPEC.md §3.1); 17 int32 values
+    // inline would be a second digest for a list format v3 commits as a collection.
+    let mut body = vec![0x01, 0x01, 0x0E, 0x11];
+    for i in 0..17 {
+        body.extend(spec_list::int32(i));
+    }
+    body.push(0);
+    assert_eq!(
+        decode_node_body(NodeKind::Message, &body, Some(64)),
+        Err(RuleError::InvalidCollectionShape)
+    );
+    let mut block = b"PA3M".to_vec();
+    block.extend_from_slice(&body);
+    assert_eq!(
+        decode_node_block(&block, Some(64)),
+        Err(RuleError::InvalidCollectionShape)
+    );
+    // Sixteen inline values decode.
+    let mut body = vec![0x01, 0x01, 0x0E, 0x10];
+    for i in 0..16 {
+        body.extend(spec_list::int32(i));
+    }
+    body.push(0);
+    decode_node_body(NodeKind::Message, &body, Some(64)).unwrap();
+}
+
+#[test]
+fn v3_decoder_refuses_a_collection_at_or_below_the_threshold_and_nested_collections() {
+    // A collection value saying it holds 16 elements is not format v3: 16 is inline.
+    let mut body = vec![0x01, 0x01, 0x10, 16];
+    body.extend_from_slice(&[0u8; 32]);
+    body.push(0);
+    assert_eq!(
+        decode_node_body(NodeKind::Message, &body, Some(64)),
+        Err(RuleError::InvalidCollectionShape)
+    );
+    // A collection inside a repeated list is a nested collection.
+    let mut body = vec![0x01, 0x01, 0x0E, 0x01, 0x10, 17];
+    body.extend_from_slice(&[0u8; 32]);
+    body.push(0);
+    assert_eq!(
+        decode_node_body(NodeKind::Message, &body, Some(64)),
+        Err(RuleError::NestedCollection)
     );
 }

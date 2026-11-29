@@ -955,3 +955,176 @@ fn from_wire_protonode_nodeview_matches_root_from_wire_with_custom_chunk_config(
         Some(&DecodedValue::StringInline(text_300))
     );
 }
+
+// ── core/E5.0.2, E5.A3 (b): list collections, tree root == one-pass root ────
+
+const LIST_FIELDS: [(i32, &str); 6] = [
+    (1, "varints"),
+    (2, "fixeds"),
+    (3, "names"),
+    (4, "blobs"),
+    (5, "big_blobs"),
+    (6, "items"),
+];
+
+fn lists_pool() -> DescriptorPool {
+    use field_descriptor_proto::{Label, Type};
+    let item = DescriptorProto {
+        name: Some("Item".into()),
+        field: vec![
+            field("id", 1, Label::LABEL_OPTIONAL, Type::TYPE_UINT64, None),
+            field("name", 2, Label::LABEL_OPTIONAL, Type::TYPE_STRING, None),
+        ],
+        ..Default::default()
+    };
+    let lists = DescriptorProto {
+        name: Some("Lists".into()),
+        field: vec![
+            field("varints", 1, Label::LABEL_REPEATED, Type::TYPE_INT64, None),
+            field("fixeds", 2, Label::LABEL_REPEATED, Type::TYPE_FIXED64, None),
+            field("names", 3, Label::LABEL_REPEATED, Type::TYPE_STRING, None),
+            field("blobs", 4, Label::LABEL_REPEATED, Type::TYPE_BYTES, None),
+            field(
+                "big_blobs",
+                5,
+                Label::LABEL_REPEATED,
+                Type::TYPE_BYTES,
+                None,
+            ),
+            field(
+                "items",
+                6,
+                Label::LABEL_REPEATED,
+                Type::TYPE_MESSAGE,
+                Some(".lists.Item"),
+            ),
+            field("tick", 7, Label::LABEL_OPTIONAL, Type::TYPE_UINT32, None),
+        ],
+        ..Default::default()
+    };
+    let fds = FileDescriptorSet {
+        file: vec![FileDescriptorProto {
+            name: Some("lists.proto".into()),
+            package: Some("lists".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![item, lists],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut pool = DescriptorPool::new();
+    pool.add_file_descriptor_set(fds).unwrap();
+    pool
+}
+
+fn list_item(pool: &DescriptorPool, i: usize) -> DynamicMessage {
+    let mut item = DynamicMessage::new(pool.get_message_by_name("lists.Item").unwrap().clone());
+    item.set_field_by_name("id", Value::U64(i as u64 + 1));
+    item.set_field_by_name("name", Value::String(format!("item-{i}")));
+    item
+}
+
+fn list_values(pool: &DescriptorPool, number: i32, n: usize) -> Vec<Value> {
+    (0..n)
+        .map(|i| match number {
+            1 => Value::I64(i as i64 * 7919 + 1),
+            2 => Value::U64(i as u64 * 31 + 1),
+            3 => Value::String(format!("line {i}")),
+            4 => Value::Bytes(bytes::Bytes::from((i as u32 + 1).to_le_bytes().to_vec())),
+            5 => Value::Bytes(bytes::Bytes::from(vec![(i % 251) as u8 + 1; 300])),
+            _ => Value::Message(list_item(pool, i)),
+        })
+        .collect()
+}
+
+#[test]
+fn list_collections_one_pass_root_equals_tree_root_for_every_element_kind_and_length() {
+    let pool = lists_pool();
+    let desc = pool.get_message_by_name("lists.Lists").unwrap().clone();
+    let sha = Sha256Alg::new();
+    let cfg = provisional_chunk_config();
+    for n in [
+        protoarc_rule::COLLECTION_THRESHOLD,
+        protoarc_rule::COLLECTION_THRESHOLD + 1,
+        10_000,
+    ] {
+        // Each kind alone, then every kind in one message.
+        let mut all = DynamicMessage::new(desc.clone());
+        for (number, name) in LIST_FIELDS {
+            let values = list_values(&pool, number, n);
+            let mut one = DynamicMessage::new(desc.clone());
+            one.set_field_by_name(name, Value::List(values.clone()));
+            all.set_field_by_name(name, Value::List(values));
+            let bytes = one.encode_to_vec();
+            let tree = from_wire(&desc, &bytes).unwrap();
+            let one_pass = roots_from_wire(&desc, &bytes, &[&sha], &cfg).unwrap();
+            assert_eq!(one_pass, vec![tree.tree_hash()], "{name} x{n}");
+            let levels = tree.root().list_levels(&sha, number as u32).unwrap();
+            assert_eq!(
+                levels.is_some(),
+                n > protoarc_rule::COLLECTION_THRESHOLD,
+                "{name} x{n}"
+            );
+        }
+        all.set_field_by_name("tick", Value::U32(9));
+        let bytes = all.encode_to_vec();
+        let tree = from_wire(&desc, &bytes).unwrap();
+        assert_eq!(
+            roots_from_wire(&desc, &bytes, &[&sha], &cfg).unwrap(),
+            vec![tree.tree_hash()],
+            "all kinds x{n}"
+        );
+    }
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+#[test]
+fn list_collections_from_exact_bytes_with_interleaved_unpacked_elements() {
+    let pool = lists_pool();
+    let desc = pool.get_message_by_name("lists.Lists").unwrap().clone();
+    let sha = Sha256Alg::new();
+    let cfg = provisional_chunk_config();
+    for n in [
+        protoarc_rule::COLLECTION_THRESHOLD,
+        protoarc_rule::COLLECTION_THRESHOLD + 1,
+        300,
+    ] {
+        // The canonical encoding: packed `varints`, then `items`, then `tick`.
+        let mut canonical = DynamicMessage::new(desc.clone());
+        canonical.set_field_by_name("varints", Value::List(list_values(&pool, 1, n)));
+        canonical.set_field_by_name("items", Value::List(list_values(&pool, 6, n)));
+        canonical.set_field_by_name("tick", Value::U32(9));
+        let canonical_root = from_wire(&desc, &canonical.encode_to_vec())
+            .unwrap()
+            .tree_hash();
+
+        // The same message as Exact bytes: each `varints` element unpacked, alternating with
+        // the `items` elements, `tick` in the middle, so neither list's elements are
+        // consecutive.
+        let mut exact = Vec::new();
+        for i in 0..n {
+            exact.push(1 << 3); // field 1, varint
+            put_varint(&mut exact, i as u64 * 7919 + 1);
+            let item = list_item(&pool, i).encode_to_vec();
+            exact.push((6 << 3) | 2);
+            put_varint(&mut exact, item.len() as u64);
+            exact.extend_from_slice(&item);
+            if i == n / 2 {
+                exact.push(7 << 3);
+                put_varint(&mut exact, 9);
+            }
+        }
+        let tree = from_wire(&desc, &exact).unwrap();
+        assert_eq!(tree.tree_hash(), canonical_root, "x{n}: tree root");
+        let one_pass =
+            root_from_wire_with_scheme(&ExactScheme, &desc, &exact, &[&sha], &cfg).unwrap();
+        assert_eq!(one_pass, vec![canonical_root], "x{n}: one-pass root");
+    }
+}

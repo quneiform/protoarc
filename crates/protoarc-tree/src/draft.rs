@@ -82,8 +82,9 @@ impl<'a> ProtoDraft<'a> {
     }
 
     /// A draft that decodes `Cold` child messages from `store` (verified under `alg` with
-    /// `opts`) when an edit or read descends through them. Only message node blocks are
-    /// decoded; chunked `bytes`/`string` values are never read.
+    /// `opts`) when an edit or read descends through them, and cold list collections when an
+    /// edit or read indexes into one or `push` appends to one. Only message node blocks and
+    /// list collection blocks are decoded; chunked `bytes`/`string` values are never read.
     pub fn with_store(
         base: &'a ProtoNode,
         store: &'a dyn BlockStore,
@@ -133,10 +134,12 @@ impl<'a> ProtoDraft<'a> {
     ///
     /// A wildcard or range subscript is refused with [`ArcError::InexactSubscript`].
     pub fn get(&mut self, path: &FieldPath) -> Result<Option<FieldValue>, ArcError> {
-        let (_, parents) = path.steps().split_last().ok_or(ArcError::EmptyPath)?;
+        if path.is_empty() {
+            return Err(ArcError::EmptyPath);
+        }
         require_exact(path)?;
         let current = self.current();
-        let current = self.hot_along(current, parents)?;
+        let current = self.hot_along(current, path.steps())?;
         let value = current.get(path)?.cloned();
         self.current = Some(current);
         Ok(value)
@@ -188,7 +191,19 @@ impl<'a> ProtoDraft<'a> {
             });
         }
         let field_number = last.field_number;
-        let mut items = match self.get(&path)? {
+        let mut current = self.get(&path)?;
+        if let Some(FieldValue::ColdRepeated(cold)) = &current {
+            // Appending needs the list's elements: decode the list collection.
+            let Some(h) = self.hydrator else {
+                return Err(ArcError::ColdList(cold.root().primary()));
+            };
+            let arc = self.current();
+            let cfg = *arc.root().chunk_config();
+            let arc = arc.hydrate_path_with_alg_and_config(&path, h.alg, h.store, &h.opts, cfg)?;
+            current = arc.get(&path)?.cloned();
+            self.current = Some(arc);
+        }
+        let mut items = match current {
             None => Vec::with_capacity(1),
             Some(FieldValue::Repeated(items)) => {
                 let mut v = Vec::with_capacity(items.len() + 1);
@@ -211,10 +226,12 @@ impl<'a> ProtoDraft<'a> {
     }
 
     fn record(&mut self, edit: FieldEdit) -> Result<(), ArcError> {
-        let (_, parents) = edit.path.steps().split_last().ok_or(ArcError::EmptyPath)?;
+        if edit.path.is_empty() {
+            return Err(ArcError::EmptyPath);
+        }
         require_exact(&edit.path)?;
         let current = self.current();
-        let current = self.hot_along(current, parents)?;
+        let current = self.hot_along(current, edit.path.steps())?;
         let before = current.get(&edit.path)?;
         let unchanged = match (&edit.op, before) {
             (EditOp::Remove, None) => !ends_with_index(&edit.path),
@@ -339,14 +356,26 @@ fn is_empty_collection(v: &FieldValue) -> bool {
     }
 }
 
-/// Depth of the first `Cold` message along `steps` in `root`, or `None` when every message
-/// along them is hot (or the walk stops at an absent or non-message value, which the caller's
-/// edit reports itself).
-fn first_cold_message(root: &ProtoNode, steps: &[PathStep]) -> Option<usize> {
+/// Where a walk along an edit's path first meets something `Cold` it must decode.
+enum ColdStop {
+    /// A `Cold` message at this depth that the path descends through.
+    Message(usize),
+    /// A cold list collection at this depth that the path indexes into.
+    List(usize),
+}
+
+/// The first `Cold` thing along `steps` in `root` that the edit at `steps` must decode: a
+/// message it descends through (never the last step's own value), or a list collection it
+/// indexes into (at any step). `None` when there is none, or when the walk stops at an
+/// absent or non-message value, which the caller's edit reports itself.
+fn first_cold(root: &ProtoNode, steps: &[PathStep]) -> Option<ColdStop> {
     let mut node = root;
     for (depth, step) in steps.iter().enumerate() {
         let value = node.get_field(step.field_number)?;
         let selected = match (&step.subscript, value) {
+            (Some(Subscript::Index(_)), FieldValue::ColdRepeated(_)) => {
+                return Some(ColdStop::List(depth));
+            }
             (None, v) => v,
             (Some(Subscript::Index(i)), FieldValue::Repeated(items)) => items.get(*i)?,
             (Some(Subscript::Key(k)), FieldValue::Map(entries)) => entries.get(k)?,
@@ -354,17 +383,21 @@ fn first_cold_message(root: &ProtoNode, steps: &[PathStep]) -> Option<usize> {
             // Every draft entry point refuses these before walking (`require_exact`).
             (Some(Subscript::Wildcard | Subscript::Range(_)), _) => return None,
         };
+        if depth + 1 == steps.len() {
+            return None;
+        }
         match selected {
             FieldValue::Message(NodeRef::Hot(child)) => node = child,
-            FieldValue::Message(NodeRef::Cold(_)) => return Some(depth),
+            FieldValue::Message(NodeRef::Cold(_)) => return Some(ColdStop::Message(depth)),
             _ => return None,
         }
     }
     None
 }
 
-/// Decode every `Cold` message along `steps` from `store`, one at a time. A walk that reaches
-/// a chunked value stops there, so `bytes`/`string` chunks are never read.
+/// Decode every `Cold` message along `steps` (above the last step) and every list collection
+/// they index into, one at a time, from `store`. A walk that reaches a chunked value stops
+/// there, so `bytes`/`string` chunks are never read.
 fn hydrate_messages_along(
     mut arc: ProtoArc,
     steps: &[PathStep],
@@ -372,10 +405,19 @@ fn hydrate_messages_along(
     alg: &dyn HasherAlg,
     opts: &DecodeOptions,
 ) -> Result<ProtoArc, ArcError> {
-    while let Some(depth) = first_cold_message(arc.root(), steps) {
-        let prefix = FieldPath::new(steps[..=depth].to_vec());
+    while let Some(stop) = first_cold(arc.root(), steps) {
+        let prefix = match stop {
+            ColdStop::Message(depth) => steps[..=depth].to_vec(),
+            // The list itself, not the element: a step without its index.
+            ColdStop::List(depth) => {
+                let mut prefix = steps[..depth].to_vec();
+                prefix.push(PathStep::field(steps[depth].field_number));
+                prefix
+            }
+        };
         let cfg = *arc.root().chunk_config();
-        arc = arc.hydrate_path_with_alg_and_config(&prefix, alg, store, opts, cfg)?;
+        arc =
+            arc.hydrate_path_with_alg_and_config(&FieldPath::new(prefix), alg, store, opts, cfg)?;
     }
     Ok(arc)
 }
@@ -387,8 +429,9 @@ impl ProtoArc {
     }
 
     /// [`ProtoArc::fork`] for a tree with `Cold` child messages: before each edit, the
-    /// messages it descends through are decoded from `store` under `alg` and `opts`. Values
-    /// the diff does not touch stay as they are; chunked values are never read.
+    /// messages it descends through and the list collections it indexes into are decoded from
+    /// `store` under `alg` and `opts`. Values the diff does not touch stay as they are; chunked
+    /// values are never read.
     pub fn fork_with_store(
         &self,
         diff: &FieldDiff,
@@ -399,8 +442,10 @@ impl ProtoArc {
         let store = DynStore(store);
         let mut arc = self.clone();
         for edit in diff.edits() {
-            let (_, parents) = edit.path.steps().split_last().ok_or(ArcError::EmptyPath)?;
-            arc = hydrate_messages_along(arc, parents, &store, alg, opts)?;
+            if edit.path.is_empty() {
+                return Err(ArcError::EmptyPath);
+            }
+            arc = hydrate_messages_along(arc, edit.path.steps(), &store, alg, opts)?;
             arc = arc.fork(&FieldDiff::new(vec![edit.clone()]))?;
         }
         Ok(arc)

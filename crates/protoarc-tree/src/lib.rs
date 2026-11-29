@@ -40,12 +40,17 @@ pub use merkle_collection::{
 pub use node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
 pub use path::{FieldMask, FieldPath, IndexRange, PathStep, Subscript, SubscriptKind};
 pub use proof::{
-    CollectionProof, CollectionSiblings, FieldProof, KeyedMapAbsenceProof, KeyedMapInclusionProof,
-    KeyedMapSiblingProof, KeyedMapStep, KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep,
-    ProofValue, UpdateWitness, WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode,
-    WitnessOp, verify_and_update_batch, verify_and_update_keyed_map, verify_and_update_root,
+    CollectionLevel, CollectionPath, CollectionProof, CollectionSiblings, FieldProof,
+    KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
+    KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue, UpdateWitness,
+    WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
+    verify_and_update_batch, verify_and_update_keyed_map, verify_and_update_root,
     verify_collection_proof, verify_keyed_map_absence, verify_keyed_map_inclusion,
     verify_map_field_absence, verify_proof,
+};
+pub use protoarc_rule::{
+    BlockKind, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, CollectionLevels, CollectionShape,
+    LeafKind,
 };
 pub use remote::StoreBackedTree;
 #[cfg(feature = "mmap")]
@@ -56,7 +61,7 @@ pub use store::{
     decode_node_block_with_config, encode_node_block, encode_node_block_with,
 };
 pub use traits::{ColdTree, ProtoTree, ProvableTree, RootedTree, ValueView, WireCodec};
-pub use value::{FieldValue, MapKey, MapKeyRef, Scalar, UnknownField, WireType};
+pub use value::{ColdCollection, FieldValue, MapKey, MapKeyRef, Scalar, UnknownField, WireType};
 
 #[cfg(feature = "mmap-sealed")]
 pub mod sealed;

@@ -99,6 +99,16 @@ pub trait RepeatedView<D> {
         self.len() == 0
     }
     fn visit_items<V: ValueVisitor<D>>(&self, visitor: &mut V) -> Result<(), V::Error>;
+
+    /// The list collection root of this list, already computed, when it has more elements
+    /// than the inline threshold (format v3; see [`crate::collection`]). It plays the part
+    /// `visit_bytes_digest` plays for a chunked `bytes` value: the body encoder writes it
+    /// without visiting the elements. `None` (the default) makes the encoder build the
+    /// collection from [`RepeatedView::visit_items`]. Ignored for a list at or below the
+    /// threshold, which is always encoded inline from its elements.
+    fn collection_digest(&self) -> Option<D> {
+        None
+    }
 }
 
 /// Read-only view over a map field's entries (MUST be visited in strictly ascending uniform [`MapKeyRef`] order).

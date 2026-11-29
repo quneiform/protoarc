@@ -286,14 +286,14 @@ fn decode_node_block_rejects_huge_lengths_and_nested_collections() {
 
     // 1. Huge field_count without backing bytes must return DecodeBlock, not panic/OOM.
     let mut bad_fields = Vec::new();
-    bad_fields.extend_from_slice(b"PAB3");
+    bad_fields.extend_from_slice(b"PA3M");
     bad_fields.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
     let err = decode_node_block(&bad_fields).unwrap_err();
     assert!(matches!(err, ArcError::DecodeBlock(msg) if msg.contains("exceeds remaining bytes")));
 
     // 2. Huge unknown_count must return DecodeBlock, not panic/OOM.
     let mut bad_unknown = Vec::new();
-    bad_unknown.extend_from_slice(b"PAB3");
+    bad_unknown.extend_from_slice(b"PA3M");
     bad_unknown.push(0x00); // c = 0
     bad_unknown.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
     let err = decode_node_block(&bad_unknown).unwrap_err();
@@ -301,7 +301,7 @@ fn decode_node_block_rejects_huge_lengths_and_nested_collections() {
 
     // 3. Nested Repeated values (lists inside lists) are invalid protobuf shapes and rejected.
     let mut nested_list = Vec::new();
-    nested_list.extend_from_slice(b"PAB3");
+    nested_list.extend_from_slice(b"PA3M");
     nested_list.push(0x01); // c = 1
     nested_list.push(0x01); // field_number = 1
     nested_list.push(0x0E); // FieldKindTag::Repeated
@@ -321,7 +321,7 @@ fn decode_options_controls_max_depth_and_trusted_vs_untrusted_while_always_check
 
     // Build a valid compact block with a repeated field (depth 0 = repeated, depth 1 = element).
     let mut rep_block = Vec::new();
-    rep_block.extend_from_slice(b"PAB3");
+    rep_block.extend_from_slice(b"PA3M");
     rep_block.push(0x01); // c = 1
     rep_block.push(0x01); // field_number = 1
     rep_block.push(0x0E); // FieldKindTag::Repeated
@@ -345,7 +345,7 @@ fn decode_options_controls_max_depth_and_trusted_vs_untrusted_while_always_check
 
     // Even in trusted mode, length-vs-buffer validation is ALWAYS enforced.
     let mut bad_len = Vec::new();
-    bad_len.extend_from_slice(b"PAB3");
+    bad_len.extend_from_slice(b"PA3M");
     bad_len.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
     assert!(matches!(
         decode_node_block_with(&bad_len, &DecodeOptions::trusted()),

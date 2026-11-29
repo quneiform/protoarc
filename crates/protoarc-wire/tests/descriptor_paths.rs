@@ -1709,10 +1709,15 @@ fn reads_writes_removals_projection_and_overlap_refuse_inexact_paths() {
 #[test]
 fn buffa_tree_get_and_fork_refuse_inexact_paths() {
     use protoarc_rule::SubscriptKind;
-    use protoarc_tree::{FieldDiff, FieldEdit, FieldValue, ProtoTree};
+    use protoarc_tree::{
+        FieldDiff, FieldEdit, FieldValue, ProtoTree, TreeDesc, provisional_chunk_config,
+    };
     use protoarc_wire::{BuffaBackendError, BuffaTree};
     let pool = acme_pool();
-    let tree = BuffaTree::new(pool.get_message_by_name("acme.Order").unwrap());
+    let tree = BuffaTree::new(
+        pool.get_message_by_name("acme.Order").unwrap(),
+        TreeDesc::sha256(provisional_chunk_config()),
+    );
     let range = IndexRange {
         start: Some(-10),
         end: None,

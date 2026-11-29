@@ -1,5 +1,5 @@
 //! `protoarc-wire` — Descriptor-guided protobuf wire decoding, encoding schemes,
-//! one-pass raw-bytes v2 rooting, `buffa` `MessageView` extensions, descriptor-guided
+//! one-pass raw-bytes v3 rooting, `buffa` `MessageView` extensions, descriptor-guided
 //! field paths over `DynamicMessage`, and `google.protobuf.Any` packing.
 
 pub mod any;

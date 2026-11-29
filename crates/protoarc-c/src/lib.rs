@@ -1236,6 +1236,16 @@ mod tests {
                     .chunk_size,
                 4096
             );
+            // core/E5.0.2: the same arguments now write a version 2 descriptor (format v3),
+            // ending with the list collection threshold and chunk size.
+            assert_eq!(&out[..5], b"PATD\x02");
+            assert_eq!(
+                &out[len - 2..len],
+                &[
+                    protoarc_tree::COLLECTION_THRESHOLD as u8,
+                    protoarc_tree::COLLECTION_CHUNK_SIZE as u8
+                ]
+            );
 
             let mut view = std::ptr::null_mut();
             assert_eq!(

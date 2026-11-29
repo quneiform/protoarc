@@ -56,6 +56,16 @@ pub enum RuleError {
     WitnessMismatch,
     /// Invalid collection root arguments (e.g. `len == 0` with `Some(root)` or `len > 0` with `None`).
     InvalidCollectionRoot,
+    /// A stored block of another commitment format, recognised by its magic (format v2's
+    /// `PAB3`, `PABB`, `PABL`, `PABN` and `PABR`). This reader reads format v3.
+    UnsupportedFormatVersion { version: u8 },
+    /// A list above the inline threshold holds both message and non-message elements, which
+    /// a list collection cannot commit (its leaves are either messages or value chunks).
+    MixedCollection,
+    /// A list collection block, proof or length disagrees with the shape that its length and
+    /// leaf kind fix (child counts, sibling counts, chunk sizes, or a length at or below the
+    /// inline threshold).
+    InvalidCollectionShape,
 }
 
 impl fmt::Display for RuleError {
@@ -96,6 +106,20 @@ impl fmt::Display for RuleError {
             Self::CountMismatch => write!(f, "encoded element count mismatch"),
             Self::WitnessMismatch => write!(f, "update witness failed verification"),
             Self::InvalidCollectionRoot => write!(f, "invalid collection root len/hash pair"),
+            Self::UnsupportedFormatVersion { version } => write!(
+                f,
+                "block is commitment format v{version} (read from its magic); this reader reads format v3"
+            ),
+            Self::MixedCollection => write!(
+                f,
+                "a list collection holds either messages or non-message values, not both"
+            ),
+            Self::InvalidCollectionShape => {
+                write!(
+                    f,
+                    "list collection does not match the shape its length fixes"
+                )
+            }
         }
     }
 }

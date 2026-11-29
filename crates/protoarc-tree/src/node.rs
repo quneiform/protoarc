@@ -4,10 +4,12 @@ use std::sync::{Arc, OnceLock, RwLock};
 use thiserror::Error;
 
 use protoarc_rule::{
-    AlgorithmId, ChunkTreeConfig, FieldProof, FieldVisitor, HasherAlg, MapEntryVisitor, MapKey,
-    MapView, NodeKind, NodeView, RepeatedView, RuleError, Sha256Alg, SubscriptKind, TreeHash,
-    UnknownField, UnknownVisitor, UpdateWitness, ValueVisitor, WitnessNode,
-    hash_bytes_chunk_tree_dyn, hash_node_dyn, hash_string_chunk_tree_dyn,
+    AlgorithmId, COLLECTION_THRESHOLD, ChunkTreeConfig, CollectionLevels, FieldProof, FieldVisitor,
+    HasherAlg, LeafKind, MapEntryVisitor, MapKey, MapView, NodeKind, NodeView, RepeatedView,
+    RuleError, Scalar, Sha256Alg, SubscriptKind, TreeHash, UnknownField, UnknownVisitor,
+    UpdateWitness, ValueVisitor, WitnessNode, collection_levels_dyn, encode_list_chunk_dyn,
+    encode_node_block_with as rule_encode_node_block_with, hash_bytes_chunk_tree_dyn,
+    hash_node_dyn, hash_string_chunk_tree_dyn,
 };
 
 use crate::diff::{EditOp, FieldDiff};
@@ -16,9 +18,9 @@ use crate::path::{FieldMask, FieldPath, MaskDescent, PathStep, Subscript};
 use crate::proof::{prove_map_field_absence, prove_path, witness_for_batch, witness_for_update};
 use crate::store::{
     BlockStore, DecodeOptions, dehydrate_node_with, hydrate_bytes_from_store,
-    hydrate_string_from_store, load_node_with_alg_and_config,
+    hydrate_list_from_store, hydrate_string_from_store, load_node_with_alg_and_config,
 };
-use crate::value::FieldValue;
+use crate::value::{ColdCollection, FieldValue};
 
 /// Errors returned by `ProtoArc`, `MerkleCollection`, and `MerkleMap` operations.
 #[non_exhaustive]
@@ -30,6 +32,9 @@ pub enum ArcError {
     ColdNode(TreeHash),
     #[error("cannot read cold bytes {0} without hydration")]
     ColdBytes(TreeHash),
+    /// An element read or edit reached a list collection that is still `Cold`.
+    #[error("cannot read an element of cold list collection {0} without hydration")]
+    ColdList(TreeHash),
     #[error("missing hash for algorithm {algorithm}")]
     MissingAlgorithmHash { algorithm: AlgorithmId },
     #[error("empty cold reference")]
@@ -321,12 +326,25 @@ struct AlgCacheEntry {
     leaf_digests: Option<Arc<BTreeMap<u32, TreeHash>>>,
 }
 
+/// The list collection digests of one field before a fork, by algorithm, with the elements
+/// they were computed over.
+type ListSeed = (
+    Arc<[FieldValue]>,
+    BTreeMap<AlgorithmId, Arc<CollectionLevels>>,
+);
+
 #[derive(Debug, Default)]
 struct NodeHashCache {
     sha256: OnceLock<AlgCacheEntry>,
     extra: RwLock<BTreeMap<AlgorithmId, AlgCacheEntry>>,
     /// Seeded leaf digests copied from an ancestor during `fork` for pointer-equal `Bytes`/`String` fields.
     seed_leaf_digests: BTreeMap<AlgorithmId, Arc<BTreeMap<u32, TreeHash>>>,
+    /// Every digest of each list collection field (a list above the inline threshold), by
+    /// algorithm and field number.
+    lists: RwLock<BTreeMap<(AlgorithmId, u32), Arc<CollectionLevels>>>,
+    /// List collection digests of the node this one was forked from, so a fork re-hashes only
+    /// the leaves that changed and the nodes above them.
+    seed_lists: BTreeMap<u32, ListSeed>,
 }
 
 impl Clone for NodeHashCache {
@@ -340,10 +358,17 @@ impl Clone for NodeHashCache {
             .read()
             .expect("NodeHashCache lock poisoned")
             .clone();
+        let lists = self
+            .lists
+            .read()
+            .expect("NodeHashCache lock poisoned")
+            .clone();
         Self {
             sha256,
             extra: RwLock::new(extra_map),
             seed_leaf_digests: self.seed_leaf_digests.clone(),
+            lists: RwLock::new(lists),
+            seed_lists: self.seed_lists.clone(),
         }
     }
 }
@@ -444,6 +469,29 @@ impl ProtoNode {
                 }
             }
         }
+        let mut seed_lists = BTreeMap::new();
+        if prev.chunk_config == chunk_config {
+            let prev_lists = prev
+                .cache
+                .lists
+                .read()
+                .expect("NodeHashCache lock poisoned");
+            for (&field_number, new_val) in &fields {
+                let (FieldValue::Repeated(_), Some(FieldValue::Repeated(old_items))) =
+                    (new_val, prev.fields.get(&field_number))
+                else {
+                    continue;
+                };
+                let by_alg: BTreeMap<AlgorithmId, Arc<CollectionLevels>> = prev_lists
+                    .iter()
+                    .filter(|((_, f), _)| *f == field_number)
+                    .map(|((alg_id, _), levels)| (*alg_id, Arc::clone(levels)))
+                    .collect();
+                if !by_alg.is_empty() {
+                    seed_lists.insert(field_number, (Arc::clone(old_items), by_alg));
+                }
+            }
+        }
         Self {
             kind,
             chunk_config,
@@ -453,6 +501,8 @@ impl ProtoNode {
                 sha256: OnceLock::new(),
                 extra: RwLock::new(BTreeMap::new()),
                 seed_leaf_digests,
+                lists: RwLock::new(BTreeMap::new()),
+                seed_lists,
             },
         }
     }
@@ -530,29 +580,9 @@ impl ProtoNode {
             return Ok(entry.node_hash);
         }
 
-        // Pre-resolve child `NodeRef`s and large `Bytes`/`String` leaf digests (reusing seeds).
-        let seed = self.cache.seed_leaf_digests.get(&alg_id).map(Arc::as_ref);
-        let mut leaf_digests = BTreeMap::new();
-        let mut child_hashes = BTreeMap::new();
-
-        for (&field_number, val) in &self.fields {
-            self.resolve_value_for_alg(
-                field_number,
-                val,
-                alg,
-                seed,
-                &mut leaf_digests,
-                &mut child_hashes,
-            )?;
-        }
-
-        let view = ProtoNodeView {
-            node: self,
-            alg,
-            leaf_digests: &leaf_digests,
-            child_hashes: &child_hashes,
-        };
-        let node_hash = hash_node_dyn(alg, &self.chunk_config, &view)?;
+        let parts = self.resolve_parts(alg)?;
+        let node_hash = hash_node_dyn(alg, &self.chunk_config, &parts.view(self, alg))?;
+        let leaf_digests = parts.leaf_digests;
         let entry = AlgCacheEntry {
             node_hash,
             leaf_digests: if leaf_digests.is_empty() {
@@ -575,83 +605,211 @@ impl ProtoNode {
         Ok(node_hash)
     }
 
-    fn resolve_value_for_alg(
-        &self,
-        field_number: u32,
-        val: &FieldValue,
-        alg: &dyn HasherAlg,
-        seed: Option<&BTreeMap<u32, TreeHash>>,
-        leaf_digests: &mut BTreeMap<u32, TreeHash>,
-        child_hashes: &mut BTreeMap<usize, TreeHash>,
-    ) -> Result<(), ArcError> {
+    /// Resolve, under `alg`, every digest this node's body holds by reference: large
+    /// `bytes`/`string` values (reusing cached and seeded digests), child messages and list
+    /// collections.
+    fn resolve_parts(&self, alg: &dyn HasherAlg) -> Result<ResolvedParts, ArcError> {
         let alg_id = alg.algorithm_id();
-        match val {
-            FieldValue::Scalar(_) => {}
-            FieldValue::Bytes(b) => {
-                if b.len() > self.chunk_config.inline_bytes_threshold {
-                    let h = seed
-                        .and_then(|s| s.get(&field_number).copied())
-                        .unwrap_or_else(|| {
-                            hash_bytes_chunk_tree_dyn(alg, b, &self.chunk_config)
-                                .expect("valid chunk_config")
-                        });
-                    leaf_digests.insert(field_number, h);
-                }
-            }
-            FieldValue::ColdBytes(cold) => {
-                let h = cold
-                    .get(alg_id)
-                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
-                leaf_digests.insert(field_number, h);
-            }
-            FieldValue::String(s) => {
-                if s.len() > self.chunk_config.inline_bytes_threshold {
-                    let h = seed
-                        .and_then(|m| m.get(&field_number).copied())
-                        .unwrap_or_else(|| {
-                            hash_string_chunk_tree_dyn(alg, s, &self.chunk_config)
-                                .expect("valid chunk_config")
-                        });
-                    leaf_digests.insert(field_number, h);
-                }
-            }
-            FieldValue::ColdString(cold) => {
-                let h = cold
-                    .get(alg_id)
-                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
-                leaf_digests.insert(field_number, h);
-            }
-            FieldValue::Message(nref) => {
-                let ptr_key = (nref as *const NodeRef) as usize;
-                let h = nref.hash_for(alg)?;
-                child_hashes.insert(ptr_key, h);
-            }
-            FieldValue::Repeated(items) => {
-                for item in items.iter() {
-                    if let FieldValue::Message(nref) = item {
-                        let ptr_key = (nref as *const NodeRef) as usize;
-                        child_hashes.insert(ptr_key, nref.hash_for(alg)?);
-                    } else if let FieldValue::ColdBytes(cold) | FieldValue::ColdString(cold) = item
-                        && cold.get(alg_id).is_none()
-                    {
-                        return Err(ArcError::MissingAlgorithmHash { algorithm: alg_id });
+        let seed = self.cache.seed_leaf_digests.get(&alg_id).map(Arc::as_ref);
+        let mut parts = ResolvedParts::default();
+        for (&field_number, val) in &self.fields {
+            match val {
+                FieldValue::Scalar(_) => {}
+                FieldValue::Bytes(b) => {
+                    if b.len() > self.chunk_config.inline_bytes_threshold {
+                        let h = match self
+                            .cached_leaf_digest(alg_id, field_number)
+                            .or_else(|| seed.and_then(|s| s.get(&field_number).copied()))
+                        {
+                            Some(h) => h,
+                            None => hash_bytes_chunk_tree_dyn(alg, b, &self.chunk_config)?,
+                        };
+                        parts.leaf_digests.insert(field_number, h);
                     }
                 }
-            }
-            FieldValue::Map(entries) => {
-                for v in entries.values() {
-                    if let FieldValue::Message(nref) = v {
-                        let ptr_key = (nref as *const NodeRef) as usize;
-                        child_hashes.insert(ptr_key, nref.hash_for(alg)?);
-                    } else if let FieldValue::ColdBytes(cold) | FieldValue::ColdString(cold) = v
-                        && cold.get(alg_id).is_none()
-                    {
-                        return Err(ArcError::MissingAlgorithmHash { algorithm: alg_id });
+                FieldValue::String(s) => {
+                    if s.len() > self.chunk_config.inline_bytes_threshold {
+                        let h = match self
+                            .cached_leaf_digest(alg_id, field_number)
+                            .or_else(|| seed.and_then(|m| m.get(&field_number).copied()))
+                        {
+                            Some(h) => h,
+                            None => hash_string_chunk_tree_dyn(alg, s, &self.chunk_config)?,
+                        };
+                        parts.leaf_digests.insert(field_number, h);
+                    }
+                }
+                FieldValue::ColdBytes(cold) | FieldValue::ColdString(cold) => {
+                    let h = cold
+                        .get(alg_id)
+                        .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                    parts.leaf_digests.insert(field_number, h);
+                }
+                FieldValue::Message(nref) => {
+                    let ptr_key = (nref as *const NodeRef) as usize;
+                    parts.child_hashes.insert(ptr_key, nref.hash_for(alg)?);
+                }
+                FieldValue::Repeated(items) if items.len() > COLLECTION_THRESHOLD => {
+                    let levels = self.list_levels_for(alg, field_number, items)?;
+                    parts.lists.insert(field_number, levels.root());
+                }
+                FieldValue::ColdRepeated(cold) => {
+                    let h = cold
+                        .get(alg_id)
+                        .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                    parts.lists.insert(field_number, h);
+                }
+                FieldValue::Repeated(items) => {
+                    for item in items.iter() {
+                        resolve_element(item, alg, &mut parts.child_hashes)?;
+                    }
+                }
+                FieldValue::Map(entries) => {
+                    for v in entries.values() {
+                        resolve_element(v, alg, &mut parts.child_hashes)?;
                     }
                 }
             }
         }
-        Ok(())
+        Ok(parts)
+    }
+
+    /// Encode this node's stored block under `alg`.
+    pub(crate) fn encode_block_with(&self, alg: &dyn HasherAlg) -> Result<Vec<u8>, ArcError> {
+        let parts = self.resolve_parts(alg)?;
+        Ok(rule_encode_node_block_with(
+            alg,
+            &parts.view(self, alg),
+            &self.chunk_config,
+        )?)
+    }
+
+    /// Every digest of the list collection at `field_number` under `alg`, when that field is
+    /// a hot list above the inline threshold. Cached per algorithm; a node made by `fork`
+    /// re-hashes only the leaves that changed and the nodes above them.
+    pub fn list_levels(
+        &self,
+        alg: &dyn HasherAlg,
+        field_number: u32,
+    ) -> Result<Option<Arc<CollectionLevels>>, ArcError> {
+        match self.fields.get(&field_number) {
+            Some(FieldValue::Repeated(items)) if items.len() > COLLECTION_THRESHOLD => {
+                Ok(Some(self.list_levels_for(alg, field_number, items)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn list_levels_for(
+        &self,
+        alg: &dyn HasherAlg,
+        field_number: u32,
+        items: &Arc<[FieldValue]>,
+    ) -> Result<Arc<CollectionLevels>, ArcError> {
+        let alg_id = alg.algorithm_id();
+        let key = (alg_id, field_number);
+        if let Some(levels) = self
+            .cache
+            .lists
+            .read()
+            .expect("NodeHashCache lock poisoned")
+            .get(&key)
+        {
+            return Ok(Arc::clone(levels));
+        }
+        let seeded = self
+            .cache
+            .seed_lists
+            .get(&field_number)
+            .and_then(|(old_items, by_alg)| by_alg.get(&alg_id).map(|l| (old_items, l)))
+            .filter(|(old_items, _)| old_items.len() == items.len());
+        let levels = match seeded {
+            Some((old_items, old)) => self.list_levels_incremental(alg, items, old_items, old)?,
+            None => self.list_levels_full(alg, items)?,
+        };
+        let levels = Arc::new(levels);
+        self.cache
+            .lists
+            .write()
+            .expect("NodeHashCache lock poisoned")
+            .insert(key, Arc::clone(&levels));
+        Ok(levels)
+    }
+
+    fn list_levels_full(
+        &self,
+        alg: &dyn HasherAlg,
+        items: &[FieldValue],
+    ) -> Result<CollectionLevels, ArcError> {
+        let view = ProtoRepeatedView {
+            items,
+            alg,
+            child_hashes: None,
+            digest: None,
+        };
+        Ok(collection_levels_dyn(alg, &self.chunk_config, &view)?)
+    }
+
+    /// The list's digests after a fork kept its length: unchanged leaves are reused
+    /// (message leaves come from each element's own cache), and only the nodes above changed
+    /// leaves are re-hashed.
+    fn list_levels_incremental(
+        &self,
+        alg: &dyn HasherAlg,
+        items: &[FieldValue],
+        old_items: &[FieldValue],
+        old: &CollectionLevels,
+    ) -> Result<CollectionLevels, ArcError> {
+        let shape = old.shape();
+        let mut leaves = Vec::with_capacity(shape.leaf_count());
+        match shape.kind {
+            LeafKind::Message => {
+                for item in items {
+                    let FieldValue::Message(nref) = item else {
+                        // The new list is mixed or of another kind; the full build reports it.
+                        return self.list_levels_full(alg, items);
+                    };
+                    leaves.push(nref.hash_for(alg)?);
+                }
+            }
+            LeafKind::Values => {
+                if items
+                    .iter()
+                    .any(|item| matches!(item, FieldValue::Message(_)))
+                {
+                    // The new list is mixed or all messages; the full build commits or
+                    // refuses it as a fresh node would.
+                    return self.list_levels_full(alg, items);
+                }
+                for leaf in 0..shape.leaf_count() {
+                    let (start, count) = shape.leaf_elements(leaf);
+                    let new = &items[start..start + count];
+                    if same_chunk_encoding(new, &old_items[start..start + count]) {
+                        leaves.push(old.leaves()[leaf]);
+                    } else {
+                        let view = ProtoRepeatedView {
+                            items: new,
+                            alg,
+                            child_hashes: None,
+                            digest: None,
+                        };
+                        let (digest, _) = encode_list_chunk_dyn(alg, &self.chunk_config, &view)?;
+                        leaves.push(digest);
+                    }
+                }
+            }
+        }
+        Ok(old.with_leaves(alg, leaves)?)
+    }
+
+    /// Keep list digests already verified elsewhere (hydration from a store).
+    pub(crate) fn seed_list_levels(&self, field_number: u32, levels: Arc<CollectionLevels>) {
+        let alg_id = levels.root().algorithm_id();
+        self.cache
+            .lists
+            .write()
+            .expect("NodeHashCache lock poisoned")
+            .insert((alg_id, field_number), levels);
     }
 
     pub fn fields(&self) -> &BTreeMap<u32, FieldValue> {
@@ -757,21 +915,44 @@ impl ProtoNode {
         }
         out
     }
+}
 
-    /// Borrow this `ProtoNode` as a [`NodeView`] for the given precomputed [`HasherAlg`] context.
-    pub(crate) fn as_rule_view<'a>(
-        &'a self,
-        alg: &'a dyn HasherAlg,
-        leaf_digests: &'a BTreeMap<u32, TreeHash>,
-        child_hashes: &'a BTreeMap<usize, TreeHash>,
-    ) -> ProtoNodeView<'a> {
+/// Digests a node body holds by reference, resolved under one algorithm.
+#[derive(Default)]
+struct ResolvedParts {
+    leaf_digests: BTreeMap<u32, TreeHash>,
+    child_hashes: BTreeMap<usize, TreeHash>,
+    lists: BTreeMap<u32, TreeHash>,
+}
+
+impl ResolvedParts {
+    fn view<'a>(&'a self, node: &'a ProtoNode, alg: &'a dyn HasherAlg) -> ProtoNodeView<'a> {
         ProtoNodeView {
-            node: self,
+            node,
             alg,
-            leaf_digests,
-            child_hashes,
+            leaf_digests: &self.leaf_digests,
+            child_hashes: &self.child_hashes,
+            lists: &self.lists,
         }
     }
+}
+
+/// Resolve the child message digest of one list element or map value under `alg`.
+fn resolve_element(
+    val: &FieldValue,
+    alg: &dyn HasherAlg,
+    child_hashes: &mut BTreeMap<usize, TreeHash>,
+) -> Result<(), ArcError> {
+    let alg_id = alg.algorithm_id();
+    if let FieldValue::Message(nref) = val {
+        let ptr_key = (nref as *const NodeRef) as usize;
+        child_hashes.insert(ptr_key, nref.hash_for(alg)?);
+    } else if let FieldValue::ColdBytes(cold) | FieldValue::ColdString(cold) = val
+        && cold.get(alg_id).is_none()
+    {
+        return Err(ArcError::MissingAlgorithmHash { algorithm: alg_id });
+    }
+    Ok(())
 }
 
 /// [`NodeView`] implementation over [`ProtoNode`] for any active [`HasherAlg`].
@@ -780,6 +961,8 @@ pub(crate) struct ProtoNodeView<'a> {
     alg: &'a dyn HasherAlg,
     leaf_digests: &'a BTreeMap<u32, TreeHash>,
     child_hashes: &'a BTreeMap<usize, TreeHash>,
+    /// List collection roots, for lists above the inline threshold (hot or cold).
+    lists: &'a BTreeMap<u32, TreeHash>,
 }
 
 impl NodeView<TreeHash> for ProtoNode {
@@ -823,6 +1006,19 @@ impl NodeView<TreeHash> for ProtoNode {
                             items,
                             alg: &sha,
                             child_hashes: None,
+                            digest: None,
+                        },
+                    )?;
+                }
+                FieldValue::ColdRepeated(cold) => {
+                    let digest = cold
+                        .get(AlgorithmId::SHA256)
+                        .ok_or(RuleError::InvalidAlgorithmId(AlgorithmId::SHA256.as_u8()))?;
+                    visitor.visit_repeated(
+                        field_number,
+                        &ColdListView {
+                            len: cold.len(),
+                            digest,
                         },
                     )?;
                 }
@@ -912,6 +1108,21 @@ impl NodeView<TreeHash> for ProtoNodeView<'_> {
                             items,
                             alg: self.alg,
                             child_hashes: Some(self.child_hashes),
+                            digest: self.lists.get(&field_number).copied(),
+                        },
+                    )?;
+                }
+                FieldValue::ColdRepeated(cold) => {
+                    let digest = self
+                        .lists
+                        .get(&field_number)
+                        .copied()
+                        .ok_or(RuleError::InvalidAlgorithmId(0))?;
+                    visitor.visit_repeated(
+                        field_number,
+                        &ColdListView {
+                            len: cold.len(),
+                            digest,
                         },
                     )?;
                 }
@@ -942,10 +1153,32 @@ impl NodeView<TreeHash> for ProtoNodeView<'_> {
     }
 }
 
-struct ProtoRepeatedView<'a> {
-    items: &'a [FieldValue],
-    alg: &'a dyn HasherAlg,
-    child_hashes: Option<&'a BTreeMap<usize, TreeHash>>,
+pub(crate) struct ProtoRepeatedView<'a> {
+    pub(crate) items: &'a [FieldValue],
+    pub(crate) alg: &'a dyn HasherAlg,
+    pub(crate) child_hashes: Option<&'a BTreeMap<usize, TreeHash>>,
+    /// The list collection root, when already computed (lists above the threshold).
+    pub(crate) digest: Option<TreeHash>,
+}
+
+/// A cold list collection, known by its root: the encoder takes the digest as is.
+struct ColdListView {
+    len: usize,
+    digest: TreeHash,
+}
+
+impl RepeatedView<TreeHash> for ColdListView {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn visit_items<V: ValueVisitor<TreeHash>>(&self, _visitor: &mut V) -> Result<(), V::Error> {
+        Err(RuleError::InvalidCollectionShape.into())
+    }
+
+    fn collection_digest(&self) -> Option<TreeHash> {
+        Some(self.digest)
+    }
 }
 
 struct ProtoMapView<'a> {
@@ -964,6 +1197,10 @@ impl RepeatedView<TreeHash> for ProtoRepeatedView<'_> {
             visit_tree_value(item, self.alg, self.child_hashes, visitor)?;
         }
         Ok(())
+    }
+
+    fn collection_digest(&self) -> Option<TreeHash> {
+        self.digest
     }
 }
 
@@ -1015,7 +1252,9 @@ fn visit_tree_value<V: ValueVisitor<TreeHash>>(
             };
             visitor.visit_message_digest(h)
         }
-        FieldValue::Repeated(_) | FieldValue::Map(_) => Err(RuleError::NestedCollection.into()),
+        FieldValue::Repeated(_) | FieldValue::Map(_) | FieldValue::ColdRepeated(_) => {
+            Err(RuleError::NestedCollection.into())
+        }
     }
 }
 
@@ -1361,6 +1600,9 @@ fn get_in_node<'a>(
                 Some(item) => item,
                 None => return Ok(None),
             },
+            FieldValue::ColdRepeated(cold) => {
+                return Err(ArcError::ColdList(cold.root().primary()));
+            }
             _ => {
                 return Err(ArcError::NotRepeated {
                     field_number: head.field_number,
@@ -1435,6 +1677,9 @@ impl ValueDraft {
     }
 
     fn as_repeated_mut(&mut self, field_number: u32) -> Result<&mut Vec<ValueDraft>, ArcError> {
+        if let Self::Ready(FieldValue::ColdRepeated(cold)) = self {
+            return Err(ArcError::ColdList(cold.root().primary()));
+        }
         if let Self::Ready(FieldValue::Repeated(items)) = self {
             let vec = items.iter().cloned().map(ValueDraft::Ready).collect();
             *self = Self::Repeated(vec);
@@ -1751,22 +1996,43 @@ fn hydrate_node_path(
     };
 
     let mut fields = node.fields.clone();
+    let mut hydrated_levels = Vec::new();
     match &head.subscript {
         None => {
-            let hydrated =
+            let (hydrated, levels) =
                 hydrate_value(val, head.field_number, tail, alg, store, opts, chunk_config)?;
+            if let Some(levels) = levels {
+                hydrated_levels.push((head.field_number, levels));
+            }
             fields.insert(head.field_number, hydrated);
         }
         Some(Subscript::Index(idx)) => {
-            let FieldValue::Repeated(items) = val else {
-                return Err(ArcError::NotRepeated {
-                    field_number: head.field_number,
-                });
+            let hydrated_list;
+            let items = match val {
+                FieldValue::Repeated(items) => items,
+                FieldValue::ColdRepeated(cold) => {
+                    let (items, levels) = hydrate_list(cold, alg, store, opts)?;
+                    hydrated_levels.push((head.field_number, levels));
+                    hydrated_list = items;
+                    &hydrated_list
+                }
+                _ => {
+                    return Err(ArcError::NotRepeated {
+                        field_number: head.field_number,
+                    });
+                }
             };
             let Some(item) = items.get(*idx) else {
-                return Ok(Arc::clone(node));
+                fields.insert(head.field_number, FieldValue::Repeated(Arc::clone(items)));
+                return Ok(rebuilt_after_hydration(
+                    node,
+                    fields,
+                    hydrated_levels,
+                    alg,
+                    chunk_config,
+                ));
             };
-            let hydrated_item = hydrate_value(
+            let (hydrated_item, _) = hydrate_value(
                 item,
                 head.field_number,
                 tail,
@@ -1788,7 +2054,7 @@ fn hydrate_node_path(
             let Some(item) = entries.get(k) else {
                 return Ok(Arc::clone(node));
             };
-            let hydrated_item = hydrate_value(
+            let (hydrated_item, _) = hydrate_value(
                 item,
                 head.field_number,
                 tail,
@@ -1806,29 +2072,72 @@ fn hydrate_node_path(
         }
     }
 
+    Ok(rebuilt_after_hydration(
+        node,
+        fields,
+        hydrated_levels,
+        alg,
+        chunk_config,
+    ))
+}
+
+/// `node` with hydrated `fields`, keeping its verified hash and any list digests read while
+/// hydrating.
+fn rebuilt_after_hydration(
+    node: &Arc<ProtoNode>,
+    fields: BTreeMap<u32, FieldValue>,
+    hydrated_levels: Vec<(u32, Arc<CollectionLevels>)>,
+    alg: &dyn HasherAlg,
+    chunk_config: ChunkTreeConfig,
+) -> Arc<ProtoNode> {
     // Hydrating Cold(h) -> Hot(node with hash h) preserves the parent's verified TreeHash for `alg`
     // when `chunk_config` matches `node.chunk_config`.
     let alg_id = alg.algorithm_id();
-    if node.chunk_config == chunk_config
+    let rebuilt = if node.chunk_config == chunk_config
         && let Some(&cached) = node.cached_hashes().get(&alg_id)
     {
-        Ok(Arc::new(ProtoNode::from_parts_unchecked(
+        ProtoNode::from_parts_unchecked(
             node.kind,
             chunk_config,
             cached,
             fields,
             node.unknown.clone(),
             node.cached_leaf_digests_for(alg_id),
-        )))
+        )
     } else {
-        Ok(Arc::new(ProtoNode::new_reusing_cache(
-            node.kind,
-            chunk_config,
-            fields,
-            node.unknown.clone(),
-            node,
-        )))
+        ProtoNode::new_reusing_cache(node.kind, chunk_config, fields, node.unknown.clone(), node)
+    };
+    for (field_number, levels) in hydrated_levels {
+        rebuilt.seed_list_levels(field_number, levels);
     }
+    Arc::new(rebuilt)
+}
+
+/// Whether two runs of chunk elements encode to the same bytes. Derived `PartialEq` treats
+/// `+0.0` and `-0.0` as equal, but the format commits to a float's exact bits, so floats are
+/// compared by bits here.
+fn same_chunk_encoding(a: &[FieldValue], b: &[FieldValue]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (FieldValue::Scalar(Scalar::Float(x)), FieldValue::Scalar(Scalar::Float(y))) => {
+                x.to_bits() == y.to_bits()
+            }
+            (FieldValue::Scalar(Scalar::Double(x)), FieldValue::Scalar(Scalar::Double(y))) => {
+                x.to_bits() == y.to_bits()
+            }
+            (x, y) => x == y,
+        })
+}
+
+/// Load a cold list collection's elements from `store`, verified under `alg`.
+fn hydrate_list(
+    cold: &ColdCollection,
+    alg: &dyn HasherAlg,
+    store: &(impl BlockStore + ?Sized),
+    opts: &DecodeOptions,
+) -> Result<(Arc<[FieldValue]>, Arc<CollectionLevels>), ArcError> {
+    let (items, levels) = hydrate_list_from_store(cold, alg, store, opts)?;
+    Ok((Arc::from(items), Arc::new(levels)))
 }
 
 fn hydrate_value(
@@ -1839,7 +2148,7 @@ fn hydrate_value(
     store: &(impl BlockStore + ?Sized),
     opts: &DecodeOptions,
     chunk_config: ChunkTreeConfig,
-) -> Result<FieldValue, ArcError> {
+) -> Result<(FieldValue, Option<Arc<CollectionLevels>>), ArcError> {
     let alg_id = alg.algorithm_id();
     match val {
         FieldValue::Message(NodeRef::Cold(cold)) => {
@@ -1858,7 +2167,7 @@ fn hydrate_value(
             } else {
                 hydrate_node_path(&loaded, tail, alg, store, opts, chunk_config)?
             };
-            Ok(FieldValue::Message(NodeRef::Hot(child)))
+            Ok((FieldValue::Message(NodeRef::Hot(child)), None))
         }
         FieldValue::Message(NodeRef::Hot(child)) => {
             let updated = if tail.is_empty() {
@@ -1866,7 +2175,7 @@ fn hydrate_value(
             } else {
                 hydrate_node_path(child, tail, alg, store, opts, chunk_config)?
             };
-            Ok(FieldValue::Message(NodeRef::Hot(updated)))
+            Ok((FieldValue::Message(NodeRef::Hot(updated)), None))
         }
         FieldValue::ColdBytes(cold) => {
             if !tail.is_empty() {
@@ -1876,7 +2185,7 @@ fn hydrate_value(
                 .get(alg_id)
                 .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
             let bytes = hydrate_bytes_from_store(target, alg, store, opts)?;
-            Ok(FieldValue::Bytes(bytes))
+            Ok((FieldValue::Bytes(bytes), None))
         }
         FieldValue::ColdString(cold) => {
             if !tail.is_empty() {
@@ -1886,11 +2195,18 @@ fn hydrate_value(
                 .get(alg_id)
                 .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
             let s = hydrate_string_from_store(target, alg, store, opts)?;
-            Ok(FieldValue::String(s))
+            Ok((FieldValue::String(s), None))
+        }
+        FieldValue::ColdRepeated(cold) => {
+            if !tail.is_empty() {
+                return Err(ArcError::NotAMessage { field_number });
+            }
+            let (items, levels) = hydrate_list(cold, alg, store, opts)?;
+            Ok((FieldValue::Repeated(items), Some(levels)))
         }
         other => {
             if tail.is_empty() {
-                Ok(other.clone())
+                Ok((other.clone(), None))
             } else {
                 Err(ArcError::NotAMessage { field_number })
             }

@@ -522,7 +522,7 @@ fn defect_remove_below_absent_parent_is_noop() {
 fn defect_block_decoder_rejects_unsorted_duplicate_fields_and_map_keys() {
     // Duplicate field number (1, 1).
     let mut dup_field = Vec::new();
-    dup_field.extend_from_slice(b"PAB3");
+    dup_field.extend_from_slice(b"PA3M");
     dup_field.push(0x02); // c = 2
     for _ in 0..2 {
         dup_field.push(0x01); // field_number = 1
@@ -537,7 +537,7 @@ fn defect_block_decoder_rejects_unsorted_duplicate_fields_and_map_keys() {
 
     // Descending field numbers (2, 1).
     let mut desc_field = Vec::new();
-    desc_field.extend_from_slice(b"PAB3");
+    desc_field.extend_from_slice(b"PA3M");
     desc_field.push(0x02); // c = 2
     for num in [2u8, 1] {
         desc_field.push(num);
@@ -552,7 +552,7 @@ fn defect_block_decoder_rejects_unsorted_duplicate_fields_and_map_keys() {
 
     // Duplicate/descending map keys (2, 1).
     let mut desc_map = Vec::new();
-    desc_map.extend_from_slice(b"PAB3");
+    desc_map.extend_from_slice(b"PA3M");
     desc_map.push(0x01); // c = 1
     desc_map.push(0x01); // field_number = 1
     desc_map.push(0x0F); // FieldKindTag::Map
@@ -849,7 +849,7 @@ fn property_canonical_accepts_implies_exact_and_fixed_point_under_mutations() {
         .unwrap();
     seeds.push(seed1);
 
-    // Also include a serialized PAB3 block in the seed corpus for block-decoder fuzzing.
+    // Also include a serialized PA3M message block in the seed corpus for block-decoder fuzzing.
     let block_seed = encode_node_block(ProtoArc::empty().root());
     seeds.push(block_seed);
 

@@ -90,7 +90,7 @@ impl MapView<[u8; 32]> for EmptyMap {
 }
 
 #[test]
-fn no_alloc_sub_message_exact_46b_hash_input_and_31b_pab3() {
+fn no_alloc_sub_message_exact_46b_hash_input_and_31b_message_block() {
     let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
     let sub = SubNode {
         x: 7,
@@ -115,10 +115,11 @@ fn no_alloc_sub_message_exact_46b_hash_input_and_31b_pab3() {
     stored[4..4 + 27].copy_from_slice(body);
     assert_eq!(4 + 27, 31);
 
+    // SHA-256(b"protoarc:v3:message" || body): the v3 message tag (core/E5.0.2).
     let expected: [u8; 32] = [
-        0x29, 0xc2, 0xe0, 0x65, 0x8b, 0x22, 0x18, 0x9c, 0x8d, 0xf3, 0xbd, 0x79, 0x2f, 0x5d, 0xa0,
-        0xee, 0xf4, 0xf5, 0x5a, 0xaa, 0x6c, 0x3e, 0x0e, 0xf1, 0xcb, 0xbc, 0x22, 0xc4, 0x3b, 0x97,
-        0x05, 0x85,
+        0x27, 0x06, 0x88, 0xfe, 0xb8, 0x68, 0x68, 0x76, 0x88, 0x59, 0xe3, 0xcd, 0x20, 0xd7, 0x35,
+        0x3b, 0xa8, 0x28, 0x7c, 0x16, 0x83, 0x8a, 0xfd, 0xa8, 0xb4, 0x9c, 0x03, 0x48, 0xae, 0xc6,
+        0xf3, 0x1c,
     ];
     let digest = hash_node::<Sha256Hasher>(&sub, &cfg).unwrap();
     assert_eq!(digest, expected);
@@ -419,6 +420,135 @@ fn no_alloc_rejects_mismatched_child_tree_hash_in_hash_node_and_write_node_body(
             let mut buf = [0u8; 128];
             let mut sink = SliceSink::new(&mut buf);
             assert!(write_node_body::<AltTreeHasher>(&make_good_alt, &cfg, &mut sink).is_ok());
+        }
+    }
+}
+
+/// A list of `n` elements given without allocating: `int32` values or message digests.
+struct NoAllocList {
+    n: usize,
+    messages: bool,
+}
+
+impl RepeatedView<[u8; 32]> for NoAllocList {
+    fn len(&self) -> usize {
+        self.n
+    }
+    fn visit_items<V: protoarc_rule::ValueVisitor<[u8; 32]>>(
+        &self,
+        visitor: &mut V,
+    ) -> Result<(), V::Error> {
+        for i in 0..self.n {
+            if self.messages {
+                let mut d = [0u8; 32];
+                d[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                visitor.visit_message_digest(d)?;
+            } else {
+                visitor.visit_scalar(Scalar::Int32(i as i32))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl NodeView<[u8; 32]> for NoAllocList {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Message
+    }
+    fn field_count(&self) -> usize {
+        1
+    }
+    fn visit_fields<V: FieldVisitor<[u8; 32]>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        visitor.visit_repeated(1, self)
+    }
+    fn unknown_count(&self) -> usize {
+        0
+    }
+    fn visit_unknown<V: UnknownVisitor>(&self, _visitor: &mut V) -> Result<(), V::Error> {
+        Ok(())
+    }
+}
+
+#[test]
+fn no_alloc_list_collection_root_matches_the_spec_vector() {
+    // core/E5.0.2: `{ 1: [int32 0..16] }` is spec vector 8, hashed here by the streaming,
+    // allocation-free list builder.
+    let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
+    let h = hash_node::<Sha256Hasher>(
+        &NoAllocList {
+            n: 17,
+            messages: false,
+        },
+        &cfg,
+    )
+    .unwrap();
+    let expected: [u8; 32] = [
+        0xc0, 0xcc, 0x8d, 0x9a, 0xaa, 0x26, 0x08, 0x60, 0xfc, 0xfb, 0x6d, 0xab, 0x93, 0xe0, 0xab,
+        0xc2, 0xc3, 0x1a, 0x82, 0x95, 0x09, 0xb8, 0x01, 0x25, 0x91, 0x05, 0x1a, 0x0f, 0x2f, 0xc7,
+        0x1f, 0xa4,
+    ];
+    assert_eq!(h, expected);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn streaming_list_builder_matches_level_by_level_build_for_every_shape() {
+    // The streaming reducer (no allocation) and `CollectionLevels` (level by level) must agree
+    // on every shape: full and partial groups at every level.
+    extern crate alloc;
+    use protoarc_rule::{
+        CollectionLevels, CollectionShape, LeafKind, Sha256Alg, collection_levels_dyn,
+    };
+    let cfg = ChunkTreeConfig::new(64, 32, 4).unwrap();
+    let alg = Sha256Alg::new();
+    struct Th<'a>(&'a NoAllocList);
+    impl RepeatedView<TreeHash> for Th<'_> {
+        fn len(&self) -> usize {
+            self.0.n
+        }
+        fn visit_items<V: protoarc_rule::ValueVisitor<TreeHash>>(
+            &self,
+            visitor: &mut V,
+        ) -> Result<(), V::Error> {
+            for i in 0..self.0.n {
+                if self.0.messages {
+                    let mut d = [0u8; 32];
+                    d[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    visitor.visit_message_digest(TreeHash::sha256(d))?;
+                } else {
+                    visitor.visit_scalar(Scalar::Int32(i as i32))?;
+                }
+            }
+            Ok(())
+        }
+    }
+    let sizes = (17..=300).chain([1023, 1024, 1025, 4097, 10_000]);
+    for n in sizes {
+        for messages in [true, false] {
+            let list = NoAllocList { n, messages };
+            let streamed = hash_node::<Sha256Hasher>(&list, &cfg).unwrap();
+            let levels: CollectionLevels = collection_levels_dyn(&alg, &cfg, &Th(&list)).unwrap();
+            let kind = if messages {
+                LeafKind::Message
+            } else {
+                LeafKind::Values
+            };
+            assert_eq!(levels.shape(), CollectionShape::v3(kind, n).unwrap());
+            // Rebuild the parent body around the level-by-level root and compare.
+            let mut body = alloc::vec![1u8, 1, 0x10];
+            let mut v = n as u64;
+            while v >= 0x80 {
+                body.push((v as u8) | 0x80);
+                v >>= 7;
+            }
+            body.push(v as u8);
+            body.extend_from_slice(levels.root().as_bytes());
+            body.push(0);
+            let mut h = sha2::Sha256::new();
+            h.update(NodeKind::Message.domain_tag());
+            h.update(&body);
+            let rebuilt: [u8; 32] = h.finalize().into();
+            assert_eq!(streamed, rebuilt, "n = {n}, messages = {messages}");
         }
     }
 }

@@ -204,7 +204,9 @@ typedef struct ProtoarcValue {
 
 /* Write the descriptor for (algorithm, inline_bytes_threshold, chunk_size, arity) into
    out[0..out_cap] and its length into *out_len. Requires chunk_size >= 1, arity >= 2 and
-   out_cap >= PROTOARC_DESC_MAX_LEN (otherwise PROTOARC_ERR_INVALID_ARG). */
+   out_cap >= PROTOARC_DESC_MAX_LEN (otherwise PROTOARC_ERR_INVALID_ARG). The descriptor is
+   version 2 (commitment format v3) and also records the list collection threshold and chunk
+   size, which are format constants. */
 int32_t protoarc_desc_encode(uint8_t algorithm,
                              uint64_t inline_bytes_threshold,
                              uint64_t chunk_size,
