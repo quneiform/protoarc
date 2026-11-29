@@ -5,9 +5,9 @@ use thiserror::Error;
 
 use protoarc_rule::{
     AlgorithmId, ChunkTreeConfig, FieldProof, FieldVisitor, HasherAlg, MapEntryVisitor, MapKey,
-    MapView, NodeKind, NodeView, RepeatedView, RuleError, Sha256Alg, TreeHash, UnknownField,
-    UnknownVisitor, UpdateWitness, ValueVisitor, WitnessNode, hash_bytes_chunk_tree_dyn,
-    hash_node_dyn, hash_string_chunk_tree_dyn,
+    MapView, NodeKind, NodeView, RepeatedView, RuleError, Sha256Alg, SubscriptKind, TreeHash,
+    UnknownField, UnknownVisitor, UpdateWitness, ValueVisitor, WitnessNode,
+    hash_bytes_chunk_tree_dyn, hash_node_dyn, hash_string_chunk_tree_dyn,
 };
 
 use crate::diff::{EditOp, FieldDiff};
@@ -79,6 +79,34 @@ pub enum ArcError {
     /// `ProtoArc::project` and `project_with` do not take subscripted masks; see their docs.
     #[error("the structural prune does not take a subscript on field {field_number}; use disclose")]
     SubscriptInPrune { field_number: u32 },
+    /// A wildcard or range subscript reached an operation that resolves exactly one target
+    /// (an edit, a draft, a proof, hydration or an element read). Those subscripts are for
+    /// reading through a mask.
+    #[error(
+        "field {field_number}: a {kind} subscript names a set of positions; this operation needs exactly one"
+    )]
+    InexactSubscript {
+        field_number: u32,
+        kind: SubscriptKind,
+    },
+}
+
+impl ArcError {
+    /// The refusal for a wildcard or range `subscript` on `field_number`.
+    pub(crate) fn inexact(field_number: u32, subscript: &Subscript) -> Self {
+        Self::InexactSubscript {
+            field_number,
+            kind: subscript.kind(),
+        }
+    }
+}
+
+/// Refuse `path` when any step names a set of positions (wildcard, range).
+pub(crate) fn require_exact(path: &FieldPath) -> Result<(), ArcError> {
+    match path.first_inexact() {
+        None => Ok(()),
+        Some((field_number, kind)) => Err(ArcError::InexactSubscript { field_number, kind }),
+    }
 }
 
 /// Content-addressed cold reference carrying one [`TreeHash`] per algorithm in use.
@@ -1064,15 +1092,22 @@ impl ProtoArc {
     }
 
     /// `O(depth)` lookup of a `FieldValue` by numbered `FieldPath`.
+    ///
+    /// A wildcard or range subscript is refused with [`ArcError::InexactSubscript`], whether
+    /// or not the fields along the path are present.
     pub fn get(&self, path: &FieldPath) -> Result<Option<&FieldValue>, ArcError> {
         if path.is_empty() {
             return Err(ArcError::EmptyPath);
         }
+        require_exact(path)?;
         get_in_node(&self.root, path.steps())
     }
 
     /// Copy-on-write fork: applies all edits in `diff` as a single batch, rebuilding each touched
     /// node **once** while sharing untouched siblings via `Arc`.
+    ///
+    /// An edit whose path has a wildcard or range subscript is refused with
+    /// [`ArcError::InexactSubscript`].
     pub fn fork(&self, diff: &FieldDiff) -> Result<Self, ArcError> {
         if diff.is_empty() {
             return Ok(self.clone());
@@ -1082,6 +1117,7 @@ impl ProtoArc {
             if edit.path.is_empty() {
                 return Err(ArcError::EmptyPath);
             }
+            require_exact(&edit.path)?;
             draft.apply(edit.path.steps(), &edit.op)?;
         }
         Ok(Self {
@@ -1255,6 +1291,7 @@ impl ProtoArc {
         if path.is_empty() {
             return Err(ArcError::EmptyPath);
         }
+        require_exact(path)?;
         let root = hydrate_node_path(&self.root, path.steps(), alg, store, opts, chunk_config)?;
         Ok(Self { root })
     }
@@ -1270,6 +1307,7 @@ impl ProtoArc {
         path: &FieldPath,
         alg: &dyn HasherAlg,
     ) -> Result<FieldProof<TreeHash>, ArcError> {
+        require_exact(path)?;
         prove_path(&self.root, path, alg)
     }
 
@@ -1280,6 +1318,7 @@ impl ProtoArc {
         target_key: &MapKey,
         alg: &dyn HasherAlg,
     ) -> Result<protoarc_rule::MapFieldAbsenceProof<TreeHash>, ArcError> {
+        require_exact(path_to_map)?;
         prove_map_field_absence(&self.root, path_to_map, target_key, alg)
     }
 
@@ -1290,6 +1329,7 @@ impl ProtoArc {
         op: &EditOp,
         alg: &dyn HasherAlg,
     ) -> Result<UpdateWitness<TreeHash>, ArcError> {
+        require_exact(path)?;
         witness_for_update(&self.root, path, op, alg)
     }
 
@@ -1299,6 +1339,9 @@ impl ProtoArc {
         diff: &FieldDiff,
         alg: &dyn HasherAlg,
     ) -> Result<WitnessNode<TreeHash>, ArcError> {
+        for edit in diff.edits() {
+            require_exact(&edit.path)?;
+        }
         witness_for_batch(&self.root, diff, alg)
     }
 }
@@ -1335,10 +1378,8 @@ fn get_in_node<'a>(
                 });
             }
         },
-        Some(_) => {
-            return Err(ArcError::NotRepeated {
-                field_number: head.field_number,
-            });
+        Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+            return Err(ArcError::inexact(head.field_number, s));
         }
     };
 
@@ -1551,10 +1592,8 @@ impl NodeDraft {
                         self.dirty = true;
                     }
                 }
-                Some(_) => {
-                    return Err(ArcError::NotRepeated {
-                        field_number: head.field_number,
-                    });
+                Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                    return Err(ArcError::inexact(head.field_number, s));
                 }
             }
             return Ok(());
@@ -1621,10 +1660,8 @@ impl NodeDraft {
                     self.dirty = true;
                 }
             }
-            Some(_) => {
-                return Err(ArcError::NotRepeated {
-                    field_number: head.field_number,
-                });
+            Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                return Err(ArcError::inexact(head.field_number, s));
             }
         }
         Ok(())
@@ -1764,10 +1801,8 @@ fn hydrate_node_path(
             map.insert(k.clone(), hydrated_item);
             fields.insert(head.field_number, FieldValue::map(map));
         }
-        Some(_) => {
-            return Err(ArcError::NotRepeated {
-                field_number: head.field_number,
-            });
+        Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+            return Err(ArcError::inexact(head.field_number, s));
         }
     }
 

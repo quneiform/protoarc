@@ -18,14 +18,14 @@ use std::sync::Arc;
 use protoarc_tree::{AlgorithmId, Subscript};
 use protoarc_tree::{
     ArcError, BlockStore, Bytes, ChunkReader, ChunkTreeConfig, ColdView, DecodeOptions,
-    DiffCodecError, FieldDiff, FieldPath, FieldValue, MapKey, PathStep, ProtoArc, ProtoDraft,
-    ProtoNode, ReaderStore, Scalar, Sha256Alg, StoreError, TREE_DESC_MAX_LEN, TreeDesc, TreeHash,
-    ViewBytes, ViewError,
+    DiffCodecError, FieldDiff, FieldPath, FieldValue, IndexRange, MapKey, PathStep, ProtoArc,
+    ProtoDraft, ProtoNode, ReaderStore, Scalar, Sha256Alg, StoreError, TREE_DESC_MAX_LEN, TreeDesc,
+    TreeHash, ViewBytes, ViewError,
 };
 
 // ---- Status codes (mirrors protoarc_c.h) ---------------------------------------------------
 
-pub const PROTOARC_C_ABI_VERSION: u32 = 1;
+pub const PROTOARC_C_ABI_VERSION: u32 = 2;
 
 pub const PROTOARC_OK: i32 = 0;
 pub const PROTOARC_ERR_INVALID_ARG: i32 = -1;
@@ -39,6 +39,7 @@ pub const PROTOARC_ERR_STORE: i32 = -8;
 pub const PROTOARC_ERR_BAD_DIFF: i32 = -9;
 pub const PROTOARC_ERR_BAD_DESC: i32 = -10;
 pub const PROTOARC_ERR_EDIT_REFUSED: i32 = -11;
+pub const PROTOARC_ERR_INEXACT_PATH: i32 = -12;
 pub const PROTOARC_ERR_INTERNAL: i32 = -99;
 
 pub const PROTOARC_SUB_NONE: u32 = 0;
@@ -47,6 +48,8 @@ pub const PROTOARC_SUB_KEY_BOOL: u32 = 2;
 pub const PROTOARC_SUB_KEY_INT: u32 = 3;
 pub const PROTOARC_SUB_KEY_UINT: u32 = 4;
 pub const PROTOARC_SUB_KEY_STRING: u32 = 5;
+pub const PROTOARC_SUB_WILDCARD: u32 = 6;
+pub const PROTOARC_SUB_RANGE: u32 = 7;
 
 pub const PROTOARC_VALUE_BOOL: u32 = 1;
 pub const PROTOARC_VALUE_INT32: u32 = 2;
@@ -100,7 +103,31 @@ pub struct ProtoarcPathStep {
     pub key_int: i64,
     pub key_str: *const c_char,
     pub key_str_len: usize,
+    pub range_start: i64,
+    pub range_end: i64,
+    pub range_has_start: u8,
+    pub range_has_end: u8,
+    pub range_inclusive: u8,
+    pub reserved: [u8; 5],
 }
+
+// The ABI 2 layout of `ProtoarcPathStep`, asserted here and by `_Static_assert` in
+// abi-test/c/a3_fork.c against protoarc_c.h: no implicit padding, 64 bytes on 64-bit targets.
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    let ptr = size_of::<usize>();
+    assert!(offset_of!(ProtoarcPathStep, index) == 8);
+    assert!(offset_of!(ProtoarcPathStep, key_int) == 16);
+    assert!(offset_of!(ProtoarcPathStep, key_str) == 24);
+    assert!(offset_of!(ProtoarcPathStep, key_str_len) == 24 + ptr);
+    assert!(offset_of!(ProtoarcPathStep, range_start) == 24 + 2 * ptr);
+    assert!(offset_of!(ProtoarcPathStep, range_end) == 32 + 2 * ptr);
+    assert!(offset_of!(ProtoarcPathStep, range_has_start) == 40 + 2 * ptr);
+    assert!(offset_of!(ProtoarcPathStep, range_has_end) == 41 + 2 * ptr);
+    assert!(offset_of!(ProtoarcPathStep, range_inclusive) == 42 + 2 * ptr);
+    assert!(offset_of!(ProtoarcPathStep, reserved) == 43 + 2 * ptr);
+    assert!(size_of::<ProtoarcPathStep>() == 48 + 2 * ptr);
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -181,6 +208,7 @@ fn arc_status(e: &ArcError, op: Op) -> i32 {
         // Every view, draft and fork here decodes the cold messages it descends through, so
         // reaching an undecoded one is a protoarc bug.
         ArcError::ColdNode(_) => PROTOARC_ERR_INTERNAL,
+        ArcError::InexactSubscript { .. } => PROTOARC_ERR_INEXACT_PATH,
         // `ArcError` is non-exhaustive: a variant added later reads as a protoarc bug until
         // this mapping names it.
         _ => PROTOARC_ERR_INTERNAL,
@@ -208,6 +236,7 @@ fn view_status(e: &ViewError) -> i32 {
 fn diff_status(e: &DiffCodecError) -> i32 {
     match e {
         DiffCodecError::Arc(a) => arc_status(a, Op::Edit),
+        DiffCodecError::InexactSubscript { .. } => PROTOARC_ERR_INEXACT_PATH,
         _ => PROTOARC_ERR_BAD_DIFF,
     }
 }
@@ -270,8 +299,33 @@ unsafe fn path_arg(path: ProtoarcPath) -> Result<FieldPath, i32> {
                 let k = std::str::from_utf8(b).map_err(|_| PROTOARC_ERR_INVALID_ARG)?;
                 Some(Subscript::Key(MapKey::String(k.to_owned())))
             }
+            PROTOARC_SUB_WILDCARD => Some(Subscript::Wildcard),
+            PROTOARC_SUB_RANGE => {
+                let flag = |b: u8| match b {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    _ => Err(PROTOARC_ERR_INVALID_ARG),
+                };
+                Some(Subscript::Range(IndexRange {
+                    start: flag(s.range_has_start)?.then_some(s.range_start),
+                    end: flag(s.range_has_end)?.then_some(s.range_end),
+                    inclusive: flag(s.range_inclusive)?,
+                }))
+            }
             _ => return Err(PROTOARC_ERR_INVALID_ARG),
         };
+        // The range fields are written 0 on every other kind, as the header says.
+        let range_fields_zero = s.range_start == 0
+            && s.range_end == 0
+            && s.range_has_start == 0
+            && s.range_has_end == 0
+            && s.range_inclusive == 0;
+        if s.subscript != PROTOARC_SUB_RANGE && !range_fields_zero {
+            return Err(PROTOARC_ERR_INVALID_ARG);
+        }
+        if s.reserved != [0u8; 5] {
+            return Err(PROTOARC_ERR_INVALID_ARG);
+        }
         steps.push(PathStep {
             field_number: s.field_number,
             subscript,
@@ -372,6 +426,7 @@ pub extern "C" fn protoarc_status_name(status: i32) -> *const c_char {
         PROTOARC_ERR_BAD_DIFF => b"PROTOARC_ERR_BAD_DIFF\0",
         PROTOARC_ERR_BAD_DESC => b"PROTOARC_ERR_BAD_DESC\0",
         PROTOARC_ERR_EDIT_REFUSED => b"PROTOARC_ERR_EDIT_REFUSED\0",
+        PROTOARC_ERR_INEXACT_PATH => b"PROTOARC_ERR_INEXACT_PATH\0",
         PROTOARC_ERR_INTERNAL => b"PROTOARC_ERR_INTERNAL\0",
         _ => b"PROTOARC_UNKNOWN_STATUS\0",
     };
@@ -1215,6 +1270,12 @@ mod tests {
                 key_int: 0,
                 key_str: std::ptr::null(),
                 key_str_len: 0,
+                range_start: 0,
+                range_end: 0,
+                range_has_start: 0,
+                range_has_end: 0,
+                range_inclusive: 0,
+                reserved: [0; 5],
             };
             let p = ProtoarcPath {
                 steps: &zero,

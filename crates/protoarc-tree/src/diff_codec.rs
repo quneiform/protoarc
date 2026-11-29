@@ -11,6 +11,8 @@
 //! path      := varint step_count (>= 1) | step*
 //! step      := varint field_number (>= 1) | u8 subscript (0 none, 1 index, 2 key)
 //!              | varint index (index) | map_key (key)
+//!              (3 and 4 are reserved for a wildcard and a range, which an edit cannot carry:
+//!              the encoder refuses them and the decoder refuses the tags by name)
 //! map_key   := u8 tag (1 bool, 2 int, 3 uint, 4 string)
 //!              | u8 0/1 | i64 LE | u64 LE | varint len + UTF-8
 //! value     := u8 tag | payload
@@ -37,7 +39,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use protoarc_rule::{AlgorithmId, ChunkTreeConfig, NodeKind, RuleError, TreeHash, varint};
+use protoarc_rule::{
+    AlgorithmId, ChunkTreeConfig, NodeKind, RuleError, SubscriptKind, TreeHash, varint,
+};
 use thiserror::Error;
 
 use crate::diff::{EditOp, FieldDiff, FieldEdit};
@@ -76,8 +80,15 @@ pub enum DiffCodecError {
     BadUtf8,
     #[error("{0} are not in strictly ascending order")]
     NotAscending(&'static str),
-    #[error("path subscript has no field diff encoding")]
-    UnsupportedSubscript,
+    /// A wildcard or range subscript in an edit path. Edits name exactly one target, so these
+    /// have no field diff encoding; tags 3 and 4 are reserved so a decoder names the refusal.
+    #[error(
+        "field {field_number}: a {kind} subscript names a set of positions; an edit needs exactly one"
+    )]
+    InexactSubscript {
+        field_number: u32,
+        kind: SubscriptKind,
+    },
     #[error("{0} kind has no field diff encoding")]
     UnsupportedValue(&'static str),
     #[error("cold reference carries no hash")]
@@ -113,6 +124,10 @@ const OP_SET: u8 = 1;
 const SUB_NONE: u8 = 0;
 const SUB_INDEX: u8 = 1;
 const SUB_KEY: u8 = 2;
+/// Reserved: a wildcard. Never written; a decoder refuses it by name.
+const SUB_WILDCARD_RESERVED: u8 = 3;
+/// Reserved: an index range. Never written; a decoder refuses it by name.
+const SUB_RANGE_RESERVED: u8 = 4;
 
 const KEY_BOOL: u8 = 1;
 const KEY_INT: u8 = 2;
@@ -226,7 +241,12 @@ fn encode_path(out: &mut Vec<u8>, path: &FieldPath) -> Result<(), DiffCodecError
                 out.push(SUB_KEY);
                 encode_map_key(out, k)?;
             }
-            Some(_) => return Err(DiffCodecError::UnsupportedSubscript),
+            Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                return Err(DiffCodecError::InexactSubscript {
+                    field_number: step.field_number,
+                    kind: s.kind(),
+                });
+            }
         }
     }
     Ok(())
@@ -413,6 +433,18 @@ fn decode_path(cur: &mut &[u8]) -> Result<FieldPath, DiffCodecError> {
             SUB_NONE => None,
             SUB_INDEX => Some(Subscript::Index(varint::read_varint_usize(cur)?)),
             SUB_KEY => Some(Subscript::Key(decode_map_key(cur)?)),
+            SUB_WILDCARD_RESERVED => {
+                return Err(DiffCodecError::InexactSubscript {
+                    field_number,
+                    kind: SubscriptKind::Wildcard,
+                });
+            }
+            SUB_RANGE_RESERVED => {
+                return Err(DiffCodecError::InexactSubscript {
+                    field_number,
+                    kind: SubscriptKind::Range,
+                });
+            }
             tag => {
                 return Err(DiffCodecError::UnknownTag {
                     what: "subscript",

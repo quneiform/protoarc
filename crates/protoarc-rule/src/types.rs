@@ -471,14 +471,115 @@ impl UnknownField {
     }
 }
 
-/// Element selector on a repeated or map field, aligned 1-to-1 with
-/// `buf.validate.FieldPathElement.subscript`.
+/// Element selector on a repeated or map field: the in-memory form of the `subscript` oneof of
+/// protoarc's `protoarc.FieldPathElement` (`proto/protoarc/path.proto`).
+///
+/// `Index` and `Key` name exactly one element or entry. `Wildcard` and `Range` name a set of
+/// positions and are for reading (masks); every operation that resolves exactly one target
+/// (Diff edits, drafts, proofs, hydration, element reads) refuses them by name.
+///
+/// The enum is exhaustive on purpose: a new kind breaks every match on it, so each site that
+/// resolves one target has to say what it does with the new kind.
 #[cfg(feature = "alloc")]
-#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Subscript {
+    /// One list position (`index`, field 6).
     Index(usize),
+    /// One map entry (`bool_key` / `int_key` / `uint_key` / `string_key`, fields 7-10).
     Key(MapKey),
+    /// Every element of a list or every entry of a map (`wildcard`, field 11).
+    Wildcard,
+    /// A run of list positions (`range`, field 12).
+    Range(IndexRange),
+}
+
+/// The kind of a [`Subscript`], without its payload; used to name a refused subscript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SubscriptKind {
+    Index,
+    Key,
+    Wildcard,
+    Range,
+}
+
+impl fmt::Display for SubscriptKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Index => "index",
+            Self::Key => "map key",
+            Self::Wildcard => "wildcard",
+            Self::Range => "range",
+        })
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl Subscript {
+    pub fn kind(&self) -> SubscriptKind {
+        match self {
+            Self::Index(_) => SubscriptKind::Index,
+            Self::Key(_) => SubscriptKind::Key,
+            Self::Wildcard => SubscriptKind::Wildcard,
+            Self::Range(_) => SubscriptKind::Range,
+        }
+    }
+
+    /// `true` for a subscript that names exactly one element or entry (`Index`, `Key`).
+    pub fn is_exact(&self) -> bool {
+        match self {
+            Self::Index(_) | Self::Key(_) => true,
+            Self::Wildcard | Self::Range(_) => false,
+        }
+    }
+}
+
+/// Positions of a list of length `len` (`protoarc.IndexRange`).
+///
+/// An absent `start` is 0 and an absent `end` is `len`. A negative `start` or `end` counts from
+/// the end (offset + `len`), as in Python; both are then clamped to `[0, len]`. The range covers
+/// `start` up to `end`, including `end` when `inclusive` is set. A range whose start is at or
+/// past its end after resolution is empty, not an error. Positions always refer to the list as
+/// stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct IndexRange {
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+    pub inclusive: bool,
+}
+
+impl IndexRange {
+    /// The positions this range covers in a list of length `len`, as a half-open range with
+    /// `start <= end <= len`.
+    pub fn resolve(&self, len: usize) -> core::ops::Range<usize> {
+        // i128 holds every i64 offset plus every usize length without overflow.
+        let n = len as i128;
+        let from_end = |v: i64| {
+            let v = i128::from(v);
+            if v < 0 { v + n } else { v }
+        };
+        let start = self.start.map_or(0, from_end).clamp(0, n);
+        let end = match self.end {
+            None => n,
+            Some(e) => (from_end(e) + i128::from(self.inclusive)).clamp(0, n),
+        };
+        let end = end.max(start);
+        // Both are in [0, len] after clamping, so they fit in usize.
+        (start as usize)..(end as usize)
+    }
+}
+
+/// Text form: `2..5`, `2..=4`, `-10..`, `..3`, `..`.
+impl fmt::Display for IndexRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(s) = self.start {
+            write!(f, "{s}")?;
+        }
+        f.write_str(if self.inclusive { "..=" } else { ".." })?;
+        if let Some(e) = self.end {
+            write!(f, "{e}")?;
+        }
+        Ok(())
+    }
 }
 
 /// One step in a protobuf field path: a field number with an optional subscript.
@@ -511,9 +612,32 @@ impl PathStep {
             subscript: Some(Subscript::Key(key.into())),
         }
     }
+
+    pub fn wildcard(field_number: u32) -> Self {
+        Self {
+            field_number,
+            subscript: Some(Subscript::Wildcard),
+        }
+    }
+
+    pub fn range(field_number: u32, range: IndexRange) -> Self {
+        Self {
+            field_number,
+            subscript: Some(Subscript::Range(range)),
+        }
+    }
+
+    /// The kind of this step's subscript when it names a set of positions (wildcard, range).
+    pub fn inexact(&self) -> Option<SubscriptKind> {
+        self.subscript
+            .as_ref()
+            .filter(|s| !s.is_exact())
+            .map(Subscript::kind)
+    }
 }
 
-/// A numbered protobuf field path (mirrors `buf.validate.FieldPath`).
+/// A numbered protobuf field path: the in-memory form of `protoarc.FieldPath`
+/// (`proto/protoarc/path.proto`), which keeps `buf.validate.FieldPath`'s wire numbers.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FieldPath {
@@ -541,15 +665,29 @@ impl FieldPath {
         self.steps.is_empty()
     }
 
+    /// The field number and kind of the first step whose subscript names a set of positions
+    /// (wildcard, range), or `None` when every step names at most one target.
+    pub fn first_inexact(&self) -> Option<(u32, SubscriptKind)> {
+        self.steps
+            .iter()
+            .find_map(|s| s.inexact().map(|k| (s.field_number, k)))
+    }
+
     /// Returns `true` if `self` and `other` overlap — i.e., one is a prefix of the other.
+    ///
+    /// A wildcard or range step overlaps any subscript on the same field: a range cannot be
+    /// resolved without the list's length, so the answer is conservative.
     pub fn overlaps(&self, other: &FieldPath) -> bool {
         for (a, b) in self.steps.iter().zip(other.steps.iter()) {
             if a.field_number != b.field_number {
                 return false;
             }
-            match (&a.subscript, &b.subscript) {
-                (Some(sa), Some(sb)) if sa != sb => return false,
-                _ => {}
+            if let (Some(sa), Some(sb)) = (&a.subscript, &b.subscript)
+                && sa.is_exact()
+                && sb.is_exact()
+                && sa != sb
+            {
+                return false;
             }
         }
         true

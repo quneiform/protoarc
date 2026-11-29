@@ -24,8 +24,8 @@ use protoarc_cel::{
 };
 use protoarc_wire::any::pack_dynamic_any;
 use protoarc_wire::descriptor_path::{
-    CanonicalFieldPath, CanonicalStep, CanonicalSubscript, ElementSubscript, PathElement,
-    PathError, resolve_field_path,
+    CanonicalFieldPath, CanonicalStep, CanonicalSubscript, PathElement, PathError, Subscript,
+    resolve_field_path,
 };
 
 fn field(
@@ -516,7 +516,7 @@ fn int_narrowing_enum_typing_and_object_value_typing() {
     let qty = path(
         "acme.Order",
         vec![
-            PathElement::subscripted(5, ElementSubscript::Index(0)),
+            PathElement::subscripted(5, Subscript::Index(0)),
             PathElement::field(2),
         ],
         &pool,

@@ -40,7 +40,9 @@ extern "C" {
 
 /* The ABI this header describes. A host that loads the library at run time compares it with
    protoarc_abi_version() before calling anything else. */
-#define PROTOARC_C_ABI_VERSION 1u
+/* ABI 2 (core/E5.0.1): PROTOARC_SUB_WILDCARD and PROTOARC_SUB_RANGE, the range fields of
+   ProtoarcPathStep (a layout change), and PROTOARC_ERR_INEXACT_PATH. */
+#define PROTOARC_C_ABI_VERSION 2u
 
 /* The ABI the loaded library implements; equal to PROTOARC_C_ABI_VERSION when the header
    and the library match. */
@@ -72,6 +74,10 @@ uint32_t protoarc_abi_version(void);
 /* The edit cannot apply: an index past the end of a list, a path through a non-message, or a
    value the tree refuses (such as a list nested directly in a list). */
 #define PROTOARC_ERR_EDIT_REFUSED (-11)
+/* A path step names a set of positions (PROTOARC_SUB_WILDCARD or PROTOARC_SUB_RANGE) where the
+   operation needs exactly one target: every read, draft edit and fork here. Wildcards and
+   ranges are for reading through a mask. */
+#define PROTOARC_ERR_INEXACT_PATH (-12)
 /* A bug inside protoarc (including a caught panic, or a state protoarc should never reach). */
 #define PROTOARC_ERR_INTERNAL (-99)
 
@@ -113,6 +119,11 @@ typedef struct ProtoarcAllocator {
 #define PROTOARC_SUB_KEY_INT 3u    /* map entry with signed integer key `key_int` */
 #define PROTOARC_SUB_KEY_UINT 4u   /* map entry with unsigned integer key `index` */
 #define PROTOARC_SUB_KEY_STRING 5u /* map entry with UTF-8 key `key_str`[0..key_str_len] */
+#define PROTOARC_SUB_WILDCARD 6u   /* every element of a list or entry of a map */
+/* List positions range_start up to range_end (including range_end when range_inclusive is 1).
+   An absent start is 0 and an absent end is the list length; a negative bound counts from
+   the end; both are clamped to the list. */
+#define PROTOARC_SUB_RANGE 7u
 
 typedef struct ProtoarcPathStep {
   uint32_t field_number; /* >= 1 */
@@ -121,6 +132,14 @@ typedef struct ProtoarcPathStep {
   int64_t key_int;
   const char* key_str; /* not NUL-terminated; read only during the call */
   size_t key_str_len;
+  /* PROTOARC_SUB_RANGE only; write 0 otherwise (a non-zero value on another kind is
+     PROTOARC_ERR_INVALID_ARG). */
+  int64_t range_start;
+  int64_t range_end;
+  uint8_t range_has_start; /* 0 or 1 */
+  uint8_t range_has_end;   /* 0 or 1 */
+  uint8_t range_inclusive; /* 0 or 1 */
+  uint8_t reserved[5];     /* write 0 */
 } ProtoarcPathStep;
 
 /* A path of len >= 1 steps. The steps are read only during the call. */
@@ -130,12 +149,26 @@ typedef struct ProtoarcPath {
 } ProtoarcPath;
 
 static inline ProtoarcPathStep protoarc_step_field(uint32_t field_number) {
-  ProtoarcPathStep s = {field_number, PROTOARC_SUB_NONE, 0u, 0, NULL, 0u};
+  ProtoarcPathStep s = {field_number, PROTOARC_SUB_NONE, 0u, 0, NULL, 0u, 0, 0, 0u, 0u, 0u, {0u}};
   return s;
 }
 
 static inline ProtoarcPathStep protoarc_step_index(uint32_t field_number, uint64_t index) {
-  ProtoarcPathStep s = {field_number, PROTOARC_SUB_INDEX, index, 0, NULL, 0u};
+  ProtoarcPathStep s = {field_number, PROTOARC_SUB_INDEX, index, 0, NULL, 0u, 0, 0, 0u, 0u, 0u, {0u}};
+  return s;
+}
+
+static inline ProtoarcPathStep protoarc_step_wildcard(uint32_t field_number) {
+  ProtoarcPathStep s = {field_number, PROTOARC_SUB_WILDCARD, 0u, 0, NULL, 0u, 0, 0, 0u, 0u, 0u, {0u}};
+  return s;
+}
+
+/* A range step; pass has_start / has_end as 0 to leave that bound absent. */
+static inline ProtoarcPathStep protoarc_step_range(uint32_t field_number, uint8_t has_start,
+                                                   int64_t start, uint8_t has_end, int64_t end,
+                                                   uint8_t inclusive) {
+  ProtoarcPathStep s = {field_number, PROTOARC_SUB_RANGE, 0u, 0, NULL, 0u,
+                        start, end, has_start, has_end, inclusive, {0u}};
   return s;
 }
 

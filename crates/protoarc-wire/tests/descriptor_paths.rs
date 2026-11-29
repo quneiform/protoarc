@@ -14,15 +14,17 @@ use buffa_descriptor::generated::descriptor::{
 use buffa_reflect::{DescriptorPool, DynamicMessage, MapKey, Value as BuffaValue};
 use buffa_types::google::protobuf::{Any, Duration};
 use bytes::Bytes;
-use protoarc_rule::{FieldPath as StructuralFieldPath, PathStep};
+use protoarc_rule::{
+    FieldPath as StructuralFieldPath, IndexRange, MapKey as RMapKey, PathStep, Subscript,
+};
 use protoarc_wire::any::{
     AnyError, canonical_type_url, pack_dynamic_any, pack_message_any, strip_type_url_prefix,
     unpack_dynamic_any, unpack_message_any,
 };
 use protoarc_wire::descriptor_path::{
-    CanonicalFieldPath, CanonicalMapKey, CanonicalStep, CanonicalSubscript, ElementSubscript,
-    OverlapKind, PathElement, PathError, classify_overlap, dynamic_has_field,
-    field_supports_presence, is_terminal_list_index, path_covers_as_ancestor, project_message,
+    CanonicalFieldPath, CanonicalMapKey, CanonicalStep, CanonicalSubscript, OverlapKind,
+    PathElement, PathError, classify_overlap, dynamic_has_field, field_supports_presence,
+    is_terminal_list_index, parse_field_path, path_covers_as_ancestor, project_message,
     read_at_path, read_for_expr, remove_at_path, resolve_field_path, terminal_field_shape,
     write_at_path,
 };
@@ -296,7 +298,7 @@ fn acme_pool() -> DescriptorPool {
     pool_of(vec![any_file(), file])
 }
 
-fn el(fnum: i32, sub: Option<ElementSubscript>) -> PathElement {
+fn el(fnum: i32, sub: Option<Subscript>) -> PathElement {
     match sub {
         None => PathElement::field(fnum),
         Some(s) => PathElement::subscripted(fnum, s),
@@ -376,8 +378,8 @@ fn resolve_refuses_unknown_schema_empty_name_and_empty_paths() {
     }
     // Index on a non-repeated field, map key on a list.
     for elems in [
-        vec![el(4, Some(ElementSubscript::Index(0)))],
-        vec![el(5, Some(ElementSubscript::StringKey("x".into())))],
+        vec![el(4, Some(Subscript::Index(0)))],
+        vec![el(5, Some(Subscript::Key(RMapKey::String("x".into()))))],
     ] {
         assert!(matches!(
             resolve_field_path(&pool, "acme.Order", &elems, false),
@@ -415,7 +417,7 @@ fn resolve_name_type_key_and_value_cross_checks() {
     let keyed = |kt: FType, vt: FType| PathElement {
         key_type: Some(kt),
         value_type: Some(vt),
-        ..PathElement::subscripted(6, ElementSubscript::StringKey("k".into()))
+        ..PathElement::subscripted(6, Subscript::Key(RMapKey::String("k".into())))
     };
     assert!(
         resolve_field_path(
@@ -444,27 +446,27 @@ fn map_all_key_variants_write_read_and_type_mismatch() {
     let cases = [
         (
             1,
-            ElementSubscript::BoolKey(true),
+            Subscript::Key(RMapKey::Bool(true)),
             MapKey::Bool(true),
             "yes",
         ),
-        (2, ElementSubscript::IntKey(-7), MapKey::I32(-7), "i32"),
+        (2, Subscript::Key(RMapKey::Int(-7)), MapKey::I32(-7), "i32"),
         (
             3,
-            ElementSubscript::IntKey(1_000_000_000_000),
+            Subscript::Key(RMapKey::Int(1_000_000_000_000)),
             MapKey::I64(1_000_000_000_000),
             "i64",
         ),
-        (4, ElementSubscript::UintKey(42), MapKey::U32(42), "u32"),
+        (4, Subscript::Key(RMapKey::Uint(42)), MapKey::U32(42), "u32"),
         (
             5,
-            ElementSubscript::UintKey(u64::MAX),
+            Subscript::Key(RMapKey::Uint(u64::MAX)),
             MapKey::U64(u64::MAX),
             "u64",
         ),
         (
             6,
-            ElementSubscript::StringKey("k".into()),
+            Subscript::Key(RMapKey::String("k".into())),
             MapKey::String("k".into()),
             "str",
         ),
@@ -488,20 +490,20 @@ fn map_all_key_variants_write_read_and_type_mismatch() {
     let absent = resolve(
         &pool,
         "acme.AllKeyMaps",
-        vec![el(1, Some(ElementSubscript::BoolKey(false)))],
+        vec![el(1, Some(Subscript::Key(RMapKey::Bool(false))))],
     );
     assert_eq!(read_at_path(&msg, &absent).unwrap(), None);
 
     // Wrong key variant, i32 and u32 overflow.
     for elems in [
-        vec![el(1, Some(ElementSubscript::StringKey("bad".into())))],
+        vec![el(1, Some(Subscript::Key(RMapKey::String("bad".into()))))],
         vec![el(
             2,
-            Some(ElementSubscript::IntKey(i64::from(i32::MAX) + 1)),
+            Some(Subscript::Key(RMapKey::Int(i64::from(i32::MAX) + 1))),
         )],
         vec![el(
             4,
-            Some(ElementSubscript::UintKey(u64::from(u32::MAX) + 1)),
+            Some(Subscript::Key(RMapKey::Uint(u64::from(u32::MAX) + 1))),
         )],
     ] {
         assert!(matches!(
@@ -517,7 +519,7 @@ fn structural_paths_round_trip_and_narrow_keys() {
     let typed = resolve(
         &pool,
         "acme.AllKeyMaps",
-        vec![el(2, Some(ElementSubscript::IntKey(-7)))],
+        vec![el(2, Some(Subscript::Key(RMapKey::Int(-7))))],
     );
     let structural = typed.to_structural().unwrap();
     assert_eq!(
@@ -530,7 +532,7 @@ fn structural_paths_round_trip_and_narrow_keys() {
     let nested = resolve(
         &pool,
         "acme.Order",
-        vec![el(5, Some(ElementSubscript::Index(3))), el(1, None)],
+        vec![el(5, Some(Subscript::Index(3))), el(1, None)],
     );
     let s = nested.to_structural().unwrap();
     assert_eq!(
@@ -585,10 +587,16 @@ fn overlap_classification_and_ancestor_cover() {
     let p_ship_city = p(vec![el(4, None), el(1, None)]);
     let p_card = p(vec![el(8, None)]);
     let p_bank = p(vec![el(9, None)]);
-    let p_line0 = p(vec![el(5, Some(ElementSubscript::Index(0)))]);
-    let p_line2 = p(vec![el(5, Some(ElementSubscript::Index(2))), el(1, None)]);
-    let p_count_a = p(vec![el(6, Some(ElementSubscript::StringKey("a".into())))]);
-    let p_count_b = p(vec![el(6, Some(ElementSubscript::StringKey("b".into())))]);
+    let p_line0 = p(vec![el(5, Some(Subscript::Index(0)))]);
+    let p_line2 = p(vec![el(5, Some(Subscript::Index(2))), el(1, None)]);
+    let p_count_a = p(vec![el(
+        6,
+        Some(Subscript::Key(RMapKey::String("a".into()))),
+    )]);
+    let p_count_b = p(vec![el(
+        6,
+        Some(Subscript::Key(RMapKey::String("b".into()))),
+    )]);
 
     let k = |a, b, ar, br| classify_overlap(a, b, ar, br, &pool).unwrap();
     assert_eq!(k(&p_id, &p_count, false, false), OverlapKind::Disjoint);
@@ -666,7 +674,7 @@ fn repeated_index_valid_out_of_range_and_remove() {
     let oob = resolve(
         &pool,
         "acme.Order",
-        vec![el(5, Some(ElementSubscript::Index(5))), el(1, None)],
+        vec![el(5, Some(Subscript::Index(5))), el(1, None)],
     );
     assert_eq!(
         write_at_path(&mut order, &oob, BuffaValue::String("Z".into())).unwrap_err(),
@@ -680,11 +688,7 @@ fn repeated_index_valid_out_of_range_and_remove() {
     assert_eq!(
         remove_at_path(
             &mut order,
-            &resolve(
-                &pool,
-                "acme.Order",
-                vec![el(5, Some(ElementSubscript::Index(2)))]
-            )
+            &resolve(&pool, "acme.Order", vec![el(5, Some(Subscript::Index(2)))])
         )
         .unwrap_err(),
         PathError::IndexOutOfRange { index: 2, len: 2 }
@@ -693,22 +697,18 @@ fn repeated_index_valid_out_of_range_and_remove() {
     let sku1 = resolve(
         &pool,
         "acme.Order",
-        vec![el(5, Some(ElementSubscript::Index(1))), el(1, None)],
+        vec![el(5, Some(Subscript::Index(1))), el(1, None)],
     );
     write_at_path(&mut order, &sku1, BuffaValue::String("B2".into())).unwrap();
     remove_at_path(
         &mut order,
-        &resolve(
-            &pool,
-            "acme.Order",
-            vec![el(5, Some(ElementSubscript::Index(0)))],
-        ),
+        &resolve(&pool, "acme.Order", vec![el(5, Some(Subscript::Index(0)))]),
     )
     .unwrap();
     let sku0 = resolve(
         &pool,
         "acme.Order",
-        vec![el(5, Some(ElementSubscript::Index(0))), el(1, None)],
+        vec![el(5, Some(Subscript::Index(0))), el(1, None)],
     );
     assert_eq!(
         read_at_path(&order, &sku0).unwrap(),
@@ -749,7 +749,7 @@ fn oneof_exclusivity_and_sibling_preserved_on_remove() {
     let counts_a = resolve(
         &pool,
         "acme.Order",
-        vec![el(6, Some(ElementSubscript::StringKey("a".into())))],
+        vec![el(6, Some(Subscript::Key(RMapKey::String("a".into()))))],
     );
     write_at_path(&mut order, &counts_a, BuffaValue::I32(3)).unwrap();
     assert_eq!(
@@ -773,7 +773,7 @@ fn terminal_field_shape_reports_map_entry_element_and_value_kinds() {
     let keyed = resolve(
         &pool,
         "acme.Order",
-        vec![el(6, Some(ElementSubscript::StringKey("a".into())))],
+        vec![el(6, Some(Subscript::Key(RMapKey::String("a".into()))))],
     );
     let (_, entry, kind) = terminal_field_shape(&root, &keyed).unwrap();
     assert!(entry.is_none());
@@ -1260,7 +1260,7 @@ fn projection_preserves_indices_and_skips_unset_selections() {
     let sku2 = resolve(
         &pool,
         "acme.Order",
-        vec![el(5, Some(ElementSubscript::Index(2))), el(1, None)],
+        vec![el(5, Some(Subscript::Index(2))), el(1, None)],
     );
     let city = resolve(&pool, "acme.Order", vec![el(4, None), el(1, None)]);
     let projected = project_message(&order, &[sku2.clone(), city.clone()])
@@ -1283,11 +1283,7 @@ fn projection_preserves_indices_and_skips_unset_selections() {
     assert!(!projected.has_field_by_name("id"));
 
     // Selections that hit nothing project to None; other schemas are ignored.
-    let unset = resolve(
-        &pool,
-        "acme.Order",
-        vec![el(5, Some(ElementSubscript::Index(9)))],
-    );
+    let unset = resolve(&pool, "acme.Order", vec![el(5, Some(Subscript::Index(9)))]);
     assert_eq!(project_message(&order, &[unset]).unwrap(), None);
     assert_eq!(
         project_message(&order, &[csteps("acme.Shipping", &[1])]).unwrap(),
@@ -1328,11 +1324,11 @@ fn projection_drops_elements_whose_selected_leaf_is_unset_and_trims_placeholders
         ]),
     )
     .unwrap();
-    let leaf = |idx: u64, fnum: i32| {
+    let leaf = |idx: usize, fnum: i32| {
         resolve(
             &pool,
             "acme.Order",
-            vec![el(5, Some(ElementSubscript::Index(idx))), el(fnum, None)],
+            vec![el(5, Some(Subscript::Index(idx))), el(fnum, None)],
         )
     };
 
@@ -1507,4 +1503,249 @@ fn dynamic_and_generated_any_round_trip_and_refusals() {
             got: "acme.Shipping".into(),
         }
     );
+}
+
+// ---------------------------------------------------------------------------
+// core/E5.0.1, E5.A2 (c): the numbered text form, with wildcards and ranges
+// ---------------------------------------------------------------------------
+
+#[test]
+fn text_form_parses_and_prints_wildcards_and_ranges() {
+    let pool = acme_pool();
+    let range = |start, end, inclusive| {
+        CanonicalSubscript::Range(IndexRange {
+            start,
+            end,
+            inclusive,
+        })
+    };
+    let cases = [
+        ("acme.Order#5[*]", CanonicalSubscript::Wildcard),
+        ("acme.Order#5[2..5]", range(Some(2), Some(5), false)),
+        ("acme.Order#5[2..=4]", range(Some(2), Some(4), true)),
+        ("acme.Order#5[-10..]", range(Some(-10), None, false)),
+        ("acme.Order#5[..3]", range(None, Some(3), false)),
+        ("acme.Order#5[..]", range(None, None, false)),
+        ("acme.Order#10[*]", CanonicalSubscript::Wildcard),
+        ("acme.Order#6[*]", CanonicalSubscript::Wildcard),
+        ("acme.Order#5[2]", CanonicalSubscript::Index(2)),
+        (
+            r#"acme.Order#6["k"]"#,
+            CanonicalSubscript::MapKey(CanonicalMapKey(MapKey::String("k".into()))),
+        ),
+    ];
+    for (text, sub) in cases {
+        let (root, path) = parse_field_path(&pool, text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(root.full_name(), "acme.Order");
+        assert_eq!(path.steps.len(), 1, "{text}");
+        assert_eq!(path.steps[0].subscript.as_ref(), Some(&sub), "{text}");
+        assert_eq!(path.to_string(), text, "{text}: prints back");
+    }
+
+    // Descending through a wildcard or range into the element message.
+    for text in [
+        "acme.Order#5[*]#1",
+        "acme.Order#5[-10..]#2",
+        "acme.Order#4#1",
+    ] {
+        let (_, path) = parse_field_path(&pool, text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(path.to_string(), text);
+    }
+    // A bare schema is the whole message.
+    let (_, whole) = parse_field_path(&pool, "acme.Order").unwrap();
+    assert!(whole.steps.is_empty());
+}
+
+#[test]
+fn text_form_map_keys_print_and_parse_by_key_kind() {
+    let pool = acme_pool();
+    for text in [
+        "acme.AllKeyMaps#1[true]",
+        "acme.AllKeyMaps#2[-7]",
+        "acme.AllKeyMaps#3[1000000000000]",
+        "acme.AllKeyMaps#4[42u]",
+        "acme.AllKeyMaps#5[18446744073709551615u]",
+        r#"acme.AllKeyMaps#6["a \"quoted\" ] key\n"]"#,
+        // ".." and "..=" inside a string key are part of the key, not a range.
+        r#"acme.AllKeyMaps#6["a..b"]"#,
+        r#"acme.AllKeyMaps#6["..="]"#,
+        r#"acme.AllKeyMaps#6[".."]"#,
+        "acme.AllKeyMaps#6[*]",
+    ] {
+        let (_, path) = parse_field_path(&pool, text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(path.to_string(), text);
+    }
+    // An unsigned key is accepted without its `u` suffix too.
+    let (_, path) = parse_field_path(&pool, "acme.AllKeyMaps#4[42]").unwrap();
+    assert_eq!(path.to_string(), "acme.AllKeyMaps#4[42u]");
+}
+
+#[test]
+fn text_form_refuses_wildcards_and_ranges_where_they_do_not_apply() {
+    let pool = acme_pool();
+    for text in [
+        // A wildcard or range on a singular field.
+        "acme.Order#2[*]",
+        "acme.Order#4[*]",
+        "acme.Order#2[1..]",
+        // A range on a map.
+        "acme.Order#6[1..2]",
+        // Malformed text.
+        "acme.Order#5[*",
+        "acme.Order#5[x]",
+        "acme.Order#5[1..y]",
+        // A quoted key on a list.
+        r#"acme.Order#5["1..2"]"#,
+        "#5",
+    ] {
+        assert!(
+            matches!(
+                parse_field_path(&pool, text),
+                Err(PathError::InvalidArgument(_))
+            ),
+            "{text}: {:?}",
+            parse_field_path(&pool, text)
+        );
+    }
+    assert_eq!(
+        parse_field_path(&pool, "acme.Nope#1").unwrap_err(),
+        PathError::UnknownSchema("acme.Nope".into())
+    );
+    // Without '#', the whole text is the schema name.
+    assert_eq!(
+        parse_field_path(&pool, "acme.Order5").unwrap_err(),
+        PathError::UnknownSchema("acme.Order5".into())
+    );
+}
+
+#[test]
+fn resolution_takes_wildcards_and_ranges_from_path_elements() {
+    let pool = acme_pool();
+    let range = IndexRange {
+        start: Some(-10),
+        end: None,
+        inclusive: false,
+    };
+    let path = resolve(
+        &pool,
+        "acme.Order",
+        vec![el(5, Some(Subscript::Range(range))), el(1, None)],
+    );
+    assert_eq!(
+        path.steps[0].subscript,
+        Some(CanonicalSubscript::Range(range))
+    );
+    assert_eq!(
+        path.first_inexact(),
+        Some((5, protoarc_rule::SubscriptKind::Range))
+    );
+    // The structural form carries both kinds unchanged.
+    let structural = path.to_structural().unwrap();
+    assert_eq!(structural.steps()[0], PathStep::range(5, range));
+    let elements = PathElement::from_structural(&structural).unwrap();
+    assert_eq!(
+        resolve_field_path(&pool, "acme.Order", &elements, false)
+            .unwrap()
+            .1,
+        path
+    );
+}
+
+#[test]
+fn reads_writes_removals_projection_and_overlap_refuse_inexact_paths() {
+    use protoarc_rule::SubscriptKind;
+    let pool = acme_pool();
+    let mut order = DynamicMessage::new(pool.get_message_by_name("acme.Order").unwrap());
+    write_at_path(
+        &mut order,
+        &csteps("acme.Order", &[10]),
+        BuffaValue::List(vec![BuffaValue::String("a".into())]),
+    )
+    .unwrap();
+    for (text, field, kind) in [
+        ("acme.Order#10[*]", 10, SubscriptKind::Wildcard),
+        ("acme.Order#10[0..1]", 10, SubscriptKind::Range),
+        ("acme.Order#6[*]", 6, SubscriptKind::Wildcard),
+        ("acme.Order#5[*]#1", 5, SubscriptKind::Wildcard),
+    ] {
+        let (_, path) = parse_field_path(&pool, text).unwrap();
+        let refused = PathError::InexactSubscript {
+            field_number: field,
+            kind,
+        };
+        assert_eq!(read_at_path(&order, &path).unwrap_err(), refused, "{text}");
+        assert_eq!(read_for_expr(&order, &path).unwrap_err(), refused, "{text}");
+        let mut m = order.clone();
+        assert_eq!(
+            write_at_path(&mut m, &path, BuffaValue::String("x".into())).unwrap_err(),
+            refused,
+            "{text}"
+        );
+        assert_eq!(
+            remove_at_path(&mut m, &path).unwrap_err(),
+            refused,
+            "{text}"
+        );
+        assert_eq!(m, order, "{text}: nothing changed");
+        assert_eq!(
+            project_message(&order, std::slice::from_ref(&path)).unwrap_err(),
+            refused,
+            "{text}"
+        );
+        let plain = csteps("acme.Order", &[field]);
+        assert_eq!(
+            classify_overlap(&path, &plain, false, false, &pool).unwrap_err(),
+            refused,
+            "{text}"
+        );
+        assert_eq!(
+            classify_overlap(&plain, &path, false, false, &pool).unwrap_err(),
+            refused,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn buffa_tree_get_and_fork_refuse_inexact_paths() {
+    use protoarc_rule::SubscriptKind;
+    use protoarc_tree::{FieldDiff, FieldEdit, FieldValue, ProtoTree};
+    use protoarc_wire::{BuffaBackendError, BuffaTree};
+    let pool = acme_pool();
+    let tree = BuffaTree::new(pool.get_message_by_name("acme.Order").unwrap());
+    let range = IndexRange {
+        start: Some(-10),
+        end: None,
+        inclusive: false,
+    };
+    for (path, field, kind) in [
+        (
+            StructuralFieldPath::new(vec![PathStep::wildcard(10)]),
+            10,
+            SubscriptKind::Wildcard,
+        ),
+        (
+            StructuralFieldPath::new(vec![PathStep::range(10, range)]),
+            10,
+            SubscriptKind::Range,
+        ),
+        (
+            StructuralFieldPath::new(vec![PathStep::wildcard(5), PathStep::field(1)]),
+            5,
+            SubscriptKind::Wildcard,
+        ),
+    ] {
+        let refused = |e: BuffaBackendError| {
+            matches!(e, BuffaBackendError::InexactSubscript { field_number, kind: k }
+                if field_number == field && k == kind)
+        };
+        assert!(refused(tree.get(&path).err().unwrap()), "get {path:?}");
+        let set = FieldDiff::new(vec![FieldEdit::set(path.clone(), FieldValue::string("x"))]);
+        assert!(refused(tree.fork(&set).err().unwrap()), "fork set {path:?}");
+        let remove = FieldDiff::new(vec![FieldEdit::remove(path.clone())]);
+        assert!(
+            refused(tree.fork(&remove).err().unwrap()),
+            "fork remove {path:?}"
+        );
+    }
 }

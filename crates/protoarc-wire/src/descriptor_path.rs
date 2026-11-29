@@ -1,11 +1,21 @@
 //! Descriptor-guided field paths over `buffa-reflect` `DynamicMessage`s: resolution of
-//! numbered paths (mirroring `buf.validate.FieldPath`) into typed canonical paths, overlap
-//! classification, edition-aware presence, reads, writes, removals and index-preserving
-//! projection.
+//! numbered paths (protoarc's `protoarc.FieldPath`, `proto/protoarc/path.proto`) into typed
+//! canonical paths, overlap classification, edition-aware presence, reads, writes, removals
+//! and index-preserving projection.
 //!
-//! The structural, descriptor-free path used to address a `ProtoArc` tree is
-//! [`protoarc_rule::FieldPath`]; [`CanonicalFieldPath::to_structural`] and
-//! [`PathElement::from_structural`] convert between the two.
+//! Three forms of one path, with conversions between them:
+//! - [`crate::proto::FieldPath`] / [`crate::proto::FieldPathElement`], the generated messages
+//!   (the wire form); [`PathElement::from_proto`] and [`PathElement::to_proto`] convert.
+//! - [`PathElement`], an unresolved step whose subscript is [`protoarc_rule::Subscript`], the
+//!   one in-memory subscript type; [`PathElement::from_structural`] and
+//!   [`PathElement::to_structural`] convert to and from [`protoarc_rule::FieldPath`], the
+//!   descriptor-free path used to address a `ProtoArc` tree.
+//! - [`CanonicalFieldPath`], resolved against a descriptor, with map keys narrowed to the key
+//!   kind; [`CanonicalFieldPath::to_structural`] converts back.
+//!
+//! Wildcards and ranges resolve (they are for reading through a mask), but every read, write,
+//! removal and projection here resolves exactly one target and refuses them with
+//! [`PathError::InexactSubscript`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -25,6 +35,12 @@ use protoarc_rule::{
 };
 use thiserror::Error;
 
+use crate::proto;
+
+/// The in-memory subscript type and its range, re-exported so callers of [`PathElement`]
+/// need not depend on `protoarc-rule` directly.
+pub use protoarc_rule::{IndexRange, Subscript, SubscriptKind};
+
 /// Errors from resolving, reading, writing and projecting descriptor-guided paths.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PathError {
@@ -39,6 +55,24 @@ pub enum PathError {
     UnknownSchema(String),
     #[error("repeated index {index} out of range for length {len}")]
     IndexOutOfRange { index: u64, len: usize },
+    /// A wildcard or range subscript reached a read, write, removal or projection, each of
+    /// which resolves exactly one target.
+    #[error(
+        "field {field_number}: a {kind} subscript names a set of positions; this operation needs exactly one"
+    )]
+    InexactSubscript {
+        field_number: u32,
+        kind: SubscriptKind,
+    },
+    /// A generated `protoarc` path message carried unknown fields, which the Rust form has no
+    /// place for. `field_number` is the element's, when the message belongs to one.
+    #[error(
+        "{message} (element field_number {field_number:?}) has unknown fields; the Rust path form cannot carry them"
+    )]
+    UnknownFields {
+        field_number: Option<i32>,
+        message: String,
+    },
 }
 
 pub type SharedSchemaDigestMap = Arc<HashMap<Box<str>, Bytes>>;
@@ -157,10 +191,32 @@ impl SchemaDigestIndex {
     }
 }
 
+/// A resolved subscript: an index, a map key narrowed to the descriptor's key kind, a
+/// wildcard (list or map) or a range (list).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CanonicalSubscript {
     Index(u64),
     MapKey(CanonicalMapKey),
+    Wildcard,
+    Range(IndexRange),
+}
+
+impl CanonicalSubscript {
+    pub fn kind(&self) -> SubscriptKind {
+        match self {
+            Self::Index(_) => SubscriptKind::Index,
+            Self::MapKey(_) => SubscriptKind::Key,
+            Self::Wildcard => SubscriptKind::Wildcard,
+            Self::Range(_) => SubscriptKind::Range,
+        }
+    }
+}
+
+fn inexact(field_number: u32, sub: &CanonicalSubscript) -> PathError {
+    PathError::InexactSubscript {
+        field_number,
+        kind: sub.kind(),
+    }
 }
 
 /// Ordered `MapKey` wrapper (`buffa_reflect::MapKey` already derives `Ord`, `Eq`, `Hash`).
@@ -185,6 +241,29 @@ pub struct CanonicalFieldPath {
     pub steps: Vec<CanonicalStep>,
 }
 
+impl CanonicalFieldPath {
+    /// The field number and kind of the first wildcard or range step, if any.
+    pub fn first_inexact(&self) -> Option<(u32, SubscriptKind)> {
+        self.steps.iter().find_map(|s| match &s.subscript {
+            Some(sub @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
+                Some((s.field_number, sub.kind()))
+            }
+            Some(CanonicalSubscript::Index(_) | CanonicalSubscript::MapKey(_)) | None => None,
+        })
+    }
+
+    /// Refuse this path when it has a wildcard or range step.
+    pub fn require_exact(&self) -> Result<(), PathError> {
+        match self.first_inexact() {
+            None => Ok(()),
+            Some((field_number, kind)) => Err(PathError::InexactSubscript { field_number, kind }),
+        }
+    }
+}
+
+/// The numbered text form: `Schema#3[2]`, `Schema#3[*]`, `Schema#3[2..5]`, `Schema#3[2..=4]`,
+/// `Schema#3[-10..]`, and map keys as `[true]`, `[-7]`, `[42u]`, `["k"]`. [`parse_field_path`]
+/// reads the same form back.
 impl fmt::Display for CanonicalFieldPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.schema_full_name)?;
@@ -193,7 +272,16 @@ impl fmt::Display for CanonicalFieldPath {
             if let Some(sub) = &s.subscript {
                 match sub {
                     CanonicalSubscript::Index(i) => write!(f, "[{i}]")?,
-                    CanonicalSubscript::MapKey(k) => write!(f, "[{:?}]", k.0)?,
+                    CanonicalSubscript::MapKey(k) => match &k.0 {
+                        MapKey::Bool(b) => write!(f, "[{b}]")?,
+                        MapKey::I32(v) => write!(f, "[{v}]")?,
+                        MapKey::I64(v) => write!(f, "[{v}]")?,
+                        MapKey::U32(v) => write!(f, "[{v}u]")?,
+                        MapKey::U64(v) => write!(f, "[{v}u]")?,
+                        MapKey::String(v) => write!(f, "[{v:?}]")?,
+                    },
+                    CanonicalSubscript::Wildcard => f.write_str("[*]")?,
+                    CanonicalSubscript::Range(r) => write!(f, "[{r}]")?,
                 }
             }
         }
@@ -235,20 +323,11 @@ fn kind_to_proto_type(kind: &Kind) -> Result<ProtoFieldType, PathError> {
     }
 }
 
-/// A subscript on one [`PathElement`], mirroring `buf.validate.FieldPathElement.subscript`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ElementSubscript {
-    Index(u64),
-    BoolKey(bool),
-    IntKey(i64),
-    UintKey(u64),
-    StringKey(String),
-}
-
-/// One unresolved step of a numbered field path, mirroring `buf.validate.FieldPathElement`.
+/// One unresolved step of a numbered field path: the Rust form of `protoarc.FieldPathElement`.
 ///
 /// `field_name`, `field_type`, `key_type` and `value_type` are optional cross-checks: when
-/// set, [`resolve_field_path`] refuses a path whose descriptor disagrees with them.
+/// set, [`resolve_field_path`] refuses a path whose descriptor disagrees with them. The
+/// subscript is [`protoarc_rule::Subscript`], the one in-memory subscript type.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PathElement {
     pub field_number: Option<i32>,
@@ -256,7 +335,7 @@ pub struct PathElement {
     pub field_type: Option<ProtoFieldType>,
     pub key_type: Option<ProtoFieldType>,
     pub value_type: Option<ProtoFieldType>,
-    pub subscript: Option<ElementSubscript>,
+    pub subscript: Option<StructuralSubscript>,
 }
 
 impl PathElement {
@@ -269,7 +348,7 @@ impl PathElement {
     }
 
     /// A field step with a subscript.
-    pub fn subscripted(field_number: i32, subscript: ElementSubscript) -> Self {
+    pub fn subscripted(field_number: i32, subscript: StructuralSubscript) -> Self {
         Self {
             field_number: Some(field_number),
             subscript: Some(subscript),
@@ -290,34 +369,359 @@ impl PathElement {
                         step.field_number
                     ))
                 })?;
-                let subscript = match &step.subscript {
-                    None => None,
-                    Some(StructuralSubscript::Index(i)) => Some(ElementSubscript::Index(*i as u64)),
-                    Some(StructuralSubscript::Key(key)) => Some(match key {
-                        StructuralMapKey::Bool(b) => ElementSubscript::BoolKey(*b),
-                        StructuralMapKey::Int(i) => ElementSubscript::IntKey(*i),
-                        StructuralMapKey::Uint(u) => ElementSubscript::UintKey(*u),
-                        StructuralMapKey::String(s) => ElementSubscript::StringKey(s.clone()),
-                        other => {
-                            return Err(PathError::Unsupported(format!(
-                                "unsupported protoarc map key {other:?}"
-                            )));
-                        }
-                    }),
-                    Some(other) => {
-                        return Err(PathError::Unsupported(format!(
-                            "unsupported protoarc subscript {other:?}"
-                        )));
-                    }
-                };
                 Ok(Self {
                     field_number: Some(fnum),
-                    subscript,
+                    subscript: step.subscript.clone(),
                     ..Default::default()
                 })
             })
             .collect()
     }
+
+    /// The structural path for `elements`: field numbers and subscripts, without the
+    /// cross-check fields. Every element needs a positive `field_number`.
+    pub fn to_structural(elements: &[Self]) -> Result<StructuralFieldPath, PathError> {
+        let steps = elements
+            .iter()
+            .map(|e| {
+                let n = e.field_number.ok_or_else(|| {
+                    PathError::InvalidArgument("FieldPathElement.field_number must be set".into())
+                })?;
+                let field_number = u32::try_from(n).ok().filter(|n| *n > 0).ok_or_else(|| {
+                    PathError::InvalidArgument(format!("invalid field_number {n}"))
+                })?;
+                Ok(StructuralPathStep {
+                    field_number,
+                    subscript: e.subscript.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, PathError>>()?;
+        Ok(StructuralFieldPath::new(steps))
+    }
+
+    /// Convert a generated `protoarc.FieldPathElement`. Every field is carried over; an
+    /// `index` above `usize::MAX` is refused (only possible where `usize` is 32 bits).
+    ///
+    /// `PathElement` has no place for unknown fields, so an element carrying any (an unknown
+    /// `field_type` number, or an unknown field in the element, its `Wildcard` or its
+    /// `IndexRange`) is refused with [`PathError::UnknownFields`] rather than dropped. The
+    /// generated message keeps them, if a caller needs the bytes unchanged.
+    pub fn from_proto(element: &proto::FieldPathElement) -> Result<Self, PathError> {
+        use proto::field_path_element::Subscript as P;
+        let field_number = element.field_number;
+        let refuse_unknowns = |what: &str, unknowns: &buffa::UnknownFields| {
+            if unknowns.is_empty() {
+                Ok(())
+            } else {
+                Err(PathError::UnknownFields {
+                    field_number,
+                    message: what.to_string(),
+                })
+            }
+        };
+        refuse_unknowns("FieldPathElement", &element.__buffa_unknown_fields)?;
+        match &element.subscript {
+            Some(P::Wildcard(w)) => refuse_unknowns("Wildcard", &w.__buffa_unknown_fields)?,
+            Some(P::Range(r)) => refuse_unknowns("IndexRange", &r.__buffa_unknown_fields)?,
+            _ => {}
+        }
+        let subscript = match &element.subscript {
+            None => None,
+            Some(P::Index(i)) => Some(StructuralSubscript::Index(usize::try_from(*i).map_err(
+                |_| PathError::InvalidArgument(format!("index {i} does not fit in usize")),
+            )?)),
+            Some(P::BoolKey(b)) => Some(StructuralSubscript::Key(StructuralMapKey::Bool(*b))),
+            Some(P::IntKey(i)) => Some(StructuralSubscript::Key(StructuralMapKey::Int(*i))),
+            Some(P::UintKey(u)) => Some(StructuralSubscript::Key(StructuralMapKey::Uint(*u))),
+            Some(P::StringKey(k)) => Some(StructuralSubscript::Key(StructuralMapKey::String(
+                k.clone(),
+            ))),
+            Some(P::Wildcard(_)) => Some(StructuralSubscript::Wildcard),
+            Some(P::Range(r)) => Some(StructuralSubscript::Range(IndexRange {
+                start: r.start,
+                end: r.end,
+                inclusive: r.inclusive,
+            })),
+        };
+        Ok(Self {
+            field_number: element.field_number,
+            field_name: element.field_name.clone(),
+            field_type: element.field_type,
+            key_type: element.key_type,
+            value_type: element.value_type,
+            subscript,
+        })
+    }
+
+    /// The generated `protoarc.FieldPathElement` for this element. A structural map key with
+    /// no `FieldPathElement` arm (none today; `MapKey` is non-exhaustive) is refused.
+    pub fn to_proto(&self) -> Result<proto::FieldPathElement, PathError> {
+        use proto::field_path_element::Subscript as P;
+        let subscript = match &self.subscript {
+            None => None,
+            Some(StructuralSubscript::Index(i)) => Some(P::Index(*i as u64)),
+            Some(StructuralSubscript::Key(StructuralMapKey::Bool(b))) => Some(P::BoolKey(*b)),
+            Some(StructuralSubscript::Key(StructuralMapKey::Int(i))) => Some(P::IntKey(*i)),
+            Some(StructuralSubscript::Key(StructuralMapKey::Uint(u))) => Some(P::UintKey(*u)),
+            Some(StructuralSubscript::Key(StructuralMapKey::String(k))) => {
+                Some(P::StringKey(k.clone()))
+            }
+            Some(StructuralSubscript::Key(other)) => {
+                return Err(PathError::Unsupported(format!(
+                    "map key {other:?} has no protoarc.FieldPathElement form"
+                )));
+            }
+            Some(StructuralSubscript::Wildcard) => Some(P::Wildcard(Box::default())),
+            Some(StructuralSubscript::Range(r)) => Some(P::Range(Box::new(proto::IndexRange {
+                start: r.start,
+                end: r.end,
+                inclusive: r.inclusive,
+                ..Default::default()
+            }))),
+        };
+        Ok(proto::FieldPathElement {
+            field_number: self.field_number,
+            field_name: self.field_name.clone(),
+            field_type: self.field_type,
+            key_type: self.key_type,
+            value_type: self.value_type,
+            subscript,
+            ..Default::default()
+        })
+    }
+
+    /// Elements for a generated `protoarc.FieldPath`. Unknown fields are refused as in
+    /// [`PathElement::from_proto`].
+    pub fn from_proto_path(path: &proto::FieldPath) -> Result<Vec<Self>, PathError> {
+        if !path.__buffa_unknown_fields.is_empty() {
+            return Err(PathError::UnknownFields {
+                field_number: None,
+                message: "FieldPath".to_string(),
+            });
+        }
+        path.elements.iter().map(Self::from_proto).collect()
+    }
+
+    /// The generated `protoarc.FieldPath` for `elements`.
+    pub fn to_proto_path(elements: &[Self]) -> Result<proto::FieldPath, PathError> {
+        Ok(proto::FieldPath {
+            elements: elements
+                .iter()
+                .map(Self::to_proto)
+                .collect::<Result<Vec<_>, _>>()?,
+            ..Default::default()
+        })
+    }
+}
+
+/// Parse the numbered text form that [`CanonicalFieldPath`]'s `Display` prints, and resolve it
+/// against `pool`.
+///
+/// ```text
+/// path      := schema step*            e.g. acme.Order#3[*]#1
+/// step      := "#" field_number ( "[" subscript "]" )?
+/// subscript := "*" | range | index | map_key
+/// range     := int? ( ".." | "..=" ) int?     2..5, 2..=4, -10.., ..3, ..
+/// index     := digits                          on a repeated field
+/// map_key   := "true" | "false" | int | digits "u" | quoted string    on a map field
+/// ```
+///
+/// A number in brackets is an index on a repeated field and a key on a map field with an
+/// integer key. Resolution then applies [`resolve_field_path`]'s checks, so a wildcard or
+/// range on a singular field is refused, and so is a range on a map. Field names are not
+/// parsed; a name-resolving form needs a descriptor pool lookup by name and is later work.
+pub fn parse_field_path(
+    pool: &DescriptorPool,
+    text: &str,
+) -> Result<(MessageDescriptor, CanonicalFieldPath), PathError> {
+    let bad = |why: &str| PathError::InvalidArgument(format!("path text {text:?}: {why}"));
+    let (schema, mut rest) = match text.find('#') {
+        Some(i) => (&text[..i], &text[i..]),
+        None => (text, ""),
+    };
+    if schema.is_empty() {
+        return Err(bad("missing schema name"));
+    }
+    let root = pool
+        .get_message_by_name(schema)
+        .ok_or_else(|| PathError::UnknownSchema(schema.to_string()))?;
+    let mut cur = Some(root.clone());
+    let mut elements = Vec::new();
+    while !rest.is_empty() {
+        rest = rest.strip_prefix('#').ok_or_else(|| bad("expected '#'"))?;
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let field_number: i32 = rest[..digits]
+            .parse()
+            .map_err(|_| bad("expected a field number after '#'"))?;
+        rest = &rest[digits..];
+        let desc = cur
+            .take()
+            .ok_or_else(|| bad("a step follows a field that is not a message"))?;
+        let fd = u32::try_from(field_number)
+            .ok()
+            .and_then(|n| desc.get_field_by_number(n));
+        let subscript = match rest.strip_prefix('[') {
+            None => None,
+            Some(after) => {
+                let close = closing_bracket(after).ok_or_else(|| bad("unclosed '['"))?;
+                let token = &after[..close];
+                rest = &after[close + 1..];
+                let key_kind = match &fd {
+                    Some(fd) if fd.is_map() => Some(map_entry_fields(fd)?.0.kind()),
+                    _ => None,
+                };
+                Some(parse_subscript(token, key_kind.as_ref()).map_err(|why| bad(&why))?)
+            }
+        };
+        // Descend for the next step; resolution below reports a bad step precisely.
+        if let Some(fd) = &fd {
+            cur = match (&subscript, fd.is_map()) {
+                (Some(_), true) => map_entry_fields(fd)
+                    .ok()
+                    .and_then(|(_, v)| descend_map_value(fd, &v).ok()),
+                (Some(_), false) | (None, false) => match fd.kind() {
+                    Kind::Message(next) => Some(next),
+                    _ => None,
+                },
+                (None, true) => None,
+            };
+        }
+        elements.push(PathElement {
+            field_number: Some(field_number),
+            subscript,
+            ..Default::default()
+        });
+    }
+    let steps = resolve_steps(&root, &elements, true)?;
+    Ok((
+        root,
+        CanonicalFieldPath {
+            schema_full_name: schema.to_string(),
+            steps,
+        },
+    ))
+}
+
+/// Index of the `]` closing a subscript, skipping a quoted string key.
+fn closing_bracket(s: &str) -> Option<usize> {
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match (in_str, escaped, c) {
+            (true, true, _) => escaped = false,
+            (true, false, '\\') => escaped = true,
+            (true, false, '"') => in_str = false,
+            (true, false, _) => {}
+            (false, _, '"') => in_str = true,
+            (false, _, ']') => return Some(i),
+            (false, _, _) => {}
+        }
+    }
+    None
+}
+
+/// One subscript token. `key_kind` is the map key kind when the field is a map.
+fn parse_subscript(token: &str, key_kind: Option<&Kind>) -> Result<StructuralSubscript, String> {
+    if token == "*" {
+        return Ok(StructuralSubscript::Wildcard);
+    }
+    // A quoted token is a string map key, and ".." inside it is part of the key.
+    let quoted = token.starts_with('"');
+    if let (false, Some(dots)) = (quoted, token.find("..")) {
+        let (lo, hi) = (&token[..dots], &token[dots + 2..]);
+        let (inclusive, hi) = match hi.strip_prefix('=') {
+            Some(h) => (true, h),
+            None => (false, hi),
+        };
+        let bound = |b: &str| -> Result<Option<i64>, String> {
+            if b.is_empty() {
+                Ok(None)
+            } else {
+                b.parse()
+                    .map(Some)
+                    .map_err(|_| format!("range bound {b:?} is not an integer"))
+            }
+        };
+        return Ok(StructuralSubscript::Range(IndexRange {
+            start: bound(lo)?,
+            end: bound(hi)?,
+            inclusive,
+        }));
+    }
+    match key_kind {
+        None => token
+            .parse::<usize>()
+            .map(StructuralSubscript::Index)
+            .map_err(|_| format!("subscript {token:?} is not an index, a range or '*'")),
+        Some(kind) => parse_map_key(token, kind).map(StructuralSubscript::Key),
+    }
+}
+
+fn parse_map_key(token: &str, kind: &Kind) -> Result<StructuralMapKey, String> {
+    let not = |what: &str| format!("map key {token:?} is not {what}");
+    match kind {
+        Kind::Bool => match token {
+            "true" => Ok(StructuralMapKey::Bool(true)),
+            "false" => Ok(StructuralMapKey::Bool(false)),
+            _ => Err(not("true or false")),
+        },
+        Kind::Int32
+        | Kind::Sint32
+        | Kind::Sfixed32
+        | Kind::Int64
+        | Kind::Sint64
+        | Kind::Sfixed64 => token
+            .parse()
+            .map(StructuralMapKey::Int)
+            .map_err(|_| not("an integer")),
+        Kind::Uint32 | Kind::Fixed32 | Kind::Uint64 | Kind::Fixed64 => token
+            .strip_suffix('u')
+            .unwrap_or(token)
+            .parse()
+            .map(StructuralMapKey::Uint)
+            .map_err(|_| not("an unsigned integer")),
+        Kind::String => unquote(token).map(StructuralMapKey::String),
+        other => Err(format!("map key kind {other:?} has no text form")),
+    }
+}
+
+/// Reverse of Rust's `{:?}` for a string: a double-quoted string with `\\`, `\"`, `\'`,
+/// `\n`, `\r`, `\t`, `\0` and `\u{...}` escapes.
+fn unquote(token: &str) -> Result<String, String> {
+    let inner = token
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .ok_or_else(|| format!("string key {token:?} is not quoted"))?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('u') => {
+                let rest: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                let hex = rest
+                    .strip_prefix('{')
+                    .ok_or_else(|| format!("bad \\u escape in {token:?}"))?;
+                let ch = u32::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| format!("bad \\u escape in {token:?}"))?;
+                out.push(ch);
+            }
+            _ => return Err(format!("bad escape in {token:?}")),
+        }
+    }
+    Ok(out)
 }
 
 /// Resolve `elements` against the message `schema_full_name` in `pool`.
@@ -424,7 +828,7 @@ pub fn resolve_steps(
                 }
                 None
             }
-            Some(ElementSubscript::Index(i)) => {
+            Some(StructuralSubscript::Index(i)) => {
                 if !fd.is_list() {
                     return Err(PathError::InvalidArgument(format!(
                         "index subscript requires repeated non-map field '{}'",
@@ -432,61 +836,54 @@ pub fn resolve_steps(
                     )));
                 }
                 if !is_last {
-                    match fd.kind() {
-                        Kind::Message(next) => cur_desc = next,
-                        _ => {
-                            return Err(PathError::InvalidArgument(format!(
-                                "cannot descend through repeated non-message field '{}'",
-                                fd.full_name()
-                            )));
-                        }
-                    }
+                    cur_desc = descend_list_element(&fd)?;
                 }
-                Some(CanonicalSubscript::Index(*i))
+                Some(CanonicalSubscript::Index(*i as u64))
             }
-            Some(sub) => {
+            Some(StructuralSubscript::Range(r)) => {
+                if !fd.is_list() {
+                    return Err(PathError::InvalidArgument(format!(
+                        "range subscript requires repeated non-map field '{}'",
+                        fd.full_name()
+                    )));
+                }
+                if !is_last {
+                    cur_desc = descend_list_element(&fd)?;
+                }
+                Some(CanonicalSubscript::Range(*r))
+            }
+            Some(StructuralSubscript::Wildcard) => {
+                if !fd.is_list() && !fd.is_map() {
+                    return Err(PathError::InvalidArgument(format!(
+                        "wildcard subscript requires a repeated or map field '{}'",
+                        fd.full_name()
+                    )));
+                }
+                if fd.is_map() {
+                    let (key_fd, val_fd) = map_entry_fields(&fd)?;
+                    check_map_types(elem, &key_fd, &val_fd)?;
+                    if !is_last {
+                        cur_desc = descend_map_value(&fd, &val_fd)?;
+                    }
+                } else if !is_last {
+                    cur_desc = descend_list_element(&fd)?;
+                }
+                Some(CanonicalSubscript::Wildcard)
+            }
+            Some(StructuralSubscript::Key(key)) => {
                 if !fd.is_map() {
                     return Err(PathError::InvalidArgument(format!(
                         "map subscript requires map field '{}'",
                         fd.full_name()
                     )));
                 }
-                let Kind::Message(entry) = fd.kind() else {
-                    unreachable!("map field always has entry message");
-                };
-                let key_fd = entry
-                    .get_field_by_number(1)
-                    .ok_or_else(|| PathError::Descriptor("map entry missing key".into()))?;
-                let val_fd = entry
-                    .get_field_by_number(2)
-                    .ok_or_else(|| PathError::Descriptor("map entry missing value".into()))?;
-                if let Some(kt) = &elem.key_type
-                    && kt.to_i32() != kind_to_proto_type(&key_fd.kind())?.to_i32()
-                {
-                    return Err(PathError::InvalidArgument(
-                        "FieldPathElement.key_type mismatch".into(),
-                    ));
-                }
-                if let Some(vt) = &elem.value_type
-                    && vt.to_i32() != kind_to_proto_type(&val_fd.kind())?.to_i32()
-                {
-                    return Err(PathError::InvalidArgument(
-                        "FieldPathElement.value_type mismatch".into(),
-                    ));
-                }
-                let map_key = subscript_to_map_key(sub, &key_fd.kind())?;
+                let (key_fd, val_fd) = map_entry_fields(&fd)?;
+                check_map_types(elem, &key_fd, &val_fd)?;
+                let map_key = CanonicalMapKey::from_structural(key, &key_fd.kind())?;
                 if !is_last {
-                    match val_fd.kind() {
-                        Kind::Message(next) => cur_desc = next,
-                        _ => {
-                            return Err(PathError::InvalidArgument(format!(
-                                "cannot descend through non-message map value on '{}'",
-                                fd.full_name()
-                            )));
-                        }
-                    }
+                    cur_desc = descend_map_value(&fd, &val_fd)?;
                 }
-                Some(CanonicalSubscript::MapKey(CanonicalMapKey(map_key)))
+                Some(CanonicalSubscript::MapKey(map_key))
             }
         };
 
@@ -498,30 +895,67 @@ pub fn resolve_steps(
     Ok(steps)
 }
 
-fn subscript_to_map_key(sub: &ElementSubscript, key_kind: &Kind) -> Result<MapKey, PathError> {
-    match (sub, key_kind) {
-        (ElementSubscript::BoolKey(b), Kind::Bool) => Ok(MapKey::Bool(*b)),
-        (ElementSubscript::IntKey(i), Kind::Int32 | Kind::Sint32 | Kind::Sfixed32) => {
-            let n = i32::try_from(*i).map_err(|_| {
-                PathError::InvalidArgument(format!("i32 map subscript overflow: {i}"))
-            })?;
-            Ok(MapKey::I32(n))
-        }
-        (ElementSubscript::IntKey(i), Kind::Int64 | Kind::Sint64 | Kind::Sfixed64) => {
-            Ok(MapKey::I64(*i))
-        }
-        (ElementSubscript::UintKey(u), Kind::Uint32 | Kind::Fixed32) => {
-            let n = u32::try_from(*u).map_err(|_| {
-                PathError::InvalidArgument(format!("u32 map subscript overflow: {u}"))
-            })?;
-            Ok(MapKey::U32(n))
-        }
-        (ElementSubscript::UintKey(u), Kind::Uint64 | Kind::Fixed64) => Ok(MapKey::U64(*u)),
-        (ElementSubscript::StringKey(s), Kind::String) => Ok(MapKey::String(s.clone())),
+fn descend_list_element(fd: &FieldDescriptor) -> Result<MessageDescriptor, PathError> {
+    match fd.kind() {
+        Kind::Message(next) => Ok(next),
         _ => Err(PathError::InvalidArgument(format!(
-            "subscript {sub:?} does not match map key kind {key_kind:?}"
+            "cannot descend through repeated non-message field '{}'",
+            fd.full_name()
         ))),
     }
+}
+
+fn descend_map_value(
+    fd: &FieldDescriptor,
+    val_fd: &FieldDescriptor,
+) -> Result<MessageDescriptor, PathError> {
+    match val_fd.kind() {
+        Kind::Message(next) => Ok(next),
+        _ => Err(PathError::InvalidArgument(format!(
+            "cannot descend through non-message map value on '{}'",
+            fd.full_name()
+        ))),
+    }
+}
+
+/// The key and value fields of map field `fd`'s entry message.
+fn map_entry_fields(fd: &FieldDescriptor) -> Result<(FieldDescriptor, FieldDescriptor), PathError> {
+    let Kind::Message(entry) = fd.kind() else {
+        return Err(PathError::Descriptor(format!(
+            "map field '{}' has no entry message",
+            fd.full_name()
+        )));
+    };
+    let key_fd = entry
+        .get_field_by_number(1)
+        .ok_or_else(|| PathError::Descriptor("map entry missing key".into()))?;
+    let val_fd = entry
+        .get_field_by_number(2)
+        .ok_or_else(|| PathError::Descriptor("map entry missing value".into()))?;
+    Ok((key_fd, val_fd))
+}
+
+/// Refuse `elem` when its `key_type` or `value_type` cross-check disagrees with the map.
+fn check_map_types(
+    elem: &PathElement,
+    key_fd: &FieldDescriptor,
+    val_fd: &FieldDescriptor,
+) -> Result<(), PathError> {
+    if let Some(kt) = &elem.key_type
+        && kt.to_i32() != kind_to_proto_type(&key_fd.kind())?.to_i32()
+    {
+        return Err(PathError::InvalidArgument(
+            "FieldPathElement.key_type mismatch".into(),
+        ));
+    }
+    if let Some(vt) = &elem.value_type
+        && vt.to_i32() != kind_to_proto_type(&val_fd.kind())?.to_i32()
+    {
+        return Err(PathError::InvalidArgument(
+            "FieldPathElement.value_type mismatch".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl CanonicalMapKey {
@@ -581,6 +1015,8 @@ impl CanonicalStep {
             Some(CanonicalSubscript::MapKey(mk)) => {
                 Some(StructuralSubscript::Key(mk.to_structural()))
             }
+            Some(CanonicalSubscript::Wildcard) => Some(StructuralSubscript::Wildcard),
+            Some(CanonicalSubscript::Range(r)) => Some(StructuralSubscript::Range(*r)),
         };
         Ok(StructuralPathStep {
             field_number: self.field_number,
@@ -614,6 +1050,8 @@ pub fn classify_overlap(
     b_is_list_remove: bool,
     pool: &DescriptorPool,
 ) -> Result<OverlapKind, PathError> {
+    a.require_exact()?;
+    b.require_exact()?;
     if a.schema_full_name != b.schema_full_name {
         return Ok(OverlapKind::Disjoint);
     }
@@ -688,7 +1126,15 @@ pub fn classify_overlap(
                     return Ok(OverlapKind::Disjoint);
                 }
             }
-            (Some(_), Some(_)) => return Ok(OverlapKind::Disjoint),
+            (Some(CanonicalSubscript::Index(_)), Some(CanonicalSubscript::MapKey(_)))
+            | (Some(CanonicalSubscript::MapKey(_)), Some(CanonicalSubscript::Index(_))) => {
+                return Ok(OverlapKind::Disjoint);
+            }
+            // Overlap is classified between edits, which name exactly one target each.
+            (Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))), Some(_))
+            | (Some(_), Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_)))) => {
+                return Err(inexact(sa.field_number, s));
+            }
         }
 
         if i + 1 < min_len {
@@ -787,11 +1233,17 @@ pub fn terminal_field_shape(
                     let kind = fd.kind();
                     return Ok((fd, map_entry, kind));
                 }
-                Some(CanonicalSubscript::Index(_)) => {
+                // The element kind of a list; a range names list elements too.
+                Some(CanonicalSubscript::Index(_) | CanonicalSubscript::Range(_)) => {
                     let kind = fd.kind();
                     return Ok((fd, None, kind));
                 }
-                Some(CanonicalSubscript::MapKey(_)) => {
+                Some(CanonicalSubscript::Wildcard) if !fd.is_map() => {
+                    let kind = fd.kind();
+                    return Ok((fd, None, kind));
+                }
+                // The value kind of a map, for one key or every key.
+                Some(CanonicalSubscript::MapKey(_) | CanonicalSubscript::Wildcard) => {
                     let Kind::Message(entry) = fd.kind() else {
                         return Err(PathError::InvalidArgument("expected map".into()));
                     };
@@ -925,6 +1377,7 @@ pub fn read_at_path(
     root: &DynamicMessage,
     path: &CanonicalFieldPath,
 ) -> Result<Option<BuffaValue>, PathError> {
+    path.require_exact()?;
     if path.steps.is_empty() {
         return Ok(Some(BuffaValue::Message(root.clone())));
     }
@@ -940,6 +1393,9 @@ pub fn read_at_path(
 
         if is_last {
             return match &step.subscript {
+                Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
+                    return Err(inexact(step.field_number, s));
+                }
                 None => {
                     if (field_supports_presence(&fd) || fd.is_list() || fd.is_map())
                         && !dynamic_has_field(cur_msg, &fd)
@@ -971,6 +1427,9 @@ pub fn read_at_path(
 
         // Intermediate step: must resolve to a nested DynamicMessage.
         match &step.subscript {
+            Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
+                return Err(inexact(step.field_number, s));
+            }
             None => {
                 if !cur_msg.has_field(&fd) {
                     return Ok(None);
@@ -1018,6 +1477,7 @@ pub fn read_for_expr(
     root: &DynamicMessage,
     path: &CanonicalFieldPath,
 ) -> Result<(BuffaValue, Kind, bool, Option<MessageDescriptor>), PathError> {
+    path.require_exact()?;
     if path.steps.is_empty() {
         return Err(PathError::InvalidArgument(
             "expression FieldPath cannot be empty".into(),
@@ -1034,6 +1494,9 @@ pub fn read_for_expr(
 
         if is_last {
             return match &step.subscript {
+                Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
+                    return Err(inexact(step.field_number, s));
+                }
                 None => {
                     let map_entry = if fd.is_map() {
                         match fd.kind() {
@@ -1084,6 +1547,9 @@ pub fn read_for_expr(
         }
 
         match &step.subscript {
+            Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
+                return Err(inexact(step.field_number, s));
+            }
             None => {
                 let next = if cur_msg.has_field(&fd) {
                     match cur_msg.get_field(&fd) {
@@ -1160,6 +1626,7 @@ pub fn write_at_path(
     path: &CanonicalFieldPath,
     val: BuffaValue,
 ) -> Result<(), PathError> {
+    path.require_exact()?;
     if path.steps.is_empty() {
         return Err(PathError::InvalidArgument(
             "FieldPath cannot be empty".into(),
@@ -1232,6 +1699,9 @@ fn write_steps(
 
     if steps.len() == 1 {
         return match &step.subscript {
+            Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
+                return Err(inexact(step.field_number, s));
+            }
             None => {
                 let clear_implicit_default = !fd.is_list()
                     && !fd.is_map()
@@ -1274,6 +1744,9 @@ fn write_steps(
     }
 
     match &step.subscript {
+        Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
+            Err(inexact(step.field_number, s))
+        }
         None => {
             if omit_implicit_default && !msg.has_field(&fd) {
                 let next_desc = descend_message_descriptor(&fd, false)?;
@@ -1348,6 +1821,7 @@ pub fn remove_at_path(
     root: &mut DynamicMessage,
     path: &CanonicalFieldPath,
 ) -> Result<(), PathError> {
+    path.require_exact()?;
     if path.steps.is_empty() {
         return Err(PathError::InvalidArgument(
             "FieldPath cannot be empty".into(),
@@ -1365,6 +1839,9 @@ fn remove_steps(msg: &mut DynamicMessage, steps: &[CanonicalStep]) -> Result<(),
 
     if steps.len() == 1 {
         return match &step.subscript {
+            Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
+                return Err(inexact(step.field_number, s));
+            }
             None => {
                 if fd.containing_oneof().is_some() && !msg.has_field(&fd) {
                     return Ok(());
@@ -1410,6 +1887,9 @@ fn remove_steps(msg: &mut DynamicMessage, steps: &[CanonicalStep]) -> Result<(),
     }
 
     match &step.subscript {
+        Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
+            Err(inexact(step.field_number, s))
+        }
         None => {
             let slot = msg.get_field_mut(&fd);
             if let Some(sub) = slot.as_message_mut() {
@@ -1450,6 +1930,9 @@ pub fn project_message(
     root: &DynamicMessage,
     paths: &[CanonicalFieldPath],
 ) -> Result<Option<DynamicMessage>, PathError> {
+    for p in paths {
+        p.require_exact()?;
+    }
     let root_desc = root.descriptor();
     let schema_name = root_desc.full_name();
     let matching: Vec<&CanonicalFieldPath> = paths

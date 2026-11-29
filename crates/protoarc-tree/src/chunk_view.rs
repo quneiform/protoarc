@@ -13,7 +13,7 @@ use bytes::Bytes;
 use protoarc_rule::{AlgorithmId, ChunkTreeConfig, HasherAlg, Sha256Alg, TreeHash, varint};
 use thiserror::Error;
 
-use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode};
+use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode, require_exact};
 use crate::path::{FieldPath, PathStep, Subscript};
 use crate::store::{
     BlockStore, CHUNK_LEAF_MAGIC, CHUNK_NODE_MAGIC, CHUNK_ROOT_MAGIC, DecodeOptions, StoreError,
@@ -371,9 +371,12 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
     /// The value at `path`, decoding `Cold` messages along the way. `Ok(None)` when absent.
     ///
     /// The returned value shares its storage with the view (no value bytes are copied);
-    /// large values come back as `ColdBytes`/`ColdString`.
+    /// large values come back as `ColdBytes`/`ColdString`. A wildcard or range subscript is
+    /// refused with [`ArcError::InexactSubscript`] before any chunk is read; `get_bytes`,
+    /// `value_len` and `value_hash` go through here.
     pub fn get(&mut self, path: &FieldPath) -> Result<Option<FieldValue>, ViewError> {
         let (last, parents) = path.steps().split_last().ok_or(ArcError::EmptyPath)?;
+        require_exact(path)?;
         let mut node = Arc::clone(self.root.root());
         for step in parents {
             let Some(value) = select(&node, step)? else {
@@ -552,11 +555,8 @@ fn select<'n>(node: &'n ProtoNode, step: &PathStep) -> Result<Option<&'n FieldVa
                 .into());
             }
         },
-        Some(_) => {
-            return Err(ArcError::NotRepeated {
-                field_number: step.field_number,
-            }
-            .into());
+        Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+            return Err(ArcError::inexact(step.field_number, s).into());
         }
     })
 }

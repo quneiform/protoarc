@@ -218,10 +218,8 @@ pub(crate) fn prove_path(
                     });
                 }
             },
-            Some(_) => {
-                return Err(ArcError::NotRepeated {
-                    field_number: head.field_number,
-                });
+            Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                return Err(ArcError::inexact(head.field_number, s));
             }
         };
 
@@ -310,10 +308,8 @@ pub(crate) fn prove_map_field_absence(
                         });
                     }
                 },
-                Some(_) => {
-                    return Err(ArcError::NotRepeated {
-                        field_number: step.field_number,
-                    });
+                Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                    return Err(ArcError::inexact(step.field_number, s));
                 }
             };
             cur = match target {
@@ -480,10 +476,8 @@ pub(crate) fn witness_for_update(
                         field_number: head.field_number,
                     });
                 }
-                (Some(_), _) => {
-                    return Err(ArcError::NotRepeated {
-                        field_number: head.field_number,
-                    });
+                (Some(s @ (Subscript::Wildcard | Subscript::Range(_))), _) => {
+                    return Err(ArcError::inexact(head.field_number, s));
                 }
             };
 
@@ -569,10 +563,8 @@ pub(crate) fn witness_for_update(
                     });
                 }
             },
-            Some(_) => {
-                return Err(ArcError::NotRepeated {
-                    field_number: head.field_number,
-                });
+            Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                return Err(ArcError::inexact(head.field_number, s));
             }
         };
 
@@ -814,10 +806,8 @@ impl OwnedNodeDraft {
                         self.dirty = true;
                     }
                 }
-                Some(_) => {
-                    return Err(ArcError::NotRepeated {
-                        field_number: head.field_number,
-                    });
+                Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                    return Err(ArcError::inexact(head.field_number, s));
                 }
             }
             return Ok(());
@@ -883,10 +873,8 @@ impl OwnedNodeDraft {
                     self.dirty = true;
                 }
             }
-            Some(_) => {
-                return Err(ArcError::NotRepeated {
-                    field_number: head.field_number,
-                });
+            Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                return Err(ArcError::inexact(head.field_number, s));
             }
         }
         Ok(())
@@ -1149,10 +1137,8 @@ impl<'a> BatchWitnessDraft<'a> {
                         }
                     }
                 }
-                Some(_) => {
-                    return Err(ArcError::NotRepeated {
-                        field_number: head.field_number,
-                    });
+                Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                    return Err(ArcError::inexact(head.field_number, s));
                 }
             }
             return Ok(());
@@ -1353,10 +1339,8 @@ impl<'a> BatchWitnessDraft<'a> {
                     }
                 }
             }
-            Some(_) => {
-                return Err(ArcError::NotRepeated {
-                    field_number: head.field_number,
-                });
+            Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                return Err(ArcError::inexact(head.field_number, s));
             }
         }
         Ok(())

@@ -1,4 +1,4 @@
-pub use protoarc_rule::{FieldPath, PathStep, Subscript};
+pub use protoarc_rule::{FieldPath, IndexRange, PathStep, Subscript, SubscriptKind};
 
 use crate::node::ArcError;
 

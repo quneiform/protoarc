@@ -441,7 +441,14 @@ fn disclose_field(
                             by_index.entry(*i).or_default().push(&p[1..]);
                         }
                     }
-                    _ => return Err(ArcError::NotRepeated { field_number }),
+                    // Wildcards and ranges come with `select` (core/E5.2.1); disclose names
+                    // single elements only.
+                    Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                        return Err(ArcError::inexact(field_number, s));
+                    }
+                    Some(Subscript::Key(_)) | None => {
+                        return Err(ArcError::NotRepeated { field_number });
+                    }
                 }
             }
             let mut kept: BTreeMap<usize, FieldValue> = BTreeMap::new();
@@ -480,7 +487,12 @@ fn disclose_field(
                             by_key.entry(key).or_default().push(&p[1..]);
                         }
                     }
-                    _ => return Err(ArcError::NotAMap { field_number }),
+                    Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                        return Err(ArcError::inexact(field_number, s));
+                    }
+                    Some(Subscript::Index(_)) | None => {
+                        return Err(ArcError::NotAMap { field_number });
+                    }
                 }
             }
             let mut out = BTreeMap::new();

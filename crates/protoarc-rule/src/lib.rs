@@ -49,8 +49,8 @@ pub use proof::{
     verify_proof, verify_proof_with,
 };
 pub use types::{
-    AlgorithmId, FieldKindTag, HashAlgorithm, MapKeyRef, MapKeyTag, NodeKind, Scalar, TreeHash,
-    WireType,
+    AlgorithmId, FieldKindTag, HashAlgorithm, IndexRange, MapKeyRef, MapKeyTag, NodeKind, Scalar,
+    SubscriptKind, TreeHash, WireType,
 };
 #[cfg(feature = "alloc")]
 pub use types::{FieldPath, MapKey, PathStep, Subscript, UnknownField};

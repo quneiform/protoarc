@@ -35,7 +35,7 @@ use std::sync::Arc;
 use protoarc_rule::HasherAlg;
 
 use crate::diff::{EditOp, FieldDiff, FieldEdit};
-use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode};
+use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode, require_exact};
 use crate::path::{FieldPath, PathStep, Subscript};
 use crate::store::{BlockStore, DecodeOptions};
 use crate::value::FieldValue;
@@ -130,8 +130,11 @@ impl<'a> ProtoDraft<'a> {
 
     /// The current value at `path` (the base with every recorded edit applied), or `None`
     /// when absent. The value shares its storage with the base; nothing is copied.
+    ///
+    /// A wildcard or range subscript is refused with [`ArcError::InexactSubscript`].
     pub fn get(&mut self, path: &FieldPath) -> Result<Option<FieldValue>, ArcError> {
         let (_, parents) = path.steps().split_last().ok_or(ArcError::EmptyPath)?;
+        require_exact(path)?;
         let current = self.current();
         let current = self.hot_along(current, parents)?;
         let value = current.get(path)?.cloned();
@@ -140,7 +143,8 @@ impl<'a> ProtoDraft<'a> {
     }
 
     /// Set the value at `path`. A subscripted last step sets one list element (which must
-    /// exist) or one map entry. Setting an empty list or map removes the field.
+    /// exist) or one map entry. Setting an empty list or map removes the field. A wildcard or
+    /// range subscript is refused with [`ArcError::InexactSubscript`].
     pub fn set(&mut self, path: FieldPath, value: FieldValue) -> Result<&mut Self, ArcError> {
         self.record(FieldEdit::set(path, value))?;
         Ok(self)
@@ -156,7 +160,8 @@ impl<'a> ProtoDraft<'a> {
     }
 
     /// Remove the value at `path`. A last step with an index removes that list element and
-    /// shifts the later ones down; with a key it removes that map entry.
+    /// shifts the later ones down; with a key it removes that map entry. A wildcard or range
+    /// subscript is refused with [`ArcError::InexactSubscript`].
     pub fn remove(&mut self, path: FieldPath) -> Result<&mut Self, ArcError> {
         self.record(FieldEdit::remove(path))?;
         Ok(self)
@@ -172,9 +177,11 @@ impl<'a> ProtoDraft<'a> {
     ///
     /// Recorded as a `set` of the whole list, so the diff carries every element (see the
     /// limits in the module documentation). In memory the new list shares every existing
-    /// element with the old one.
+    /// element with the old one. A wildcard or range subscript anywhere in `path` is refused
+    /// with [`ArcError::InexactSubscript`].
     pub fn push(&mut self, path: FieldPath, value: FieldValue) -> Result<&mut Self, ArcError> {
         let last = path.steps().last().ok_or(ArcError::EmptyPath)?;
+        require_exact(&path)?;
         if last.subscript.is_some() {
             return Err(ArcError::NotRepeated {
                 field_number: last.field_number,
@@ -205,6 +212,7 @@ impl<'a> ProtoDraft<'a> {
 
     fn record(&mut self, edit: FieldEdit) -> Result<(), ArcError> {
         let (_, parents) = edit.path.steps().split_last().ok_or(ArcError::EmptyPath)?;
+        require_exact(&edit.path)?;
         let current = self.current();
         let current = self.hot_along(current, parents)?;
         let before = current.get(&edit.path)?;
@@ -342,7 +350,9 @@ fn first_cold_message(root: &ProtoNode, steps: &[PathStep]) -> Option<usize> {
             (None, v) => v,
             (Some(Subscript::Index(i)), FieldValue::Repeated(items)) => items.get(*i)?,
             (Some(Subscript::Key(k)), FieldValue::Map(entries)) => entries.get(k)?,
-            _ => return None,
+            (Some(Subscript::Index(_) | Subscript::Key(_)), _) => return None,
+            // Every draft entry point refuses these before walking (`require_exact`).
+            (Some(Subscript::Wildcard | Subscript::Range(_)), _) => return None,
         };
         match selected {
             FieldValue::Message(NodeRef::Hot(child)) => node = child,

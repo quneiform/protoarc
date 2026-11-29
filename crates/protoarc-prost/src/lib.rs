@@ -17,8 +17,8 @@ use thiserror::Error;
 
 use protoarc_rule::{
     FieldPath, FieldVisitor, HasherAlg, MapEntryVisitor, MapKey, MapKeyRef, MapView, NodeKind,
-    NodeView, PathStep, RepeatedView, RuleError, Scalar, Subscript, TreeHash, UnknownVisitor,
-    ValueVisitor, WireType, hash_node_dyn,
+    NodeView, PathStep, RepeatedView, RuleError, Scalar, Subscript, SubscriptKind, TreeHash,
+    UnknownVisitor, ValueVisitor, WireType, hash_node_dyn,
 };
 use protoarc_tree::{
     EditOp, FieldDiff, FieldValue, NodeRef, ProtoTree, RootedTree, ValueView, WireCodec,
@@ -51,6 +51,24 @@ pub enum ProstBackendError {
     SetField(String),
     #[error("tree-hash rule error: {0}")]
     Rule(#[from] RuleError),
+    /// A wildcard or range subscript in a path given to `get` or `fork`, which resolve exactly
+    /// one target per path.
+    #[error(
+        "field {field_number}: a {kind} subscript names a set of positions; this operation needs exactly one"
+    )]
+    InexactSubscript {
+        field_number: u32,
+        kind: SubscriptKind,
+    },
+}
+
+fn require_exact(path: &FieldPath) -> Result<(), ProstBackendError> {
+    match path.first_inexact() {
+        None => Ok(()),
+        Some((field_number, kind)) => {
+            Err(ProstBackendError::InexactSubscript { field_number, kind })
+        }
+    }
 }
 
 /// Naive `prost_reflect::DynamicMessage` backend implementing [`ProtoTree`], [`RootedTree`],
@@ -104,6 +122,7 @@ impl ProtoTree for ProstTree {
         if path.is_empty() {
             return Err(ProstBackendError::EmptyPath);
         }
+        require_exact(path)?;
         get_in_prost(&self.msg, path.steps())
     }
 
@@ -113,6 +132,7 @@ impl ProtoTree for ProstTree {
             if edit.path.is_empty() {
                 return Err(ProstBackendError::EmptyPath);
             }
+            require_exact(&edit.path)?;
             apply_steps_prost(&mut cloned, edit.path.steps(), &edit.op)?;
         }
         Ok(Self { msg: cloned })
@@ -382,9 +402,10 @@ fn get_in_prost<'a>(
                 });
             }
         },
-        Some(_) => {
-            return Err(ProstBackendError::NotRepeated {
+        Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+            return Err(ProstBackendError::InexactSubscript {
                 field_number: head.field_number,
+                kind: s.kind(),
             });
         }
     };
@@ -629,9 +650,10 @@ fn apply_steps_prost(
                     }
                 }
             }
-            Some(_) => {
-                return Err(ProstBackendError::NotRepeated {
+            Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                return Err(ProstBackendError::InexactSubscript {
                     field_number: head.field_number,
+                    kind: s.kind(),
                 });
             }
         }
@@ -689,8 +711,11 @@ fn apply_steps_prost(
             };
             apply_steps_prost(child, tail, op)
         }
-        Some(_) => Err(ProstBackendError::NotRepeated {
-            field_number: head.field_number,
-        }),
+        Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+            Err(ProstBackendError::InexactSubscript {
+                field_number: head.field_number,
+                kind: s.kind(),
+            })
+        }
     }
 }

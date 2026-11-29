@@ -8,6 +8,14 @@ pub mod descriptor_path;
 pub mod scheme;
 pub mod wire;
 
+/// protoarc's own messages, generated from `proto/protoarc/*.proto` at the repository root:
+/// `FieldPath`, `FieldPathElement`, `Wildcard`, `IndexRange`, `Mask` and `RedactionMode`.
+pub mod proto {
+    #![allow(clippy::all)]
+    include!(concat!(env!("OUT_DIR"), "/mod.rs"));
+    pub use self::protoarc::*;
+}
+
 use buffa_reflect::MessageDescriptor;
 use protoarc_tree::{ProtoArc, WireCodec};
 
@@ -18,8 +26,8 @@ pub use any::{
     strip_type_url_prefix, unpack_dynamic_any, unpack_message_any,
 };
 pub use descriptor_path::{
-    CanonicalFieldPath, CanonicalMapKey, CanonicalStep, CanonicalSubscript, ElementSubscript,
-    OverlapKind, PathElement, PathError, SchemaDigestIndex, SharedSchemaDigestMap,
+    CanonicalFieldPath, CanonicalMapKey, CanonicalStep, CanonicalSubscript, OverlapKind,
+    PathElement, PathError, SchemaDigestIndex, SharedSchemaDigestMap, parse_field_path,
 };
 pub use scheme::{
     CanonicalScheme, CosmosAdr027Scheme, EncodingScheme, ExactScheme, ImplementationScheme,

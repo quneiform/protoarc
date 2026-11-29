@@ -6,6 +6,7 @@
  *      stored chunk),
  *   2. records three edits in a draft (set, list push, set) and checks the canonical
  *      FieldDiff bytes,
+ *      and sees every write and read through a wildcard or range step refused (ABI 2),
  *   3. forks the stored tree with protoarc_fork and checks that the payload chunk was neither
  *      read nor written, and that a view of the new root lends the same chunk pointer with
  *      the same hash.
@@ -14,12 +15,32 @@
  * library and protoarc_c.h.
  */
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "protoarc_c.h"
+
+/* The ABI 2 layout of ProtoarcPathStep, asserted the same way by protoarc-c's src/lib.rs:
+   no implicit padding, 64 bytes on 64-bit targets. */
+#define PTR_ ((size_t)sizeof(void*))
+_Static_assert(offsetof(ProtoarcPathStep, index) == 8u, "index offset");
+_Static_assert(offsetof(ProtoarcPathStep, key_int) == 16u, "key_int offset");
+_Static_assert(offsetof(ProtoarcPathStep, key_str) == 24u, "key_str offset");
+_Static_assert(offsetof(ProtoarcPathStep, key_str_len) == 24u + PTR_, "key_str_len offset");
+_Static_assert(offsetof(ProtoarcPathStep, range_start) == 24u + 2u * PTR_, "range_start offset");
+_Static_assert(offsetof(ProtoarcPathStep, range_end) == 32u + 2u * PTR_, "range_end offset");
+_Static_assert(offsetof(ProtoarcPathStep, range_has_start) == 40u + 2u * PTR_,
+               "range_has_start offset");
+_Static_assert(offsetof(ProtoarcPathStep, range_has_end) == 41u + 2u * PTR_,
+               "range_has_end offset");
+_Static_assert(offsetof(ProtoarcPathStep, range_inclusive) == 42u + 2u * PTR_,
+               "range_inclusive offset");
+_Static_assert(offsetof(ProtoarcPathStep, reserved) == 43u + 2u * PTR_, "reserved offset");
+_Static_assert(sizeof(ProtoarcPathStep) == 48u + 2u * PTR_, "ProtoarcPathStep size");
+#undef PTR_
 
 enum {
   F_HOPS = 1,
@@ -276,6 +297,61 @@ int protoarc_a3_run(const uint8_t* blocks,
     const ProtoarcPathStep s_past_end = protoarc_step_index(F_LOG, 9u);
     CHECK(protoarc_draft_set_uint64(draft, path1(&s_past_end), 1u) == PROTOARC_ERR_EDIT_REFUSED,
           "edit past the end of a list accepted");
+  }
+  /* ABI 2 (core/E5.0.1): a wildcard or range names a set of positions. Every write through
+     one is refused with PROTOARC_ERR_INEXACT_PATH, and so is a read; the draft records
+     nothing, so the FieldDiff below is unchanged. */
+  {
+    const ProtoarcPathStep inexact[4] = {
+        protoarc_step_wildcard(F_LOG),
+        protoarc_step_range(F_LOG, 1u, -10, 0u, 0, 0u),
+        protoarc_step_range(F_LOG, 1u, 2, 1u, 4, 1u),
+        protoarc_step_range(F_LOG, 0u, 0, 0u, 0, 0u)};
+    size_t k;
+    size_t n = 0;
+    ProtoarcValue got;
+    for (k = 0; k < 4u; k++) {
+      const ProtoarcPath p = path1(&inexact[k]);
+      int32_t st = protoarc_draft_set_uint64(draft, p, 1u);
+      CHECK(st == PROTOARC_ERR_INEXACT_PATH, "set through kind %u step %zu returned %s",
+            (unsigned)inexact[k].subscript, k, protoarc_status_name(st));
+      st = protoarc_draft_set_string(draft, p, "x", 1u);
+      CHECK(st == PROTOARC_ERR_INEXACT_PATH, "set_string through step %zu returned %s", k,
+            protoarc_status_name(st));
+      st = protoarc_draft_remove(draft, p);
+      CHECK(st == PROTOARC_ERR_INEXACT_PATH, "remove through step %zu returned %s", k,
+            protoarc_status_name(st));
+      st = protoarc_draft_push(draft, p, &entry);
+      CHECK(st == PROTOARC_ERR_INEXACT_PATH, "push through step %zu returned %s", k,
+            protoarc_status_name(st));
+      st = protoarc_view_get_len(view, p, &n);
+      CHECK(st == PROTOARC_ERR_INEXACT_PATH, "get_len through step %zu returned %s", k,
+            protoarc_status_name(st));
+      st = protoarc_view_get_scalar(view, p, &got);
+      CHECK(st == PROTOARC_ERR_INEXACT_PATH, "get_scalar through step %zu returned %s", k,
+            protoarc_status_name(st));
+    }
+    {
+      /* A flag other than 0 or 1, or a non-zero reserved byte, is a malformed argument. */
+      ProtoarcPathStep bad = protoarc_step_range(F_LOG, 2u, 0, 0u, 0, 0u);
+      CHECK(protoarc_draft_remove(draft, path1(&bad)) == PROTOARC_ERR_INVALID_ARG,
+            "range presence flag 2 accepted");
+      bad = protoarc_step_wildcard(F_LOG);
+      bad.reserved[0] = 1u;
+      CHECK(protoarc_draft_remove(draft, path1(&bad)) == PROTOARC_ERR_INVALID_ARG,
+            "non-zero reserved byte accepted");
+      /* The range fields are written 0 on every kind but PROTOARC_SUB_RANGE. */
+      bad = protoarc_step_index(F_LOG, 0u);
+      bad.range_has_start = 1u;
+      CHECK(protoarc_draft_remove(draft, path1(&bad)) == PROTOARC_ERR_INVALID_ARG,
+            "range flag on an index step accepted");
+      bad = protoarc_step_wildcard(F_LOG);
+      bad.range_end = 3;
+      CHECK(protoarc_draft_remove(draft, path1(&bad)) == PROTOARC_ERR_INVALID_ARG,
+            "range bound on a wildcard step accepted");
+    }
+    CHECK(strcmp(protoarc_status_name(PROTOARC_ERR_INEXACT_PATH), "PROTOARC_ERR_INEXACT_PATH") == 0,
+          "status name of PROTOARC_ERR_INEXACT_PATH");
   }
   allocator.ctx = &arena;
   allocator.alloc = arena_alloc;

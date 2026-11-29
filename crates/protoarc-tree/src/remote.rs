@@ -7,7 +7,7 @@ use protoarc_rule::{
 };
 
 use crate::diff::{EditOp, FieldDiff};
-use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode};
+use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode, require_exact};
 use crate::path::FieldPath;
 use crate::store::{BlockStore, DecodeOptions, dehydrate_node_with};
 use crate::traits::{ColdTree, ProtoTree, ProvableTree, RootedTree, ValueView};
@@ -205,6 +205,8 @@ impl<S: BlockStore + ?Sized> ProtoTree for StoreBackedTree<S> {
     type Error = ArcError;
 
     fn get(&self, path: &FieldPath) -> Result<Option<ValueView<'_>>, ArcError> {
+        // Refuse a wildcard or range before any block is read.
+        require_exact(path)?;
         let alg = self.alg_for_root()?;
         let arc = self.load_sparse(std::iter::once(path), alg)?;
         Ok(arc
@@ -213,6 +215,9 @@ impl<S: BlockStore + ?Sized> ProtoTree for StoreBackedTree<S> {
     }
 
     fn get_many(&self, paths: &[FieldPath]) -> Result<Vec<Option<ValueView<'_>>>, ArcError> {
+        for path in paths {
+            require_exact(path)?;
+        }
         let alg = self.alg_for_root()?;
         let arc = self.load_sparse(paths.iter(), alg)?;
         let mut out = Vec::with_capacity(paths.len());
@@ -228,6 +233,9 @@ impl<S: BlockStore + ?Sized> ProtoTree for StoreBackedTree<S> {
     fn fork(&self, diff: &FieldDiff) -> Result<Self, ArcError> {
         if diff.is_empty() {
             return Ok(self.clone());
+        }
+        for edit in diff.edits() {
+            require_exact(&edit.path)?;
         }
         let alg = self.alg_for_root()?;
         // Hydrate only ancestor message paths so overwritten ColdBytes/ColdString leaves

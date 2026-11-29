@@ -55,13 +55,13 @@ mmap-sealed = ["mmap", "dep:libc"]
 provider = "qn.build.cargo"
 schema = 2
 toolchain = "rust"
-inputs = ["crates/protoarc-wire/src/**/*", "crates/protoarc-wire/tests/**/*"]
+inputs = ["crates/protoarc-wire/build.rs", "crates/protoarc-wire/src/**/*", "crates/protoarc-wire/tests/**/*", "proto/**/*"]
 requires = ["protoarc-rule", "protoarc-tree"]
 
 [build.protoarc-wire.manifest]
 directory = "crates/protoarc-wire"
 lib = { path = "src/lib.rs" }
-package = { description = "Descriptor-guided protobuf wire decoding, encoding schemes, and one-pass ProtoArc v2 rooting", edition = "2024", license = "Apache-2.0", name = "protoarc-wire", rust-version = "1.88" }
+package = { build = "build.rs", description = "Descriptor-guided protobuf wire decoding, encoding schemes, and one-pass ProtoArc v2 rooting", edition = "2024", license = "Apache-2.0", name = "protoarc-wire", rust-version = "1.88" }
 
 [build.protoarc-wire.manifest.dependencies]
 buffa = { version = "0.9.2" }
@@ -76,6 +76,10 @@ thiserror = { version = "2" }
 [build.protoarc-wire.manifest.dev-dependencies]
 buffa-descriptor = { features = ["views"], version = "0.9.2" }
 sha2 = { version = "0.11" }
+
+[build.protoarc-wire.manifest.build-dependencies]
+buffa-build = { version = "0.9.2" }
+protoc-bin-vendored = { version = "3.3.0" }
 
 [build.protoarc-wire.manifest.features]
 default = []
@@ -145,12 +149,44 @@ buffa-descriptor = { version = "0.9.2" }
 buffa-build = { version = "0.9.2" }
 protoc-bin-vendored = { version = "3.3.0" }
 
+# The root `protoarc` facade crate, so its integration tests (tests/*.rs) run under
+# `qm test protoarc` (core/E5.0.1, R7).
+[build.protoarc]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["src/**/*", "tests/**/*"]
+requires = ["protoarc-rule", "protoarc-tree", "protoarc-wire"]
+
+[build.protoarc.manifest]
+directory = "."
+lib = { path = "src/lib.rs" }
+package = { description = "Manifold-native immutable copy-on-write protobuf trees", edition = "2024", license = "Apache-2.0", name = "protoarc", rust-version = "1.88" }
+
+[build.protoarc.manifest.dependencies]
+bytes = { version = "1" }
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-tree = { unit = "protoarc-tree" }
+protoarc-wire = { unit = "protoarc-wire" }
+
+[build.protoarc.manifest.dev-dependencies]
+buffa = { version = "0.9.2" }
+buffa-descriptor = { features = ["views"], version = "0.9.2" }
+buffa-reflect = { default-features = false, features = ["dynamic"], version = "0.9.2" }
+sha2 = { version = "0.11" }
+
+[build.protoarc.manifest.features]
+default = []
+mmap = ["protoarc-tree/mmap", "protoarc-wire/mmap"]
+
+# The prost / prost-reflect backend from protoarc#12, so its parity tests run and any change to
+# the shared path types is checked against it. Its benchmark is left out.
 [build.protoarc-prost]
 provider = "qn.build.cargo"
 schema = 2
 toolchain = "rust"
 inputs = ["crates/protoarc-prost/src/**/*", "crates/protoarc-prost/tests/**/*"]
-requires = ["protoarc-rule", "protoarc-tree", "protoarc-wire"]
+requires = ["protoarc", "protoarc-rule", "protoarc-tree", "protoarc-wire"]
 
 [build.protoarc-prost.manifest]
 directory = "crates/protoarc-prost"
@@ -170,6 +206,7 @@ buffa = { version = "0.9.2" }
 buffa-descriptor = { version = "0.9.2" }
 buffa-reflect = { default-features = false, features = ["dynamic"], version = "0.9.2" }
 prost-types = { version = "0.14" }
+protoarc = { unit = "protoarc" }
 protoarc-wire = { unit = "protoarc-wire" }
 
 # protoarc-tree with its mmap-sealed feature: the default build-unit suites run without it.
@@ -182,3 +219,15 @@ description = "protoarc-tree with MmapSealedStore (mmap-sealed)"
 unit = "protoarc-tree"
 features = ["mmap-sealed"]
 description = "protoarc-tree with MmapSealedStore (mmap-sealed)"
+
+# The root protoarc unit with its mmap feature, so tests/mmap_slab.rs (behind
+# #![cfg(feature = "mmap")]) runs: the default build-unit suite runs without it.
+[test.suites.protoarc-mmap]
+unit = "protoarc"
+features = ["mmap"]
+description = "protoarc root tests with the mmap feature (tests/mmap_slab.rs)"
+
+[check.suites.protoarc-mmap]
+unit = "protoarc"
+features = ["mmap"]
+description = "protoarc root tests with the mmap feature (tests/mmap_slab.rs)"

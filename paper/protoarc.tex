@@ -161,8 +161,10 @@ Edition\textasciitilde2023 and \texttt{proto3\ optional},
 \texttt{false}, \texttt{""}, \texttt{b""}) in \texttt{fields}, so
 \texttt{EditOp::Set(0)} remains distinct from \texttt{EditOp::Remove}.
 Addressing uses numbered \texttt{FieldPath}s (\texttt{field\_number} +
-optional \texttt{Subscript::Index} or \texttt{Subscript::Key}, matching
-\texttt{buf.validate.FieldPath}), supporting
+optional \texttt{Subscript::Index} or \texttt{Subscript::Key}), the
+in-memory form of protoarc's \texttt{protoarc.FieldPath} proto, which keeps
+\texttt{buf.validate.FieldPath}'s wire numbers and adds a wildcard and an
+index range for reading through masks (edits refuse both), supporting
 \(O(|\text{diff}| \cdot |\text{mask}|)\) \texttt{FieldMask} intersection
 and \texttt{project(mask)} (collapsing untouched child messages to
 \texttt{Cold}).

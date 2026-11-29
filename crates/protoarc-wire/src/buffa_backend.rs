@@ -11,8 +11,8 @@ use thiserror::Error;
 
 use protoarc_rule::{
     FieldPath, FieldVisitor, HasherAlg, MapEntryVisitor, MapKey, MapKeyRef, MapView, NodeKind,
-    NodeView, PathStep, RepeatedView, RuleError, Scalar, Subscript, TreeHash, UnknownVisitor,
-    ValueVisitor, WireType, hash_node_dyn,
+    NodeView, PathStep, RepeatedView, RuleError, Scalar, Subscript, SubscriptKind, TreeHash,
+    UnknownVisitor, ValueVisitor, WireType, hash_node_dyn,
 };
 use protoarc_tree::{
     EditOp, FieldDiff, FieldValue, NodeRef, ProtoTree, RootedTree, ValueView, WireCodec,
@@ -45,6 +45,24 @@ pub enum BuffaBackendError {
     SetField(#[from] buffa_reflect::SetFieldError),
     #[error("tree-hash rule error: {0}")]
     Rule(#[from] RuleError),
+    /// A wildcard or range subscript in a path given to `get` or `fork`, which resolve exactly
+    /// one target per path.
+    #[error(
+        "field {field_number}: a {kind} subscript names a set of positions; this operation needs exactly one"
+    )]
+    InexactSubscript {
+        field_number: u32,
+        kind: SubscriptKind,
+    },
+}
+
+fn require_exact(path: &FieldPath) -> Result<(), BuffaBackendError> {
+    match path.first_inexact() {
+        None => Ok(()),
+        Some((field_number, kind)) => {
+            Err(BuffaBackendError::InexactSubscript { field_number, kind })
+        }
+    }
 }
 
 /// Schema handle wrapping a `buffa_reflect::MessageDescriptor` for [`WireCodec`] dispatch
@@ -122,6 +140,7 @@ impl ProtoTree for BuffaTree {
         if path.is_empty() {
             return Err(BuffaBackendError::EmptyPath);
         }
+        require_exact(path)?;
         get_in_buffa(&self.msg, path.steps())
     }
 
@@ -131,6 +150,7 @@ impl ProtoTree for BuffaTree {
             if edit.path.is_empty() {
                 return Err(BuffaBackendError::EmptyPath);
             }
+            require_exact(&edit.path)?;
             apply_steps_buffa(&mut cloned, edit.path.steps(), &edit.op)?;
         }
         Ok(Self { msg: cloned })
@@ -385,9 +405,10 @@ fn get_in_buffa<'a>(
                 });
             }
         },
-        Some(_) => {
-            return Err(BuffaBackendError::NotRepeated {
+        Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+            return Err(BuffaBackendError::InexactSubscript {
                 field_number: head.field_number,
+                kind: s.kind(),
             });
         }
     };
@@ -650,9 +671,10 @@ fn apply_steps_buffa(
                     }
                 }
             }
-            Some(_) => {
-                return Err(BuffaBackendError::NotRepeated {
+            Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+                return Err(BuffaBackendError::InexactSubscript {
                     field_number: head.field_number,
+                    kind: s.kind(),
                 });
             }
         }
@@ -721,8 +743,11 @@ fn apply_steps_buffa(
             };
             apply_steps_buffa(child, tail, op)
         }
-        Some(_) => Err(BuffaBackendError::NotRepeated {
-            field_number: head.field_number,
-        }),
+        Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+            Err(BuffaBackendError::InexactSubscript {
+                field_number: head.field_number,
+                kind: s.kind(),
+            })
+        }
     }
 }
