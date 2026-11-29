@@ -657,10 +657,13 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
         Ok(Some(len))
     }
 
-    /// The structural hash of the `bytes`, `string` or message value at `path`.
+    /// The structural hash of the `bytes`, `string`, message or list collection value at
+    /// `path`.
     ///
-    /// For a chunked value this is its chunk-tree root hash, read from the reference without
-    /// touching the chunks.
+    /// For a chunked value this is its chunk-tree root hash, and for a list collection its
+    /// collection root, both read from the reference without touching the chunks. An inline
+    /// list is committed inside its node and has no hash of its own, so it is refused with
+    /// [`ViewError::WrongKind`].
     pub fn value_hash(&mut self, path: &FieldPath) -> Result<Option<TreeHash>, ViewError> {
         let Some(value) = self.get(path)? else {
             return Ok(None);
@@ -670,6 +673,7 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
         let cfg = &self.desc.chunk_config;
         let hash = match &value {
             FieldValue::ColdBytes(c) | FieldValue::ColdString(c) => c.get(alg).ok_or(missing)?,
+            FieldValue::ColdRepeated(c) => c.get(alg).ok_or(missing)?,
             FieldValue::Bytes(b) => {
                 protoarc_rule::hash_bytes_leaf(b, cfg).map_err(ArcError::from)?
             }
@@ -680,7 +684,7 @@ impl<'r, R: ChunkReader + ?Sized> ColdView<'r, R> {
             _ => {
                 return Err(ViewError::WrongKind {
                     field_number: last_field(path),
-                    expected: "bytes, a string or a message",
+                    expected: "bytes, a string, a message or a list collection",
                 });
             }
         };

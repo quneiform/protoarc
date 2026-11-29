@@ -10,6 +10,7 @@ pub mod digest;
 pub mod disclose;
 pub mod draft;
 pub mod merkle_collection;
+pub mod migrate;
 pub mod node;
 pub mod path;
 pub mod proof;
@@ -37,6 +38,7 @@ pub use draft::ProtoDraft;
 pub use merkle_collection::{
     MERKLE_ARITY, MerkleCollection, MerkleMap, build_4ary_merkle_tree, merkle_4ary_path,
 };
+pub use migrate::{MigrateError, migrate_v2_to_v3};
 pub use node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
 pub use path::{FieldMask, FieldPath, IndexRange, PathStep, Subscript, SubscriptKind};
 pub use proof::{

@@ -244,7 +244,8 @@ int protoarc_a3_run(const uint8_t* blocks,
   CHECK(load_store(&g_store, blocks, blocks_len), "fixture blocks did not load");
 
   CHECK_OK(protoarc_desc_encode(PROTOARC_ALGORITHM_SHA256, 256u, (uint64_t)8 * 1024 * 1024, 4u,
-                                desc, sizeof desc, &desc_len));
+                                PROTOARC_LIST_THRESHOLD, PROTOARC_LIST_CHUNK_SIZE, desc,
+                                sizeof desc, &desc_len));
 
   reader.ctx = &g_store;
   reader.read_chunk = store_read;

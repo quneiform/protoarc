@@ -1392,10 +1392,24 @@ pub fn decode_node_body(
     decode_node_body_bounded(kind, input, max_depth, Some(COLLECTION_THRESHOLD))
 }
 
-/// Decode a node body, refusing an inline list longer than `inline_list_max` when it is
-/// set. Format v2 has no collections, so its reader passes `None`.
+/// Decode a node body without format v3's bound on inline lists: an inline list (`0x0E`) of
+/// any length is accepted. This is the body grammar of format v2, which had no collections;
+/// the v2 → v3 migration in `protoarc-tree` (core/E5.1.2) decodes v2 node bodies with it after
+/// verifying them under the v2 tags. It verifies no digest and reads no magic. A format v3
+/// reader uses [`decode_node_body`], which refuses an inline list above
+/// [`COLLECTION_THRESHOLD`].
 #[cfg(feature = "alloc")]
-pub(crate) fn decode_node_body_bounded(
+pub fn decode_node_body_lists_unbounded(
+    kind: NodeKind,
+    input: &[u8],
+    max_depth: Option<usize>,
+) -> Result<DecodedNode, RuleError> {
+    decode_node_body_bounded(kind, input, max_depth, None)
+}
+
+/// Decode a node body, refusing an inline list longer than `inline_list_max` when it is set.
+#[cfg(feature = "alloc")]
+fn decode_node_body_bounded(
     kind: NodeKind,
     mut input: &[u8],
     max_depth: Option<usize>,

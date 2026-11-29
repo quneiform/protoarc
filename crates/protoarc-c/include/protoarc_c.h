@@ -41,7 +41,10 @@ extern "C" {
 /* The ABI this header describes. A host that loads the library at run time compares it with
    protoarc_abi_version() before calling anything else. */
 /* ABI 2 (core/E5.0.1): PROTOARC_SUB_WILDCARD and PROTOARC_SUB_RANGE, the range fields of
-   ProtoarcPathStep (a layout change), and PROTOARC_ERR_INEXACT_PATH. */
+   ProtoarcPathStep (a layout change), and PROTOARC_ERR_INEXACT_PATH. Extended before the
+   commitment format v3 release (core/E5.1.2): protoarc_desc_encode takes the list collection
+   threshold and chunk size, protoarc_view_get_hash gives a list collection's root, and reads,
+   hashes and pushes descend into list collections. */
 #define PROTOARC_C_ABI_VERSION 2u
 
 /* The ABI the loaded library implements; equal to PROTOARC_C_ABI_VERSION when the header
@@ -202,15 +205,24 @@ typedef struct ProtoarcValue {
 #define PROTOARC_DESC_MAX_LEN 40u
 #define PROTOARC_ALGORITHM_SHA256 1u
 
-/* Write the descriptor for (algorithm, inline_bytes_threshold, chunk_size, arity) into
-   out[0..out_cap] and its length into *out_len. Requires chunk_size >= 1, arity >= 2 and
-   out_cap >= PROTOARC_DESC_MAX_LEN (otherwise PROTOARC_ERR_INVALID_ARG). The descriptor is
-   version 2 (commitment format v3) and also records the list collection threshold and chunk
-   size, which are format constants. */
+/* Commitment format v3 keeps a list of at most PROTOARC_LIST_THRESHOLD elements inline in its
+   node; a longer list is a list collection whose scalar leaves hold PROTOARC_LIST_CHUNK_SIZE
+   elements each. Both are constants of the format. */
+#define PROTOARC_LIST_THRESHOLD 16u
+#define PROTOARC_LIST_CHUNK_SIZE 16u
+
+/* Write the descriptor for (algorithm, inline_bytes_threshold, chunk_size, arity,
+   list_threshold, list_chunk_size) into out[0..out_cap] and its length into *out_len. The
+   descriptor is TreeDesc version 2 (commitment format v3). Requires chunk_size >= 1,
+   arity >= 2, list_threshold == PROTOARC_LIST_THRESHOLD,
+   list_chunk_size == PROTOARC_LIST_CHUNK_SIZE and out_cap >= PROTOARC_DESC_MAX_LEN
+   (otherwise PROTOARC_ERR_INVALID_ARG). */
 int32_t protoarc_desc_encode(uint8_t algorithm,
                              uint64_t inline_bytes_threshold,
                              uint64_t chunk_size,
                              uint64_t arity,
+                             uint64_t list_threshold,
+                             uint64_t list_chunk_size,
                              uint8_t* out,
                              size_t out_cap,
                              size_t* out_len);
@@ -248,11 +260,17 @@ int32_t protoarc_view_get_bytes(ProtoarcView* view, ProtoarcPath path, ProtoarcS
 int32_t protoarc_view_get_scalar(ProtoarcView* view, ProtoarcPath path, ProtoarcValue* out);
 
 /* Write the element count of the list or map at path, or the byte length of the bytes or
-   string value at path, into *out. A chunked value's length is read from its chunk root. */
+   string value at path, into *out. A chunked value's length is read from its chunk root. A
+   list collection's length is read from its parent node, and a path may step into one with
+   PROTOARC_SUB_INDEX: only the collection blocks from its root to that element are read. */
 int32_t protoarc_view_get_len(ProtoarcView* view, ProtoarcPath path, size_t* out);
 
-/* Write the structural hash of the bytes, string or message value at path into out. For a
-   chunked value this is its chunk-tree root hash, read without touching the chunk. */
+/* Write the structural hash of the bytes, string, message or list collection value at path
+   into out. For a chunked value this is its chunk-tree root hash, and for a list collection
+   its collection root, both read from the reference without touching the chunks. An inline
+   list (PROTOARC_LIST_THRESHOLD elements or fewer) is committed inside its node and has no
+   hash of its own: PROTOARC_ERR_WRONG_KIND. A path may step into a list collection with
+   PROTOARC_SUB_INDEX. */
 int32_t protoarc_view_get_hash(ProtoarcView* view, ProtoarcPath path, uint8_t out[32]);
 
 /* ---- Layer 1: draft ----------------------------------------------------------------- */
@@ -294,8 +312,10 @@ int32_t protoarc_draft_set_string(ProtoarcDraft* draft,
                                   size_t len);
 
 /* Append value to the list at path (last step without subscript), creating the list when the
-   field is absent. Recorded as a set of the whole list: the FieldDiff carries every element
-   of it, so a list that grows on every fork grows its diffs too. */
+   field is absent. A list collection is read from the view's reader to append to it, and a
+   list pushed past PROTOARC_LIST_THRESHOLD becomes a list collection when the diff is
+   applied. Recorded as a set of the whole list: the FieldDiff carries every element of it,
+   so a list that grows on every fork grows its diffs too. */
 int32_t protoarc_draft_push(ProtoarcDraft* draft, ProtoarcPath path, const ProtoarcValue* value);
 
 /* Remove the value at path. With PROTOARC_SUB_INDEX on the last step, the element is removed

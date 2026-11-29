@@ -17,7 +17,6 @@ pub mod hasher;
 #[cfg(feature = "alloc")]
 pub mod proof;
 pub mod types;
-mod v2;
 pub mod varint;
 pub mod view;
 
@@ -36,8 +35,8 @@ pub use codec::{
 pub use codec::{
     DecodedNode, DecodedValue, collection_levels_dyn, decode_list_chunk_body,
     decode_list_node_body, decode_list_root_body, decode_node_block, decode_node_body,
-    encode_list_chunk_dyn, encode_list_node_block, encode_list_root_block, encode_node_block,
-    encode_node_block_with, hash_node_dyn,
+    decode_node_body_lists_unbounded, encode_list_chunk_dyn, encode_list_node_block,
+    encode_list_root_block, encode_node_block, encode_node_block_with, hash_node_dyn,
 };
 #[cfg(feature = "alloc")]
 pub use collection::CollectionLevels;

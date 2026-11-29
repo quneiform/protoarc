@@ -112,7 +112,7 @@ Every stored block is `magic[4] || bytes`; for node, list and chunk blocks the b
 | `PA3I` | Byte chunk node | `varint(k) || child[32]{k}` | `H(TAG_BYTES_CHUNK_NODE || ...)` / string |
 | `PA3R` | Byte chunk root | `varint(total_len) || inner_root[32]` | `H(TAG_BYTES_ROOT || ...)` / string |
 
-The format v2 magics `PAB3` (v2 message, despite its name), `PABB`, `PABL`, `PABN` and `PABR` are refused with `RuleError::UnsupportedFormatVersion { version: 2 }` by `BlockKind::from_magic`, the node block decoder, `verify_stored_block` and every store reader in `protoarc-tree`. The v2 decoding code is kept unexported for the v2 → v3 migration (core/E5.1.2).
+The format v2 magics `PAB3` (v2 message, despite its name), `PABB`, `PABL`, `PABN` and `PABR` are refused with `RuleError::UnsupportedFormatVersion { version: 2 }` by `BlockKind::from_magic`, the node block decoder, `verify_stored_block` and every store reader in `protoarc-tree`. Only the v2 → v3 migration reads format v2 (`protoarc_tree::migrate_v2_to_v3`, core/E5.1.2): its tags, magics and block readers are private to `protoarc-tree`'s `migrate` module, and the one item it takes from this crate, `decode_node_body_lists_unbounded`, is the body grammar without format v3's bound on inline lists; it verifies no digest and reads no magic.
 
 ---
 

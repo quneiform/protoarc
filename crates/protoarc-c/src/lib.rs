@@ -65,6 +65,11 @@ pub const PROTOARC_VALUE_STRING: u32 = 17;
 pub const PROTOARC_ALGORITHM_SHA256: u8 = 1;
 pub const PROTOARC_DESC_MAX_LEN: usize = 40;
 const _: () = assert!(TREE_DESC_MAX_LEN <= PROTOARC_DESC_MAX_LEN);
+/// Format v3's list collection threshold and scalar chunk size, as `protoarc_c.h` names them.
+pub const PROTOARC_LIST_THRESHOLD: u64 = 16;
+pub const PROTOARC_LIST_CHUNK_SIZE: u64 = 16;
+const _: () = assert!(PROTOARC_LIST_THRESHOLD == protoarc_tree::COLLECTION_THRESHOLD as u64);
+const _: () = assert!(PROTOARC_LIST_CHUNK_SIZE == protoarc_tree::COLLECTION_CHUNK_SIZE as u64);
 
 // ---- Shared types ----------------------------------------------------------------------------
 
@@ -440,11 +445,14 @@ pub extern "C" fn protoarc_status_name(status: i32) -> *const c_char {
 /// # Safety
 /// `out` must be writable for `out_cap` bytes and `out_len` writable, or either NULL.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn protoarc_desc_encode(
     algorithm: u8,
     inline_bytes_threshold: u64,
     chunk_size: u64,
     arity: u64,
+    list_threshold: u64,
+    list_chunk_size: u64,
     out: *mut u8,
     out_cap: usize,
     out_len: *mut usize,
@@ -462,6 +470,11 @@ pub unsafe extern "C" fn protoarc_desc_encode(
         chunk_config
             .validate()
             .map_err(|_| PROTOARC_ERR_INVALID_ARG)?;
+        // Format v3 constants: TreeDesc version 2 records them and refuses any other value.
+        if list_threshold != PROTOARC_LIST_THRESHOLD || list_chunk_size != PROTOARC_LIST_CHUNK_SIZE
+        {
+            return Err(PROTOARC_ERR_INVALID_ARG);
+        }
         let algorithm = AlgorithmId::from_u8(algorithm).map_err(|_| PROTOARC_ERR_INVALID_ARG)?;
         let bytes = TreeDesc {
             algorithm,
@@ -1218,15 +1231,43 @@ mod tests {
         // SAFETY: valid buffers; the calls are expected to refuse before writing.
         unsafe {
             assert_eq!(
-                protoarc_desc_encode(1, 256, 0, 4, out.as_mut_ptr(), out.len(), &mut len),
+                protoarc_desc_encode(1, 256, 0, 4, 16, 16, out.as_mut_ptr(), out.len(), &mut len),
                 PROTOARC_ERR_INVALID_ARG
             );
             assert_eq!(
-                protoarc_desc_encode(1, 256, 4096, 4, out.as_mut_ptr(), 8, &mut len),
+                protoarc_desc_encode(1, 256, 4096, 4, 16, 16, out.as_mut_ptr(), 8, &mut len),
                 PROTOARC_ERR_INVALID_ARG
             );
+            // core/E5.1.2: the list collection threshold and chunk size are format v3's.
+            for (threshold, chunk) in [(15, 16), (17, 16), (16, 8), (16, 32), (0, 0)] {
+                assert_eq!(
+                    protoarc_desc_encode(
+                        1,
+                        256,
+                        4096,
+                        4,
+                        threshold,
+                        chunk,
+                        out.as_mut_ptr(),
+                        out.len(),
+                        &mut len
+                    ),
+                    PROTOARC_ERR_INVALID_ARG,
+                    "({threshold}, {chunk})"
+                );
+            }
             assert_eq!(
-                protoarc_desc_encode(1, 256, 4096, 4, out.as_mut_ptr(), out.len(), &mut len),
+                protoarc_desc_encode(
+                    1,
+                    256,
+                    4096,
+                    4,
+                    16,
+                    16,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut len
+                ),
                 PROTOARC_OK
             );
             assert_eq!(
