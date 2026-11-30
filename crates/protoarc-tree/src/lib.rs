@@ -14,6 +14,7 @@ pub mod migrate;
 pub mod node;
 pub mod observer;
 pub mod path;
+pub mod profile;
 pub mod proof;
 pub mod remote;
 pub mod select;
@@ -41,13 +42,14 @@ pub use draft::ProtoDraft;
 pub use merkle_collection::{
     MERKLE_ARITY, MerkleCollection, MerkleMap, build_4ary_merkle_tree, merkle_4ary_path,
 };
-pub use migrate::{MigrateError, migrate_v2_to_v3};
+pub use migrate::{MigrateError, migrate_v2_to_v3, migrate_v2_to_v3_profiled};
 pub use node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
 pub use observer::{
     NoopObserver, ObservableTree, ObservedTree, ObserverSnapshot, ProtoArcObserver,
     RecordingObserver,
 };
 pub use path::{FieldPath, IndexRange, PathStep, Subscript, SubscriptKind};
+pub use profile::ProfiledRoots;
 pub use proof::{
     CollectionLevel, CollectionPath, CollectionProof, CollectionSiblings, FieldProof,
     KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
@@ -59,7 +61,8 @@ pub use proof::{
 };
 pub use protoarc_rule::{
     BlockKind, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, CollectionLevels, CollectionShape,
-    FieldKindTag, LeafKind, RedactionMode,
+    FieldKindTag, LeafKind, MAX_PROFILE_ALGORITHMS, PROFILE_MAGIC, PROFILE_MAX_LEN,
+    PROFILE_VERSION, ProtoArcProfile, RedactionMode, TAG_PROFILE_ALGS,
 };
 pub use remote::StoreBackedTree;
 pub use select::{FieldKind, FieldKindTable, Mask, MessageId, ScalarKind, Selection, ValueKind};

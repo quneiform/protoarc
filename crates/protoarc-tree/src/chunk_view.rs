@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use protoarc_rule::{
-    AlgorithmId, BlockKind, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, ChunkTreeConfig,
-    CollectionShape, HasherAlg, LeafKind, RedactionMode, Sha256Alg, TreeHash,
-    decode_hidden_chunk_body, decode_list_chunk_body, decode_list_node_body, decode_list_root_body,
-    hash_list_chunk_body, hidden_chunk_key, varint,
+    AlgorithmId, BlockKind, ByteSink as _, ChunkTreeConfig, CollectionShape, HasherAlg, LeafKind,
+    PROFILE_TAIL_MAX_LEN, ProtoArcProfile, RedactionMode, RuleError, Sha256Alg, SliceSink,
+    TreeHash, decode_hidden_chunk_body, decode_list_chunk_body, decode_list_node_body,
+    decode_list_root_body, decode_profile_tail, encode_profile_tail_into, hash_list_chunk_body,
+    hidden_chunk_key, varint,
 };
 use thiserror::Error;
 
@@ -77,18 +78,7 @@ pub const TREE_DESC_MAGIC: &[u8; 4] = b"PATD";
 /// format v3 tree and records the list collection threshold and chunk size.
 pub const TREE_DESC_VERSION: u8 = 2;
 /// Longest encoding [`TreeDesc::encode`] produces.
-pub const TREE_DESC_MAX_LEN: usize =
-    4 + 1 + 1 + 1 + 3 * 10 + varint_len(COLLECTION_THRESHOLD) + varint_len(COLLECTION_CHUNK_SIZE);
-
-const fn varint_len(v: usize) -> usize {
-    let mut v = v;
-    let mut n = 1;
-    while v >= 0x80 {
-        v >>= 7;
-        n += 1;
-    }
-    n
-}
+pub const TREE_DESC_MAX_LEN: usize = 4 + 1 + 1 + PROFILE_TAIL_MAX_LEN;
 
 /// The hash algorithm, redaction mode and chunk configuration a dehydrated tree was built
 /// with.
@@ -125,26 +115,15 @@ impl TreeDesc {
 
     /// Canonical bytes of this descriptor (at most [`TREE_DESC_MAX_LEN`]).
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(TREE_DESC_MAX_LEN);
-        out.extend_from_slice(TREE_DESC_MAGIC);
-        out.push(TREE_DESC_VERSION);
-        out.push(self.algorithm.as_u8());
-        out.push(self.mode.as_u8());
-        for v in [
-            self.chunk_config.inline_bytes_threshold,
-            self.chunk_config.chunk_size,
-            self.chunk_config.arity,
-            COLLECTION_THRESHOLD,
-            COLLECTION_CHUNK_SIZE,
-        ] {
-            let mut v = v as u64;
-            while v >= 0x80 {
-                out.push((v as u8) | 0x80);
-                v >>= 7;
-            }
-            out.push(v as u8);
-        }
-        out
+        let mut buf = [0u8; TREE_DESC_MAX_LEN];
+        let mut sink = SliceSink::new(&mut buf);
+        sink.write(TREE_DESC_MAGIC)
+            .expect("TREE_DESC_MAX_LEN fits magic");
+        sink.write(&[TREE_DESC_VERSION, self.algorithm.as_u8()])
+            .expect("TREE_DESC_MAX_LEN fits header");
+        encode_profile_tail_into(self.mode, self.chunk_config, &mut sink)
+            .expect("TREE_DESC_MAX_LEN fits any valid or invalid ChunkTreeConfig tail");
+        sink.written().to_vec()
     }
 
     /// Decode canonical descriptor bytes, refusing trailing bytes and invalid configurations.
@@ -163,36 +142,50 @@ impl TreeDesc {
         }
         let (&alg, rest) = rest.split_first().ok_or(ViewError::BadDesc("truncated"))?;
         let algorithm = AlgorithmId::from_u8(alg).map_err(|_| ViewError::BadDesc("algorithm"))?;
-        let (&mode, mut cur) = rest.split_first().ok_or(ViewError::BadDesc("truncated"))?;
-        let mode = RedactionMode::from_u8(mode).ok_or(ViewError::BadDesc("redaction mode"))?;
-        let mut read =
-            || varint::read_varint_usize(&mut cur).map_err(|_| ViewError::BadDesc("varint"));
-        let inline_bytes_threshold = read()?;
-        let chunk_size = read()?;
-        let arity = read()?;
-        let list_threshold = read()?;
-        let list_chunk_size = read()?;
-        if list_threshold != COLLECTION_THRESHOLD || list_chunk_size != COLLECTION_CHUNK_SIZE {
-            return Err(ViewError::BadDesc(
-                "list collection threshold or chunk size is not format v3's",
-            ));
-        }
-        if !cur.is_empty() {
-            return Err(ViewError::BadDesc("trailing bytes"));
-        }
-        let chunk_config = ChunkTreeConfig {
-            inline_bytes_threshold,
-            chunk_size,
-            arity,
-        };
-        chunk_config
-            .validate()
-            .map_err(|_| ViewError::BadDesc("chunk configuration"))?;
+        let (mode, chunk_config) = decode_profile_tail(rest).map_err(|e| match e {
+            RuleError::UnexpectedEof => ViewError::BadDesc("truncated"),
+            RuleError::InvalidProfile("unknown redaction mode") => {
+                ViewError::BadDesc("redaction mode")
+            }
+            RuleError::InvalidProfile(_) => {
+                ViewError::BadDesc("list collection threshold or chunk size is not format v3's")
+            }
+            RuleError::NonCanonicalVarint | RuleError::LengthOverflow => {
+                ViewError::BadDesc("varint")
+            }
+            RuleError::TrailingBytes => ViewError::BadDesc("trailing bytes"),
+            RuleError::InvalidChunkConfig => ViewError::BadDesc("chunk configuration"),
+            _ => ViewError::BadDesc("profile parameters"),
+        })?;
         Ok(Self {
             algorithm,
             mode,
             chunk_config,
         })
+    }
+
+    /// Derive the single-algorithm [`TreeDesc`] for `algorithm` from a [`ProtoArcProfile`].
+    pub fn from_profile(
+        profile: &ProtoArcProfile,
+        algorithm: AlgorithmId,
+    ) -> Result<Self, ViewError> {
+        if !profile.contains_algorithm(algorithm) {
+            return Err(ViewError::BadDesc("algorithm not declared in profile"));
+        }
+        Ok(Self {
+            algorithm,
+            mode: profile.mode(),
+            chunk_config: profile.chunk_config(),
+        })
+    }
+
+    /// Lift this single-algorithm [`TreeDesc`] into a single-algorithm [`ProtoArcProfile`].
+    ///
+    /// Note: any [`RuleError`] from [`ProtoArcProfile::new`] (for example, an invalid
+    /// `chunk_config`) is collapsed into `ViewError::BadDesc("profile parameters")`.
+    pub fn to_profile(self) -> Result<ProtoArcProfile, ViewError> {
+        ProtoArcProfile::new(&[self.algorithm], self.mode, self.chunk_config)
+            .map_err(|_| ViewError::BadDesc("profile parameters"))
     }
 }
 

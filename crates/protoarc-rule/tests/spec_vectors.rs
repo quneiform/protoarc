@@ -7,17 +7,18 @@ use protoarc_rule::{
     DecodedValue, FieldKindTag, FieldPath, FieldProof, FieldVisitor, HashAlgorithm, HasherAlg,
     KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
     KeyedMapUpdateWitness, MapEntryVisitor, MapFieldAbsenceProof, MapKey, MapKeyRef, MapView,
-    NodeKind, NodeView, PathStep, ProofStep, ProofValue, RedactionMode, RepeatedView, RuleError,
-    RuleHasher, RuleHasherAlg, Scalar, Sha256Alg, Sha256Hasher, TAG_PH_LIST_CHUNK,
-    TAG_PH_LIST_NODE, TAG_PH_LIST_ROOT, TAG_PH_MAP_ENTRY, TAG_PH_MESSAGE, TAG_PH_VALUE, TreeHash,
-    UnknownField, UnknownVisitor, UpdateWitness, ValueVisitor, VecSink, WireType,
-    WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
-    decode_node_block, decode_node_body, encode_node_block, hash_bytes_leaf, hash_bytes_value,
-    hash_collection_root, hash_collection_root_with, hash_node, hash_node_dyn, hash_string_leaf,
-    hash_string_value, keyed_map_radix, verify_and_update_batch, verify_and_update_batch_sha256,
-    verify_and_update_keyed_map, verify_and_update_keyed_map_sha256, verify_and_update_root_sha256,
-    verify_collection_proof, verify_keyed_map_absence, verify_keyed_map_inclusion,
-    verify_map_field_absence, verify_proof, verify_stored_block, write_node_body,
+    NodeKind, NodeView, PathStep, ProofStep, ProofValue, ProtoArcProfile, RedactionMode,
+    RepeatedView, RuleError, RuleHasher, RuleHasherAlg, Scalar, Sha256Alg, Sha256Hasher,
+    TAG_PH_LIST_CHUNK, TAG_PH_LIST_NODE, TAG_PH_LIST_ROOT, TAG_PH_MAP_ENTRY, TAG_PH_MESSAGE,
+    TAG_PH_VALUE, TAG_PROFILE_ALGS, TreeHash, UnknownField, UnknownVisitor, UpdateWitness,
+    ValueVisitor, VecSink, WireType, WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit,
+    WitnessNode, WitnessOp, decode_node_block, decode_node_body, encode_node_block,
+    hash_bytes_leaf, hash_bytes_value, hash_collection_root, hash_collection_root_with, hash_node,
+    hash_node_dyn, hash_string_leaf, hash_string_value, keyed_map_radix, verify_and_update_batch,
+    verify_and_update_batch_sha256, verify_and_update_keyed_map,
+    verify_and_update_keyed_map_sha256, verify_and_update_root_sha256, verify_collection_proof,
+    verify_keyed_map_absence, verify_keyed_map_inclusion, verify_map_field_absence, verify_proof,
+    verify_stored_block, write_node_body,
 };
 use sha2::Digest as _;
 
@@ -2825,4 +2826,44 @@ fn spec_vector_plain_hash_list_collection() {
     }
     eprintln!("vector 11: {got:?}");
     assert_eq!(got, [PH_LIST_SHA256, PH_LIST_BLAKE3]);
+}
+
+/// SPEC §5 vector 12: `ProtoArcProfile` (`PAP3` v1) canonical bytes and `algorithm_set_digest`.
+const PROFILE_VECTOR_BYTES_HEX: &str = "504150330102010200408020041010";
+const PROFILE_VECTOR_SHA256: &str =
+    "2e407a83eaeb99864572d18b60ee757b0fa302f3e68ad2f9eba41a8c24ccf2ae";
+const PROFILE_VECTOR_BLAKE3: &str =
+    "9c8ec70a17c1c27b6cb26031eba421951b7e3ee8b44c6bea5e46297531f3bf8d";
+
+#[test]
+fn spec_vector_12_proto_arc_profile_and_algorithm_set_digest() {
+    let cfg = ChunkTreeConfig::new(64, 4096, 4).unwrap();
+    let profile = ProtoArcProfile::sha256_blake3(RedactionMode::None, cfg).unwrap();
+    let encoded = profile.encode();
+    assert_eq!(to_hex(&encoded), PROFILE_VECTOR_BYTES_HEX);
+    assert_eq!(encoded.len(), 15);
+    assert_eq!(ProtoArcProfile::decode(&encoded).unwrap(), profile);
+
+    let sha_digest = profile.algorithm_set_digest::<Sha256Hasher>();
+    let blake_digest = profile.algorithm_set_digest::<Blake3Hasher>();
+
+    let preimage_sha = h(false, &[TAG_PROFILE_ALGS, &[0x02, 0x01, 0x02]]);
+    let preimage_blake = h(true, &[TAG_PROFILE_ALGS, &[0x02, 0x01, 0x02]]);
+    assert_eq!(sha_digest, TreeHash::sha256(preimage_sha));
+    assert_eq!(
+        blake_digest,
+        TreeHash::with_algorithm_id(AlgorithmId::BLAKE3, preimage_blake)
+    );
+    assert_eq!(to_hex(sha_digest.as_bytes()), PROFILE_VECTOR_SHA256);
+    assert_eq!(to_hex(blake_digest.as_bytes()), PROFILE_VECTOR_BLAKE3);
+
+    // Invariant across RedactionMode and ChunkTreeConfig changes (Q21).
+    let other = ProtoArcProfile::new(
+        &[AlgorithmId::BLAKE3, AlgorithmId::SHA256],
+        RedactionMode::PlainHash,
+        ChunkTreeConfig::new(128, 1024, 2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(other.algorithm_set_digest::<Sha256Hasher>(), sha_digest);
+    assert_eq!(other.algorithm_set_digest::<Blake3Hasher>(), blake_digest);
 }

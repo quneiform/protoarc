@@ -553,3 +553,18 @@ fn merkle_4ary_tree_256_leaves_forks_in_o_log4_n_and_verifies_proofs() {
         assert!(verify_collection_proof(odd_tree.tree_hash(), &cproof));
     }
 }
+
+#[test]
+fn facade_profile_reexports_work() {
+    use protoarc::profile::{ProfiledRoots, ProtoArcProfile};
+    let profile = ProtoArcProfile::sha256_blake3(
+        protoarc::RedactionMode::None,
+        protoarc::provisional_chunk_config(),
+    )
+    .unwrap();
+    let mut fields = BTreeMap::new();
+    fields.insert(1, FieldValue::Scalar(Scalar::Int32(42)));
+    let arc = ProtoArc::new(protoarc::RedactionMode::None, fields, Vec::new());
+    let profiled = ProfiledRoots::from_proto_arc(&arc, profile).unwrap();
+    assert_eq!(ProfiledRoots::decode(&profiled.encode()).unwrap(), profiled);
+}

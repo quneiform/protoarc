@@ -9,8 +9,8 @@ pub use protoarc_wire as wire_codec;
 #[cfg(feature = "mmap")]
 pub use protoarc_tree::slab;
 pub use protoarc_tree::{
-    cache, diff, digest, merkle_collection, node, observer, path, proof, remote, store, traits,
-    typed_cow, value,
+    cache, diff, digest, merkle_collection, node, observer, path, profile, proof, remote, store,
+    traits, typed_cow, value,
 };
 pub use protoarc_wire::{buffa_backend, compiled_schema, scheme, wire};
 
@@ -23,20 +23,21 @@ pub use protoarc_tree::{
     DEFAULT_MAX_DECODE_DEPTH, DecodeOptions, EditOp, FieldDiff, FieldEdit, FieldKind,
     FieldKindTable, FieldKindTag, FieldPath, FieldProof, FieldValue, HashAlgorithm, HasherAlg,
     IndexRange, KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
-    KeyedMapUpdateWitness, LeafKind, MERKLE_ARITY, MapFieldAbsenceProof, MapKey, MapKeyRef, Mask,
-    MemStore, MerkleCollection, MerkleMap, MessageId, NodeCache, NodeKind, NodeRef, NoopObserver,
-    ObservableTree, ObservedTree, ObserverSnapshot, PathStep, ProofStep, ProofValue, ProtoArc,
-    ProtoArcObserver, ProtoNode, ProtoTree, ProvableTree, RecordingObserver, RedactionMode,
-    RootedTree, RuleHasher, RuleHasherAlg, Scalar, ScalarKind, Selection, Sha256Alg, Sha256Hasher,
-    ShardedBlockStore, StoreBackedTree, StoreError, Stub, StubKind, Subscript, SubscriptKind,
-    TreeDesc, TreeHash, TypedNodeRef, UnknownField, UpdateWitness, ValueKind, ValueView, WireCodec,
-    WireType, WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
-    build_4ary_merkle_tree, decode_node_block, decode_node_block_with,
-    decode_node_block_with_config, encode_node_block, encode_node_block_with, hash_bytes_leaf,
-    hash_collection_root, hash_string_leaf, merkle_4ary_path, provisional_chunk_config,
-    verify_and_update_batch, verify_and_update_keyed_map, verify_and_update_root,
-    verify_collection_proof, verify_keyed_map_absence, verify_keyed_map_inclusion,
-    verify_map_field_absence, verify_proof,
+    KeyedMapUpdateWitness, LeafKind, MAX_PROFILE_ALGORITHMS, MERKLE_ARITY, MapFieldAbsenceProof,
+    MapKey, MapKeyRef, Mask, MemStore, MerkleCollection, MerkleMap, MessageId, NodeCache, NodeKind,
+    NodeRef, NoopObserver, ObservableTree, ObservedTree, ObserverSnapshot, PROFILE_MAGIC,
+    PROFILE_MAX_LEN, PROFILE_VERSION, PathStep, ProfiledRoots, ProofStep, ProofValue, ProtoArc,
+    ProtoArcObserver, ProtoArcProfile, ProtoNode, ProtoTree, ProvableTree, RecordingObserver,
+    RedactionMode, RootedTree, RuleHasher, RuleHasherAlg, Scalar, ScalarKind, Selection, Sha256Alg,
+    Sha256Hasher, ShardedBlockStore, StoreBackedTree, StoreError, Stub, StubKind, Subscript,
+    SubscriptKind, TAG_PROFILE_ALGS, TreeDesc, TreeHash, TypedNodeRef, UnknownField, UpdateWitness,
+    ValueKind, ValueView, WireCodec, WireType, WitnessElementEdit, WitnessFieldEdit,
+    WitnessMapEdit, WitnessNode, WitnessOp, build_4ary_merkle_tree, decode_node_block,
+    decode_node_block_with, decode_node_block_with_config, encode_node_block,
+    encode_node_block_with, hash_bytes_leaf, hash_collection_root, hash_string_leaf,
+    merkle_4ary_path, migrate_v2_to_v3_profiled, provisional_chunk_config, verify_and_update_batch,
+    verify_and_update_keyed_map, verify_and_update_root, verify_collection_proof,
+    verify_keyed_map_absence, verify_keyed_map_inclusion, verify_map_field_absence, verify_proof,
 };
 #[cfg(feature = "mmap")]
 pub use protoarc_tree::{FrozenLeaf, LeafRef, SlabBuilder, SlabError, SlabPin};

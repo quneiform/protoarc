@@ -14,6 +14,7 @@ pub mod codec;
 pub mod collection;
 pub mod error;
 pub mod hasher;
+pub mod profile;
 #[cfg(feature = "alloc")]
 pub mod proof;
 pub mod types;
@@ -53,6 +54,11 @@ pub use error::RuleError;
 pub use hasher::{
     Blake3Alg, Blake3Hasher, HasherAlg, HasherSink, RuleHasher, RuleHasherAlg, Sha256Alg,
     Sha256Hasher,
+};
+pub use profile::{
+    MAX_PROFILE_ALGORITHMS, PROFILE_MAGIC, PROFILE_MAX_LEN, PROFILE_TAIL_MAX_LEN, PROFILE_VERSION,
+    ProtoArcProfile, TAG_PROFILE_ALGS, decode_profile_tail, decode_profile_tail_prefix,
+    encode_profile_tail_into,
 };
 #[cfg(feature = "alloc")]
 pub use proof::{

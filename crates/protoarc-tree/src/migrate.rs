@@ -24,10 +24,14 @@ mod v2;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use protoarc_rule::{ChunkTreeConfig, DecodedValue, HasherAlg, RedactionMode, RuleError, TreeHash};
+use protoarc_rule::{
+    AlgorithmId, ChunkTreeConfig, DecodedValue, HasherAlg, ProtoArcProfile, RedactionMode,
+    RuleError, TreeHash,
+};
 use thiserror::Error;
 
-use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode};
+use crate::node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
+use crate::profile::{ProfiledRoots, builtin_hasher};
 use crate::store::{BlockStore, DEFAULT_MAX_DECODE_DEPTH};
 use crate::value::FieldValue;
 
@@ -90,12 +94,15 @@ where
     D: BlockStore + ?Sized,
 {
     chunk_config.validate().map_err(ArcError::from)?;
+    let dst_algs = [alg];
+    let mut done = HashMap::new();
     let mut walk = Walk {
         src,
         dst,
-        alg,
+        src_alg: alg,
+        dst_algs: &dst_algs,
         cfg: chunk_config,
-        done: HashMap::new(),
+        done: &mut done,
     };
     let mut map = BTreeMap::new();
     for &root in roots {
@@ -105,37 +112,101 @@ where
                 got: root,
             });
         }
-        let new = walk.node(root, 0)?;
+        let cold = walk.node(root, 0)?;
+        let new = cold
+            .get(alg.algorithm_id())
+            .expect("migrated ColdRef holds target algorithm root");
         map.insert(root, new);
     }
     Ok(map)
 }
 
+/// Migrate format v2 trees rooted at `roots` in `src` to format v3 in `dst` across every
+/// built-in algorithm declared by `profile`, returning one [`ProfiledRoots`] per distinct v2
+/// root.
+///
+/// Each v2 root's blocks are read and verified from `src` under that root's built-in algorithm
+/// using v2 tags, then rebuilt under format v3 (`RedactionMode::None` and
+/// `profile.chunk_config()`) and dehydrated into `dst` under every algorithm in
+/// `profile.algorithms()`. Refuses non-`NONE` profiles and non-built-in `AlgorithmId`s.
+pub fn migrate_v2_to_v3_profiled<S, D>(
+    src: &S,
+    dst: &D,
+    roots: &[TreeHash],
+    profile: ProtoArcProfile,
+) -> Result<BTreeMap<TreeHash, ProfiledRoots>, MigrateError>
+where
+    S: BlockStore + ?Sized,
+    D: BlockStore + ?Sized,
+{
+    if profile.mode() != RedactionMode::None {
+        return Err(MigrateError::Build(ArcError::RedactionModeMismatch {
+            expected: RedactionMode::None,
+            found: profile.mode(),
+        }));
+    }
+    let mut dst_algs: Vec<&dyn HasherAlg> = Vec::with_capacity(profile.algorithms().len());
+    for &alg in profile.algorithms() {
+        dst_algs.push(builtin_hasher(alg)?);
+    }
+    let mut done_by_alg: HashMap<AlgorithmId, HashMap<TreeHash, ColdRef>> = HashMap::new();
+    let mut out = BTreeMap::new();
+    for &root in roots {
+        if out.contains_key(&root) {
+            continue;
+        }
+        let src_alg = builtin_hasher(root.algorithm_id())?;
+        let done = done_by_alg.entry(root.algorithm_id()).or_default();
+        let mut walk = Walk {
+            src,
+            dst,
+            src_alg,
+            dst_algs: &dst_algs,
+            cfg: profile.chunk_config(),
+            done,
+        };
+        let cold = walk.node(root, 0)?;
+        let pairs = profile
+            .algorithms()
+            .iter()
+            .map(|&alg| {
+                let hash = cold
+                    .get(alg)
+                    .expect("migrated ColdRef holds every profile algorithm root");
+                (alg, hash)
+            })
+            .collect();
+        out.insert(root, ProfiledRoots::new(profile, pairs)?);
+    }
+    Ok(out)
+}
+
 struct Walk<'a, S: ?Sized, D: ?Sized> {
     src: &'a S,
     dst: &'a D,
-    alg: &'a dyn HasherAlg,
+    src_alg: &'a dyn HasherAlg,
+    dst_algs: &'a [&'a dyn HasherAlg],
     cfg: ChunkTreeConfig,
-    /// v2 node hash → v3 node hash, for nodes already written to `dst`.
-    done: HashMap<TreeHash, TreeHash>,
+    /// v2 node hash → v3 ColdRef, for nodes already written to `dst`.
+    done: &'a mut HashMap<TreeHash, ColdRef>,
 }
 
 const MAX_DEPTH: usize = DEFAULT_MAX_DECODE_DEPTH;
 
 impl<S: BlockStore + ?Sized, D: BlockStore + ?Sized> Walk<'_, S, D> {
     fn v2_hash(&self, digest: [u8; 32]) -> TreeHash {
-        TreeHash::with_algorithm_id(self.alg.algorithm_id(), digest)
+        TreeHash::with_algorithm_id(self.src_alg.algorithm_id(), digest)
     }
 
-    /// Migrate the v2 node `hash` and everything below it; return its v3 hash.
-    fn node(&mut self, hash: TreeHash, depth: usize) -> Result<TreeHash, MigrateError> {
-        if let Some(&new) = self.done.get(&hash) {
-            return Ok(new);
+    /// Migrate the v2 node `hash` and everything below it; return its v3 `ColdRef`.
+    fn node(&mut self, hash: TreeHash, depth: usize) -> Result<ColdRef, MigrateError> {
+        if let Some(new) = self.done.get(&hash) {
+            return Ok(new.clone());
         }
         if depth >= MAX_DEPTH {
             return Err(MigrateError::TooDeep { limit: MAX_DEPTH });
         }
-        let decoded = v2::read_node(self.src, hash, self.alg, Some(MAX_DEPTH))?;
+        let decoded = v2::read_node(self.src, hash, self.src_alg, Some(MAX_DEPTH))?;
         let mut fields = BTreeMap::new();
         for (number, value) in decoded.fields {
             fields.insert(number, self.value(hash, value, depth)?);
@@ -148,9 +219,9 @@ impl<S: BlockStore + ?Sized, D: BlockStore + ?Sized> Walk<'_, S, D> {
             decoded.unknown,
             self.cfg,
         )?;
-        let roots = ProtoArc::from_node(Arc::new(node)).dehydrate_with(&[self.alg], self.dst)?;
-        let new = roots[&self.alg.algorithm_id()];
-        self.done.insert(hash, new);
+        let roots = ProtoArc::from_node(Arc::new(node)).dehydrate_with(self.dst_algs, self.dst)?;
+        let new = ColdRef::multi(roots.into_values())?;
+        self.done.insert(hash, new.clone());
         Ok(new)
     }
 
@@ -189,7 +260,7 @@ impl<S: BlockStore + ?Sized, D: BlockStore + ?Sized> Walk<'_, S, D> {
                     self.src,
                     self.v2_hash(d),
                     false,
-                    self.alg,
+                    self.src_alg,
                     &self.cfg,
                     Some(MAX_DEPTH),
                 )?;
@@ -204,7 +275,7 @@ impl<S: BlockStore + ?Sized, D: BlockStore + ?Sized> Walk<'_, S, D> {
                     self.src,
                     root,
                     true,
-                    self.alg,
+                    self.src_alg,
                     &self.cfg,
                     Some(MAX_DEPTH),
                 )?;
@@ -219,7 +290,7 @@ impl<S: BlockStore + ?Sized, D: BlockStore + ?Sized> Walk<'_, S, D> {
             }
             DecodedValue::Message(d) => {
                 let new = self.node(self.v2_hash(d), depth + 1)?;
-                FieldValue::Message(NodeRef::cold(new))
+                FieldValue::Message(NodeRef::Cold(new))
             }
             DecodedValue::Repeated(items) => FieldValue::repeated(
                 items

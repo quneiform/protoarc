@@ -126,6 +126,9 @@ pub enum ArcError {
         mode: RedactionMode,
         operation: &'static str,
     },
+    /// A `ProtoArcProfile` disagreed with the tree's mode, chunk config, or bare roots (`core/E5.F42`).
+    #[error("profile mismatch: {0}")]
+    ProfileMismatch(&'static str),
 }
 
 impl ArcError {

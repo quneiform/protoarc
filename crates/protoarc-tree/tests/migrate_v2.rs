@@ -23,10 +23,11 @@ mod trees;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use protoarc_rule::{HasherAlg, RuleHasherAlg, Sha256Alg};
+use protoarc_rule::{Blake3Alg, HasherAlg, ProtoArcProfile, RuleError, RuleHasherAlg, Sha256Alg};
 use protoarc_tree::{
-    AlgorithmId, BlockStore, ChunkTreeConfig, DecodeOptions, MemStore, MigrateError, ProtoArc,
-    RedactionMode, StoreError, TreeHash, migrate_v2_to_v3,
+    AlgorithmId, ArcError, BlockStore, ChunkTreeConfig, DecodeOptions, MemStore, MigrateError,
+    ProfiledRoots, ProtoArc, RedactionMode, StoreError, TreeHash, migrate_v2_to_v3,
+    migrate_v2_to_v3_profiled,
 };
 
 const ROOTS: &str = include_str!("fixtures/v2-sealed/roots.txt");
@@ -635,6 +636,117 @@ fn a_chunk_dag_repeating_one_child_is_refused_before_it_is_read_out() {
     assert!(
         matches!(err, MigrateError::ChunkConfig { reason, .. } if reason.contains("kind")),
         "{err}"
+    );
+}
+
+#[test]
+fn migrate_v2_to_v3_profiled_populates_all_profile_algorithms_and_verifies_refusals() {
+    let src = blocks_store();
+    let dst = Arc::new(MemStore::new());
+    let blake = Blake3Alg::new();
+    let fixtures: HashMap<String, _> = trees::fixture_trees()
+        .into_iter()
+        .map(|t| (t.name.to_owned(), t))
+        .collect();
+
+    // Migrate every SHA-256 fixture root from the v2 store into a dual-algorithm [SHA256, BLAKE3]
+    // profile, verifying both bare roots match direct v3 dehydration and encode/decode round-trips.
+    let sha_roots: Vec<Root> = roots()
+        .into_iter()
+        .filter(|r| matches!(r.alg, trees::Alg::Sha256))
+        .collect();
+    assert!(!sha_roots.is_empty());
+
+    let mut by_cfg: BTreeMap<(usize, usize, usize), Vec<&Root>> = BTreeMap::new();
+    for r in &sha_roots {
+        let c = r.chunk_config;
+        by_cfg
+            .entry((c.inline_bytes_threshold, c.chunk_size, c.arity))
+            .or_default()
+            .push(r);
+    }
+
+    for group in by_cfg.values() {
+        let cfg = group[0].chunk_config;
+        let profile_dual = ProtoArcProfile::sha256_blake3(RedactionMode::None, cfg).unwrap();
+        let v2_roots: Vec<TreeHash> = group.iter().map(|r| r.v2).collect();
+        let migrated = migrate_v2_to_v3_profiled(&src, &*dst, &v2_roots, profile_dual).unwrap();
+        assert_eq!(migrated.len(), v2_roots.len());
+
+        for r in group {
+            let profiled = &migrated[&r.v2];
+            assert_eq!(profiled.profile(), profile_dual);
+            assert_eq!(
+                ProfiledRoots::decode(&profiled.encode()).unwrap(),
+                *profiled
+            );
+            let t = &fixtures[&r.name];
+            let direct = t
+                .tree
+                .dehydrate_with(&[sha(), &blake], &MemStore::new())
+                .unwrap();
+            assert_eq!(
+                profiled.root_for(AlgorithmId::SHA256),
+                Some(direct[&AlgorithmId::SHA256]),
+                "{}",
+                r.name
+            );
+            assert_eq!(
+                profiled.root_for(AlgorithmId::BLAKE3),
+                Some(direct[&AlgorithmId::BLAKE3]),
+                "{}",
+                r.name
+            );
+
+            // Both algorithms open cleanly from `dst` via StoreBackedTree.
+            for alg in [AlgorithmId::SHA256, AlgorithmId::BLAKE3] {
+                let backed = profiled
+                    .open_store_backed(Arc::clone(&dst), alg, DecodeOptions::untrusted())
+                    .unwrap();
+                assert_eq!(backed.mode(), RedactionMode::None);
+            }
+        }
+
+        // Single-root convenience method matches and also works for single-algorithm profile.
+        let profile_single = ProtoArcProfile::sha256(RedactionMode::None, cfg).unwrap();
+        let first = group[0];
+        let single =
+            ProfiledRoots::migrate_v2_to_v3(&src, &*dst, first.v2, profile_single).unwrap();
+        assert_eq!(
+            single.root_for(AlgorithmId::SHA256),
+            migrated[&first.v2].root_for(AlgorithmId::SHA256)
+        );
+    }
+
+    // Refusals: PLAIN_HASH profile, custom extension AlgorithmId in profile, custom v2 root.
+    let first = &sha_roots[0];
+    let ph_profile =
+        ProtoArcProfile::sha256_blake3(RedactionMode::PlainHash, first.chunk_config).unwrap();
+    assert_eq!(
+        migrate_v2_to_v3_profiled(&src, &*dst, &[first.v2], ph_profile),
+        Err(MigrateError::Build(ArcError::RedactionModeMismatch {
+            expected: RedactionMode::None,
+            found: RedactionMode::PlainHash,
+        }))
+    );
+
+    let custom_alg = AlgorithmId::from_u8(200).unwrap();
+    let custom_profile =
+        ProtoArcProfile::new(&[custom_alg], RedactionMode::None, first.chunk_config).unwrap();
+    assert_eq!(
+        migrate_v2_to_v3_profiled(&src, &*dst, &[first.v2], custom_profile),
+        Err(MigrateError::Build(ArcError::Rule(
+            RuleError::InvalidAlgorithmId(200)
+        )))
+    );
+
+    let custom_v2_root = TreeHash::with_algorithm_id(custom_alg, [0xAA; 32]);
+    let valid_profile = ProtoArcProfile::sha256(RedactionMode::None, first.chunk_config).unwrap();
+    assert_eq!(
+        migrate_v2_to_v3_profiled(&src, &*dst, &[custom_v2_root], valid_profile),
+        Err(MigrateError::Build(ArcError::Rule(
+            RuleError::InvalidAlgorithmId(200)
+        )))
     );
 }
 

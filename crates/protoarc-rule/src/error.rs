@@ -84,6 +84,8 @@ pub enum RuleError {
     /// A mode `PLAIN_HASH` digest was asked for without the `alloc` feature: the digest form
     /// of a node is built from its buffered body.
     PlainHashNeedsAlloc,
+    /// A `ProtoArcProfile` descriptor is malformed or invalid.
+    InvalidProfile(&'static str),
 }
 
 impl fmt::Display for RuleError {
@@ -152,6 +154,9 @@ impl fmt::Display for RuleError {
             ),
             Self::PlainHashNeedsAlloc => {
                 write!(f, "PLAIN_HASH digests need the alloc feature")
+            }
+            Self::InvalidProfile(reason) => {
+                write!(f, "invalid profile: {reason}")
             }
         }
     }
