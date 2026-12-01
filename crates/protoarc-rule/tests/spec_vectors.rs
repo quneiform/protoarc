@@ -2828,8 +2828,8 @@ fn spec_vector_plain_hash_list_collection() {
     assert_eq!(got, [PH_LIST_SHA256, PH_LIST_BLAKE3]);
 }
 
-/// SPEC §5 vector 12: `ProtoArcProfile` (`PAP3` v1) canonical bytes and `algorithm_set_digest`.
-const PROFILE_VECTOR_BYTES_HEX: &str = "504150330102010200408020041010";
+/// SPEC §5 vector 12: `ProtoArcProfile` (`PARC3` v1) canonical bytes and `algorithm_set_digest`.
+const PROFILE_VECTOR_BYTES_HEX: &str = "50415243330102010200408020041010";
 const PROFILE_VECTOR_SHA256: &str =
     "2e407a83eaeb99864572d18b60ee757b0fa302f3e68ad2f9eba41a8c24ccf2ae";
 const PROFILE_VECTOR_BLAKE3: &str =
@@ -2841,7 +2841,7 @@ fn spec_vector_12_proto_arc_profile_and_algorithm_set_digest() {
     let profile = ProtoArcProfile::sha256_blake3(RedactionMode::None, cfg).unwrap();
     let encoded = profile.encode();
     assert_eq!(to_hex(&encoded), PROFILE_VECTOR_BYTES_HEX);
-    assert_eq!(encoded.len(), 15);
+    assert_eq!(encoded.len(), 16);
     assert_eq!(ProtoArcProfile::decode(&encoded).unwrap(), profile);
 
     let sha_digest = profile.algorithm_set_digest::<Sha256Hasher>();

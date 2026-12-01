@@ -421,7 +421,7 @@ fn profiled_roots_encode_decode_roundtrip_and_refusals() {
         Err(ArcError::ProfileMismatch(_))
     ));
 
-    // Malformed PAP3 prefix.
+    // Malformed PARC3 prefix.
     let mut bad_magic = valid.clone();
     bad_magic[0] = b'X';
     assert_eq!(

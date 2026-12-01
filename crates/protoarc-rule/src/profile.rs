@@ -16,8 +16,8 @@ use crate::types::{AlgorithmId, RedactionMode, TreeHash};
 use crate::varint::{read_varint_usize, varint_len_u64, write_varint_u64};
 use crate::view::SliceSink;
 
-/// Leading 4-byte magic of an encoded [`ProtoArcProfile`].
-pub const PROFILE_MAGIC: &[u8; 4] = b"PAP3";
+/// Leading 5-byte magic of an encoded [`ProtoArcProfile`].
+pub const PROFILE_MAGIC: &[u8; 5] = b"PARC3";
 /// Encoding version written after [`PROFILE_MAGIC`] (v1 in commitment format v3).
 pub const PROFILE_VERSION: u8 = 1;
 /// Maximum number of algorithms carried by one [`ProtoArcProfile`].
@@ -33,10 +33,11 @@ pub const PROFILE_TAIL_MAX_LEN: usize = 1
     + varint_len_u64(COLLECTION_THRESHOLD as u64)
     + varint_len_u64(COLLECTION_CHUNK_SIZE as u64);
 /// Longest canonical byte encoding [`ProtoArcProfile::encode_into`] can produce.
-pub const PROFILE_MAX_LEN: usize = 4 + 1 + 1 + MAX_PROFILE_ALGORITHMS + PROFILE_TAIL_MAX_LEN;
+pub const PROFILE_MAX_LEN: usize =
+    PROFILE_MAGIC.len() + 1 + 1 + MAX_PROFILE_ALGORITHMS + PROFILE_TAIL_MAX_LEN;
 
 /// Encode the shared canonical profile/descriptor tail (`mode | ibt | chunk_size | arity | 16 | 16`)
-/// used by both `PAP3` ([`ProtoArcProfile`]) and `PATD` v2 (`TreeDesc`).
+/// used by both `PARC3` ([`ProtoArcProfile`]) and `PATD` v2 (`TreeDesc`).
 pub fn encode_profile_tail_into(
     mode: RedactionMode,
     chunk_config: ChunkTreeConfig,
@@ -91,9 +92,9 @@ pub fn decode_profile_tail(bytes: &[u8]) -> Result<(RedactionMode, ChunkTreeConf
 
 /// Schema-free commitment profile paired with bare v3 roots (`core/E5.F42`).
 ///
-/// Canonical wire layout (`PAP3` v1):
+/// Canonical wire layout (`PARC3` v1):
 /// ```text
-/// profile := "PAP3" | u8 version (1) | u8 alg_len | alg_id[alg_len] (ascending, unique)
+/// profile := "PARC3" | u8 version (1) | u8 alg_len | alg_id[alg_len] (ascending, unique)
 ///          | u8 redaction_mode
 ///          | varint inline_bytes_threshold | varint chunk_size | varint arity
 ///          | varint list_threshold | varint list_chunk_size
@@ -232,7 +233,7 @@ impl ProtoArcProfile {
         buf[..len].to_vec()
     }
 
-    /// Decode a canonical `PAP3` prefix and return `(profile, remaining_bytes)`.
+    /// Decode a canonical `PARC3` prefix and return `(profile, remaining_bytes)`.
     ///
     /// Validates magic, version, algorithm count (`1..=8`), non-zero strictly ascending
     /// unique [`AlgorithmId`]s (extension non-zero ids are allowed), known [`RedactionMode`],
@@ -378,9 +379,11 @@ mod tests {
             Err(RuleError::TrailingBytes)
         );
 
+        const M: usize = PROFILE_MAGIC.len();
+
         // Bad magic.
         let mut bad_magic = valid.clone();
-        bad_magic[3] = b'2';
+        bad_magic[M - 1] = b'2';
         assert_eq!(
             ProtoArcProfile::decode(&bad_magic),
             Err(RuleError::InvalidProfile("magic"))
@@ -388,14 +391,14 @@ mod tests {
 
         // Bad version.
         let mut bad_ver = valid.clone();
-        bad_ver[4] = 2;
+        bad_ver[M] = 2;
         assert_eq!(
             ProtoArcProfile::decode(&bad_ver),
             Err(RuleError::InvalidProfile("unsupported version"))
         );
 
         // Zero algorithm count.
-        let zero_count = [b'P', b'A', b'P', b'3', 1, 0, 0, 64, 1, 4, 16, 16];
+        let zero_count = [b'P', b'A', b'R', b'C', b'3', 1, 0, 0, 64, 1, 4, 16, 16];
         assert_eq!(
             ProtoArcProfile::decode(&zero_count),
             Err(RuleError::InvalidProfile("algorithm count"))
@@ -403,8 +406,8 @@ mod tests {
 
         // Unsorted algorithms on the wire: [2, 1].
         let mut unsorted = valid.clone();
-        unsorted[6] = 2;
-        unsorted[7] = 1;
+        unsorted[M + 2] = 2;
+        unsorted[M + 3] = 1;
         assert_eq!(
             ProtoArcProfile::decode(&unsorted),
             Err(RuleError::InvalidProfile(
@@ -414,8 +417,8 @@ mod tests {
 
         // Duplicate algorithms on the wire: [1, 1].
         let mut dup = valid.clone();
-        dup[6] = 1;
-        dup[7] = 1;
+        dup[M + 2] = 1;
+        dup[M + 3] = 1;
         assert_eq!(
             ProtoArcProfile::decode(&dup),
             Err(RuleError::InvalidProfile(
@@ -425,7 +428,7 @@ mod tests {
 
         // Zero AlgorithmId.
         let mut zero_alg = valid.clone();
-        zero_alg[6] = 0;
+        zero_alg[M + 2] = 0;
         assert_eq!(
             ProtoArcProfile::decode(&zero_alg),
             Err(RuleError::InvalidAlgorithmId(0))
@@ -433,16 +436,16 @@ mod tests {
 
         // Unknown redaction mode.
         let mut bad_mode = valid.clone();
-        bad_mode[8] = 9;
+        bad_mode[M + 4] = 9;
         assert_eq!(
             ProtoArcProfile::decode(&bad_mode),
             Err(RuleError::InvalidProfile("unknown redaction mode"))
         );
 
         // Non-minimal varint (encode ibt = 64 as two bytes [0xC0, 0x00]).
-        let mut non_minimal = valid[..9].to_vec();
+        let mut non_minimal = valid[..M + 5].to_vec();
         non_minimal.extend_from_slice(&[0xC0, 0x00]);
-        non_minimal.extend_from_slice(&valid[10..]);
+        non_minimal.extend_from_slice(&valid[M + 6..]);
         assert_eq!(
             ProtoArcProfile::decode(&non_minimal),
             Err(RuleError::NonCanonicalVarint)
@@ -450,7 +453,7 @@ mod tests {
 
         // Truncated varint (cuts off mid-varint of chunk_size = 4096 [0x80, 0x20]).
         assert_eq!(
-            ProtoArcProfile::decode(&valid[..11]),
+            ProtoArcProfile::decode(&valid[..M + 7]),
             Err(RuleError::UnexpectedEof)
         );
 
@@ -514,7 +517,7 @@ mod tests {
 
         // Pinned vector check (SPEC.md §4.5):
         // config = ChunkTreeConfig(64, 4096, 4), mode = NONE, algs = [SHA256, BLAKE3]
-        assert_eq!(to_hex(&p_none.encode()), "504150330102010200408020041010");
+        assert_eq!(to_hex(&p_none.encode()), "50415243330102010200408020041010");
         // Verified against runtime Sha256(TAG_PROFILE_ALGS || 0x02 || 0x01 || 0x02):
         let mut expected = Sha256Hasher::new();
         expected.update(b"protoarc:v3:profile:algs\x02\x01\x02");

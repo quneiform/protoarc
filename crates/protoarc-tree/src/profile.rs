@@ -69,7 +69,7 @@ impl ProfiledRoots {
     }
 
     /// Encode this `(ProtoArcProfile, bare roots)` pair into canonical stored bytes:
-    /// `PAP3` profile bytes immediately followed by `profile.algorithms().len()` bare 33-byte
+    /// `PARC3` profile bytes immediately followed by `profile.algorithms().len()` bare 33-byte
     /// root entries (`u8 alg_id || [u8; 32] digest`) in ascending algorithm order.
     pub fn encode(&self) -> Vec<u8> {
         let profile_bytes = self.profile.encode();
@@ -82,7 +82,7 @@ impl ProfiledRoots {
         out
     }
 
-    /// Decode and strictly validate encoded [`ProfiledRoots`] bytes (`PAP3` profile bytes
+    /// Decode and strictly validate encoded [`ProfiledRoots`] bytes (`PARC3` profile bytes
     /// followed by exact bare 33-byte `u8 alg_id || [u8; 32] digest` entries), refusing
     /// malformed profiles, truncated or trailing bytes, and mismatched algorithm IDs.
     pub fn decode(bytes: &[u8]) -> Result<Self, ArcError> {

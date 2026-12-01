@@ -222,26 +222,26 @@ Reading: an inline list's element proof grows with the list (every other element
 
 ### 4.5 `ProtoArcProfile` & bare roots (`core/E5.F42`)
 
-A schema-free commitment profile (`ProtoArcProfile`, wire magic `PAP3`, version `1`) pairs with **bare** format-v3 roots (`ProfiledRoots`: `(AlgorithmId, TreeHash)` in canonical ascending algorithm order) rather than wrapping stored node blocks or root hashes:
+A schema-free commitment profile (`ProtoArcProfile`, wire magic `PARC3`, version `1`) pairs with **bare** format-v3 roots (`ProfiledRoots`: `(AlgorithmId, TreeHash)` in canonical ascending algorithm order) rather than wrapping stored node blocks or root hashes:
 
 ```text
 tail         := u8 redaction_mode
               | varint inline_bytes_threshold | varint chunk_size | varint arity
               | varint list_threshold (16) | varint list_chunk_size (16)
 
-profile      := "PAP3" | u8 version (1) | u8 alg_len | alg_id[alg_len] (ascending, unique)
+profile      := "PARC3" | u8 version (1) | u8 alg_len | alg_id[alg_len] (ascending, unique)
               | tail
 
 profile_roots := profile | (u8 alg_id | digest[32])[alg_len]
 ```
 
-**`PAP3` vs `PATD` v2:** `PAP3` (`ProtoArcProfile`, v1, in `protoarc-rule`) is the multi-algorithm commitment profile (`1..=8` algorithms) used for `ProfiledRoots`, `algorithm_set_digest` (`Q21`), and multi-algorithm dehydration/migration. `PATD` (`TreeDesc`, v2, in `protoarc-tree` and exposed by the `protoarc-c` ABI) is the single-algorithm descriptor (`"PATD" | u8 version (2) | u8 alg_id | tail`) used to open one stored tree (`ColdView::open`, `BuffaTree`, `ProstTree`, C ABI), derived from a profile via `TreeDesc::from_profile(profile, alg)` or lifted via `TreeDesc::to_profile()`. Both formats share the exact same canonical `tail` layout and encoder/decoder (`encode_profile_tail_into` / `decode_profile_tail`).
+**`PARC3` vs `PATD` v2:** `PARC3` (`ProtoArcProfile`, v1, in `protoarc-rule`) is the multi-algorithm commitment profile (`1..=8` algorithms) used for `ProfiledRoots`, `algorithm_set_digest` (`Q21`), and multi-algorithm dehydration/migration. `PATD` (`TreeDesc`, v2, in `protoarc-tree` and exposed by the `protoarc-c` ABI) is the single-algorithm descriptor (`"PATD" | u8 version (2) | u8 alg_id | tail`) used to open one stored tree (`ColdView::open`, `BuffaTree`, `ProstTree`, C ABI), derived from a profile via `TreeDesc::from_profile(profile, alg)` or lifted via `TreeDesc::to_profile()`. Both formats share the exact same canonical `tail` layout and encoder/decoder (`encode_profile_tail_into` / `decode_profile_tail`).
 
-**`ProfiledRoots` stored encoding (`ProfiledRoots::{encode, decode}`):** Canonical `PAP3` profile bytes immediately followed by `alg_len` bare 33-byte `TreeHash` entries (`u8 alg_id || [u8; 32] digest`) in ascending `AlgorithmId` order. Decoding validates the `PAP3` prefix, exact byte length (no truncation or trailing bytes), and 1:1 matching of each entry's `alg_id` to `profile.algorithms()`.
+**`ProfiledRoots` stored encoding (`ProfiledRoots::{encode, decode}`):** Canonical `PARC3` profile bytes immediately followed by `alg_len` bare 33-byte `TreeHash` entries (`u8 alg_id || [u8; 32] digest`) in ascending `AlgorithmId` order. Decoding validates the `PARC3` prefix, exact byte length (no truncation or trailing bytes), and 1:1 matching of each entry's `alg_id` to `profile.algorithms()`.
 
 1. **Published roots stay bare (`Q20`):** Adding or removing an algorithm from `ProtoArcProfile` never alters the bare v3 `TreeHash` under any other algorithm (`ProfiledRoots` under `[SHA256]` vs `[SHA256, BLAKE3]` produces identical bare SHA-256 roots and identical SHA-256 stored blocks).
 2. **Algorithm-set digest (`Q21`):** Per the owner's 28 Nov `Q21` (`profile-digest-scope`) decision, `ProtoArcProfile::algorithm_set_digest` hashes `TAG_PROFILE_ALGS || u8(alg_len) || alg_ids[..alg_len]` (`TAG_PROFILE_ALGS = b"protoarc:v3:profile:algs"`), committing strictly to the canonical algorithm set while remaining invariant to `redaction_mode`, `chunk_config`, caches, and reader options. Because `chunk_config` is not recorded in stored root blocks, `(algorithm_set_digest, root)` does not pin how the root was chunked; callers carry the full `ProtoArcProfile` / `TreeDesc` when opening or verifying a cold tree.
-3. **Every carried field is enforced:** `ProtoArcProfile::new` and `PAP3` decoding validate at most 8 (`1..=8`) unique, strictly ascending, non-zero `AlgorithmId`s (extension non-zero ids `3..=255` are allowed alongside `1` SHA-256 and `2` BLAKE3), `RedactionMode`, `ChunkTreeConfig`, and format-v3 `COLLECTION_THRESHOLD` / `COLLECTION_CHUNK_SIZE`. `ProfiledRoots::from_proto_arc*` and `ProfiledRoots::dehydrate_into*` enforce matching `mode` and `chunk_config` against `ProtoArc`; `open_cold_view`, `open_store_backed`, and `TreeDesc::from_profile` enforce declared algorithm membership and supply `mode` and `chunk_config` when verifying stored blocks on read.
+3. **Every carried field is enforced:** `ProtoArcProfile::new` and `PARC3` decoding validate at most 8 (`1..=8`) unique, strictly ascending, non-zero `AlgorithmId`s (extension non-zero ids `3..=255` are allowed alongside `1` SHA-256 and `2` BLAKE3), `RedactionMode`, `ChunkTreeConfig`, and format-v3 `COLLECTION_THRESHOLD` / `COLLECTION_CHUNK_SIZE`. `ProfiledRoots::from_proto_arc*` and `ProfiledRoots::dehydrate_into*` enforce matching `mode` and `chunk_config` against `ProtoArc`; `open_cold_view`, `open_store_backed`, and `TreeDesc::from_profile` enforce declared algorithm membership and supply `mode` and `chunk_config` when verifying stored blocks on read.
 
 ---
 
@@ -300,8 +300,8 @@ All vectors below are cross-checked in `crates/protoarc-rule/tests/spec_vectors.
    - SHA-256: `44a3d84a26cd5bf240ee4811db7e328e122a00cb284134ce9ba4e943f3dafddd`
    - BLAKE3: `bec5c93f404bd3ef5e002c08334d1260ba2717efb3e758cc1865169872a6474b`
 
-12. **`ProtoArcProfile` (`PAP3` v1)** (`algorithms = [SHA256, BLAKE3]`, `mode = NONE`, `ChunkTreeConfig(64, 4096, 4)`, §4.5):
-   - canonical bytes (`15` B): `504150330102010200408020041010`
+12. **`ProtoArcProfile` (`PARC3` v1)** (`algorithms = [SHA256, BLAKE3]`, `mode = NONE`, `ChunkTreeConfig(64, 4096, 4)`, §4.5):
+   - canonical bytes (`16` B): `50415243330102010200408020041010`
    - `algorithm_set_digest` preimage: `protoarc:v3:profile:algs || 0x02 || 0x01 || 0x02`
    - SHA-256: `2e407a83eaeb99864572d18b60ee757b0fa302f3e68ad2f9eba41a8c24ccf2ae`
    - BLAKE3: `9c8ec70a17c1c27b6cb26031eba421951b7e3ee8b44c6bea5e46297531f3bf8d`
