@@ -16,7 +16,9 @@ use protoarc_rule::{
 use crate::diff::{EditOp, FieldDiff};
 use crate::digest::provisional_chunk_config;
 use crate::path::{FieldPath, PathStep, Subscript};
-use crate::proof::{prove_map_field_absence, prove_path, witness_for_batch, witness_for_update};
+use crate::proof::{
+    diff_nodes_to_witness, prove_map_field_absence, prove_path, witness_for_update,
+};
 use crate::store::{
     BlockStore, DecodeOptions, dehydrate_node_with, hydrate_bytes_from_store,
     hydrate_list_from_store, hydrate_string_from_store, load_arc_node_cached,
@@ -1847,10 +1849,8 @@ impl ProtoArc {
         alg: &dyn HasherAlg,
     ) -> Result<WitnessNode<TreeHash>, ArcError> {
         self.require_none_mode("update witnesses")?;
-        for edit in diff.edits() {
-            require_exact(&edit.path)?;
-        }
-        witness_for_batch(&self.root, diff, alg)
+        let next = self.fork(diff)?;
+        diff_nodes_to_witness(&self.root, &next.root, alg)
     }
 
     fn require_none_mode(&self, operation: &'static str) -> Result<(), ArcError> {

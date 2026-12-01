@@ -8,12 +8,16 @@ use protoarc_rule::varint::read_varint_u64;
 use protoarc_rule::{
     Blake3Alg, COLLECTION_THRESHOLD, ChunkTreeConfig, FieldKindTag, HasherAlg, LeafKind, NodeKind,
     PROFILE_MAGIC, ProtoArcProfile, RedactionMode, RuleError, Sha256Alg, TreeHash,
-    decode_node_block, verify_stored_block_sha256,
+    decode_node_block, verify_and_update_batch_sha256, verify_and_update_keyed_map_sha256,
+    verify_and_update_root_sha256, verify_collection_proof, verify_keyed_map_absence,
+    verify_keyed_map_inclusion, verify_map_field_absence, verify_proof, verify_stored_block_sha256,
 };
 use protoarc_tree::{
-    AlgorithmId, BlockStore, ChunkReader, DecodeOptions, FieldDiff, FieldEdit, FieldPath,
-    FieldValue, MapKey, PathStep, ProfiledRoots, ProtoArc, ProtoNode, ProtoTree, Scalar,
-    StoreError, ValueView,
+    AlgorithmId, BlockStore, CachedBlockStore, ChunkReader, DecodeOptions, EditOp, FieldDiff,
+    FieldEdit, FieldKind, FieldKindTable, FieldPath, FieldValue, MapKey, Mask, MerkleCollection,
+    MerkleMap, NodeCache, NodeRef, PathStep, ProfiledRoots, ProtoArc, ProtoDraft, ProtoNode,
+    ProtoTree, RecordingObserver, Scalar, ScalarKind, StoreBackedTree, StoreError, ValueKind,
+    ValueView,
 };
 
 /// Deterministic SplitMix64 PRNG so any failure reproduces from `--seed N`.
@@ -161,6 +165,29 @@ fn gen_string(rng: &mut SimRng, len: usize) -> String {
         .collect()
 }
 
+fn scalar_kind(s: &Scalar) -> ScalarKind {
+    match s {
+        Scalar::Bool(_) => ScalarKind::Bool,
+        Scalar::Int32(_) => ScalarKind::Int32,
+        Scalar::Int64(_) => ScalarKind::Int64,
+        Scalar::Uint32(_) => ScalarKind::Uint32,
+        Scalar::Uint64(_) => ScalarKind::Uint64,
+        Scalar::Float(_) => ScalarKind::Float,
+        Scalar::Double(_) => ScalarKind::Double,
+        Scalar::Enum(_) | _ => ScalarKind::Enum,
+    }
+}
+
+fn gen_leaf_msg(rng: &mut SimRng, mode: RedactionMode, cfg: ChunkTreeConfig) -> ProtoNode {
+    let mut fields = BTreeMap::new();
+    fields.insert(1, FieldValue::Scalar(gen_scalar(rng)));
+    let str_len = rng.range(1, 20);
+    fields.insert(2, FieldValue::string(gen_string(rng, str_len)));
+    let bytes_len = *rng.pick(&[0usize, 8, 24]);
+    fields.insert(3, FieldValue::bytes(gen_bytes(rng, bytes_len)));
+    ProtoNode::with_chunk_config(NodeKind::Message, mode, fields, Vec::new(), cfg).unwrap()
+}
+
 fn gen_fields(
     rng: &mut SimRng,
     mode: RedactionMode,
@@ -175,17 +202,16 @@ fn gen_fields(
     // Field 3: bytes spanning chunk boundaries
     let bytes_len = *rng.pick(&[0usize, 15, 16, 17, 48]);
     f.insert(3, FieldValue::bytes(gen_bytes(rng, bytes_len)));
-    // Field 4: nested message
+    // Field 4: depth-1 child message containing depth-2 grandchild message at field 3
+    let grandchild = gen_leaf_msg(rng, mode, cfg);
     let mut child = BTreeMap::new();
     child.insert(1, FieldValue::Scalar(gen_scalar(rng)));
     let child_len = rng.range(1, 20);
     child.insert(2, FieldValue::string(gen_string(rng, child_len)));
+    child.insert(3, FieldValue::Message(NodeRef::hot(grandchild)));
     let child_node =
         ProtoNode::with_chunk_config(NodeKind::Message, mode, child, Vec::new(), cfg).unwrap();
-    f.insert(
-        4,
-        FieldValue::Message(protoarc_tree::NodeRef::hot(child_node)),
-    );
+    f.insert(4, FieldValue::Message(NodeRef::hot(child_node)));
     // Field 5: repeated list right across inline <-> collection boundary (16)
     let list_len = *rng.pick(&[
         0usize,
@@ -199,7 +225,7 @@ fn gen_fields(
         .map(|_| FieldValue::Scalar(Scalar::Int32(rng.next_u64() as i32)))
         .collect();
     f.insert(5, FieldValue::repeated(list));
-    // Field 6: ordered map
+    // Field 6: ordered map of scalars
     let mut map = BTreeMap::new();
     let map_n = rng.range(1, 5);
     for idx in 0..map_n {
@@ -209,6 +235,22 @@ fn gen_fields(
         );
     }
     f.insert(6, FieldValue::map(map));
+    // Field 7: repeated nested messages (crossing COLLECTION_THRESHOLD to test LeafKind::Messages)
+    let msg_list_len = *rng.pick(&[0usize, 2, COLLECTION_THRESHOLD + 1]);
+    let msg_list = (0..msg_list_len)
+        .map(|_| FieldValue::Message(NodeRef::hot(gen_leaf_msg(rng, mode, cfg))))
+        .collect();
+    f.insert(7, FieldValue::repeated(msg_list));
+    // Field 8: map<string, Message>
+    let mut msg_map = BTreeMap::new();
+    let msg_map_n = rng.range(1, 3);
+    for idx in 0..msg_map_n {
+        msg_map.insert(
+            MapKey::from(format!("m{idx}")),
+            FieldValue::Message(NodeRef::hot(gen_leaf_msg(rng, mode, cfg))),
+        );
+    }
+    f.insert(8, FieldValue::map(msg_map));
     f
 }
 
@@ -224,21 +266,38 @@ pub fn run_seed(seed: u64) -> Result<(), String> {
         RedactionMode::PlainHash
     };
 
-    // 1. Fork equivalence: incremental fork matches a fresh full tree build.
+    // 1. Fork equivalence (including depth-2 nested edit): incremental fork matches fresh build.
     let mut base_fields = gen_fields(&mut rng, mode, cfg);
     let base_arc = make_arc(mode, cfg, base_fields.clone());
     let new_f1 = FieldValue::Scalar(gen_scalar(&mut rng));
     let fork_len = rng.range(1, 32);
     let new_f2 = FieldValue::string(gen_string(&mut rng, fork_len));
+    let new_f431 = FieldValue::Scalar(gen_scalar(&mut rng));
     let diff = FieldDiff::new(vec![
         FieldEdit::set(FieldPath::fields(&[1]), new_f1.clone()),
         FieldEdit::set(FieldPath::fields(&[2]), new_f2.clone()),
+        FieldEdit::set(FieldPath::fields(&[4, 3, 1]), new_f431.clone()),
     ]);
     let forked_arc = base_arc
         .fork(&diff)
         .map_err(|e| format!("seed {seed}: fork failed: {e}"))?;
     base_fields.insert(1, new_f1);
     base_fields.insert(2, new_f2);
+    if let Some(FieldValue::Message(child_ref)) = base_fields.get(&4).cloned() {
+        let mut child_fields = child_ref.as_hot().expect("hot child").fields().clone();
+        if let Some(FieldValue::Message(gc_ref)) = child_fields.get(&3).cloned() {
+            let mut gc_fields = gc_ref.as_hot().expect("hot grandchild").fields().clone();
+            gc_fields.insert(1, new_f431);
+            let new_gc =
+                ProtoNode::with_chunk_config(NodeKind::Message, mode, gc_fields, Vec::new(), cfg)
+                    .unwrap();
+            child_fields.insert(3, FieldValue::Message(NodeRef::hot(new_gc)));
+        }
+        let new_child =
+            ProtoNode::with_chunk_config(NodeKind::Message, mode, child_fields, Vec::new(), cfg)
+                .unwrap();
+        base_fields.insert(4, FieldValue::Message(NodeRef::hot(new_child)));
+    }
     let rebuilt_arc = make_arc(mode, cfg, base_fields.clone());
     if forked_arc.root_hash(&sha) != rebuilt_arc.root_hash(&sha)
         || forked_arc.root_hash(&blake) != rebuilt_arc.root_hash(&blake)
@@ -326,27 +385,22 @@ pub fn run_seed(seed: u64) -> Result<(), String> {
         )
         .map_err(|e| format!("seed {seed}: open_store_backed: {e}"))?;
 
-    // Field 4.1 traverses a dehydrated ColdRef child message and reads its scalar.
-    let cold_scalar = cold
-        .get(&FieldPath::fields(&[4, 1]))
-        .map_err(|e| e.to_string())?;
-    let hot_scalar = forked_arc
-        .get(&FieldPath::fields(&[4, 1]))
-        .map_err(|e| e.to_string())?;
-    if !field_values_bit_equal(cold_scalar.as_ref(), hot_scalar) {
-        return Err(format!("seed {seed}: ColdView field 4.1 mismatch"));
-    }
-    match backed
-        .get(&FieldPath::fields(&[4, 1]))
-        .map_err(|e| e.to_string())?
-    {
-        Some(ValueView::Scalar(got)) => {
-            if !matches!(hot_scalar, Some(FieldValue::Scalar(exp)) if scalars_bit_equal(&got, exp))
-            {
-                return Err(format!("seed {seed}: StoreBacked field 4.1 mismatch"));
-            }
+    // Field 4.3.1 traverses two dehydrated ColdRef message hops and reads grandchild scalar.
+    for check_path in [FieldPath::fields(&[4, 1]), FieldPath::fields(&[4, 3, 1])] {
+        let cold_scalar = cold.get(&check_path).map_err(|e| e.to_string())?;
+        let hot_scalar = forked_arc.get(&check_path).map_err(|e| e.to_string())?;
+        if !field_values_bit_equal(cold_scalar.as_ref(), hot_scalar) {
+            return Err(format!("seed {seed}: ColdView {check_path:?} mismatch"));
         }
-        other => return Err(format!("seed {seed}: unexpected backed view: {other:?}")),
+        match backed.get(&check_path).map_err(|e| e.to_string())? {
+            Some(ValueView::Scalar(got)) => {
+                if !matches!(hot_scalar, Some(FieldValue::Scalar(exp)) if scalars_bit_equal(&got, exp))
+                {
+                    return Err(format!("seed {seed}: StoreBacked {check_path:?} mismatch"));
+                }
+            }
+            other => return Err(format!("seed {seed}: unexpected backed view: {other:?}")),
+        }
     }
 
     // Canary #4: SkipRootBlockDigestVerify
@@ -437,6 +491,373 @@ pub fn run_seed(seed: u64) -> Result<(), String> {
         return Err(format!(
             "seed {seed}: stub was accepted under RedactionMode::None"
         ));
+    }
+
+    // 6. Deep multi-subsystem exercise (after all 8 canary checks so no canary is shadowed).
+    exercise_subsystems(
+        seed,
+        &mut rng,
+        mode,
+        cfg,
+        &sha,
+        &blake,
+        &base_arc,
+        &forked_arc,
+        &ph_arc,
+        &roots_both,
+        &store_both,
+    )?;
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exercise_subsystems(
+    seed: u64,
+    rng: &mut SimRng,
+    mode: RedactionMode,
+    cfg: ChunkTreeConfig,
+    sha: &Sha256Alg,
+    blake: &Blake3Alg,
+    base_arc: &ProtoArc,
+    forked_arc: &ProtoArc,
+    ph_arc: &ProtoArc,
+    roots_both: &ProfiledRoots,
+    store_both: &Arc<SimStore>,
+) -> Result<(), String> {
+    // 6a. Nested stub + chunk stub in PLAIN_HASH mode.
+    let nested_stubbed = ph_arc
+        .stub(&FieldPath::fields(&[4, 2]), &[sha, blake])
+        .map_err(|e| format!("seed {seed}: nested stub [4, 2]: {e}"))?;
+    if nested_stubbed.root_hash(sha) != ph_arc.root_hash(sha)
+        || nested_stubbed.root_hash(blake) != ph_arc.root_hash(blake)
+    {
+        return Err(format!("seed {seed}: nested stub altered root hash"));
+    }
+    if let Some(FieldValue::Repeated(items)) = ph_arc.root().get_field(5)
+        && items.len() > COLLECTION_THRESHOLD
+    {
+        let chunk_stubbed = ph_arc
+            .stub_chunk(&FieldPath::fields(&[5]), 0, &[sha, blake])
+            .map_err(|e| format!("seed {seed}: stub_chunk: {e}"))?;
+        if chunk_stubbed.root_hash(sha) != ph_arc.root_hash(sha)
+            || chunk_stubbed.root_hash(blake) != ph_arc.root_hash(blake)
+        {
+            return Err(format!("seed {seed}: chunk stub altered root hash"));
+        }
+    }
+
+    // 6b. Cold hydration via ProtoArc::hydrate_path + CachedBlockStore + NodeCache + RecordingObserver.
+    let cached_store = Arc::new(CachedBlockStore::new(Arc::clone(store_both), 64 * 1024));
+    let node_cache = Arc::new(NodeCache::new(64 * 1024));
+    let sha_root = roots_both.root_for(AlgorithmId::SHA256).unwrap();
+    let opts = DecodeOptions::untrusted();
+    let cold_arc =
+        ProtoArc::from_cold_with_alg_and_config(sha_root, sha, &*cached_store, &opts, cfg, mode)
+            .map_err(|e| format!("seed {seed}: from_cold: {e}"))?;
+
+    let p431 = FieldPath::fields(&[4, 3, 1]);
+    let hyd_nested = cold_arc
+        .hydrate_path_with_alg_and_config(&p431, sha, &*cached_store, &opts, cfg)
+        .map_err(|e| format!("seed {seed}: hydrate 4.3.1: {e}"))?;
+    if !field_values_bit_equal(
+        hyd_nested.get(&p431).map_err(|e| e.to_string())?,
+        forked_arc.get(&p431).map_err(|e| e.to_string())?,
+    ) {
+        return Err(format!("seed {seed}: hydrate_path 4.3.1 mismatch"));
+    }
+    if let Some(FieldValue::Repeated(items)) = forked_arc.root().get_field(5)
+        && !items.is_empty()
+    {
+        let p50 = FieldPath::new(vec![PathStep::index(5, 0)]);
+        let hyd_list = cold_arc
+            .hydrate_path_with_alg_and_config(&p50, sha, &*cached_store, &opts, cfg)
+            .map_err(|e| format!("seed {seed}: hydrate 5[0]: {e}"))?;
+        if hyd_list.get(&p50).map_err(|e| e.to_string())?
+            != forked_arc.get(&p50).map_err(|e| e.to_string())?
+        {
+            return Err(format!("seed {seed}: hydrate_path 5[0] mismatch"));
+        }
+    }
+    if let Some(FieldValue::Repeated(items)) = forked_arc.root().get_field(7)
+        && !items.is_empty()
+    {
+        let p701 = FieldPath::new(vec![PathStep::index(7, 0), PathStep::field(1)]);
+        let hyd_msg_list = cold_arc
+            .hydrate_path_with_alg_and_config(&p701, sha, &*cached_store, &opts, cfg)
+            .map_err(|e| format!("seed {seed}: hydrate 7[0].1: {e}"))?;
+        if !field_values_bit_equal(
+            hyd_msg_list.get(&p701).map_err(|e| e.to_string())?,
+            forked_arc.get(&p701).map_err(|e| e.to_string())?,
+        ) {
+            return Err(format!("seed {seed}: hydrate_path 7[0].1 mismatch"));
+        }
+    }
+
+    let obs = RecordingObserver::new();
+    let backed_cached = StoreBackedTree::new(sha_root, Arc::clone(&cached_store), opts, cfg, mode)
+        .with_node_cache(Arc::clone(&node_cache));
+    let m0_1 = FieldPath::new(vec![
+        PathStep::key(8, MapKey::from("m0")),
+        PathStep::field(1),
+    ]);
+    let _ = backed_cached
+        .get_observed(&p431, &obs)
+        .map_err(|e| format!("seed {seed}: get_observed: {e}"))?;
+    let many = backed_cached
+        .get_many_observed(&[FieldPath::fields(&[1]), m0_1.clone()], &obs)
+        .map_err(|e| format!("seed {seed}: get_many_observed: {e}"))?;
+    if many.len() != 2 || many[0].is_none() || many[1].is_none() {
+        return Err(format!("seed {seed}: get_many_observed returned None"));
+    }
+    let forked_remote = backed_cached
+        .fork_observed(
+            &FieldDiff::new(vec![FieldEdit::set(
+                FieldPath::fields(&[1]),
+                FieldValue::Scalar(gen_scalar(rng)),
+            )]),
+            &obs,
+        )
+        .map_err(|e| format!("seed {seed}: fork_observed: {e}"))?;
+    if forked_remote.root() == sha_root && forked_arc.get(&FieldPath::fields(&[1])).is_ok() {
+        // hash collision or identical scalar is fine, just check snapshot counters advanced
+    }
+    let snap = obs.snapshot();
+    if snap.gets < 3 || snap.forks < 1 {
+        return Err(format!(
+            "seed {seed}: expected observer counters >= (3,1), got ({},{})",
+            snap.gets, snap.forks
+        ));
+    }
+
+    // 6c. Inclusion proofs & update witnesses (both SHA-256 and BLAKE3).
+    let forked_sha_root = forked_arc.root_hash(sha).map_err(|e| e.to_string())?;
+    let forked_blake_root = forked_arc.root_hash(blake).map_err(|e| e.to_string())?;
+    let k0_path = FieldPath::new(vec![PathStep::key(6, MapKey::from("k0"))]);
+    for prove_path in [&p431, &k0_path, &m0_1] {
+        let p_sha = forked_arc
+            .prove_with(prove_path, sha)
+            .map_err(|e| format!("seed {seed}: prove sha {prove_path:?}: {e}"))?;
+        if !verify_proof(forked_sha_root, &p_sha, &cfg, mode) {
+            return Err(format!(
+                "seed {seed}: sha proof failed verification for {prove_path:?}"
+            ));
+        }
+        let p_bl = forked_arc
+            .prove_with(prove_path, blake)
+            .map_err(|e| format!("seed {seed}: prove blake {prove_path:?}: {e}"))?;
+        if !verify_proof(forked_blake_root, &p_bl, &cfg, mode) {
+            return Err(format!(
+                "seed {seed}: blake proof failed verification for {prove_path:?}"
+            ));
+        }
+    }
+    if mode == RedactionMode::None {
+        let w_val = FieldValue::Scalar(gen_scalar(rng));
+        let single_diff = FieldDiff::new(vec![FieldEdit::set(p431.clone(), w_val.clone())]);
+        let witness = forked_arc
+            .witness_update(&p431, &EditOp::Set(w_val), sha)
+            .map_err(|e| format!("seed {seed}: witness_update: {e}"))?;
+        let next_root = verify_and_update_root_sha256(forked_sha_root, &witness, &cfg)
+            .map_err(|e| format!("seed {seed}: verify_and_update_root: {e}"))?;
+        let expected_arc = forked_arc.fork(&single_diff).map_err(|e| e.to_string())?;
+        let expected_sha_root = expected_arc.root_hash(sha).map_err(|e| e.to_string())?;
+        if next_root != expected_sha_root {
+            return Err(format!("seed {seed}: witness_update root mismatch"));
+        }
+        let batch_w = forked_arc
+            .witness_batch(&single_diff, sha)
+            .map_err(|e| format!("seed {seed}: witness_batch: {e}"))?;
+        let batch_root = verify_and_update_batch_sha256(forked_sha_root, &batch_w, &cfg)
+            .map_err(|e| format!("seed {seed}: verify_and_update_batch: {e}"))?;
+        if batch_root != expected_sha_root {
+            return Err(format!("seed {seed}: witness_batch root mismatch"));
+        }
+        let abs = forked_arc
+            .prove_map_absence(&FieldPath::fields(&[6]), &MapKey::from("absent-k"), sha)
+            .map_err(|e| format!("seed {seed}: prove_map_absence: {e}"))?;
+        if !verify_map_field_absence(forked_sha_root, &abs, &cfg) {
+            return Err(format!("seed {seed}: verify_map_field_absence failed"));
+        }
+    }
+
+    // 6d. Selection & drop parity + hydrating select.
+    let sk_of = |arc: &ProtoArc, path: &[u32]| -> ScalarKind {
+        match arc.get(&FieldPath::fields(path)).ok().flatten() {
+            Some(FieldValue::Scalar(s)) => scalar_kind(s),
+            _ => ScalarKind::Uint64,
+        }
+    };
+    let mut kinds = FieldKindTable::new();
+    let root_id = kinds.root();
+    let child_id = kinds.message();
+    let leaf_id = kinds.message();
+    kinds
+        .field(
+            leaf_id,
+            1,
+            FieldKind::Singular(ValueKind::Scalar(sk_of(forked_arc, &[4, 3, 1]))),
+        )
+        .unwrap()
+        .field(leaf_id, 2, FieldKind::Singular(ValueKind::String))
+        .unwrap()
+        .field(leaf_id, 3, FieldKind::Singular(ValueKind::Bytes))
+        .unwrap()
+        .field(
+            child_id,
+            1,
+            FieldKind::Singular(ValueKind::Scalar(sk_of(forked_arc, &[4, 1]))),
+        )
+        .unwrap()
+        .field(child_id, 2, FieldKind::Singular(ValueKind::String))
+        .unwrap()
+        .field(
+            child_id,
+            3,
+            FieldKind::Singular(ValueKind::Message(leaf_id)),
+        )
+        .unwrap()
+        .field(
+            root_id,
+            1,
+            FieldKind::Singular(ValueKind::Scalar(sk_of(forked_arc, &[1]))),
+        )
+        .unwrap()
+        .field(root_id, 2, FieldKind::Singular(ValueKind::String))
+        .unwrap()
+        .field(root_id, 3, FieldKind::Singular(ValueKind::Bytes))
+        .unwrap()
+        .field(
+            root_id,
+            4,
+            FieldKind::Singular(ValueKind::Message(child_id)),
+        )
+        .unwrap()
+        .field(
+            root_id,
+            5,
+            FieldKind::List(ValueKind::Scalar(ScalarKind::Int32)),
+        )
+        .unwrap()
+        .field(
+            root_id,
+            6,
+            FieldKind::Map(ValueKind::Scalar(ScalarKind::Uint64)),
+        )
+        .unwrap()
+        .field(root_id, 7, FieldKind::List(ValueKind::Message(leaf_id)))
+        .unwrap()
+        .field(root_id, 8, FieldKind::Map(ValueKind::Message(leaf_id)))
+        .unwrap();
+
+    let sel_paths = vec![
+        FieldPath::fields(&[1]),
+        FieldPath::fields(&[2]),
+        p431.clone(),
+    ];
+    let drop_paths = vec![FieldPath::fields(&[2])];
+    let masked = forked_arc
+        .apply(&Mask::new(sel_paths.clone(), drop_paths.clone()), &kinds)
+        .map_err(|e| format!("seed {seed}: mask apply: {e}"))?;
+    let chained = forked_arc
+        .select(&sel_paths, &kinds)
+        .and_then(|s| s.drop(&drop_paths, &kinds))
+        .map_err(|e| format!("seed {seed}: select+drop chain: {e}"))?;
+    if masked.root_hash(sha) != chained.root_hash(sha) {
+        return Err(format!("seed {seed}: select+drop chain != single Mask"));
+    }
+    let hyd_sel = cold_arc
+        .select_hydrating(
+            &[FieldPath::fields(&[1]), p431.clone()],
+            &kinds,
+            &*cached_store,
+            &opts,
+        )
+        .map_err(|e| format!("seed {seed}: select_hydrating: {e}"))?;
+    if !field_values_bit_equal(
+        hyd_sel.get(&p431).map_err(|e| e.to_string())?,
+        forked_arc.get(&p431).map_err(|e| e.to_string())?,
+    ) {
+        return Err(format!("seed {seed}: select_hydrating 4.3.1 mismatch"));
+    }
+
+    // 6e. ProtoDraft + diff_codec roundtrip.
+    let mut draft = ProtoDraft::new(base_arc.root());
+    draft
+        .set_field(2, FieldValue::string(gen_string(rng, 10)))
+        .map_err(|e| format!("seed {seed}: draft set_field: {e}"))?;
+    draft
+        .push_field(5, FieldValue::Scalar(Scalar::Int32(42)))
+        .map_err(|e| format!("seed {seed}: draft push_field: {e}"))?;
+    let draft_diff = draft.finish();
+    let encoded_diff = draft_diff
+        .encode()
+        .map_err(|e| format!("seed {seed}: FieldDiff encode: {e}"))?;
+    let decoded_diff = FieldDiff::decode(&encoded_diff, cfg, mode)
+        .map_err(|e| format!("seed {seed}: FieldDiff decode: {e}"))?;
+    if decoded_diff != draft_diff {
+        return Err(format!("seed {seed}: FieldDiff codec roundtrip mismatch"));
+    }
+
+    // 6f. MerkleCollection & MerkleMap proofs/witnesses (every 4th seed to keep canary sweep <1s).
+    if seed.is_multiple_of(4) {
+        let pcfg = protoarc_tree::provisional_chunk_config();
+        let leaves: Vec<ProtoNode> = (0..5)
+            .map(|_| gen_leaf_msg(rng, RedactionMode::None, pcfg))
+            .collect();
+        let col = MerkleCollection::from_leaves(leaves).map_err(|e| e.to_string())?;
+        let col_fork = col
+            .fork_leaf(
+                2,
+                &[PathStep::field(1)],
+                EditOp::Set(FieldValue::Scalar(Scalar::Int32(99))),
+            )
+            .map_err(|e| e.to_string())?;
+        let col_proof = col_fork
+            .prove(2, &[PathStep::field(1)])
+            .map_err(|e| e.to_string())?;
+        if !verify_collection_proof(col_fork.tree_hash(), &col_proof, &pcfg) {
+            return Err(format!("seed {seed}: MerkleCollection proof failed"));
+        }
+
+        let mut mmap = MerkleMap::from_entries((0..6).map(|i| {
+            (
+                MapKey::from(format!("mk{i}")),
+                FieldValue::Scalar(Scalar::Uint64(i as u64)),
+            )
+        }))
+        .map_err(|e| e.to_string())?;
+        mmap = mmap
+            .insert(
+                MapKey::from("mk_new"),
+                FieldValue::Scalar(Scalar::Uint64(777)),
+            )
+            .map_err(|e| e.to_string())?;
+        mmap = mmap.remove(&MapKey::from("mk0"));
+        let inc = mmap
+            .prove_inclusion(&MapKey::from("mk_new"), sha)
+            .map_err(|e| e.to_string())?;
+        if !verify_keyed_map_inclusion(mmap.tree_hash(), &inc, &pcfg) {
+            return Err(format!("seed {seed}: MerkleMap inclusion failed"));
+        }
+        let abs = mmap
+            .prove_absence(&MapKey::from("mk0"), sha)
+            .map_err(|e| e.to_string())?;
+        if !verify_keyed_map_absence(mmap.tree_hash(), &abs, &pcfg) {
+            return Err(format!("seed {seed}: MerkleMap absence failed"));
+        }
+        let upd_val = FieldValue::Scalar(Scalar::Uint64(888));
+        let kw = mmap
+            .witness_update(&MapKey::from("mk_new"), Some(&upd_val), sha)
+            .map_err(|e| e.to_string())?;
+        let next_map = mmap
+            .insert(MapKey::from("mk_new"), upd_val)
+            .map_err(|e| e.to_string())?;
+        let got_root = verify_and_update_keyed_map_sha256(mmap.tree_hash(), &kw, &pcfg)
+            .map_err(|e| e.to_string())?;
+        if got_root != next_map.tree_hash() {
+            return Err(format!("seed {seed}: MerkleMap witness update mismatch"));
+        }
     }
 
     Ok(())
