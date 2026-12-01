@@ -10,6 +10,7 @@ description = "no_std structural tree-hash rules, proof/witness verification, an
 [features]
 default = ["alloc"]
 alloc = []
+sim-canaries = []
 
 [dependencies]
 blake3.workspace = true

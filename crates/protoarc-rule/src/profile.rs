@@ -240,9 +240,15 @@ impl ProtoArcProfile {
     /// minimal varints, [`ChunkTreeConfig`], and format-v3 list constants, leaving any trailing
     /// payload (such as encoded bare roots) in the returned remainder slice.
     pub fn decode_prefix(bytes: &[u8]) -> Result<(Self, &[u8]), RuleError> {
-        let rest = bytes
-            .strip_prefix(PROFILE_MAGIC.as_slice())
-            .ok_or(RuleError::InvalidProfile("magic"))?;
+        let rest = if crate::sim::mutated(crate::sim::Canary::SkipProfileMagicCheck)
+            && bytes.len() >= PROFILE_MAGIC.len()
+        {
+            &bytes[PROFILE_MAGIC.len()..]
+        } else {
+            bytes
+                .strip_prefix(PROFILE_MAGIC.as_slice())
+                .ok_or(RuleError::InvalidProfile("magic"))?
+        };
         let (&version, rest) = rest.split_first().ok_or(RuleError::UnexpectedEof)?;
         if version != PROFILE_VERSION {
             return Err(RuleError::InvalidProfile("unsupported version"));
@@ -260,7 +266,7 @@ impl ProtoArcProfile {
         let mut prev: u8 = 0;
         for (dst, &b) in algorithms[..count].iter_mut().zip(alg_bytes) {
             let alg = AlgorithmId::from_u8(b)?;
-            if b <= prev {
+            if b <= prev && !crate::sim::mutated(crate::sim::Canary::SkipAlgorithmAscCheck) {
                 return Err(RuleError::InvalidProfile(
                     "algorithms must be strictly ascending and unique",
                 ));

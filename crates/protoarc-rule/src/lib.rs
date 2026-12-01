@@ -17,6 +17,7 @@ pub mod hasher;
 pub mod profile;
 #[cfg(feature = "alloc")]
 pub mod proof;
+pub mod sim;
 pub mod types;
 pub mod varint;
 pub mod view;

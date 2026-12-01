@@ -180,7 +180,9 @@ fn generic_list_root<H: RuleHasher>(
     let mut h = H::new();
     h.update(list_root_tag(mode));
     h.update(&[kind as u8]);
-    h.update(&len_buf[..n]);
+    if !crate::sim::mutated(crate::sim::Canary::SkipCollectionLengthCommit) {
+        h.update(&len_buf[..n]);
+    }
     h.update(inner.as_ref());
     Ok(h.finalize())
 }
@@ -654,7 +656,7 @@ pub fn verify_stored_block(
             }
         }
     };
-    if actual != expected {
+    if actual != expected && !crate::sim::mutated(crate::sim::Canary::SkipRootBlockDigestVerify) {
         return Err(RuleError::BlockDigestMismatch);
     }
     Ok(kind)
@@ -695,7 +697,7 @@ pub fn verify_stored_block_sha256(
             }
         }
     };
-    if actual != expected {
+    if actual != expected && !crate::sim::mutated(crate::sim::Canary::SkipRootBlockDigestVerify) {
         return Err(RuleError::BlockDigestMismatch);
     }
     Ok(kind)
@@ -1025,6 +1027,10 @@ fn write_stub<D: DigestBytes>(
         return sink.write(digest.as_digest_bytes());
     }
     match cbs.mode {
+        RedactionMode::None if crate::sim::mutated(crate::sim::Canary::AllowStubUnderNone) => {
+            sink.write(&[FieldKindTag::Stub as u8, kind as u8])?;
+            sink.write(digest.as_digest_bytes())
+        }
         RedactionMode::None => Err(RuleError::StubRefused {
             mode: cbs.mode,
             kind: kind as u8,
@@ -1764,7 +1770,12 @@ fn ph_value_digest_with<D: AsRef<[u8]>>(
             if element && !hidden.is_element_kind() {
                 return Err(RuleError::NestedCollection);
             }
-            return Ok((hidden, read_arr32(input)?));
+            let reported = if crate::sim::mutated(crate::sim::Canary::SkipStubKindTag) {
+                FieldKindTag::Int32
+            } else {
+                hidden
+            };
+            return Ok((reported, read_arr32(input)?));
         }
     }
     let consumed = &start[..start.len() - input.len()];
@@ -2167,6 +2178,7 @@ fn decode_node_body_bounded(
         }
         if let Some(prev) = prev_field
             && field_number <= prev
+            && !crate::sim::mutated(crate::sim::Canary::SkipCanonicalFieldOrder)
         {
             return Err(RuleError::NonAscendingFieldNumber {
                 prev,
@@ -2329,7 +2341,9 @@ fn decode_value(
         }
         FieldKindTag::Stub => {
             let hidden = FieldKindTag::from_u8(read_u8(input)?)?;
-            if mode != RedactionMode::PlainHash {
+            if mode != RedactionMode::PlainHash
+                && !crate::sim::mutated(crate::sim::Canary::AllowStubUnderNone)
+            {
                 return Err(RuleError::StubRefused {
                     mode,
                     kind: hidden as u8,

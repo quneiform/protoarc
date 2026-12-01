@@ -49,7 +49,9 @@ pub fn read_varint_u64(input: &mut &[u8]) -> Result<u64, RuleError> {
         }
         result |= u64::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
-            if varint_len_u64(result) != byte_idx + 1 {
+            if varint_len_u64(result) != byte_idx + 1
+                && !crate::sim::mutated(crate::sim::Canary::AllowNonMinimalVarint)
+            {
                 return Err(RuleError::NonCanonicalVarint);
             }
             return Ok(result);

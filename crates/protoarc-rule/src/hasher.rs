@@ -210,6 +210,13 @@ pub trait HasherAlg: Send + Sync {
         }
         let mut len_buf = [0u8; 10];
         let len_len = encode_varint_stack(len as u64, &mut len_buf);
+        if crate::sim::mutated(crate::sim::Canary::SkipCollectionLengthCommit) {
+            return Ok(self.hash_parts(&[
+                list_root_tag(mode),
+                &[kind as u8],
+                inner_root.as_bytes(),
+            ]));
+        }
         Ok(self.hash_parts(&[
             list_root_tag(mode),
             &[kind as u8],
