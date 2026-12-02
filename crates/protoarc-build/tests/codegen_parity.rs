@@ -254,7 +254,7 @@ fn proto2_required_and_editions_legacy_required_are_always_present_and_support_c
         generated.contains("visitor.visit_scalar(1u32, ::protoarc_rule::Scalar::Int32(*&self.req_num))?;")
             && generated.contains("visitor.visit_string(2u32, self.req_str.as_str())?;")
             && generated.contains(
-                "visitor.visit_scalar(3u32, ::protoarc_rule::Scalar::Enum(::buffa::Enumeration::to_i32(*&self.req_color)))?;"
+                "visitor.visit_scalar(3u32, ::protoarc_rule::Scalar::Enum((&self.req_color).to_i32()))?;"
             ),
         "expected unconditional visits for proto2 required fields in:\n{generated}"
     );
@@ -265,8 +265,9 @@ fn proto2_required_and_editions_legacy_required_are_always_present_and_support_c
         "expected unconditional visit for Editions LEGACY_REQUIRED field in:\n{generated}"
     );
     assert!(
-        generated
-            .contains("struct __Rep_req_v1_Proto2Req_4<'a, __E: ::buffa::Enumeration>(&'a [__E]);"),
+        generated.contains(
+            "struct __Rep_req_v1_Proto2Req_4<'a, __E: ::buffa::Enumeration>(&'a [::buffa::EnumValue<__E>]);"
+        ),
         "expected closed/open generic Enumeration slice wrapper in:\n{generated}"
     );
     assert!(
