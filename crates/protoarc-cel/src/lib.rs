@@ -11,6 +11,8 @@
 //! The `cel.expr` messages are generated from the protos under `proto/`, and
 //! [`CEL_EXPR_FDS`] holds their `FileDescriptorSet` with every import included.
 
+#![forbid(unsafe_code)]
+
 pub mod arc_value;
 pub mod bridge;
 

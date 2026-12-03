@@ -1,5 +1,4 @@
-use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasher, Hash, RandomState};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -9,6 +8,20 @@ use crate::node::ProtoNode;
 use crate::store::{BlockStore, StoreError};
 
 const DEFAULT_CACHE_SHARDS: usize = 16;
+
+/// Deterministic shard key extractor avoiding randomized `RandomState` hashing
+/// so shard routing and eviction stats are reproducible across processes and zkVM runs.
+trait ShardKey: Ord + Clone {
+    fn shard_seed(&self) -> u64;
+}
+
+impl ShardKey for TreeHash {
+    #[inline]
+    fn shard_seed(&self) -> u64 {
+        let b = self.as_bytes();
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+}
 
 /// Runtime hit, miss, eviction, and residency telemetry for [`CachedBlockStore`] and [`NodeCache`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -40,17 +53,17 @@ struct ShardEntry<V> {
 }
 
 struct LruShard<K, V> {
-    map: HashMap<K, ShardEntry<V>>,
+    map: BTreeMap<K, ShardEntry<V>>,
     order: VecDeque<(K, u64)>,
     next_stamp: u64,
     bytes_used: usize,
     max_bytes: usize,
 }
 
-impl<K: Eq + Hash + Clone, V: Clone> LruShard<K, V> {
+impl<K: Ord + Clone, V: Clone> LruShard<K, V> {
     fn new(max_bytes: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: BTreeMap::new(),
             order: VecDeque::new(),
             next_stamp: 1,
             bytes_used: 0,
@@ -91,8 +104,8 @@ impl<K: Eq + Hash + Clone, V: Clone> LruShard<K, V> {
         self.map.contains_key(key)
     }
 
-    /// Returns `(inserted_new, evicted_count, evicted_bytes, net_byte_delta)`.
-    fn insert(&mut self, key: K, value: V, bytes: usize) -> (bool, u64, usize, isize) {
+    /// Returns `(inserted_new, evicted_count, added_bytes, removed_bytes)`.
+    fn insert(&mut self, key: K, value: V, bytes: usize) -> (bool, u64, usize, usize) {
         if self.max_bytes == 0 || bytes > self.max_bytes {
             return (false, 0, 0, 0);
         }
@@ -108,10 +121,9 @@ impl<K: Eq + Hash + Clone, V: Clone> LruShard<K, V> {
                 .saturating_sub(old_bytes)
                 .saturating_add(bytes);
             self.order.push_back((key, stamp));
-            let delta = bytes as isize - old_bytes as isize;
             let (ev_cnt, ev_bytes) = self.evict_to_budget();
             self.compact_if_needed();
-            return (false, ev_cnt, ev_bytes, delta - ev_bytes as isize);
+            return (false, ev_cnt, bytes, old_bytes.saturating_add(ev_bytes));
         }
 
         let (mut ev_cnt, mut ev_bytes) = self.evict_for_additional(bytes);
@@ -127,9 +139,9 @@ impl<K: Eq + Hash + Clone, V: Clone> LruShard<K, V> {
         self.bytes_used = self.bytes_used.saturating_add(bytes);
         let (post_cnt, post_bytes) = self.evict_to_budget();
         ev_cnt += post_cnt;
-        ev_bytes += post_bytes;
+        ev_bytes = ev_bytes.saturating_add(post_bytes);
         self.compact_if_needed();
-        (true, ev_cnt, ev_bytes, bytes as isize - ev_bytes as isize)
+        (true, ev_cnt, bytes, ev_bytes)
     }
 
     fn evict_for_additional(&mut self, additional: usize) -> (u64, usize) {
@@ -168,7 +180,6 @@ impl<K: Eq + Hash + Clone, V: Clone> LruShard<K, V> {
 
 struct ShardedLru<K, V> {
     shards: Vec<Mutex<LruShard<K, V>>>,
-    hasher: RandomState,
     hits: AtomicU64,
     misses: AtomicU64,
     inserts: AtomicU64,
@@ -177,7 +188,7 @@ struct ShardedLru<K, V> {
     entries: AtomicUsize,
 }
 
-impl<K: Eq + Hash + Clone, V: Clone> ShardedLru<K, V> {
+impl<K: ShardKey, V: Clone> ShardedLru<K, V> {
     fn new(max_bytes: usize, num_shards: usize) -> Self {
         let n = num_shards.max(1);
         let base_cap = max_bytes / n;
@@ -190,7 +201,6 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLru<K, V> {
             .collect();
         Self {
             shards,
-            hasher: RandomState::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
@@ -202,7 +212,7 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLru<K, V> {
 
     #[inline]
     fn shard_idx(&self, key: &K) -> usize {
-        (self.hasher.hash_one(key) as usize) % self.shards.len()
+        (key.shard_seed() % (self.shards.len() as u64)) as usize
     }
 
     #[inline]
@@ -230,7 +240,7 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLru<K, V> {
 
     fn insert(&self, key: K, value: V, bytes: usize) {
         let idx = self.shard_idx(&key);
-        let (inserted_new, ev_cnt, _ev_bytes, delta) = {
+        let (inserted_new, ev_cnt, added_bytes, removed_bytes) = {
             let mut guard = self.shards[idx].lock().expect("cache shard poisoned");
             guard.insert(key, value, bytes)
         };
@@ -240,19 +250,21 @@ impl<K: Eq + Hash + Clone, V: Clone> ShardedLru<K, V> {
         if ev_cnt > 0 {
             self.evictions.fetch_add(ev_cnt, Ordering::Relaxed);
         }
-        let net_entries = isize::from(inserted_new) - ev_cnt as isize;
-        if net_entries > 0 {
+        let added_entries = usize::from(inserted_new);
+        let removed_entries = usize::try_from(ev_cnt).unwrap_or(usize::MAX);
+        if added_entries > removed_entries {
             self.entries
-                .fetch_add(net_entries as usize, Ordering::Relaxed);
-        } else if net_entries < 0 {
+                .fetch_add(added_entries - removed_entries, Ordering::Relaxed);
+        } else if removed_entries > added_entries {
             self.entries
-                .fetch_sub((-net_entries) as usize, Ordering::Relaxed);
+                .fetch_sub(removed_entries - added_entries, Ordering::Relaxed);
         }
-        if delta > 0 {
-            self.bytes_used.fetch_add(delta as usize, Ordering::Relaxed);
-        } else if delta < 0 {
+        if added_bytes > removed_bytes {
             self.bytes_used
-                .fetch_sub((-delta) as usize, Ordering::Relaxed);
+                .fetch_add(added_bytes - removed_bytes, Ordering::Relaxed);
+        } else if removed_bytes > added_bytes {
+            self.bytes_used
+                .fetch_sub(removed_bytes - added_bytes, Ordering::Relaxed);
         }
     }
 
@@ -381,11 +393,21 @@ impl<S: BlockStore + ?Sized> BlockStore for CachedBlockStore<S> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct NodeCacheKey {
     hash: TreeHash,
     chunk_config: ChunkTreeConfig,
     mode: RedactionMode,
+}
+
+impl ShardKey for NodeCacheKey {
+    #[inline]
+    fn shard_seed(&self) -> u64 {
+        self.hash
+            .shard_seed()
+            .wrapping_add((self.mode.as_u8() as u64).rotate_left(7))
+            .wrapping_add((self.chunk_config.chunk_size as u64).rotate_left(13))
+    }
 }
 
 #[derive(Clone)]
@@ -470,5 +492,38 @@ impl NodeCache {
     /// Clear all cached decoded nodes.
     pub fn clear(&self) {
         self.lru.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::MemStore;
+
+    #[test]
+    fn sharded_cache_eviction_is_deterministic_across_instances() {
+        let run = || {
+            let store = Arc::new(MemStore::new());
+            let cache = CachedBlockStore::with_shards(store, 256, 4);
+            for i in 0u8..48 {
+                let mut bytes = [0u8; 32];
+                bytes[0] = i;
+                bytes[1] = i.wrapping_mul(37);
+                let h = TreeHash::sha256(bytes);
+                let payload: Arc<[u8]> = Arc::from(vec![i; 24].into_boxed_slice());
+                cache.put(h, payload).unwrap();
+            }
+            for i in 0u8..48 {
+                let mut bytes = [0u8; 32];
+                bytes[0] = i;
+                bytes[1] = i.wrapping_mul(37);
+                let _ = cache.get(&TreeHash::sha256(bytes)).unwrap();
+            }
+            cache.stats()
+        };
+        let s1 = run();
+        let s2 = run();
+        assert_eq!(s1, s2);
+        assert!(s1.evictions > 0);
     }
 }

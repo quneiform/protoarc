@@ -33,6 +33,7 @@ pub struct ProtoArcMessageValue {
     arc: ProtoArc,
     desc: MessageDescriptor,
     full_name: String,
+    strict_stubs: bool,
 }
 
 impl ProtoArcMessageValue {
@@ -42,6 +43,7 @@ impl ProtoArcMessageValue {
             arc,
             desc,
             full_name,
+            strict_stubs: false,
         }
     }
 
@@ -51,6 +53,20 @@ impl ProtoArcMessageValue {
 
     pub fn empty(desc: MessageDescriptor) -> Self {
         Self::new(ProtoArc::empty(protoarc_tree::RedactionMode::None), desc)
+    }
+
+    /// Enable strict witness-completeness mode (recommended for zkVM guests).
+    ///
+    /// When enabled, `has(msg.field)` rejects redacted `FieldValue::Stub(_)` and unhydrated
+    /// `Cold*` fields with an evaluation error instead of reporting `true`, and this policy
+    /// propagates to nested message values accessed through this root.
+    pub fn with_strict_stubs(mut self, strict: bool) -> Self {
+        self.strict_stubs = strict;
+        self
+    }
+
+    pub fn strict_stubs(&self) -> bool {
+        self.strict_stubs
     }
 
     pub fn proto_arc(&self) -> &ProtoArc {
@@ -63,6 +79,10 @@ impl ProtoArcMessageValue {
 
     pub fn tree_hash(&self) -> TreeHash {
         self.arc.tree_hash()
+    }
+
+    pub fn try_tree_hash(&self) -> Result<TreeHash, protoarc_tree::ArcError> {
+        self.arc.try_tree_hash()
     }
 
     pub fn into_cel_value(self) -> CelValue {
@@ -79,10 +99,19 @@ impl MessageValue for ProtoArcMessageValue {
         let Some(other_pm) = other.as_any().downcast_ref::<ProtoArcMessageValue>() else {
             return false;
         };
-        if self.full_name != other_pm.full_name {
+        if self.full_name != other_pm.full_name
+            || self.arc.root().mode() != other_pm.arc.root().mode()
+            || self.arc.root().chunk_config() != other_pm.arc.root().chunk_config()
+        {
             return false;
         }
-        self.arc.ptr_eq(&other_pm.arc) || self.arc.tree_hash() == other_pm.arc.tree_hash()
+        if self.arc.ptr_eq(&other_pm.arc) {
+            return true;
+        }
+        match (self.arc.try_tree_hash(), other_pm.arc.try_tree_hash()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -128,6 +157,24 @@ pub(crate) fn protoarc_has_field(
     let Some(val) = pm.arc.root().fields().get(&fd.number()) else {
         return Ok(false);
     };
+    if pm.strict_stubs {
+        match val {
+            FieldValue::Stub(_) => {
+                return Err(EvalError::invalid_argument(
+                    "redacted protoarc stub cannot be inspected in strict CEL mode",
+                ));
+            }
+            FieldValue::ColdBytes(_)
+            | FieldValue::ColdString(_)
+            | FieldValue::ColdRepeated(_)
+            | FieldValue::Message(NodeRef::Cold(_)) => {
+                return Err(EvalError::invalid_argument(
+                    "cold protoarc value cannot be inspected in strict CEL mode",
+                ));
+            }
+            _ => {}
+        }
+    }
     if field_supports_presence(&fd) || fd.is_list() || fd.is_map() {
         Ok(match val {
             FieldValue::Repeated(items) => !items.is_empty(),
@@ -188,6 +235,7 @@ fn wrap_proto_wkt_or_arc(
     node: Arc<ProtoNode>,
     sub: &MessageDescriptor,
     pool: &DescriptorPool,
+    strict_stubs: bool,
 ) -> Result<CelValue, CelError> {
     let full = sub.full_name();
     Ok(match full {
@@ -258,7 +306,9 @@ fn wrap_proto_wkt_or_arc(
                 _ => &[][..],
             };
             if type_url.is_empty() && value.is_empty() {
-                return Ok(ProtoArcMessageValue::from_node(node, sub.clone()).into_cel_value());
+                return Ok(ProtoArcMessageValue::from_node(node, sub.clone())
+                    .with_strict_stubs(strict_stubs)
+                    .into_cel_value());
             }
             let inner_name = strip_type_url_prefix(type_url)?;
             let inner_desc = pool.get_message_by_name(inner_name).ok_or_else(|| {
@@ -268,9 +318,16 @@ fn wrap_proto_wkt_or_arc(
             })?;
             let inner_arc = from_wire(&inner_desc, value, node.mode())
                 .map_err(|e| CelError::Decode(format!("Any decode '{inner_name}': {e}")))?;
-            return wrap_proto_wkt_or_arc(Arc::clone(inner_arc.root()), &inner_desc, pool);
+            return wrap_proto_wkt_or_arc(
+                Arc::clone(inner_arc.root()),
+                &inner_desc,
+                pool,
+                strict_stubs,
+            );
         }
-        _ => ProtoArcMessageValue::from_node(node, sub.clone()).into_cel_value(),
+        _ => ProtoArcMessageValue::from_node(node, sub.clone())
+            .with_strict_stubs(strict_stubs)
+            .into_cel_value(),
     })
 }
 
@@ -279,6 +336,7 @@ fn singular_field_to_cel(
     kind: &Kind,
     strong_enums: bool,
     pool: &DescriptorPool,
+    strict_stubs: bool,
 ) -> Result<CelValue, CelError> {
     match val {
         FieldValue::Scalar(s) => Ok(match s {
@@ -312,7 +370,7 @@ fn singular_field_to_cel(
                     "message field value does not have message descriptor".into(),
                 ));
             };
-            wrap_proto_wkt_or_arc(Arc::clone(child), sub, pool)
+            wrap_proto_wkt_or_arc(Arc::clone(child), sub, pool, strict_stubs)
         }
         FieldValue::ColdBytes(_)
         | FieldValue::ColdString(_)
@@ -337,13 +395,16 @@ fn field_value_to_cel(
     fd: &FieldDescriptor,
     strong_enums: bool,
     pool: &DescriptorPool,
+    strict_stubs: bool,
 ) -> Result<CelValue, CelError> {
     match val {
         FieldValue::Repeated(items) => {
             let elem_kind = fd.kind();
             let elems = items
                 .iter()
-                .map(|item| singular_field_to_cel(item, &elem_kind, strong_enums, pool))
+                .map(|item| {
+                    singular_field_to_cel(item, &elem_kind, strong_enums, pool, strict_stubs)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(CelValue::List(Arc::from(elems)))
         }
@@ -374,11 +435,14 @@ fn field_value_to_cel(
                         return Err(CelError::Unsupported("unsupported map key kind".into()));
                     }
                 };
-                pairs.push((ck, singular_field_to_cel(v, &val_kind, strong_enums, pool)?));
+                pairs.push((
+                    ck,
+                    singular_field_to_cel(v, &val_kind, strong_enums, pool, strict_stubs)?,
+                ));
             }
             Ok(CelValue::Map(Arc::new(CelValueMap::from_entries(pairs))))
         }
-        other => singular_field_to_cel(other, &fd.kind(), strong_enums, pool),
+        other => singular_field_to_cel(other, &fd.kind(), strong_enums, pool, strict_stubs),
     }
 }
 
@@ -403,7 +467,7 @@ pub(crate) fn protoarc_field_access(
         return CelValue::optional_none();
     }
     let val = match pm.arc.root().fields().get(&fd.number()) {
-        Some(fv) => match field_value_to_cel(fv, &fd, strong_enums, pool) {
+        Some(fv) => match field_value_to_cel(fv, &fd, strong_enums, pool, pm.strict_stubs) {
             Ok(v) => v,
             Err(e) => {
                 return CelValue::error(EvalError::new(
@@ -450,8 +514,16 @@ fn diff_values(
         (FieldValue::Message(NodeRef::Hot(an)), FieldValue::Message(NodeRef::Hot(bn))) => {
             if let Some(Kind::Message(sub_desc)) = kind {
                 diff_nodes(&prefix, sub_desc, an, bn, out)?;
-            } else if !Arc::ptr_eq(an, bn) && an.tree_hash() != bn.tree_hash() {
-                out.push(prefix);
+            } else if !Arc::ptr_eq(an, bn) {
+                let ah = an
+                    .try_tree_hash()
+                    .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
+                let bh = bn
+                    .try_tree_hash()
+                    .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
+                if ah != bh {
+                    out.push(prefix);
+                }
             }
         }
         (FieldValue::Repeated(ai), FieldValue::Repeated(bi)) => {
@@ -498,7 +570,16 @@ fn diff_nodes(
     b: &Arc<ProtoNode>,
     out: &mut Vec<String>,
 ) -> Result<(), CelError> {
-    if Arc::ptr_eq(a, b) || a.tree_hash() == b.tree_hash() {
+    if Arc::ptr_eq(a, b) {
+        return Ok(());
+    }
+    let ah = a
+        .try_tree_hash()
+        .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
+    let bh = b
+        .try_tree_hash()
+        .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
+    if ah == bh {
         return Ok(());
     }
     let mut nums = BTreeSet::new();
@@ -564,7 +645,10 @@ pub fn protoarc_cel_extension() -> Vec<FunctionDecl> {
                         msg.type_name(),
                     ));
                 };
-                CelValue::Bytes(Arc::from(pm.tree_hash().as_bytes().as_slice()))
+                match pm.try_tree_hash() {
+                    Ok(h) => CelValue::Bytes(Arc::from(h.as_bytes().as_slice())),
+                    Err(e) => CelValue::error(EvalError::invalid_argument(e.to_string())),
+                }
             },
         ),
     );

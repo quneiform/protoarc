@@ -13,6 +13,8 @@
 //! `Scalar::Enum(i)`. Known closed enum values hash identically across compiled `NodeView`,
 //! `from_wire`, and `from_wire_compiled`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;

@@ -2,6 +2,8 @@
 //! one-pass raw-bytes v3 rooting, `buffa` `MessageView` extensions, descriptor-guided
 //! field paths over `DynamicMessage`, and `google.protobuf.Any` packing.
 
+#![forbid(unsafe_code)]
+
 pub mod any;
 pub mod buffa_backend;
 pub mod compiled_schema;

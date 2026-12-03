@@ -34,7 +34,7 @@ pub const TAG_PH_MAP_ENTRY: &[u8] = b"protoarc:v3:ph:map:entry";
 ///
 /// Deliberately has **no** `Default` implementation in `protoarc-rule`: `inline_bytes_threshold`,
 /// `chunk_size`, and `arity` remain unsettled parameters supplied by the caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChunkTreeConfig {
     pub inline_bytes_threshold: usize,
     pub chunk_size: usize,

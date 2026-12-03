@@ -409,3 +409,123 @@ fn protoarc_cel_handles_plain_hash_stubs_and_cold_repeated_collections() {
         vec!["lines".to_string()]
     );
 }
+
+#[test]
+fn protoarc_cel_strict_stubs_and_fallible_tree_hash() {
+    let pool = acme_pool();
+    let od = pool.get_message_by_name("acme.Order").unwrap();
+    let order_ty = cel_core::proto_message_to_cel_type("acme.Order");
+
+    // 1. Strict stubs mode rejects `has()` on redacted Stub and ColdRepeated fields.
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert(
+        2,
+        FieldValue::Stub(Stub::value(
+            FieldKindTag::Int64,
+            TreeHash::sha256([7u8; 32]),
+        )),
+    );
+    fields.insert(
+        5,
+        FieldValue::ColdRepeated(ColdCollection::single(TreeHash::sha256([9u8; 32]), 3)),
+    );
+    let strict_val = ProtoArcMessageValue::from_node(
+        Arc::new(ProtoNode::new(
+            RedactionMode::PlainHash,
+            fields,
+            Vec::new(),
+        )),
+        od.clone(),
+    )
+    .with_strict_stubs(true)
+    .into_cel_value();
+
+    let has_count =
+        CelProgram::compile_source("has(o.count)", &[("o", order_ty.clone())], &pool).unwrap();
+    let err = has_count.eval(&[("o", strict_val.clone())]).unwrap_err();
+    assert!(
+        err.message.contains("strict CEL mode"),
+        "expected strict stub error, got: {}",
+        err.message
+    );
+
+    let has_lines =
+        CelProgram::compile_source("has(o.lines)", &[("o", order_ty.clone())], &pool).unwrap();
+    let err = has_lines.eval(&[("o", strict_val)]).unwrap_err();
+    assert!(
+        err.message.contains("strict CEL mode"),
+        "expected strict cold error, got: {}",
+        err.message
+    );
+
+    // 2. Non-SHA-256 (BLAKE3-only) stub does NOT panic in eq_message, tree_hash(), or changed_paths().
+    let mut b3_fields = std::collections::BTreeMap::new();
+    b3_fields.insert(
+        2,
+        FieldValue::Stub(Stub::value(
+            FieldKindTag::Int64,
+            TreeHash::new(protoarc_tree::HashAlgorithm::Blake3, [0xAB; 32]),
+        )),
+    );
+    let b3_a = ProtoArcMessageValue::from_node(
+        Arc::new(ProtoNode::new(
+            RedactionMode::PlainHash,
+            b3_fields.clone(),
+            Vec::new(),
+        )),
+        od.clone(),
+    );
+    let b3_b = ProtoArcMessageValue::from_node(
+        Arc::new(ProtoNode::new(
+            RedactionMode::PlainHash,
+            b3_fields,
+            Vec::new(),
+        )),
+        od.clone(),
+    );
+
+    let eq_prog = CelProgram::compile_source(
+        "a == b",
+        &[("a", order_ty.clone()), ("b", order_ty.clone())],
+        &pool,
+    )
+    .unwrap();
+    assert_eq!(
+        eq_prog
+            .eval(&[
+                ("a", b3_a.clone().into_cel_value()),
+                ("b", b3_b.clone().into_cel_value()),
+            ])
+            .unwrap(),
+        CelValue::Bool(false)
+    );
+
+    let th_prog =
+        CelProgram::compile_source("tree_hash(o)", &[("o", order_ty.clone())], &pool).unwrap();
+    assert!(
+        th_prog
+            .eval(&[("o", b3_a.clone().into_cel_value())])
+            .is_err()
+    );
+
+    assert!(diff_protoarc_paths(&b3_a, &b3_b).is_err());
+
+    // 3. Different RedactionMode fails closed in eq_message.
+    let empty_none = ProtoArcMessageValue::from_node(
+        Arc::new(ProtoNode::empty(RedactionMode::None)),
+        od.clone(),
+    );
+    let empty_ph = ProtoArcMessageValue::from_node(
+        Arc::new(ProtoNode::empty(RedactionMode::PlainHash)),
+        od,
+    );
+    assert_eq!(
+        eq_prog
+            .eval(&[
+                ("a", empty_none.into_cel_value()),
+                ("b", empty_ph.into_cel_value()),
+            ])
+            .unwrap(),
+        CelValue::Bool(false)
+    );
+}

@@ -3,6 +3,8 @@
 //!
 //! Depends on `protoarc-rule` with **zero** `buffa` dependency.
 
+#![cfg_attr(not(feature = "mmap"), forbid(unsafe_code))]
+
 pub mod cache;
 pub mod chunk_view;
 pub mod diff;
