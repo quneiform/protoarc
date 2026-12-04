@@ -17,6 +17,9 @@ pub enum Canary {
     AllowStubUnderNone = 6,
     SkipStubKindTag = 7,
     SkipCollectionLengthCommit = 8,
+    SkipDeterministicCacheSharding = 9,
+    SkipNodeCacheVerifiedCheck = 10,
+    SkipNodeCacheModeIsolation = 11,
 }
 
 impl Canary {
@@ -30,6 +33,9 @@ impl Canary {
         Self::AllowStubUnderNone,
         Self::SkipStubKindTag,
         Self::SkipCollectionLengthCommit,
+        Self::SkipDeterministicCacheSharding,
+        Self::SkipNodeCacheVerifiedCheck,
+        Self::SkipNodeCacheModeIsolation,
     ];
 
     /// Human-readable identifier for simulator failure reports.
@@ -44,6 +50,9 @@ impl Canary {
             Self::AllowStubUnderNone => "allow_stub_under_none",
             Self::SkipStubKindTag => "skip_stub_kind_tag",
             Self::SkipCollectionLengthCommit => "skip_collection_length_commit",
+            Self::SkipDeterministicCacheSharding => "skip_deterministic_cache_sharding",
+            Self::SkipNodeCacheVerifiedCheck => "skip_node_cache_verified_check",
+            Self::SkipNodeCacheModeIsolation => "skip_node_cache_mode_isolation",
         }
     }
 }

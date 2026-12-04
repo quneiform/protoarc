@@ -29,7 +29,7 @@ unsafe impl GlobalAlloc for CountedAlloc {
 static ALLOC: CountedAlloc = CountedAlloc;
 
 #[test]
-fn sim_200_seeds_and_all_8_canaries() {
+fn sim_200_seeds_and_all_11_canaries() {
     let _guard = TEST_LOCK.lock().unwrap();
     let t0 = Instant::now();
     protoarc_sim::run_seeds(0, 200)
@@ -41,7 +41,7 @@ fn sim_200_seeds_and_all_8_canaries() {
     let canary_elapsed = t1.elapsed();
 
     eprintln!(
-        "protoarc-sim: 200 seeds={seed_elapsed:.2?}, 8 canaries x 200 seeds={canary_elapsed:.2?}"
+        "protoarc-sim: 200 seeds={seed_elapsed:.2?}, 11 canaries x 200 seeds={canary_elapsed:.2?}"
     );
 }
 
@@ -75,5 +75,43 @@ fn cold_reopen_and_verify_heap_stays_flat() {
     assert!(
         per_iter_total < 512 * 1024,
         "excessive allocation churn per cold open/verify: {per_iter_total} B"
+    );
+}
+
+#[test]
+fn beam_search_high_fork_churn_heap_and_cache_determinism() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    // Warm up once.
+    let (w0, s0) = protoarc_sim::beam_search_fork_churn_once(7, 10, 8, 4).unwrap();
+    let (w1, s1) = protoarc_sim::beam_search_fork_churn_once(7, 10, 8, 4).unwrap();
+    assert_eq!(w0, w1, "beam search winner must be 100% deterministic");
+    assert_eq!(
+        s0, s1,
+        "ShardedLru CacheStats must be 100% deterministic across identical beam runs"
+    );
+    assert!(s0.evictions > 0, "expected bounded cache evictions under churn");
+
+    let before_live = LIVE_BYTES.load(Ordering::SeqCst);
+    let before_total = TOTAL_ALLOC_BYTES.load(Ordering::SeqCst);
+
+    // 20 seeds x (16 rounds x 8 beam x 4 branches = 512 CoW forks/seed) = 10,240 forks/drops.
+    for seed in 0..20 {
+        let (a, sa) = protoarc_sim::beam_search_fork_churn_once(seed, 16, 8, 4).unwrap();
+        let (b, sb) = protoarc_sim::beam_search_fork_churn_once(seed, 16, 8, 4).unwrap();
+        assert_eq!(a, b, "seed {seed}: winner diverged");
+        assert_eq!(sa, sb, "seed {seed}: cache stats diverged");
+    }
+
+    let after_live = LIVE_BYTES.load(Ordering::SeqCst);
+    let after_total = TOTAL_ALLOC_BYTES.load(Ordering::SeqCst);
+    let retained_delta = after_live as isize - before_live as isize;
+    let total_churn = after_total - before_total;
+
+    eprintln!(
+        "protoarc-sim beam churn (20 seeds x 2 runs x 512 forks): retained_delta={retained_delta} B, total_churn={total_churn} B"
+    );
+    assert!(
+        retained_delta <= 8192,
+        "retained heap grew under 20,480 CoW fork/drop cycles: before={before_live}, after={after_live} (delta={retained_delta})"
     );
 }

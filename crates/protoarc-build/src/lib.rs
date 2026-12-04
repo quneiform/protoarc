@@ -15,6 +15,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod projected;
+
+pub use projected::{ProjectedRedactionMode, ProjectedViewSpec};
+
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
@@ -64,6 +68,7 @@ pub struct Config {
     module_root: String,
     extern_paths: Vec<(String, String)>,
     out_file: Option<PathBuf>,
+    projected_views: Vec<ProjectedViewSpec>,
 }
 
 impl Default for Config {
@@ -87,6 +92,7 @@ impl Config {
                 "::buffa_types::google::protobuf".to_owned(),
             )],
             out_file: None,
+            projected_views: Vec::new(),
         }
     }
 
@@ -145,8 +151,14 @@ impl Config {
         self
     }
 
-    /// Generate Rust source code as a `String` without writing to disk.
-    pub fn generate_to_string(&self) -> Result<String, BuildError> {
+    /// Register a mask-projected, typed non-stub view for code generation via
+    /// [`Config::generate_projected_views_to_string`] / [`Config::compile_projected_views`].
+    pub fn projected_view(&mut self, spec: ProjectedViewSpec) -> &mut Self {
+        self.projected_views.push(spec);
+        self
+    }
+
+    fn load_fds(&self) -> Result<FileDescriptorSet, BuildError> {
         let raw = if let Some(bytes) = &self.descriptor_set_bytes {
             bytes.clone()
         } else if let Some(path) = &self.descriptor_set_path {
@@ -157,8 +169,41 @@ impl Config {
         } else {
             return Err(BuildError::MissingDescriptorSet);
         };
-        let fds = FileDescriptorSet::decode_from_slice(&raw)?;
+        Ok(FileDescriptorSet::decode_from_slice(&raw)?)
+    }
+
+    /// Generate Rust source code as a `String` without writing to disk.
+    pub fn generate_to_string(&self) -> Result<String, BuildError> {
+        let fds = self.load_fds()?;
         generate_from_fds(self, &fds)
+    }
+
+    /// Generate typed non-stub projected views as a Rust source `String` without writing to disk.
+    pub fn generate_projected_views_to_string(&self) -> Result<String, BuildError> {
+        let fds = self.load_fds()?;
+        projected::generate_projected_views_from_fds(self, &self.projected_views, &fds)
+    }
+
+    /// Generate typed non-stub projected views and write them to `out_file`
+    /// (or `$OUT_DIR/protoarc_projected_views.rs`).
+    pub fn compile_projected_views(&self) -> Result<(), BuildError> {
+        let code = self.generate_projected_views_to_string()?;
+        let out_path = if let Some(p) = &self.out_file {
+            p.clone()
+        } else {
+            let out_dir = std::env::var_os("OUT_DIR").ok_or(BuildError::MissingOutDir)?;
+            PathBuf::from(out_dir).join("protoarc_projected_views.rs")
+        };
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| BuildError::Io {
+                path: out_path.clone(),
+                source,
+            })?;
+        }
+        fs::write(&out_path, code).map_err(|source| BuildError::Io {
+            path: out_path,
+            source,
+        })
     }
 
     /// Generate Rust code and write it to `out_file` (or `$OUT_DIR/protoarc_compiled.rs`).
@@ -247,7 +292,7 @@ fn can_be_raw_ident(name: &str) -> bool {
     !matches!(name, "self" | "Self" | "super" | "crate")
 }
 
-fn make_field_ident(name: &str) -> String {
+pub(crate) fn make_field_ident(name: &str) -> String {
     if is_rust_keyword(name) {
         if can_be_raw_ident(name) {
             format!("r#{name}")
@@ -283,7 +328,7 @@ fn to_snake_case(s: &str) -> String {
     result
 }
 
-fn to_pascal_case(s: &str) -> String {
+pub(crate) fn to_pascal_case(s: &str) -> String {
     s.split('_')
         .map(|part| {
             let mut chars = part.chars();
@@ -306,7 +351,7 @@ fn join_escaped_path(parts: &[String]) -> String {
 // ── Descriptor Indexing ──────────────────────────────────────────────────────
 
 #[derive(Clone)]
-struct MsgEntry {
+pub(crate) struct MsgEntry {
     full_name: String, // with leading '.' e.g. ".qune.core.Posit"
     package: String,
     rust_type_path: String, // e.g. "crate::proto_gen::qune::core::Posit"
@@ -319,7 +364,7 @@ struct MsgEntry {
 }
 
 #[derive(Clone)]
-struct MapEntrySpec {
+pub(crate) struct MapEntrySpec {
     key: FieldDescriptorProto,
     value: FieldDescriptorProto,
 }
@@ -402,7 +447,7 @@ fn resolve_rust_type(
     (rust_type_path, mod_path, false)
 }
 
-fn collect_file_messages(
+pub(crate) fn collect_file_messages(
     config: &Config,
     file: &FileDescriptorProto,
     out_msgs: &mut HashMap<String, MsgEntry>,
@@ -520,7 +565,7 @@ fn effective_edition_presence(msg: &MsgEntry, f: &FieldDescriptorProto) -> Field
 /// True for proto2 `required` and Editions `LEGACY_REQUIRED` non-message fields, which
 /// `buffa-codegen` emits as bare field types `T` (not `Option<T>`) and always visits even when
 /// equal to zero or empty.
-fn field_is_required_scalar(msg: &MsgEntry, f: &FieldDescriptorProto) -> bool {
+pub(crate) fn field_is_required_scalar(msg: &MsgEntry, f: &FieldDescriptorProto) -> bool {
     if f.label == Some(Label::LABEL_REPEATED)
         || f.oneof_index.is_some()
         || f.r#type == Some(Type::TYPE_MESSAGE)
@@ -539,7 +584,7 @@ fn field_is_required_scalar(msg: &MsgEntry, f: &FieldDescriptorProto) -> bool {
     )
 }
 
-fn field_has_explicit_presence(msg: &MsgEntry, f: &FieldDescriptorProto) -> bool {
+pub(crate) fn field_has_explicit_presence(msg: &MsgEntry, f: &FieldDescriptorProto) -> bool {
     let is_repeated = f.label == Some(Label::LABEL_REPEATED);
     if is_repeated {
         return false;

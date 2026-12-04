@@ -180,6 +180,7 @@ impl<K: Ord + Clone, V: Clone> LruShard<K, V> {
 
 struct ShardedLru<K, V> {
     shards: Vec<Mutex<LruShard<K, V>>>,
+    canary_instance_salt: u64,
     hits: AtomicU64,
     misses: AtomicU64,
     inserts: AtomicU64,
@@ -190,6 +191,7 @@ struct ShardedLru<K, V> {
 
 impl<K: ShardKey, V: Clone> ShardedLru<K, V> {
     fn new(max_bytes: usize, num_shards: usize) -> Self {
+        static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
         let n = num_shards.max(1);
         let base_cap = max_bytes / n;
         let rem = max_bytes % n;
@@ -201,6 +203,7 @@ impl<K: ShardKey, V: Clone> ShardedLru<K, V> {
             .collect();
         Self {
             shards,
+            canary_instance_salt: INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
@@ -212,7 +215,15 @@ impl<K: ShardKey, V: Clone> ShardedLru<K, V> {
 
     #[inline]
     fn shard_idx(&self, key: &K) -> usize {
-        (key.shard_seed() % (self.shards.len() as u64)) as usize
+        let base = key.shard_seed();
+        if protoarc_rule::sim::mutated(protoarc_rule::sim::Canary::SkipDeterministicCacheSharding) {
+            // Simulate non-deterministic per-instance RandomState sharding causing different
+            // shard-collision/eviction profiles across identical runs.
+            if self.canary_instance_salt % 2 == 1 {
+                return 0;
+            }
+        }
+        (base % (self.shards.len() as u64)) as usize
     }
 
     #[inline]
@@ -455,13 +466,22 @@ impl NodeCache {
         mode: RedactionMode,
         require_verified: bool,
     ) -> Option<Arc<ProtoNode>> {
+        let lookup_mode = if protoarc_rule::sim::mutated(
+            protoarc_rule::sim::Canary::SkipNodeCacheModeIsolation,
+        ) {
+            RedactionMode::None
+        } else {
+            mode
+        };
         let key = NodeCacheKey {
             hash,
             chunk_config,
-            mode,
+            mode: lookup_mode,
         };
+        let enforce_verified = require_verified
+            && !protoarc_rule::sim::mutated(protoarc_rule::sim::Canary::SkipNodeCacheVerifiedCheck);
         self.lru
-            .get_matching(&key, |entry| !require_verified || entry.verified)
+            .get_matching(&key, |entry| !enforce_verified || entry.verified)
             .map(|entry| entry.node)
     }
 

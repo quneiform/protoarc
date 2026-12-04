@@ -493,7 +493,67 @@ pub fn run_seed(seed: u64) -> Result<(), String> {
         ));
     }
 
-    // 6. Deep multi-subsystem exercise (after all 8 canary checks so no canary is shadowed).
+    // 5b. Deterministic cache sharding & NodeCache isolation: Canaries #9, #10, and #11.
+    let run_cache_workload = || -> Result<protoarc_tree::CacheStats, String> {
+        let backing = Arc::new(SimStore::default());
+        let cached = protoarc_tree::CachedBlockStore::with_shards(backing, 160, 4);
+        for i in 0u8..16 {
+            let mut digest = [0u8; 32];
+            digest[0] = i.wrapping_add(seed as u8);
+            digest[1] = i.wrapping_mul(37);
+            let h = TreeHash::sha256(digest);
+            let payload: Arc<[u8]> = Arc::from(vec![i; 24].into_boxed_slice());
+            cached
+                .put(h, payload)
+                .map_err(|e| format!("seed {seed}: cache put: {e}"))?;
+        }
+        for i in 0u8..16 {
+            let mut digest = [0u8; 32];
+            digest[0] = i.wrapping_add(seed as u8);
+            digest[1] = i.wrapping_mul(37);
+            let _ = cached
+                .get(&TreeHash::sha256(digest))
+                .map_err(|e| format!("seed {seed}: cache get: {e}"))?;
+        }
+        Ok(cached.stats())
+    };
+    let stats_a = run_cache_workload()?;
+    let stats_b = run_cache_workload()?;
+    if stats_a != stats_b {
+        return Err(format!(
+            "seed {seed}: ShardedLru cache stats diverged across identical runs: {stats_a:?} vs {stats_b:?}"
+        ));
+    }
+
+    let node_cache = protoarc_tree::NodeCache::new(64 * 1024);
+    let sample_hash = TreeHash::sha256([seed as u8; 32]);
+    let unverified_node = Arc::new(ProtoNode::empty(RedactionMode::None));
+    node_cache.insert(
+        sample_hash,
+        cfg,
+        RedactionMode::None,
+        Arc::clone(&unverified_node),
+        64,
+        false,
+    );
+    if node_cache
+        .get(sample_hash, cfg, RedactionMode::None, true)
+        .is_some()
+    {
+        return Err(format!(
+            "seed {seed}: unverified NodeCache entry was returned to require_verified caller"
+        ));
+    }
+    if node_cache
+        .get(sample_hash, cfg, RedactionMode::PlainHash, false)
+        .is_some()
+    {
+        return Err(format!(
+            "seed {seed}: NodeCache leaked RedactionMode::None entry to PlainHash caller"
+        ));
+    }
+
+    // 6. Deep multi-subsystem exercise (after all 11 canary checks so no canary is shadowed).
     exercise_subsystems(
         seed,
         &mut rng,
@@ -886,10 +946,17 @@ fn expected_canary_failure(canary: Canary) -> &'static str {
         Canary::AllowStubUnderNone => "stub was accepted under RedactionMode::None",
         Canary::SkipStubKindTag => "PLAIN_HASH stub altered SHA-256 root hash",
         Canary::SkipCollectionLengthCommit => "list roots of len 17 and 18 collided",
+        Canary::SkipDeterministicCacheSharding => "ShardedLru cache stats diverged",
+        Canary::SkipNodeCacheVerifiedCheck => {
+            "unverified NodeCache entry was returned to require_verified caller"
+        }
+        Canary::SkipNodeCacheModeIsolation => {
+            "NodeCache leaked RedactionMode::None entry to PlainHash caller"
+        }
     }
 }
 
-/// Run all 8 guard-drop canaries across every seed in `start..start + count` and fail if any
+/// Run all 11 guard-drop canaries across every seed in `start..start + count` and fail if any
 /// disabled guard passes on any seed or fails for an unexpected reason.
 pub fn run_all_canaries(start: u64, count: u64) -> Result<(), String> {
     for &canary in Canary::ALL {
@@ -936,4 +1003,67 @@ pub fn cold_open_and_verify_once(seed: u64) -> Result<(), String> {
     let root_bytes = store.get(&sha_root).unwrap().unwrap();
     verify_stored_block_sha256(*sha_root.as_bytes(), &root_bytes, mode).unwrap();
     Ok(())
+}
+
+/// Deterministic high-churn beam-search CoW fork/drop workload simulating in-circuit frontier search:
+/// runs `rounds` of beam expansion (`beam_width * branch_factor` CoW forks per round), scores with
+/// checked integer arithmetic, tie-breaks canonically by `(score_desc, root_hash_asc)`, and exercises
+/// a bounded `CachedBlockStore` so both winning `TreeHash` and `CacheStats` are 100% reproducible.
+pub fn beam_search_fork_churn_once(
+    seed: u64,
+    rounds: usize,
+    beam_width: usize,
+    branch_factor: usize,
+) -> Result<(TreeHash, protoarc_tree::CacheStats), String> {
+    let mut rng = SimRng::new(seed);
+    let cfg = sim_chunk_config();
+    let mode = RedactionMode::PlainHash;
+    let base_fields = gen_fields(&mut rng, mode, cfg);
+    let root_arc = make_arc(mode, cfg, base_fields);
+
+    let backing = Arc::new(SimStore::default());
+    let cache = protoarc_tree::CachedBlockStore::with_shards(backing, 512, 8);
+
+    // Beam state: (score_i64, root_hash, ProtoArc)
+    let init_hash = root_arc
+        .try_tree_hash()
+        .map_err(|e| format!("init hash: {e}"))?;
+    let mut beam: Vec<(i64, TreeHash, ProtoArc)> = vec![(0, init_hash, root_arc)];
+
+    for round in 0..rounds {
+        let mut candidates: Vec<(i64, TreeHash, ProtoArc)> =
+            Vec::with_capacity(beam.len() * branch_factor);
+        for (parent_score, _, parent_arc) in &beam {
+            for b in 0..branch_factor {
+                let delta = ((round as i64).wrapping_mul(17) ^ (b as i64).wrapping_mul(31)) & 0x3f;
+                let next_score = parent_score
+                    .checked_add(delta)
+                    .ok_or_else(|| "checked score overflow".to_string())?;
+                let next_val = (round as i64) * 1000 + (b as i64);
+                let diff = FieldDiff::new(vec![FieldEdit::set(
+                    FieldPath::fields(&[1]),
+                    FieldValue::Scalar(Scalar::Int64(next_val)),
+                )]);
+                let forked = parent_arc
+                    .fork(&diff)
+                    .map_err(|e| format!("fork set: {e}"))?;
+                let h = forked
+                    .try_tree_hash()
+                    .map_err(|e| format!("fork hash: {e}"))?;
+                let payload: Arc<[u8]> = Arc::from(h.as_bytes().to_vec().into_boxed_slice());
+                cache
+                    .put(h, payload)
+                    .map_err(|e| format!("cache put: {e}"))?;
+                let _ = cache.get(&h).map_err(|e| format!("cache get: {e}"))?;
+                candidates.push((next_score, h, forked));
+            }
+        }
+        // Canonical total order: highest score first, lowest TreeHash on tie.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.truncate(beam_width);
+        beam = candidates;
+    }
+
+    let winner = beam.first().map(|(_, h, _)| *h).ok_or("empty beam")?;
+    Ok((winner, cache.stats()))
 }
