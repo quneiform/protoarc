@@ -7,7 +7,7 @@ use buffa_descriptor::generated::descriptor::{
     FieldDescriptorProto, FieldOptions, FileDescriptorProto, FileDescriptorSet, FileOptions,
     MessageOptions, OneofDescriptorProto,
 };
-use buffa_reflect::{DescriptorPool, DynamicMessage, Value};
+use buffa_descriptor::{DescriptorPool, DynamicMessage, ReflectMessageMut, Value};
 use protoarc_tree::{
     ColdCollection, FieldPath, FieldValue, Mask, PathStep, ProtoArc, ProtoNode, RecordingObserver,
     RedactionMode, TreeDesc, TreeHash, WireCodec, provisional_chunk_config,
@@ -74,7 +74,16 @@ fn make_map_entry(name: &str, key_ty: Type, val_ty: Type, val_tn: Option<&str>) 
     }
 }
 
-fn skene_pool(include_v2_field: bool) -> DescriptorPool {
+fn set_by_name(msg: &mut DynamicMessage, name: &str, val: Value) {
+    let pool = Arc::clone(msg.pool());
+    let fd = pool
+        .message(msg.message_index())
+        .field_by_name(name)
+        .unwrap();
+    msg.try_set(fd, val).unwrap();
+}
+
+fn skene_pool(include_v2_field: bool) -> Arc<DescriptorPool> {
     let explicit_u64 = FieldDescriptorProto {
         options: Some(FieldOptions {
             features: Some(FeatureSet {
@@ -208,55 +217,52 @@ fn skene_pool(include_v2_field: bool) -> DescriptorPool {
         file: vec![any_file_proto(), file],
         ..Default::default()
     };
-    DescriptorPool::from_file_descriptor_set(fds).unwrap()
+    Arc::new(DescriptorPool::new(fds).unwrap())
 }
 
 #[test]
 fn compiled_schema_matches_from_wire_with_any_unknowns_and_hot_swap() {
     let pool_v1 = skene_pool(false);
-    let desc_v1 = pool_v1
-        .get_message_by_name("skene.v1.SkeneEnvelope")
-        .unwrap();
-    let sub_desc = pool_v1.get_message_by_name("skene.v1.Sub").unwrap();
+    let idx_v1 = pool_v1.message_index("skene.v1.SkeneEnvelope").unwrap();
+    let desc_v1 = pool_v1.message(idx_v1);
+    let sub_idx = pool_v1.message_index("skene.v1.Sub").unwrap();
 
-    let mut sub_msg = DynamicMessage::new(sub_desc.clone());
-    sub_msg.try_set_field_by_name("tag", Value::U64(0)).unwrap();
-    sub_msg
-        .try_set_field_by_name("label", Value::String("inner".into()))
-        .unwrap();
+    let mut sub_msg = DynamicMessage::new(Arc::clone(&pool_v1), sub_idx);
+    set_by_name(&mut sub_msg, "tag", Value::U64(0));
+    set_by_name(&mut sub_msg, "label", Value::String("inner".into()));
 
     let any_msg = pack_dynamic_any(&sub_msg);
-    let any_desc = pool_v1.get_message_by_name("google.protobuf.Any").unwrap();
-    let any_dyn = DynamicMessage::decode(any_desc, any_msg.encode_to_vec().as_slice()).unwrap();
-
-    let mut env = DynamicMessage::new(desc_v1.clone());
-    env.try_set_field_by_name("id", Value::U64(777)).unwrap();
-    env.try_set_field_by_name("delta", Value::I32(-42)).unwrap();
-    env.try_set_field_by_name(
-        "nums",
-        Value::List(vec![Value::I64(-1), Value::I64(0), Value::I64(999)]),
+    let any_idx = pool_v1.message_index("google.protobuf.Any").unwrap();
+    let any_dyn = DynamicMessage::decode(
+        Arc::clone(&pool_v1),
+        any_idx,
+        any_msg.encode_to_vec().as_slice(),
     )
     .unwrap();
-    env.try_set_field_by_name("sub", Value::Message(sub_msg))
-        .unwrap();
-    env.try_set_field_by_name("choice_a", Value::I64(-12345))
-        .unwrap();
-    env.try_set_field_by_name("detail", Value::Message(any_dyn))
-        .unwrap();
+
+    let mut env = DynamicMessage::new(Arc::clone(&pool_v1), idx_v1);
+    set_by_name(&mut env, "id", Value::U64(777));
+    set_by_name(&mut env, "delta", Value::I32(-42));
+    set_by_name(
+        &mut env,
+        "nums",
+        Value::List(vec![Value::I64(-1), Value::I64(0), Value::I64(999)]),
+    );
+    set_by_name(&mut env, "sub", Value::Message(sub_msg));
+    set_by_name(&mut env, "choice_a", Value::I64(-12345));
+    set_by_name(&mut env, "detail", Value::Message(any_dyn));
 
     let mut wire = env.encode_to_vec();
-    let mut sub_patch = DynamicMessage::new(sub_desc);
-    sub_patch
-        .try_set_field_by_name("label", Value::String("merged".into()))
-        .unwrap();
+    let mut sub_patch = DynamicMessage::new(Arc::clone(&pool_v1), sub_idx);
+    set_by_name(&mut sub_patch, "label", Value::String("merged".into()));
     let sub_patch_bytes = sub_patch.encode_to_vec();
     wire.push(0x22);
     wire.push(sub_patch_bytes.len() as u8);
     wire.extend_from_slice(&sub_patch_bytes);
     wire.extend_from_slice(&[0x98, 0x06, 55]);
 
-    let compiled_v1 = CompiledSchema::from_descriptor(&desc_v1).unwrap();
-    let dyn_arc = from_wire(&desc_v1, &wire, RedactionMode::None).unwrap();
+    let compiled_v1 = CompiledSchema::from_descriptor(&pool_v1, desc_v1).unwrap();
+    let dyn_arc = from_wire(&pool_v1, desc_v1, &wire, RedactionMode::None).unwrap();
     let rec = RecordingObserver::new();
     let cmp_arc =
         from_wire_compiled_observed(&compiled_v1, &wire, RedactionMode::None, &rec).unwrap();
@@ -286,7 +292,7 @@ fn compiled_schema_matches_from_wire_with_any_unknowns_and_hot_swap() {
     );
 
     let (compiled_kinds, _) = compiled_v1.to_field_kind_table().unwrap();
-    let desc_kinds = field_kinds(&desc_v1).unwrap();
+    let desc_kinds = field_kinds(&pool_v1, desc_v1).unwrap();
     let mask = Mask::selecting(vec![
         FieldPath::new(vec![PathStep::field(1)]),
         FieldPath::new(vec![PathStep::field(4), PathStep::field(1)]),
@@ -312,15 +318,12 @@ fn compiled_schema_matches_from_wire_with_any_unknowns_and_hot_swap() {
     assert!(registry.get_by_digest(&d1).is_some());
 
     let pool_v2 = skene_pool(true);
-    let desc_v2 = pool_v2
-        .get_message_by_name("skene.v1.SkeneEnvelope")
-        .unwrap();
-    let compiled_v2 = CompiledSchema::from_descriptor(&desc_v2).unwrap();
-    let mut env_v2 = DynamicMessage::new(desc_v2.clone());
-    env_v2.try_set_field_by_name("id", Value::U64(888)).unwrap();
-    env_v2
-        .try_set_field_by_name("v2_note", Value::String("upgraded".into()))
-        .unwrap();
+    let idx_v2 = pool_v2.message_index("skene.v1.SkeneEnvelope").unwrap();
+    let desc_v2 = pool_v2.message(idx_v2);
+    let compiled_v2 = CompiledSchema::from_descriptor(&pool_v2, desc_v2).unwrap();
+    let mut env_v2 = DynamicMessage::new(Arc::clone(&pool_v2), idx_v2);
+    set_by_name(&mut env_v2, "id", Value::U64(888));
+    set_by_name(&mut env_v2, "v2_note", Value::String("upgraded".into()));
     let wire_v2 = env_v2.encode_to_vec();
 
     let (d2, prev) = registry.replace(compiled_v2);
@@ -329,7 +332,7 @@ fn compiled_schema_matches_from_wire_with_any_unknowns_and_hot_swap() {
     assert!(registry.get_by_digest(&d1).is_none());
     let active = registry.get_by_name("skene.v1.SkeneEnvelope").unwrap();
     assert_eq!(
-        from_wire(&desc_v2, &wire_v2, RedactionMode::None)
+        from_wire(&pool_v2, desc_v2, &wire_v2, RedactionMode::None)
             .unwrap()
             .try_tree_hash()
             .unwrap(),
@@ -343,28 +346,27 @@ fn compiled_schema_matches_from_wire_with_any_unknowns_and_hot_swap() {
 #[test]
 fn compiled_schema_supports_plain_hash_stubs_cold_refusals_and_wire_omission() {
     let pool = skene_pool(false);
-    let desc = pool.get_message_by_name("skene.v1.SkeneEnvelope").unwrap();
-    let sub_desc = pool.get_message_by_name("skene.v1.Sub").unwrap();
-    let compiled = CompiledSchema::from_descriptor(&desc).unwrap();
+    let idx = pool.message_index("skene.v1.SkeneEnvelope").unwrap();
+    let desc = pool.message(idx);
+    let sub_idx = pool.message_index("skene.v1.Sub").unwrap();
+    let compiled = CompiledSchema::from_descriptor(&pool, desc).unwrap();
 
-    let mut sub_msg = DynamicMessage::new(sub_desc);
-    sub_msg
-        .try_set_field_by_name("tag", Value::U64(42))
-        .unwrap();
-    sub_msg
-        .try_set_field_by_name("label", Value::String("secret".into()))
-        .unwrap();
+    let mut sub_msg = DynamicMessage::new(Arc::clone(&pool), sub_idx);
+    set_by_name(&mut sub_msg, "tag", Value::U64(42));
+    set_by_name(&mut sub_msg, "label", Value::String("secret".into()));
 
-    let mut env = DynamicMessage::new(desc.clone());
-    env.try_set_field_by_name("id", Value::U64(99)).unwrap();
-    env.try_set_field_by_name("delta", Value::I32(17)).unwrap();
-    env.try_set_field_by_name("nums", Value::List(vec![Value::I64(10), Value::I64(20)]))
-        .unwrap();
-    env.try_set_field_by_name("sub", Value::Message(sub_msg))
-        .unwrap();
+    let mut env = DynamicMessage::new(Arc::clone(&pool), idx);
+    set_by_name(&mut env, "id", Value::U64(99));
+    set_by_name(&mut env, "delta", Value::I32(17));
+    set_by_name(
+        &mut env,
+        "nums",
+        Value::List(vec![Value::I64(10), Value::I64(20)]),
+    );
+    set_by_name(&mut env, "sub", Value::Message(sub_msg));
     let wire = env.encode_to_vec();
 
-    let dyn_arc = from_wire(&desc, &wire, RedactionMode::PlainHash).unwrap();
+    let dyn_arc = from_wire(&pool, desc, &wire, RedactionMode::PlainHash).unwrap();
     let cmp_arc = from_wire_compiled(&compiled, &wire, RedactionMode::PlainHash).unwrap();
     assert_eq!(dyn_arc.root().mode(), RedactionMode::PlainHash);
     assert_eq!(cmp_arc.root().mode(), RedactionMode::PlainHash);
@@ -374,7 +376,7 @@ fn compiled_schema_supports_plain_hash_stubs_cold_refusals_and_wire_omission() {
     );
 
     let (compiled_kinds, _) = compiled.to_field_kind_table().unwrap();
-    let desc_kinds = field_kinds(&desc).unwrap();
+    let desc_kinds = field_kinds(&pool, desc).unwrap();
     let mask = Mask::selecting(vec![
         FieldPath::new(vec![PathStep::field(1)]),
         FieldPath::new(vec![PathStep::index(3, 1)]),
@@ -393,7 +395,7 @@ fn compiled_schema_supports_plain_hash_stubs_cold_refusals_and_wire_omission() {
     );
 
     // Both encoders omit stubs identically and agree on resulting wire bytes.
-    let wired_scheme = to_wire_with_scheme(&ExactScheme, &desc, &sel_dyn).unwrap();
+    let wired_scheme = to_wire_with_scheme(&ExactScheme, &pool, desc, &sel_dyn).unwrap();
     let wired_compiled = to_wire_compiled(&compiled, &sel_cmp).unwrap();
     assert_eq!(wired_scheme, wired_compiled);
 
@@ -458,17 +460,17 @@ fn compiled_schema_closed_enum_matches_from_wire() {
         message_type: vec![msg],
         ..Default::default()
     };
-    let pool = DescriptorPool::from_file_descriptor_set(FileDescriptorSet {
+    let pool = DescriptorPool::new(FileDescriptorSet {
         file: vec![file],
         ..Default::default()
     })
     .unwrap();
-    let desc = pool.get_message_by_name("ce.v1.ClosedEnumMsg").unwrap();
-    let compiled = CompiledSchema::from_descriptor(&desc).unwrap();
+    let desc = pool.message_by_name("ce.v1.ClosedEnumMsg").unwrap();
+    let compiled = CompiledSchema::from_descriptor(&pool, desc).unwrap();
 
     // Field 1 = varint 1 (known enum), Field 2 = varint 99 (out-of-range closed enum).
     let wire = vec![0x08, 0x01, 0x10, 99];
-    let dyn_arc = from_wire(&desc, &wire, RedactionMode::None).unwrap();
+    let dyn_arc = from_wire(&pool, desc, &wire, RedactionMode::None).unwrap();
     let cmp_arc = from_wire_compiled(&compiled, &wire, RedactionMode::None).unwrap();
     assert_eq!(
         dyn_arc.try_tree_hash().unwrap(),

@@ -20,7 +20,6 @@ protoarc = { path = "../.." }
 protoarc-wire.workspace = true
 buffa.workspace = true
 buffa-descriptor.workspace = true
-buffa-reflect.workspace = true
 prost-types = "0.14"
 
 [[bench]]

@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use buffa_reflect::{Kind, MessageDescriptor};
+use buffa_descriptor::{
+    DescriptorPool, FieldKind as DescFieldKind, MessageDescriptor, ScalarType, SingularKind,
+};
 use protoarc_tree::{FieldKind, FieldKindTable, Mask, MessageId, ScalarKind, ValueKind};
 
 use crate::descriptor_path::{PathElement, PathError};
@@ -14,51 +16,47 @@ use crate::proto;
 /// table's root. Recursive schemas are described once per message type. Real oneofs become
 /// [`FieldKind::Oneof`] groups numbered in declaration order; a proto3 `optional` field (a
 /// synthetic oneof) is singular.
-pub fn field_kinds(desc: &MessageDescriptor) -> Result<FieldKindTable, PathError> {
+pub fn field_kinds(
+    pool: &DescriptorPool,
+    desc: &MessageDescriptor,
+) -> Result<FieldKindTable, PathError> {
     let mut table = FieldKindTable::new();
     let mut ids: BTreeMap<String, MessageId> = BTreeMap::new();
     ids.insert(desc.full_name().to_string(), table.root());
-    let mut pending = vec![desc.clone()];
+    let mut pending: Vec<&MessageDescriptor> = vec![desc];
     while let Some(message) = pending.pop() {
         let id = ids[message.full_name()];
-        let mut groups: BTreeMap<String, u32> = BTreeMap::new();
+        let mut groups: BTreeMap<u16, u32> = BTreeMap::new();
         for field in message.fields() {
             let number = field.number();
-            let kind = if field.is_map() {
-                let Kind::Message(entry) = field.kind() else {
-                    return Err(PathError::Descriptor(format!(
-                        "map field {number} of {} has no entry message",
-                        message.full_name()
-                    )));
-                };
-                let value = entry.get_field_by_number(2).ok_or_else(|| {
-                    PathError::Descriptor(format!(
-                        "map entry {} has no value field",
-                        entry.full_name()
-                    ))
-                })?;
-                FieldKind::Map(value_kind(
+            let kind = match field.kind() {
+                DescFieldKind::Map { value, .. } => FieldKind::Map(value_kind(
+                    pool,
                     &mut table,
                     &mut ids,
                     &mut pending,
-                    value.kind(),
-                )?)
-            } else if field.is_list() {
-                FieldKind::List(value_kind(
+                    value,
+                )),
+                DescFieldKind::List(elem) => FieldKind::List(value_kind(
+                    pool,
                     &mut table,
                     &mut ids,
                     &mut pending,
-                    field.kind(),
-                )?)
-            } else {
-                let value = value_kind(&mut table, &mut ids, &mut pending, field.kind())?;
-                match field.containing_oneof().filter(|o| !o.is_synthetic()) {
-                    Some(oneof) => {
-                        let next = groups.len() as u32;
-                        let group = *groups.entry(oneof.full_name().to_string()).or_insert(next);
-                        FieldKind::Oneof { group, value }
+                    elem,
+                )),
+                DescFieldKind::Singular(sk) => {
+                    let value = value_kind(pool, &mut table, &mut ids, &mut pending, sk);
+                    match field
+                        .oneof_index()
+                        .filter(|&idx| !message.oneofs()[idx as usize].is_synthetic())
+                    {
+                        Some(oneof_idx) => {
+                            let next = groups.len() as u32;
+                            let group = *groups.entry(oneof_idx).or_insert(next);
+                            FieldKind::Oneof { group, value }
+                        }
+                        None => FieldKind::Singular(value),
                     }
-                    None => FieldKind::Singular(value),
                 }
             };
             table.field(id, number, kind).map_err(|e| {
@@ -69,24 +67,34 @@ pub fn field_kinds(desc: &MessageDescriptor) -> Result<FieldKindTable, PathError
     Ok(table)
 }
 
-fn value_kind(
+fn value_kind<'a>(
+    pool: &'a DescriptorPool,
     table: &mut FieldKindTable,
     ids: &mut BTreeMap<String, MessageId>,
-    pending: &mut Vec<MessageDescriptor>,
-    kind: Kind,
-) -> Result<ValueKind, PathError> {
-    Ok(match kind {
-        Kind::Bool => ValueKind::Scalar(ScalarKind::Bool),
-        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => ValueKind::Scalar(ScalarKind::Int32),
-        Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => ValueKind::Scalar(ScalarKind::Int64),
-        Kind::Uint32 | Kind::Fixed32 => ValueKind::Scalar(ScalarKind::Uint32),
-        Kind::Uint64 | Kind::Fixed64 => ValueKind::Scalar(ScalarKind::Uint64),
-        Kind::Float => ValueKind::Scalar(ScalarKind::Float),
-        Kind::Double => ValueKind::Scalar(ScalarKind::Double),
-        Kind::Enum(_) => ValueKind::Scalar(ScalarKind::Enum),
-        Kind::String => ValueKind::String,
-        Kind::Bytes => ValueKind::Bytes,
-        Kind::Message(child) => {
+    pending: &mut Vec<&'a MessageDescriptor>,
+    kind: SingularKind,
+) -> ValueKind {
+    match kind {
+        SingularKind::Scalar(ScalarType::Bool) => ValueKind::Scalar(ScalarKind::Bool),
+        SingularKind::Scalar(ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32) => {
+            ValueKind::Scalar(ScalarKind::Int32)
+        }
+        SingularKind::Scalar(ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64) => {
+            ValueKind::Scalar(ScalarKind::Int64)
+        }
+        SingularKind::Scalar(ScalarType::Uint32 | ScalarType::Fixed32) => {
+            ValueKind::Scalar(ScalarKind::Uint32)
+        }
+        SingularKind::Scalar(ScalarType::Uint64 | ScalarType::Fixed64) => {
+            ValueKind::Scalar(ScalarKind::Uint64)
+        }
+        SingularKind::Scalar(ScalarType::Float) => ValueKind::Scalar(ScalarKind::Float),
+        SingularKind::Scalar(ScalarType::Double) => ValueKind::Scalar(ScalarKind::Double),
+        SingularKind::Enum(_) => ValueKind::Scalar(ScalarKind::Enum),
+        SingularKind::Scalar(ScalarType::String) => ValueKind::String,
+        SingularKind::Scalar(ScalarType::Bytes) => ValueKind::Bytes,
+        SingularKind::Message(child_idx) => {
+            let child = pool.message(child_idx);
             let id = match ids.get(child.full_name()) {
                 Some(id) => *id,
                 None => {
@@ -98,12 +106,7 @@ fn value_kind(
             };
             ValueKind::Message(id)
         }
-        other => {
-            return Err(PathError::Unsupported(format!(
-                "field kind {other:?} has no FieldKindTable form"
-            )));
-        }
-    })
+    }
 }
 
 /// The in-memory [`Mask`] for a generated `protoarc.Mask`. Each path converts as

@@ -6,7 +6,10 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 
-use buffa_reflect::{DescriptorPool, FieldDescriptor, Kind, MessageDescriptor};
+use buffa_descriptor::{
+    DescriptorPool, FieldDescriptor, FieldKind, MessageDescriptor, MessageIndex, ScalarType,
+    SingularKind,
+};
 use cel_core::types::{CelType, FunctionDecl, OverloadDecl};
 use cel_core::{
     EnumValue as CelEnumValue, Env, EvalError, EvalErrorKind, MapActivation, MapKey as CelMapKey,
@@ -31,28 +34,38 @@ const CACHE_SHARDS: usize = 16;
 #[derive(Clone, Debug)]
 pub struct ProtoArcMessageValue {
     arc: ProtoArc,
-    desc: MessageDescriptor,
+    pool: Arc<DescriptorPool>,
+    msg_idx: MessageIndex,
     full_name: String,
     strict_stubs: bool,
 }
 
 impl ProtoArcMessageValue {
-    pub fn new(arc: ProtoArc, desc: MessageDescriptor) -> Self {
-        let full_name = desc.full_name().to_string();
+    pub fn new(arc: ProtoArc, pool: Arc<DescriptorPool>, msg_idx: MessageIndex) -> Self {
+        let full_name = pool.message(msg_idx).full_name().to_string();
         Self {
             arc,
-            desc,
+            pool,
+            msg_idx,
             full_name,
             strict_stubs: false,
         }
     }
 
-    pub fn from_node(node: Arc<ProtoNode>, desc: MessageDescriptor) -> Self {
-        Self::new(ProtoArc::from_node(node), desc)
+    pub fn from_node(
+        node: Arc<ProtoNode>,
+        pool: Arc<DescriptorPool>,
+        msg_idx: MessageIndex,
+    ) -> Self {
+        Self::new(ProtoArc::from_node(node), pool, msg_idx)
     }
 
-    pub fn empty(desc: MessageDescriptor) -> Self {
-        Self::new(ProtoArc::empty(protoarc_tree::RedactionMode::None), desc)
+    pub fn empty(pool: Arc<DescriptorPool>, msg_idx: MessageIndex) -> Self {
+        Self::new(
+            ProtoArc::empty(protoarc_tree::RedactionMode::None),
+            pool,
+            msg_idx,
+        )
     }
 
     /// Enable strict witness-completeness mode (recommended for zkVM guests).
@@ -73,8 +86,16 @@ impl ProtoArcMessageValue {
         &self.arc
     }
 
+    pub fn pool(&self) -> &Arc<DescriptorPool> {
+        &self.pool
+    }
+
+    pub fn message_index(&self) -> MessageIndex {
+        self.msg_idx
+    }
+
     pub fn descriptor(&self) -> &MessageDescriptor {
-        &self.desc
+        self.pool.message(self.msg_idx)
     }
 
     pub fn tree_hash(&self) -> TreeHash {
@@ -148,10 +169,11 @@ pub(crate) fn protoarc_has_field(
     pm: &ProtoArcMessageValue,
     field: &str,
 ) -> Result<bool, EvalError> {
-    let Some(fd) = pm.desc.get_field_by_name(field) else {
+    let desc = pm.descriptor();
+    let Some(fd) = desc.field_by_name(field) else {
         return Err(EvalError::new(
             EvalErrorKind::FieldNotFound,
-            format!("no such field '{}' on '{}'", field, pm.desc.full_name()),
+            format!("no such field '{}' on '{}'", field, desc.full_name()),
         ));
     };
     let Some(val) = pm.arc.root().fields().get(&fd.number()) else {
@@ -175,7 +197,8 @@ pub(crate) fn protoarc_has_field(
             _ => {}
         }
     }
-    if field_supports_presence(&fd) || fd.is_list() || fd.is_map() {
+    let is_container = matches!(fd.kind(), FieldKind::List(_) | FieldKind::Map { .. });
+    if field_supports_presence(fd) || is_container {
         Ok(match val {
             FieldValue::Repeated(items) => !items.is_empty(),
             FieldValue::ColdRepeated(cold) => !cold.is_empty(),
@@ -188,28 +211,36 @@ pub(crate) fn protoarc_has_field(
     }
 }
 
-fn default_cel_for_kind(kind: &Kind, strong_enums: bool) -> CelValue {
+fn default_cel_for_kind(
+    kind: SingularKind,
+    strong_enums: bool,
+    pool: &Arc<DescriptorPool>,
+) -> CelValue {
     match kind {
-        Kind::Bool => CelValue::Bool(false),
-        Kind::Int32
-        | Kind::Sint32
-        | Kind::Sfixed32
-        | Kind::Int64
-        | Kind::Sint64
-        | Kind::Sfixed64 => CelValue::Int(0),
-        Kind::Uint32 | Kind::Fixed32 | Kind::Uint64 | Kind::Fixed64 => CelValue::UInt(0),
-        Kind::Float | Kind::Double => CelValue::Double(0.0),
-        Kind::String => CelValue::String(Arc::from("")),
-        Kind::Bytes => CelValue::Bytes(Arc::from(&[][..])),
-        Kind::Enum(ed) => {
+        SingularKind::Scalar(ScalarType::Bool) => CelValue::Bool(false),
+        SingularKind::Scalar(
+            ScalarType::Int32
+            | ScalarType::Sint32
+            | ScalarType::Sfixed32
+            | ScalarType::Int64
+            | ScalarType::Sint64
+            | ScalarType::Sfixed64,
+        ) => CelValue::Int(0),
+        SingularKind::Scalar(
+            ScalarType::Uint32 | ScalarType::Fixed32 | ScalarType::Uint64 | ScalarType::Fixed64,
+        ) => CelValue::UInt(0),
+        SingularKind::Scalar(ScalarType::Float | ScalarType::Double) => CelValue::Double(0.0),
+        SingularKind::Scalar(ScalarType::String) => CelValue::String(Arc::from("")),
+        SingularKind::Scalar(ScalarType::Bytes) => CelValue::Bytes(Arc::from(&[][..])),
+        SingularKind::Enum(eidx) => {
             if strong_enums {
-                CelValue::Enum(CelEnumValue::new(ed.full_name(), 0))
+                CelValue::Enum(CelEnumValue::new(pool.enumeration(eidx).full_name(), 0))
             } else {
                 CelValue::Int(0)
             }
         }
-        Kind::Message(sub) => {
-            let full = sub.full_name();
+        SingularKind::Message(sub_idx) => {
+            let full = pool.message(sub_idx).full_name();
             if full == "google.protobuf.Timestamp"
                 || full == "google.protobuf.Duration"
                 || full == "google.protobuf.Any"
@@ -217,10 +248,9 @@ fn default_cel_for_kind(kind: &Kind, strong_enums: bool) -> CelValue {
             {
                 CelValue::Null
             } else {
-                ProtoArcMessageValue::empty(sub.clone()).into_cel_value()
+                ProtoArcMessageValue::empty(Arc::clone(pool), sub_idx).into_cel_value()
             }
         }
-        _ => CelValue::Null,
     }
 }
 
@@ -233,11 +263,11 @@ fn node_scalar(node: &ProtoNode, field_num: u32) -> Option<Scalar> {
 
 fn wrap_proto_wkt_or_arc(
     node: Arc<ProtoNode>,
-    sub: &MessageDescriptor,
-    pool: &DescriptorPool,
+    sub_idx: MessageIndex,
+    pool: &Arc<DescriptorPool>,
     strict_stubs: bool,
 ) -> Result<CelValue, CelError> {
-    let full = sub.full_name();
+    let full = pool.message(sub_idx).full_name();
     Ok(match full {
         "google.protobuf.Timestamp" => {
             let seconds = match node_scalar(&node, 1) {
@@ -306,26 +336,29 @@ fn wrap_proto_wkt_or_arc(
                 _ => &[][..],
             };
             if type_url.is_empty() && value.is_empty() {
-                return Ok(ProtoArcMessageValue::from_node(node, sub.clone())
-                    .with_strict_stubs(strict_stubs)
-                    .into_cel_value());
+                return Ok(
+                    ProtoArcMessageValue::from_node(node, Arc::clone(pool), sub_idx)
+                        .with_strict_stubs(strict_stubs)
+                        .into_cel_value(),
+                );
             }
             let inner_name = strip_type_url_prefix(type_url)?;
-            let inner_desc = pool.get_message_by_name(inner_name).ok_or_else(|| {
+            let inner_idx = pool.message_index(inner_name).ok_or_else(|| {
                 CelError::Descriptor(format!(
                     "unknown schema '{inner_name}' in google.protobuf.Any"
                 ))
             })?;
-            let inner_arc = from_wire(&inner_desc, value, node.mode())
+            let inner_desc = pool.message(inner_idx);
+            let inner_arc = from_wire(pool, inner_desc, value, node.mode())
                 .map_err(|e| CelError::Decode(format!("Any decode '{inner_name}': {e}")))?;
             return wrap_proto_wkt_or_arc(
                 Arc::clone(inner_arc.root()),
-                &inner_desc,
+                inner_idx,
                 pool,
                 strict_stubs,
             );
         }
-        _ => ProtoArcMessageValue::from_node(node, sub.clone())
+        _ => ProtoArcMessageValue::from_node(node, Arc::clone(pool), sub_idx)
             .with_strict_stubs(strict_stubs)
             .into_cel_value(),
     })
@@ -333,9 +366,9 @@ fn wrap_proto_wkt_or_arc(
 
 fn singular_field_to_cel(
     val: &FieldValue,
-    kind: &Kind,
+    kind: SingularKind,
     strong_enums: bool,
-    pool: &DescriptorPool,
+    pool: &Arc<DescriptorPool>,
     strict_stubs: bool,
 ) -> Result<CelValue, CelError> {
     match val {
@@ -348,7 +381,8 @@ fn singular_field_to_cel(
             Scalar::Float(v) => CelValue::Double(*v as f64),
             Scalar::Double(v) => CelValue::Double(*v),
             Scalar::Enum(n) => {
-                if strong_enums && let Kind::Enum(ed) = kind {
+                if strong_enums && let SingularKind::Enum(eidx) = kind {
+                    let ed = pool.enumeration(eidx);
                     if ed.full_name() == "google.protobuf.NullValue" {
                         CelValue::Null
                     } else {
@@ -365,12 +399,12 @@ fn singular_field_to_cel(
         FieldValue::Bytes(b) => Ok(CelValue::Bytes(Arc::from(b.as_ref()))),
         FieldValue::String(s) => Ok(CelValue::String(Arc::clone(s))),
         FieldValue::Message(NodeRef::Hot(child)) => {
-            let Kind::Message(sub) = kind else {
+            let SingularKind::Message(sub_idx) = kind else {
                 return Err(CelError::Descriptor(
                     "message field value does not have message descriptor".into(),
                 ));
             };
-            wrap_proto_wkt_or_arc(Arc::clone(child), sub, pool, strict_stubs)
+            wrap_proto_wkt_or_arc(Arc::clone(child), sub_idx, pool, strict_stubs)
         }
         FieldValue::ColdBytes(_)
         | FieldValue::ColdString(_)
@@ -394,36 +428,32 @@ fn field_value_to_cel(
     val: &FieldValue,
     fd: &FieldDescriptor,
     strong_enums: bool,
-    pool: &DescriptorPool,
+    pool: &Arc<DescriptorPool>,
     strict_stubs: bool,
 ) -> Result<CelValue, CelError> {
     match val {
         FieldValue::Repeated(items) => {
-            let elem_kind = fd.kind();
+            let FieldKind::List(elem_kind) = fd.kind() else {
+                return Err(CelError::Descriptor(format!(
+                    "repeated field '{}' missing list kind",
+                    fd.name()
+                )));
+            };
             let elems = items
                 .iter()
                 .map(|item| {
-                    singular_field_to_cel(item, &elem_kind, strong_enums, pool, strict_stubs)
+                    singular_field_to_cel(item, elem_kind, strong_enums, pool, strict_stubs)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(CelValue::List(Arc::from(elems)))
         }
         FieldValue::Map(map) => {
-            let Kind::Message(entry) = fd.kind() else {
+            let FieldKind::Map { value: val_kind, .. } = fd.kind() else {
                 return Err(CelError::Descriptor(format!(
-                    "map field '{}' missing entry descriptor",
-                    fd.full_name()
+                    "map field '{}' missing map kind",
+                    fd.name()
                 )));
             };
-            let val_kind = entry
-                .get_field_by_number(2)
-                .ok_or_else(|| {
-                    CelError::Descriptor(format!(
-                        "map entry '{}' missing value field #2",
-                        entry.full_name()
-                    ))
-                })?
-                .kind();
             let mut pairs = Vec::with_capacity(map.len());
             for (k, v) in map.iter() {
                 let ck = match k {
@@ -437,12 +467,23 @@ fn field_value_to_cel(
                 };
                 pairs.push((
                     ck,
-                    singular_field_to_cel(v, &val_kind, strong_enums, pool, strict_stubs)?,
+                    singular_field_to_cel(v, val_kind, strong_enums, pool, strict_stubs)?,
                 ));
             }
             Ok(CelValue::Map(Arc::new(CelValueMap::from_entries(pairs))))
         }
-        other => singular_field_to_cel(other, &fd.kind(), strong_enums, pool, strict_stubs),
+        other => {
+            let sk = match fd.kind() {
+                FieldKind::Singular(sk) | FieldKind::List(sk) => sk,
+                FieldKind::Map { .. } => {
+                    return Err(CelError::Descriptor(format!(
+                        "field '{}' expected singular kind",
+                        fd.name()
+                    )));
+                }
+            };
+            singular_field_to_cel(other, sk, strong_enums, pool, strict_stubs)
+        }
     }
 }
 
@@ -451,12 +492,13 @@ pub(crate) fn protoarc_field_access(
     field: &str,
     optional: bool,
     strong_enums: bool,
-    pool: &DescriptorPool,
+    pool: &Arc<DescriptorPool>,
 ) -> CelValue {
-    let Some(fd) = pm.desc.get_field_by_name(field) else {
+    let desc = pm.descriptor();
+    let Some(fd) = desc.field_by_name(field) else {
         return CelValue::error(EvalError::new(
             EvalErrorKind::FieldNotFound,
-            format!("no such field '{}' on '{}'", field, pm.desc.full_name()),
+            format!("no such field '{}' on '{}'", field, desc.full_name()),
         ));
     };
     let present = match protoarc_has_field(pm, field) {
@@ -467,7 +509,7 @@ pub(crate) fn protoarc_field_access(
         return CelValue::optional_none();
     }
     let val = match pm.arc.root().fields().get(&fd.number()) {
-        Some(fv) => match field_value_to_cel(fv, &fd, strong_enums, pool, pm.strict_stubs) {
+        Some(fv) => match field_value_to_cel(fv, fd, strong_enums, pool, pm.strict_stubs) {
             Ok(v) => v,
             Err(e) => {
                 return CelValue::error(EvalError::new(
@@ -476,15 +518,11 @@ pub(crate) fn protoarc_field_access(
                 ));
             }
         },
-        None => {
-            if fd.is_map() {
-                CelValue::Map(Arc::new(CelValueMap::from_entries(Vec::new())))
-            } else if fd.is_list() {
-                CelValue::List(Arc::from(Vec::<CelValue>::new()))
-            } else {
-                default_cel_for_kind(&fd.kind(), strong_enums)
-            }
-        }
+        None => match fd.kind() {
+            FieldKind::Map { .. } => CelValue::Map(Arc::new(CelValueMap::from_entries(Vec::new()))),
+            FieldKind::List(_) => CelValue::List(Arc::from(Vec::<CelValue>::new())),
+            FieldKind::Singular(sk) => default_cel_for_kind(sk, strong_enums, pool),
+        },
     };
     if optional {
         CelValue::optional_some(val)
@@ -505,15 +543,16 @@ fn fmt_map_key(k: &MapKey) -> String {
 
 fn diff_values(
     prefix: String,
-    kind: Option<&Kind>,
+    kind: Option<SingularKind>,
+    pool: &DescriptorPool,
     a: &FieldValue,
     b: &FieldValue,
     out: &mut Vec<String>,
 ) -> Result<(), CelError> {
     match (a, b) {
         (FieldValue::Message(NodeRef::Hot(an)), FieldValue::Message(NodeRef::Hot(bn))) => {
-            if let Some(Kind::Message(sub_desc)) = kind {
-                diff_nodes(&prefix, sub_desc, an, bn, out)?;
+            if let Some(SingularKind::Message(sub_idx)) = kind {
+                diff_nodes(&prefix, pool, pool.message(sub_idx), an, bn, out)?;
             } else if !Arc::ptr_eq(an, bn) {
                 let ah = an
                     .try_tree_hash()
@@ -532,7 +571,7 @@ fn diff_values(
             }
             let common = ai.len().min(bi.len());
             for i in 0..common {
-                diff_values(format!("{prefix}[{i}]"), kind, &ai[i], &bi[i], out)?;
+                diff_values(format!("{prefix}[{i}]"), kind, pool, &ai[i], &bi[i], out)?;
             }
             for i in common..ai.len().max(bi.len()) {
                 out.push(format!("{prefix}[{i}]"));
@@ -542,17 +581,13 @@ fn diff_values(
             if Arc::ptr_eq(am, bm) {
                 return Ok(());
             }
-            let val_kind = kind.and_then(|k| match k {
-                Kind::Message(entry) => entry.get_field_by_number(2).map(|f| f.kind()),
-                _ => None,
-            });
             let mut keys = BTreeSet::new();
             keys.extend(am.keys().cloned());
             keys.extend(bm.keys().cloned());
             for key in keys {
                 let p = format!("{prefix}[{}]", fmt_map_key(&key));
                 match (am.get(&key), bm.get(&key)) {
-                    (Some(av), Some(bv)) => diff_values(p, val_kind.as_ref(), av, bv, out)?,
+                    (Some(av), Some(bv)) => diff_values(p, kind, pool, av, bv, out)?,
                     _ => out.push(p),
                 }
             }
@@ -565,6 +600,7 @@ fn diff_values(
 
 fn diff_nodes(
     prefix: &str,
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     a: &Arc<ProtoNode>,
     b: &Arc<ProtoNode>,
@@ -586,9 +622,8 @@ fn diff_nodes(
     nums.extend(a.fields().keys().copied());
     nums.extend(b.fields().keys().copied());
     for num in nums {
-        let fd = desc.get_field_by_number(num);
+        let fd = desc.field(num);
         let name = fd
-            .as_ref()
             .map(|f| f.name().to_string())
             .unwrap_or_else(|| format!("#{num}"));
         let path = if prefix.is_empty() {
@@ -596,9 +631,12 @@ fn diff_nodes(
         } else {
             format!("{prefix}.{name}")
         };
-        let kind = fd.as_ref().map(|f| f.kind());
+        let value_kind = fd.map(|f| match f.kind() {
+            FieldKind::Singular(sk) | FieldKind::List(sk) => sk,
+            FieldKind::Map { value, .. } => value,
+        });
         match (a.fields().get(&num), b.fields().get(&num)) {
-            (Some(av), Some(bv)) => diff_values(path, kind.as_ref(), av, bv, out)?,
+            (Some(av), Some(bv)) => diff_values(path, value_kind, pool, av, bv, out)?,
             (Some(_), None) | (None, Some(_)) => out.push(path),
             (None, None) => {}
         }
@@ -621,7 +659,8 @@ pub fn diff_protoarc_paths(
     let mut out = Vec::new();
     diff_nodes(
         "",
-        &before.desc,
+        &before.pool,
+        before.descriptor(),
         before.arc.root(),
         after.arc.root(),
         &mut out,
@@ -694,11 +733,11 @@ pub fn protoarc_cel_extension() -> Vec<FunctionDecl> {
 
 /// Build a CEL `Env` with standard library, extensions, [`protoarc_cel_extension`], and
 /// [`BuffaProtoRegistry`] backed by `pool`.
-pub fn protoarc_cel_env(pool: &DescriptorPool) -> Env {
+pub fn protoarc_cel_env(pool: &Arc<DescriptorPool>) -> Env {
     Env::with_standard_library()
         .with_all_extensions()
         .with_extension(protoarc_cel_extension())
-        .with_proto_registry(Arc::new(BuffaProtoRegistry::new(pool.clone())))
+        .with_proto_registry(Arc::new(BuffaProtoRegistry::new(Arc::clone(pool))))
 }
 
 /// Reusable compiled CEL program avoiding per-evaluation AST conversion and `Env` setup.
@@ -711,7 +750,7 @@ impl CelProgram {
     pub fn compile_source(
         source: &str,
         vars: &[(&str, CelType)],
-        pool: &DescriptorPool,
+        pool: &Arc<DescriptorPool>,
     ) -> Result<Self, CelError> {
         let mut env = protoarc_cel_env(pool);
         for (name, ty) in vars {
@@ -728,7 +767,7 @@ impl CelProgram {
 
     pub fn from_checked_expr(
         checked: &cel_pb::CheckedExpr,
-        pool: &DescriptorPool,
+        pool: &Arc<DescriptorPool>,
     ) -> Result<Self, CelError> {
         let ast = checked_expr_to_ast(checked)?;
         let env = protoarc_cel_env(pool);

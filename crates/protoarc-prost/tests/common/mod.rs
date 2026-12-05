@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use buffa::Message as BuffaMessage;
 use buffa_descriptor::generated::descriptor::FileDescriptorSet as BuffaFds;
@@ -613,7 +614,7 @@ impl ProtoTree for TypedSnapshot {
     }
 }
 
-// ── FileDescriptorSet builder shared by buffa-reflect & prost-reflect ────────
+// ── FileDescriptorSet builder shared by buffa-descriptor & prost-reflect ─────
 
 fn field(
     name: &str,
@@ -731,12 +732,13 @@ pub fn build_snapshot_fds_bytes() -> Vec<u8> {
     FileDescriptorSet { file: vec![file] }.encode_to_vec()
 }
 
-pub fn buffa_snapshot_descriptor() -> buffa_reflect::MessageDescriptor {
+pub fn buffa_snapshot_schema() -> protoarc_wire::ProtoSchema {
     let fds_bytes = build_snapshot_fds_bytes();
     let fds = BuffaFds::decode_from_slice(&fds_bytes).expect("decode buffa FDS");
-    let pool = buffa_reflect::DescriptorPool::from_file_descriptor_set(fds)
-        .expect("build buffa DescriptorPool");
-    pool.get_message_by_name("bench.v1.Snapshot")
+    let pool = Arc::new(
+        buffa_descriptor::DescriptorPool::new(fds).expect("build buffa DescriptorPool"),
+    );
+    protoarc_wire::ProtoSchema::by_name(pool, "bench.v1.Snapshot")
         .expect("bench.v1.Snapshot in buffa pool")
 }
 

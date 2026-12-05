@@ -4,6 +4,8 @@
 //! overlap classification, edition-aware presence, exact-bit `-0.0`, implicit-default
 //! writes through unset messages and real oneofs, removals, projection, and Any packing.
 
+use std::sync::Arc;
+
 use buffa_descriptor::generated::descriptor::feature_set::FieldPresence;
 use buffa_descriptor::generated::descriptor::field_descriptor_proto::{Label, Type as FType};
 use buffa_descriptor::generated::descriptor::{
@@ -11,7 +13,10 @@ use buffa_descriptor::generated::descriptor::{
     FieldDescriptorProto, FieldOptions, FileDescriptorProto, FileDescriptorSet, FileOptions,
     MessageOptions, OneofDescriptorProto,
 };
-use buffa_reflect::{DescriptorPool, DynamicMessage, MapKey, Value as BuffaValue};
+use buffa_descriptor::{
+    DescriptorPool, DynamicMessage, FieldKind, MapKey, ReflectMessage, ReflectMessageMut,
+    ScalarType, SingularKind, Value as BuffaValue,
+};
 use buffa_types::google::protobuf::{Any, Duration};
 use bytes::Bytes;
 use protoarc_rule::{
@@ -103,12 +108,38 @@ fn editions_2023(mut file: FileDescriptorProto) -> FileDescriptorProto {
     file
 }
 
-fn pool_of(files: Vec<FileDescriptorProto>) -> DescriptorPool {
-    DescriptorPool::from_file_descriptor_set(FileDescriptorSet {
-        file: files,
-        ..Default::default()
-    })
-    .expect("test descriptor pool")
+fn pool_of(files: Vec<FileDescriptorProto>) -> Arc<DescriptorPool> {
+    Arc::new(
+        DescriptorPool::new(FileDescriptorSet {
+            file: files,
+            ..Default::default()
+        })
+        .expect("test descriptor pool"),
+    )
+}
+
+fn new_msg(pool: &Arc<DescriptorPool>, name: &str) -> DynamicMessage {
+    let idx = pool.message_index(name).unwrap();
+    DynamicMessage::new(Arc::clone(pool), idx)
+}
+
+fn set_by_name(msg: &mut DynamicMessage, name: &str, val: BuffaValue) {
+    let pool = Arc::clone(msg.pool());
+    let fd = pool
+        .message(msg.message_index())
+        .field_by_name(name)
+        .unwrap();
+    msg.try_set(fd, val).unwrap();
+}
+
+fn get_by_name(msg: &DynamicMessage, name: &str) -> BuffaValue {
+    let fd = msg.message_descriptor().field_by_name(name).unwrap();
+    msg.get(fd).to_owned()
+}
+
+fn has_by_name(msg: &DynamicMessage, name: &str) -> bool {
+    let fd = msg.message_descriptor().field_by_name(name).unwrap();
+    msg.has(fd)
 }
 
 fn any_file() -> FileDescriptorProto {
@@ -143,7 +174,7 @@ fn any_file() -> FileDescriptorProto {
 /// }
 /// message AllKeyMaps { map<bool|int32|int64|uint32|uint64|string, string> ... = 1..6; }
 /// ```
-fn acme_pool() -> DescriptorPool {
+fn acme_pool() -> Arc<DescriptorPool> {
     let order = DescriptorProto {
         name: Some("Order".to_string()),
         field: vec![
@@ -325,10 +356,9 @@ fn csteps(schema: &str, fnums: &[u32]) -> CanonicalFieldPath {
     }
 }
 
-fn line(pool: &DescriptorPool, sku: &str) -> BuffaValue {
-    let mut m = DynamicMessage::new(pool.get_message_by_name("acme.OrderLine").unwrap());
-    m.try_set_field_by_name("sku", BuffaValue::String(sku.into()))
-        .unwrap();
+fn line(pool: &Arc<DescriptorPool>, sku: &str) -> BuffaValue {
+    let mut m = new_msg(pool, "acme.OrderLine");
+    set_by_name(&mut m, "sku", BuffaValue::String(sku.into()));
     BuffaValue::Message(m)
 }
 
@@ -443,7 +473,7 @@ fn resolve_name_type_key_and_value_cross_checks() {
 #[test]
 fn map_all_key_variants_write_read_and_type_mismatch() {
     let pool = acme_pool();
-    let mut msg = DynamicMessage::new(pool.get_message_by_name("acme.AllKeyMaps").unwrap());
+    let mut msg = new_msg(&pool, "acme.AllKeyMaps");
     let cases = [
         (
             1,
@@ -555,25 +585,29 @@ fn structural_paths_round_trip_and_narrow_keys() {
         Err(PathError::InvalidArgument(_))
     ));
 
-    let key_kind = pool
-        .get_message_by_name("acme.AllKeyMaps.U32MapEntry")
+    let key_kind = match pool
+        .message_by_name("acme.AllKeyMaps")
         .unwrap()
-        .get_field_by_number(1)
+        .field_by_name("u32_map")
         .unwrap()
-        .kind();
+        .kind()
+    {
+        FieldKind::Map { key, .. } => key,
+        other => panic!("expected map, got {other:?}"),
+    };
     assert_eq!(
-        CanonicalMapKey::from_structural(&protoarc_rule::MapKey::Uint(9), &key_kind).unwrap(),
+        CanonicalMapKey::from_structural(&protoarc_rule::MapKey::Uint(9), key_kind).unwrap(),
         CanonicalMapKey(MapKey::U32(9))
     );
     assert!(matches!(
         CanonicalMapKey::from_structural(
             &protoarc_rule::MapKey::Uint(u64::from(u32::MAX) + 1),
-            &key_kind
+            key_kind
         ),
         Err(PathError::InvalidArgument(_))
     ));
     assert!(matches!(
-        CanonicalMapKey::from_structural(&protoarc_rule::MapKey::Bool(true), &key_kind),
+        CanonicalMapKey::from_structural(&protoarc_rule::MapKey::Bool(true), key_kind),
         Err(PathError::InvalidArgument(_))
     ));
 }
@@ -634,7 +668,7 @@ fn overlap_classification_and_ancestor_cover() {
 #[test]
 fn nested_message_auto_vivify_set_and_read() {
     let pool = acme_pool();
-    let mut order = DynamicMessage::new(pool.get_message_by_name("acme.Order").unwrap());
+    let mut order = new_msg(&pool, "acme.Order");
     let city = resolve(&pool, "acme.Order", vec![el(4, None), el(1, None)]);
     assert_eq!(read_at_path(&order, &city).unwrap(), None);
     write_at_path(&mut order, &city, BuffaValue::String("Portland".into())).unwrap();
@@ -644,10 +678,13 @@ fn nested_message_auto_vivify_set_and_read() {
     );
     // read_for_expr on an unset nested message reads the default without vivifying.
     let zip = resolve(&pool, "acme.Order", vec![el(4, None), el(2, None)]);
-    let fresh = DynamicMessage::new(pool.get_message_by_name("acme.Order").unwrap());
-    let (val, _kind, is_list, map_entry) = read_for_expr(&fresh, &zip).unwrap();
+    let fresh = new_msg(&pool, "acme.Order");
+    let (val, kind) = read_for_expr(&fresh, &zip).unwrap();
     assert_eq!(val, BuffaValue::String(String::new()));
-    assert!(!is_list && map_entry.is_none());
+    assert_eq!(
+        kind,
+        FieldKind::Singular(SingularKind::Scalar(ScalarType::String))
+    );
     assert!(matches!(
         read_for_expr(&fresh, &csteps("acme.Order", &[])),
         Err(PathError::InvalidArgument(_))
@@ -662,7 +699,7 @@ fn nested_message_auto_vivify_set_and_read() {
 #[test]
 fn repeated_index_valid_out_of_range_and_remove() {
     let pool = acme_pool();
-    let mut order = DynamicMessage::new(pool.get_message_by_name("acme.Order").unwrap());
+    let mut order = new_msg(&pool, "acme.Order");
     let lines = resolve(&pool, "acme.Order", vec![el(5, None)]);
     write_at_path(
         &mut order,
@@ -717,7 +754,7 @@ fn repeated_index_valid_out_of_range_and_remove() {
     );
 
     // Writing into a missing element of an empty list reports len 0.
-    let mut empty = DynamicMessage::new(pool.get_message_by_name("acme.Order").unwrap());
+    let mut empty = new_msg(&pool, "acme.Order");
     assert_eq!(
         write_at_path(&mut empty, &sku0, BuffaValue::String("x".into())).unwrap_err(),
         PathError::IndexOutOfRange { index: 0, len: 0 }
@@ -727,7 +764,7 @@ fn repeated_index_valid_out_of_range_and_remove() {
 #[test]
 fn oneof_exclusivity_and_sibling_preserved_on_remove() {
     let pool = acme_pool();
-    let mut order = DynamicMessage::new(pool.get_message_by_name("acme.Order").unwrap());
+    let mut order = new_msg(&pool, "acme.Order");
     let card = resolve(&pool, "acme.Order", vec![el(8, None)]);
     let bank = resolve(&pool, "acme.Order", vec![el(9, None)]);
     write_at_path(&mut order, &card, BuffaValue::String("4111".into())).unwrap();
@@ -767,20 +804,28 @@ fn oneof_exclusivity_and_sibling_preserved_on_remove() {
 #[test]
 fn terminal_field_shape_reports_map_entry_element_and_value_kinds() {
     let pool = acme_pool();
-    let root = pool.get_message_by_name("acme.Order").unwrap();
-    let (fd, entry, _) = terminal_field_shape(&root, &csteps("acme.Order", &[6])).unwrap();
-    assert!(fd.is_map());
-    assert_eq!(entry.unwrap().full_name(), "acme.Order.CountsEntry");
+    let root = pool.message_by_name("acme.Order").unwrap();
+    let (fd, kind) = terminal_field_shape(&pool, root, &csteps("acme.Order", &[6])).unwrap();
+    assert!(matches!(fd.kind(), FieldKind::Map { .. }));
+    assert_eq!(
+        kind,
+        FieldKind::Map {
+            key: ScalarType::String,
+            value: SingularKind::Scalar(ScalarType::Int32),
+        }
+    );
     let keyed = resolve(
         &pool,
         "acme.Order",
         vec![el(6, Some(Subscript::Key(RMapKey::String("a".into()))))],
     );
-    let (_, entry, kind) = terminal_field_shape(&root, &keyed).unwrap();
-    assert!(entry.is_none());
-    assert!(matches!(kind, buffa_reflect::Kind::Int32));
+    let (_, kind) = terminal_field_shape(&pool, root, &keyed).unwrap();
+    assert_eq!(
+        kind,
+        FieldKind::Singular(SingularKind::Scalar(ScalarType::Int32))
+    );
     assert!(matches!(
-        terminal_field_shape(&root, &csteps("acme.Order", &[])),
+        terminal_field_shape(&pool, root, &csteps("acme.Order", &[])),
         Err(PathError::InvalidArgument(_))
     ));
 }
@@ -789,7 +834,7 @@ fn terminal_field_shape_reports_map_entry_element_and_value_kinds() {
 // Presence, -0.0, and implicit defaults
 // ---------------------------------------------------------------------------
 
-fn presence_pool() -> DescriptorPool {
+fn presence_pool() -> Arc<DescriptorPool> {
     let imp = |fd| with_presence(fd, FieldPresence::IMPLICIT);
     let float_box = DescriptorProto {
         name: Some("FloatBox".to_string()),
@@ -857,22 +902,20 @@ fn presence_pool() -> DescriptorPool {
 #[test]
 fn edition_2023_presence_and_read_semantics() {
     let pool = presence_pool();
-    let rec = pool.get_message_by_name("acme.ed.EdRecord").unwrap();
-    let imp_fd = rec.get_field_by_number(1).unwrap();
-    let exp_fd = rec.get_field_by_number(2).unwrap();
-    let sub_fd = rec.get_field_by_number(9).unwrap();
-    let items_fd = rec.get_field_by_number(10).unwrap();
-    assert!(!field_supports_presence(&imp_fd));
-    assert!(field_supports_presence(&exp_fd));
-    assert!(field_supports_presence(&sub_fd));
-    assert!(!field_supports_presence(&items_fd));
+    let rec = pool.message_by_name("acme.ed.EdRecord").unwrap();
+    let imp_fd = rec.field(1).unwrap();
+    let exp_fd = rec.field(2).unwrap();
+    let sub_fd = rec.field(9).unwrap();
+    let items_fd = rec.field(10).unwrap();
+    assert!(!field_supports_presence(imp_fd));
+    assert!(field_supports_presence(exp_fd));
+    assert!(field_supports_presence(sub_fd));
+    assert!(!field_supports_presence(items_fd));
     // A field with no feature of its own inherits the file default (EXPLICIT).
-    let sub = pool.get_message_by_name("acme.ed.EdSub").unwrap();
-    assert!(field_supports_presence(
-        &sub.get_field_by_number(5).unwrap()
-    ));
+    let sub = pool.message_by_name("acme.ed.EdSub").unwrap();
+    assert!(field_supports_presence(sub.field(5).unwrap()));
 
-    let mut msg = DynamicMessage::new(rec);
+    let mut msg = new_msg(&pool, "acme.ed.EdRecord");
     let imp_path = csteps("acme.ed.EdRecord", &[1]);
     let exp_path = csteps("acme.ed.EdRecord", &[2]);
     // Unset IMPLICIT scalar reads its default; unset EXPLICIT scalar reads None.
@@ -887,24 +930,24 @@ fn edition_2023_presence_and_read_semantics() {
     );
 
     // A stored default on an IMPLICIT field is not present; EXPLICIT "" is.
-    msg.try_set_field(&imp_fd, BuffaValue::I64(0)).unwrap();
-    msg.try_set_field(&exp_fd, BuffaValue::String(String::new()))
+    msg.try_set(imp_fd, BuffaValue::I64(0)).unwrap();
+    msg.try_set(exp_fd, BuffaValue::String(String::new()))
         .unwrap();
-    assert!(!dynamic_has_field(&msg, &imp_fd));
-    assert!(dynamic_has_field(&msg, &exp_fd));
+    assert!(!dynamic_has_field(&msg, imp_fd));
+    assert!(dynamic_has_field(&msg, exp_fd));
     assert_eq!(
         read_at_path(&msg, &exp_path).unwrap(),
         Some(BuffaValue::String(String::new()))
     );
-    msg.try_set_field(&imp_fd, BuffaValue::I64(1)).unwrap();
-    assert!(dynamic_has_field(&msg, &imp_fd));
+    msg.try_set(imp_fd, BuffaValue::I64(1)).unwrap();
+    assert!(dynamic_has_field(&msg, imp_fd));
 }
 
 #[test]
 fn negative_zero_is_present_and_survives_the_wire() {
     let pool = presence_pool();
-    let fbox = pool.get_message_by_name("acme.negzero.FloatBox").unwrap();
-    let mut msg = DynamicMessage::new(fbox.clone());
+    let fbox = pool.message_by_name("acme.negzero.FloatBox").unwrap();
+    let mut msg = new_msg(&pool, "acme.negzero.FloatBox");
     write_at_path(
         &mut msg,
         &csteps("acme.negzero.FloatBox", &[1]),
@@ -917,17 +960,11 @@ fn negative_zero_is_present_and_survives_the_wire() {
         BuffaValue::F64(-0.0),
     )
     .unwrap();
-    assert!(dynamic_has_field(
-        &msg,
-        &fbox.get_field_by_number(1).unwrap()
-    ));
-    assert!(dynamic_has_field(
-        &msg,
-        &fbox.get_field_by_number(2).unwrap()
-    ));
+    assert!(dynamic_has_field(&msg, fbox.field(1).unwrap()));
+    assert!(dynamic_has_field(&msg, fbox.field(2).unwrap()));
     let wire = msg.encode_to_vec();
     assert_eq!(wire, vec![13, 0, 0, 0, 128, 17, 0, 0, 0, 0, 0, 0, 0, 128]);
-    CanonicalScheme.check(&fbox, &wire).unwrap();
+    CanonicalScheme.check(&pool, fbox, &wire).unwrap();
 
     // +0.0 on an implicit field is the default and is cleared.
     write_at_path(
@@ -936,27 +973,24 @@ fn negative_zero_is_present_and_survives_the_wire() {
         BuffaValue::F32(0.0),
     )
     .unwrap();
-    assert!(!dynamic_has_field(
-        &msg,
-        &fbox.get_field_by_number(1).unwrap()
-    ));
+    assert!(!dynamic_has_field(&msg, fbox.field(1).unwrap()));
     assert_eq!(msg.encode_to_vec(), vec![17, 0, 0, 0, 0, 0, 0, 0, 128]);
 }
 
 #[test]
 fn implicit_defaults_do_not_vivify_unset_messages() {
     let pool = presence_pool();
-    let rec = pool.get_message_by_name("acme.ed.EdRecord").unwrap();
-    let mut msg = DynamicMessage::new(rec.clone());
+    let rec = pool.message_by_name("acme.ed.EdRecord").unwrap();
+    let mut msg = new_msg(&pool, "acme.ed.EdRecord");
     for (fnum, val) in [
         (1u32, BuffaValue::I64(0)),
         (2, BuffaValue::String(String::new())),
-        (3, BuffaValue::Bytes(Bytes::new())),
+        (3, BuffaValue::Bytes(Vec::new())),
         (4, BuffaValue::Bool(false)),
     ] {
         write_at_path(&mut msg, &csteps("acme.ed.EdRecord", &[9, fnum]), val).unwrap();
     }
-    assert!(!msg.has_field(&rec.get_field_by_number(9).unwrap()));
+    assert!(!msg.has(rec.field(9).unwrap()));
     assert!(msg.encode_to_vec().is_empty());
 
     // A non-default then a default keeps `sub = {}`.
@@ -972,11 +1006,11 @@ fn implicit_defaults_do_not_vivify_unset_messages() {
         BuffaValue::I64(0),
     )
     .unwrap();
-    assert!(msg.has_field(&rec.get_field_by_number(9).unwrap()));
+    assert!(msg.has(rec.field(9).unwrap()));
     assert_eq!(msg.encode_to_vec(), vec![0x4a, 0x00]);
 
     // An invalid value under an unset message is still refused.
-    let mut fresh = DynamicMessage::new(rec);
+    let mut fresh = new_msg(&pool, "acme.ed.EdRecord");
     assert!(matches!(
         write_at_path(
             &mut fresh,
@@ -987,7 +1021,7 @@ fn implicit_defaults_do_not_vivify_unset_messages() {
     ));
 }
 
-fn oneof_pool(pkg: &str, editions: bool) -> DescriptorPool {
+fn oneof_pool(pkg: &str, editions: bool) -> Arc<DescriptorPool> {
     let imp = |fd| {
         if editions {
             with_presence(fd, FieldPresence::IMPLICIT)
@@ -1113,10 +1147,10 @@ fn implicit_default_into_a_real_oneof_arm_selects_it_and_clears_the_sibling() {
     for (pkg, editions) in [("acme.oo_p3", false), ("acme.oo_ed", true)] {
         let pool = oneof_pool(pkg, editions);
         let doc_name = format!("{pkg}.OneofDoc");
-        let doc = pool.get_message_by_name(&doc_name).unwrap();
+        let doc = pool.message_by_name(&doc_name).unwrap();
 
         // 1. Active `a` then `b.val = 0`: clears `a`, selects `b = {}`, omits `val`.
-        let mut m = DynamicMessage::new(doc.clone());
+        let mut m = new_msg(&pool, &doc_name);
         write_at_path(
             &mut m,
             &csteps(&doc_name, &[1, 1]),
@@ -1124,18 +1158,18 @@ fn implicit_default_into_a_real_oneof_arm_selects_it_and_clears_the_sibling() {
         )
         .unwrap();
         write_at_path(&mut m, &csteps(&doc_name, &[2, 1]), BuffaValue::I32(0)).unwrap();
-        assert!(!m.has_field(&doc.get_field_by_number(1).unwrap()));
-        assert!(m.has_field(&doc.get_field_by_number(2).unwrap()));
+        assert!(!m.has(doc.field(1).unwrap()));
+        assert!(m.has(doc.field(2).unwrap()));
         assert_eq!(m.encode_to_vec(), vec![0x12, 0x00]);
-        CanonicalScheme.check(&doc, &m.encode_to_vec()).unwrap();
+        CanonicalScheme.check(&pool, doc, &m.encode_to_vec()).unwrap();
 
         // 2. Empty doc then `b.val = 0`: selects `b = {}`.
-        let mut e = DynamicMessage::new(doc.clone());
+        let mut e = new_msg(&pool, &doc_name);
         write_at_path(&mut e, &csteps(&doc_name, &[2, 1]), BuffaValue::I32(0)).unwrap();
         assert_eq!(e.encode_to_vec(), vec![0x12, 0x00]);
 
         // 3. Active `b` with `other` and `val = 7`, then `val = 0`: keeps `other`, clears `val`.
-        let mut k = DynamicMessage::new(doc.clone());
+        let mut k = new_msg(&pool, &doc_name);
         write_at_path(
             &mut k,
             &csteps(&doc_name, &[2, 2]),
@@ -1144,22 +1178,19 @@ fn implicit_default_into_a_real_oneof_arm_selects_it_and_clears_the_sibling() {
         .unwrap();
         write_at_path(&mut k, &csteps(&doc_name, &[2, 1]), BuffaValue::I32(7)).unwrap();
         write_at_path(&mut k, &csteps(&doc_name, &[2, 1]), BuffaValue::I32(0)).unwrap();
-        let b = k
-            .get_field(&doc.get_field_by_number(2).unwrap())
-            .as_message()
-            .unwrap()
-            .clone();
+        let BuffaValue::Message(b) = k.get(doc.field(2).unwrap()).to_owned() else {
+            panic!("expected message for b");
+        };
         assert_eq!(
-            b.get_field(&b.descriptor().get_field_by_number(2).unwrap())
-                .as_str(),
-            Some("keep")
+            b.get(b.message_descriptor().field(2).unwrap()).to_owned(),
+            BuffaValue::String("keep".into())
         );
-        assert!(!b.has_field(&b.descriptor().get_field_by_number(1).unwrap()));
+        assert!(!b.has(b.message_descriptor().field(1).unwrap()));
 
         // 4. `Outer.b.sub.val = 0` with `a` active: selects `b = {}`, does not vivify `b.sub`.
         let outer_name = format!("{pkg}.Outer");
-        let outer = pool.get_message_by_name(&outer_name).unwrap();
-        let mut o = DynamicMessage::new(outer.clone());
+        let outer = pool.message_by_name(&outer_name).unwrap();
+        let mut o = new_msg(&pool, &outer_name);
         write_at_path(
             &mut o,
             &csteps(&outer_name, &[1, 1]),
@@ -1167,22 +1198,20 @@ fn implicit_default_into_a_real_oneof_arm_selects_it_and_clears_the_sibling() {
         )
         .unwrap();
         write_at_path(&mut o, &csteps(&outer_name, &[2, 1, 1]), BuffaValue::I32(0)).unwrap();
-        assert!(!o.has_field(&outer.get_field_by_number(1).unwrap()));
-        let ob = o
-            .get_field(&outer.get_field_by_number(2).unwrap())
-            .as_message()
-            .unwrap()
-            .clone();
-        assert!(!ob.has_field(&ob.descriptor().get_field_by_number(1).unwrap()));
+        assert!(!o.has(outer.field(1).unwrap()));
+        let BuffaValue::Message(ob) = o.get(outer.field(2).unwrap()).to_owned() else {
+            panic!("expected message for ob");
+        };
+        assert!(!ob.has(ob.message_descriptor().field(1).unwrap()));
         assert_eq!(o.encode_to_vec(), vec![0x12, 0x00]);
 
         // 5. Chained real oneofs below a plain message.
         let order_name = format!("{pkg}.Order");
-        let order = pool.get_message_by_name(&order_name).unwrap();
-        let mut d = DynamicMessage::new(order.clone());
+        let order = pool.message_by_name(&order_name).unwrap();
+        let mut d = new_msg(&pool, &order_name);
         write_at_path(&mut d, &csteps(&order_name, &[1, 2, 4]), BuffaValue::I32(0)).unwrap();
         assert_eq!(d.encode_to_vec(), vec![0x0a, 0x02, 0x12, 0x00]);
-        let mut c = DynamicMessage::new(order.clone());
+        let mut c = new_msg(&pool, &order_name);
         write_at_path(
             &mut c,
             &csteps(&order_name, &[1, 1, 1]),
@@ -1198,7 +1227,7 @@ fn implicit_default_into_a_real_oneof_arm_selects_it_and_clears_the_sibling() {
         assert_eq!(c.encode_to_vec(), vec![0x0a, 0x04, 0x12, 0x02, 0x1a, 0x00]);
 
         // 6. An out-of-range index under an unset arm fails without clearing `a` or vivifying `b`.
-        let mut x = DynamicMessage::new(order.clone());
+        let mut x = new_msg(&pool, &order_name);
         write_at_path(
             &mut x,
             &csteps(&order_name, &[2, 1]),
@@ -1226,8 +1255,8 @@ fn implicit_default_into_a_real_oneof_arm_selects_it_and_clears_the_sibling() {
             write_at_path(&mut x, &oob, BuffaValue::String(String::new())).unwrap_err(),
             PathError::IndexOutOfRange { index: 0, len: 0 }
         );
-        assert!(x.has_field(&order.get_field_by_number(2).unwrap()));
-        assert!(!x.has_field(&order.get_field_by_number(3).unwrap()));
+        assert!(x.has(order.field(2).unwrap()));
+        assert!(!x.has(order.field(3).unwrap()));
     }
 }
 
@@ -1238,7 +1267,7 @@ fn implicit_default_into_a_real_oneof_arm_selects_it_and_clears_the_sibling() {
 #[test]
 fn projection_preserves_indices_and_skips_unset_selections() {
     let pool = acme_pool();
-    let mut order = DynamicMessage::new(pool.get_message_by_name("acme.Order").unwrap());
+    let mut order = new_msg(&pool, "acme.Order");
     write_at_path(
         &mut order,
         &csteps("acme.Order", &[5]),
@@ -1268,11 +1297,18 @@ fn projection_preserves_indices_and_skips_unset_selections() {
         .unwrap()
         .expect("something selected");
     // Index 2 keeps its position behind default placeholders for 0 and 1.
-    let lines = projected.get_field_by_name("lines").unwrap();
-    let lines = lines.as_list().unwrap();
+    let BuffaValue::List(lines) = get_by_name(&projected, "lines") else {
+        panic!("expected list for lines");
+    };
     assert_eq!(lines.len(), 3);
-    assert!(lines[0].as_message().unwrap().is_empty());
-    assert!(lines[1].as_message().unwrap().is_empty());
+    let BuffaValue::Message(line0) = &lines[0] else {
+        panic!("expected message");
+    };
+    let BuffaValue::Message(line1) = &lines[1] else {
+        panic!("expected message");
+    };
+    assert!(line0.encode_to_vec().is_empty());
+    assert!(line1.encode_to_vec().is_empty());
     assert_eq!(
         read_at_path(&projected, &sku2).unwrap(),
         Some(BuffaValue::String("C".into()))
@@ -1281,7 +1317,7 @@ fn projection_preserves_indices_and_skips_unset_selections() {
         read_at_path(&projected, &city).unwrap(),
         Some(BuffaValue::String("Oslo".into()))
     );
-    assert!(!projected.has_field_by_name("id"));
+    assert!(!has_by_name(&projected, "id"));
 
     // Selections that hit nothing project to None; other schemas are ignored.
     let unset = resolve(&pool, "acme.Order", vec![el(5, Some(Subscript::Index(9)))]);
@@ -1300,20 +1336,18 @@ fn projection_preserves_indices_and_skips_unset_selections() {
 #[test]
 fn projection_drops_elements_whose_selected_leaf_is_unset_and_trims_placeholders() {
     let pool = acme_pool();
-    let line_desc = pool.get_message_by_name("acme.OrderLine").unwrap();
     let mk_line = |sku: Option<&str>, qty: Option<i32>| {
-        let mut m = DynamicMessage::new(line_desc.clone());
+        let mut m = new_msg(&pool, "acme.OrderLine");
         if let Some(s) = sku {
-            m.try_set_field_by_name("sku", BuffaValue::String(s.into()))
-                .unwrap();
+            set_by_name(&mut m, "sku", BuffaValue::String(s.into()));
         }
         if let Some(q) = qty {
-            m.try_set_field_by_name("qty", BuffaValue::I32(q)).unwrap();
+            set_by_name(&mut m, "qty", BuffaValue::I32(q));
         }
         BuffaValue::Message(m)
     };
     // lines: [ {sku: "A"}, {}, {qty: 30} (sku unset), {qty: 40} ]
-    let mut order = DynamicMessage::new(pool.get_message_by_name("acme.Order").unwrap());
+    let mut order = new_msg(&pool, "acme.Order");
     write_at_path(
         &mut order,
         &csteps("acme.Order", &[5]),
@@ -1340,37 +1374,32 @@ fn projection_drops_elements_whose_selected_leaf_is_unset_and_trims_placeholders
     let mixed = project_message(&order, &[leaf(0, 1), leaf(2, 1)])
         .unwrap()
         .expect("lines[0].sku selected");
-    let lines = mixed.get_field_by_name("lines").unwrap();
-    let lines = lines.as_list().unwrap();
+    let BuffaValue::List(lines) = get_by_name(&mixed, "lines") else {
+        panic!("expected list for lines");
+    };
     assert_eq!(lines.len(), 1);
-    assert_eq!(
-        lines[0]
-            .as_message()
-            .unwrap()
-            .get_field_by_name("sku")
-            .unwrap()
-            .as_str(),
-        Some("A")
-    );
+    let BuffaValue::Message(m0) = &lines[0] else {
+        panic!("expected message");
+    };
+    assert_eq!(get_by_name(m0, "sku"), BuffaValue::String("A".into()));
 
     // lines[0].sku plus the set lines[2].qty: index 2 keeps its place behind a placeholder.
     let kept = project_message(&order, &[leaf(0, 1), leaf(2, 2)])
         .unwrap()
         .expect("both leaves selected");
-    let lines = kept.get_field_by_name("lines").unwrap();
-    let lines = lines.as_list().unwrap();
+    let BuffaValue::List(lines) = get_by_name(&kept, "lines") else {
+        panic!("expected list for lines");
+    };
     assert_eq!(lines.len(), 3);
-    assert!(lines[1].as_message().unwrap().is_empty());
-    assert_eq!(
-        lines[2]
-            .as_message()
-            .unwrap()
-            .get_field_by_name("qty")
-            .unwrap()
-            .as_i32(),
-        Some(30)
-    );
-    assert!(!lines[2].as_message().unwrap().has_field_by_name("sku"));
+    let BuffaValue::Message(m1) = &lines[1] else {
+        panic!("expected message");
+    };
+    assert!(m1.encode_to_vec().is_empty());
+    let BuffaValue::Message(m2) = &lines[2] else {
+        panic!("expected message");
+    };
+    assert_eq!(get_by_name(m2, "qty"), BuffaValue::I32(30));
+    assert!(!has_by_name(m2, "sku"));
 }
 
 #[test]
@@ -1449,9 +1478,8 @@ fn error_display_texts_are_stable() {
 #[test]
 fn dynamic_and_generated_any_round_trip_and_refusals() {
     let pool = acme_pool();
-    let mut ship = DynamicMessage::new(pool.get_message_by_name("acme.Shipping").unwrap());
-    ship.try_set_field_by_name("city", BuffaValue::String("Seattle".into()))
-        .unwrap();
+    let mut ship = new_msg(&pool, "acme.Shipping");
+    set_by_name(&mut ship, "city", BuffaValue::String("Seattle".into()));
     let packed = pack_dynamic_any(&ship);
     assert_eq!(packed.type_url, "type.googleapis.com/acme.Shipping");
     let unpacked = unpack_dynamic_any(&packed, &pool).unwrap();
@@ -1656,7 +1684,7 @@ fn resolution_takes_wildcards_and_ranges_from_path_elements() {
 fn reads_writes_removals_projection_and_overlap_refuse_inexact_paths() {
     use protoarc_rule::SubscriptKind;
     let pool = acme_pool();
-    let mut order = DynamicMessage::new(pool.get_message_by_name("acme.Order").unwrap());
+    let mut order = new_msg(&pool, "acme.Order");
     write_at_path(
         &mut order,
         &csteps("acme.Order", &[10]),
@@ -1713,10 +1741,11 @@ fn buffa_tree_get_and_fork_refuse_inexact_paths() {
     use protoarc_tree::{
         FieldDiff, FieldEdit, FieldValue, ProtoTree, TreeDesc, provisional_chunk_config,
     };
-    use protoarc_wire::{BuffaBackendError, BuffaTree};
+    use protoarc_wire::{BuffaBackendError, BuffaTree, ProtoSchema};
     let pool = acme_pool();
+    let order_idx = pool.message_index("acme.Order").unwrap();
     let tree = BuffaTree::new(
-        pool.get_message_by_name("acme.Order").unwrap(),
+        &ProtoSchema::new(Arc::clone(&pool), order_idx),
         TreeDesc::sha256(RedactionMode::None, provisional_chunk_config()),
     );
     let range = IndexRange {

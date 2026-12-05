@@ -26,10 +26,12 @@ struct ShapeSchemas {
 
 impl ShapeSchemas {
     fn for_message(full_name: &str) -> Self {
-        let buffa_desc = buffa_descriptor(full_name);
-        let compiled_schema = CompiledSchema::from_descriptor(&buffa_desc).unwrap();
+        let buffa_schema = buffa_descriptor(full_name);
+        let compiled_schema =
+            CompiledSchema::from_descriptor(buffa_schema.pool(), buffa_schema.descriptor())
+                .unwrap();
         Self {
-            buffa_schema: ProtoSchema(buffa_desc),
+            buffa_schema,
             compiled_schema,
             prost_desc: prost_descriptor(full_name),
         }

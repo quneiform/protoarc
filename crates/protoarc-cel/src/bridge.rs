@@ -1,17 +1,18 @@
-//! Runtime-descriptor CEL bridge over `buffa-reflect` and `cel-core` (no `prost`).
+//! Runtime-descriptor CEL bridge over `buffa-descriptor` and `cel-core` (no `prost`).
 //!
 //! [`BuffaProtoRegistry`] serves `cel-core` type resolution and message construction from a
-//! `buffa_reflect::DescriptorPool`; the conversion functions move values between
-//! `buffa_reflect::Value`, `cel_core::Value` and `cel.expr.Value`, and between
+//! `buffa_descriptor::DescriptorPool`; the conversion functions move values between
+//! `buffa_descriptor::Value`, `cel_core::Value` and `cel.expr.Value`, and between
 //! `cel.expr.CheckedExpr` and `cel_core::Ast`.
 
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use buffa_reflect::{
-    DescriptorPool, DynamicMessage, FieldDescriptor, Kind, MapKey, MessageDescriptor,
-    Value as BuffaValue,
+use buffa_descriptor::{
+    DescriptorPool, DynamicMessage, FieldDescriptor, FieldKind, MapKey, MapValue,
+    MessageDescriptor, MessageIndex, ReflectMessage, ReflectMessageMut, ScalarType, SingularKind,
+    Value as BuffaValue, ValueRef,
 };
 use buffa_types::google::protobuf::{
     Any as PbAny, Duration as PbDuration, NullValue, Timestamp as PbTimestamp,
@@ -32,44 +33,32 @@ use crate::CelError;
 use crate::arc_value::{ProtoArcMessageValue, protoarc_field_access, protoarc_has_field};
 use crate::expr as cel_pb;
 
-/// Target shape for converting `cel.expr.Value` / `cel_core::Value` into `buffa_reflect::Value`.
-#[derive(Clone, Debug)]
-pub enum BuffaFieldShape<'a> {
-    Singular(&'a Kind),
-    List(&'a Kind),
-    Map { key: &'a Kind, value: &'a Kind },
+/// Target shape for converting `cel.expr.Value` / `cel_core::Value` into `buffa_descriptor::Value`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuffaFieldShape {
+    Singular(SingularKind),
+    List(SingularKind),
+    Map {
+        key: ScalarType,
+        value: SingularKind,
+    },
 }
 
-impl<'a> BuffaFieldShape<'a> {
-    pub fn from_descriptor(
-        fd: &'a FieldDescriptor,
-        kind_slot: &'a mut Option<(Kind, Option<(Kind, Kind)>)>,
-    ) -> Self {
-        let base_kind = fd.kind();
-        if fd.is_map()
-            && let Kind::Message(entry_desc) = &base_kind
-            && let (Some(kf), Some(vf)) = (
-                entry_desc.get_field_by_number(1),
-                entry_desc.get_field_by_number(2),
-            )
-        {
-            *kind_slot = Some((base_kind, Some((kf.kind(), vf.kind()))));
-            let (_, map_kinds) = kind_slot.as_ref().expect("just set");
-            let (k, v) = map_kinds.as_ref().expect("just set");
-            return Self::Map { key: k, value: v };
-        }
-        let is_list = fd.is_list();
-        *kind_slot = Some((base_kind, None));
-        let (k, _) = kind_slot.as_ref().expect("just set");
-        if is_list {
-            Self::List(k)
-        } else {
-            Self::Singular(k)
+impl BuffaFieldShape {
+    pub fn from_descriptor(fd: &FieldDescriptor) -> Self {
+        Self::from_field_kind(fd.kind())
+    }
+
+    pub fn from_field_kind(kind: FieldKind) -> Self {
+        match kind {
+            FieldKind::Singular(sk) => Self::Singular(sk),
+            FieldKind::List(sk) => Self::List(sk),
+            FieldKind::Map { key, value } => Self::Map { key, value },
         }
     }
 }
 
-/// `cel_core::MessageValue` backed by `buffa_reflect::DynamicMessage`.
+/// `cel_core::MessageValue` backed by `buffa_descriptor::DynamicMessage`.
 #[derive(Clone, Debug)]
 pub struct BuffaMessageValue {
     pub msg: DynamicMessage,
@@ -78,7 +67,7 @@ pub struct BuffaMessageValue {
 
 impl BuffaMessageValue {
     pub fn new(msg: DynamicMessage) -> Self {
-        let full_name = msg.descriptor().full_name().to_string();
+        let full_name = msg.message_descriptor().full_name().to_string();
         Self { msg, full_name }
     }
 
@@ -112,62 +101,63 @@ impl MessageValue for BuffaMessageValue {
     }
 
     fn is_default(&self) -> Option<bool> {
-        Some(self.msg.is_empty())
+        let mut any_set = false;
+        self.msg.for_each_set(&mut |_, _| any_set = true);
+        Some(!any_set && self.msg.unknown_fields().is_empty())
     }
 }
 
-/// `cel_core::ProtoTypeResolver` and `cel_core::ProtoRegistry` over `buffa_reflect::DescriptorPool`.
+/// `cel_core::ProtoTypeResolver` and `cel_core::ProtoRegistry` over `buffa_descriptor::DescriptorPool`.
 #[derive(Clone, Debug)]
 pub struct BuffaProtoRegistry {
-    pool: DescriptorPool,
+    pool: Arc<DescriptorPool>,
 }
 
 impl BuffaProtoRegistry {
-    pub fn new(pool: DescriptorPool) -> Self {
+    pub fn new(pool: Arc<DescriptorPool>) -> Self {
         Self { pool }
     }
 
-    pub fn pool(&self) -> &DescriptorPool {
+    pub fn pool(&self) -> &Arc<DescriptorPool> {
         &self.pool
     }
 
-    fn kind_to_cel_type(&self, kind: &Kind) -> CelType {
+    fn scalar_to_cel_type(scalar: ScalarType) -> CelType {
+        match scalar {
+            ScalarType::Bool => CelType::Bool,
+            ScalarType::Int32
+            | ScalarType::Sint32
+            | ScalarType::Sfixed32
+            | ScalarType::Int64
+            | ScalarType::Sint64
+            | ScalarType::Sfixed64 => CelType::Int,
+            ScalarType::Uint32 | ScalarType::Fixed32 | ScalarType::Uint64 | ScalarType::Fixed64 => {
+                CelType::UInt
+            }
+            ScalarType::Float | ScalarType::Double => CelType::Double,
+            ScalarType::String => CelType::String,
+            ScalarType::Bytes => CelType::Bytes,
+        }
+    }
+
+    fn singular_kind_to_cel_type(&self, kind: SingularKind) -> CelType {
         match kind {
-            Kind::Bool => CelType::Bool,
-            Kind::Int32
-            | Kind::Sint32
-            | Kind::Sfixed32
-            | Kind::Int64
-            | Kind::Sint64
-            | Kind::Sfixed64 => CelType::Int,
-            Kind::Uint32 | Kind::Fixed32 | Kind::Uint64 | Kind::Fixed64 => CelType::UInt,
-            Kind::Float | Kind::Double => CelType::Double,
-            Kind::String => CelType::String,
-            Kind::Bytes => CelType::Bytes,
-            Kind::Message(m) => cel_core::proto_message_to_cel_type(m.full_name()),
-            Kind::Enum(_) => CelType::Int,
-            _ => CelType::Dyn,
+            SingularKind::Scalar(s) => Self::scalar_to_cel_type(s),
+            SingularKind::Message(idx) => {
+                cel_core::proto_message_to_cel_type(self.pool.message(idx).full_name())
+            }
+            SingularKind::Enum(_) => CelType::Int,
         }
     }
 
     fn field_to_cel_type(&self, fd: &FieldDescriptor) -> CelType {
-        if fd.is_map() {
-            if let Kind::Message(entry) = fd.kind()
-                && let (Some(kf), Some(vf)) =
-                    (entry.get_field_by_number(1), entry.get_field_by_number(2))
-            {
-                return CelType::map(
-                    self.kind_to_cel_type(&kf.kind()),
-                    self.kind_to_cel_type(&vf.kind()),
-                );
-            }
-            return CelType::map(CelType::Dyn, CelType::Dyn);
-        }
-        let base = self.kind_to_cel_type(&fd.kind());
-        if fd.is_list() {
-            CelType::list(base)
-        } else {
-            base
+        match fd.kind() {
+            FieldKind::Singular(sk) => self.singular_kind_to_cel_type(sk),
+            FieldKind::List(sk) => CelType::list(self.singular_kind_to_cel_type(sk)),
+            FieldKind::Map { key, value } => CelType::map(
+                Self::scalar_to_cel_type(key),
+                self.singular_kind_to_cel_type(value),
+            ),
         }
     }
 
@@ -191,100 +181,107 @@ impl BuffaProtoRegistry {
     ) -> Result<CelValue, CelError> {
         Ok(match full_name {
             "google.protobuf.Timestamp" => {
-                let seconds = msg
-                    .get_field_by_number(1)
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let nanos = msg
-                    .get_field_by_number(2)
-                    .and_then(|v| v.as_i32())
-                    .unwrap_or(0);
+                let seconds = match msg.field_by_number(1) {
+                    Some(BuffaValue::I64(s)) => *s,
+                    _ => 0,
+                };
+                let nanos = match msg.field_by_number(2) {
+                    Some(BuffaValue::I32(n)) => *n,
+                    _ => 0,
+                };
                 CelValue::timestamp(seconds, nanos)
             }
             "google.protobuf.Duration" => {
-                let seconds = msg
-                    .get_field_by_number(1)
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let nanos = msg
-                    .get_field_by_number(2)
-                    .and_then(|v| v.as_i32())
-                    .unwrap_or(0);
+                let seconds = match msg.field_by_number(1) {
+                    Some(BuffaValue::I64(s)) => *s,
+                    _ => 0,
+                };
+                let nanos = match msg.field_by_number(2) {
+                    Some(BuffaValue::I32(n)) => *n,
+                    _ => 0,
+                };
                 CelValue::duration(seconds, nanos)
             }
-            "google.protobuf.BoolValue" => CelValue::Bool(
-                msg.get_field_by_number(1)
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-            ),
-            "google.protobuf.Int32Value" => CelValue::Int(
-                msg.get_field_by_number(1)
-                    .and_then(|v| v.as_i32())
-                    .unwrap_or(0) as i64,
-            ),
-            "google.protobuf.Int64Value" => CelValue::Int(
-                msg.get_field_by_number(1)
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0),
-            ),
-            "google.protobuf.UInt32Value" => CelValue::UInt(
-                msg.get_field_by_number(1)
-                    .and_then(|v| v.as_u32())
-                    .unwrap_or(0) as u64,
-            ),
-            "google.protobuf.UInt64Value" => CelValue::UInt(
-                msg.get_field_by_number(1)
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0),
-            ),
-            "google.protobuf.FloatValue" => CelValue::Double(
-                msg.get_field_by_number(1)
-                    .and_then(|v| v.as_f32())
-                    .unwrap_or(0.0) as f64,
-            ),
-            "google.protobuf.DoubleValue" => CelValue::Double(
-                msg.get_field_by_number(1)
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
-            ),
+            "google.protobuf.BoolValue" => CelValue::Bool(matches!(
+                msg.field_by_number(1),
+                Some(BuffaValue::Bool(true))
+            )),
+            "google.protobuf.Int32Value" => CelValue::Int(match msg.field_by_number(1) {
+                Some(BuffaValue::I32(v)) => *v as i64,
+                _ => 0,
+            }),
+            "google.protobuf.Int64Value" => CelValue::Int(match msg.field_by_number(1) {
+                Some(BuffaValue::I64(v)) => *v,
+                _ => 0,
+            }),
+            "google.protobuf.UInt32Value" => CelValue::UInt(match msg.field_by_number(1) {
+                Some(BuffaValue::U32(v)) => *v as u64,
+                _ => 0,
+            }),
+            "google.protobuf.UInt64Value" => CelValue::UInt(match msg.field_by_number(1) {
+                Some(BuffaValue::U64(v)) => *v,
+                _ => 0,
+            }),
+            "google.protobuf.FloatValue" => CelValue::Double(match msg.field_by_number(1) {
+                Some(BuffaValue::F32(v)) => *v as f64,
+                _ => 0.0,
+            }),
+            "google.protobuf.DoubleValue" => CelValue::Double(match msg.field_by_number(1) {
+                Some(BuffaValue::F64(v)) => *v,
+                _ => 0.0,
+            }),
             "google.protobuf.StringValue" => CelValue::String(Arc::from(
-                msg.get_field_by_number(1)
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_default(),
+                match msg.field_by_number(1) {
+                    Some(BuffaValue::String(s)) => s.as_str(),
+                    _ => "",
+                },
             )),
             "google.protobuf.BytesValue" => CelValue::Bytes(Arc::from(
-                msg.get_field_by_number(1)
-                    .and_then(|v| v.as_bytes().map(|b| b.to_vec()))
-                    .unwrap_or_default(),
+                match msg.field_by_number(1) {
+                    Some(BuffaValue::Bytes(b)) => b.as_slice(),
+                    _ => &[],
+                },
             )),
             "google.protobuf.Any" => {
-                let type_url = msg
-                    .get_field_by_number(1)
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .ok_or_else(|| {
-                        CelError::Descriptor("google.protobuf.Any missing type_url field #1".into())
-                    })?;
-                let value = msg
-                    .get_field_by_number(2)
-                    .and_then(|v| v.as_bytes().map(|b| b.to_vec()))
-                    .ok_or_else(|| {
-                        CelError::Descriptor("google.protobuf.Any missing value field #2".into())
-                    })?;
+                let md = msg.message_descriptor();
+                let f1 = md.field(1).ok_or_else(|| {
+                    CelError::Descriptor("google.protobuf.Any missing type_url field #1".into())
+                })?;
+                let f2 = md.field(2).ok_or_else(|| {
+                    CelError::Descriptor("google.protobuf.Any missing value field #2".into())
+                })?;
+                let type_url = match msg.get(f1) {
+                    ValueRef::String(s) => s.to_owned(),
+                    _ => {
+                        return Err(CelError::Descriptor(
+                            "google.protobuf.Any missing type_url field #1".into(),
+                        ));
+                    }
+                };
+                let value = match msg.get(f2) {
+                    ValueRef::Bytes(b) => b.to_vec(),
+                    _ => {
+                        return Err(CelError::Descriptor(
+                            "google.protobuf.Any missing value field #2".into(),
+                        ));
+                    }
+                };
                 if type_url.is_empty() && value.is_empty() {
                     return Ok(CelValue::Message(Box::new(BuffaMessageValue::new(msg))));
                 }
                 let inner_name = strip_type_url_prefix(&type_url)?;
-                let inner_desc = self.pool.get_message_by_name(inner_name).ok_or_else(|| {
+                let inner_idx = self.pool.message_index(inner_name).ok_or_else(|| {
                     CelError::Descriptor(format!(
                         "unknown schema '{inner_name}' in google.protobuf.Any"
                     ))
                 })?;
                 let inner_msg =
-                    DynamicMessage::decode(inner_desc, value.as_slice()).map_err(|e| {
-                        CelError::Decode(format!(
-                            "failed to decode google.protobuf.Any payload '{inner_name}': {e}"
-                        ))
-                    })?;
+                    DynamicMessage::decode(Arc::clone(&self.pool), inner_idx, value.as_slice())
+                        .map_err(|e| {
+                            CelError::Decode(format!(
+                                "failed to decode google.protobuf.Any payload '{inner_name}': {e}"
+                            ))
+                        })?;
                 return self.wrap_wkt_or_dynamic(inner_msg, inner_name);
             }
             _ => CelValue::Message(Box::new(BuffaMessageValue::new(msg))),
@@ -294,13 +291,13 @@ impl BuffaProtoRegistry {
 
 impl ProtoTypeResolver for BuffaProtoRegistry {
     fn get_field_type(&self, message: &str, field: &str) -> Option<CelType> {
-        let msg = self.pool.get_message_by_name(message)?;
-        let fd = msg.get_field_by_name(field)?;
-        Some(self.field_to_cel_type(&fd))
+        let msg = self.pool.message_by_name(message)?;
+        let fd = msg.field_by_name(field)?;
+        Some(self.field_to_cel_type(fd))
     }
 
     fn has_message(&self, message: &str) -> bool {
-        self.pool.get_message_by_name(message).is_some()
+        self.pool.message_by_name(message).is_some()
     }
 
     fn is_extension(&self, _message: &str, _ext_name: &str) -> bool {
@@ -308,10 +305,8 @@ impl ProtoTypeResolver for BuffaProtoRegistry {
     }
 
     fn get_enum_value(&self, enum_name: &str, value_name: &str) -> Option<i32> {
-        let ed = self.pool.get_enum_by_name(enum_name)?;
-        ed.values()
-            .find(|v| v.name() == value_name)
-            .map(|v| v.number())
+        let ed = self.pool.enum_by_name(enum_name)?;
+        ed.value_by_name(value_name).map(|v| v.number())
     }
 
     fn resolve_qualified(&self, parts: &[&str], container: &str) -> Option<ResolvedProtoType> {
@@ -333,13 +328,13 @@ impl ProtoTypeResolver for BuffaProtoRegistry {
             Self::candidate_names(&joined, container)
         };
         for candidate in candidates {
-            if let Some(msg) = self.pool.get_message_by_name(&candidate) {
+            if let Some(msg) = self.pool.message_by_name(&candidate) {
                 return Some(ResolvedProtoType::Message {
                     name: msg.full_name().to_string(),
                     cel_type: cel_core::proto_message_to_cel_type(msg.full_name()),
                 });
             }
-            if let Some(ed) = self.pool.get_enum_by_name(&candidate) {
+            if let Some(ed) = self.pool.enum_by_name(&candidate) {
                 return Some(ResolvedProtoType::Enum {
                     name: ed.full_name().to_string(),
                     cel_type: CelType::enum_type(ed.full_name()),
@@ -367,17 +362,17 @@ impl ProtoTypeResolver for BuffaProtoRegistry {
         if let Some(stripped) = name.strip_prefix('.') {
             return self
                 .pool
-                .get_message_by_name(stripped)
+                .message_by_name(stripped)
                 .map(|m| m.full_name().to_string());
         }
         Self::candidate_names(name, container)
             .into_iter()
-            .find(|candidate| self.pool.get_message_by_name(candidate).is_some())
+            .find(|candidate| self.pool.message_by_name(candidate).is_some())
     }
 
     fn message_field_names(&self, message: &str) -> Option<Vec<String>> {
-        let msg = self.pool.get_message_by_name(message)?;
-        Some(msg.fields().map(|f| f.name().to_string()).collect())
+        let msg = self.pool.message_by_name(message)?;
+        Some(msg.fields().iter().map(|f| f.name().to_string()).collect())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -451,13 +446,14 @@ impl ProtoRegistry for BuffaProtoRegistry {
             _ => {}
         }
 
-        let Some(desc) = self.pool.get_message_by_name(type_name) else {
+        let Some(msg_idx) = self.pool.message_index(type_name) else {
             return CelValue::error(EvalError::new(
                 EvalErrorKind::InvalidArgument,
                 format!("unknown message type '{type_name}'"),
             ));
         };
-        let mut msg = DynamicMessage::new(desc.clone());
+        let desc = self.pool.message(msg_idx);
+        let mut msg = DynamicMessage::new(Arc::clone(&self.pool), msg_idx);
         for f in fields {
             let val = if f.optional {
                 match &f.value {
@@ -470,29 +466,34 @@ impl ProtoRegistry for BuffaProtoRegistry {
             } else {
                 f.value.clone()
             };
-            let Some(fd) = desc.get_field_by_name(&f.name) else {
+            let Some(fd) = desc.field_by_name(&f.name) else {
                 return CelValue::error(EvalError::new(
                     EvalErrorKind::FieldNotFound,
                     format!("unknown field '{}' on '{}'", f.name, type_name),
                 ));
             };
-            if matches!(val, CelValue::Null) && !fd.is_list() && !fd.is_map() {
-                match fd.kind() {
-                    Kind::Enum(ed) if ed.full_name() == "google.protobuf.NullValue" => {}
-                    Kind::Message(sub) if sub.full_name() != "google.protobuf.Value" => {
-                        if fd.containing_oneof().is_none() || msg.has_field(&fd) {
-                            msg.clear_field(&fd);
+            if matches!(val, CelValue::Null)
+                && let FieldKind::Singular(sk) = fd.kind()
+            {
+                match sk {
+                    SingularKind::Enum(eidx)
+                        if self.pool.enumeration(eidx).full_name()
+                            == "google.protobuf.NullValue" => {}
+                    SingularKind::Message(midx)
+                        if self.pool.message(midx).full_name() != "google.protobuf.Value" =>
+                    {
+                        if fd.oneof_index().is_none() || msg.has(fd) {
+                            msg.clear(fd);
                         }
                         continue;
                     }
                     _ => {}
                 }
             }
-            let mut slot = None;
-            let shape = BuffaFieldShape::from_descriptor(&fd, &mut slot);
+            let shape = BuffaFieldShape::from_descriptor(fd);
             match cel_to_buffa_value(&val, shape, &self.pool) {
                 Ok(bv) => {
-                    if let Err(e) = msg.try_set_field(&fd, bv) {
+                    if let Err(e) = msg.try_set(fd, bv) {
                         return CelValue::error(EvalError::new(
                             EvalErrorKind::TypeMismatch,
                             e.to_string(),
@@ -526,24 +527,22 @@ impl ProtoRegistry for BuffaProtoRegistry {
                 msg.type_name(),
             ));
         };
-        let desc = bm.msg.descriptor();
-        let Some(fd) = desc.get_field_by_name(field) else {
+        let desc = bm.msg.message_descriptor();
+        let Some(fd) = desc.field_by_name(field) else {
             return CelValue::error(EvalError::new(
                 EvalErrorKind::FieldNotFound,
                 format!("no such field '{}' on '{}'", field, desc.full_name()),
             ));
         };
 
-        let present = protoarc_wire::descriptor_path::dynamic_has_field(&bm.msg, &fd);
+        let present = protoarc_wire::descriptor_path::dynamic_has_field(&bm.msg, fd);
         if optional && !present {
             return CelValue::optional_none();
         }
         if !present
-            && let Kind::Message(sub) = fd.kind()
-            && !fd.is_list()
-            && !fd.is_map()
+            && let FieldKind::Singular(SingularKind::Message(sub_idx)) = fd.kind()
         {
-            let full = sub.full_name();
+            let full = bm.msg.pool().message(sub_idx).full_name();
             if full == "google.protobuf.Timestamp"
                 || full == "google.protobuf.Duration"
                 || full == "google.protobuf.Any"
@@ -557,8 +556,8 @@ impl ProtoRegistry for BuffaProtoRegistry {
             }
         }
 
-        let raw_val = bm.msg.get_field(&fd);
-        let cel_val = match buffa_value_to_cel(&raw_val, &fd, strong_enums, self) {
+        let raw_val = bm.msg.get(fd).to_owned();
+        let cel_val = match buffa_value_to_cel(&raw_val, fd, strong_enums, self) {
             Ok(v) => v,
             Err(e) => {
                 return CelValue::error(EvalError::new(
@@ -587,15 +586,15 @@ impl ProtoRegistry for BuffaProtoRegistry {
                 msg.type_name(),
             ));
         };
-        let desc = bm.msg.descriptor();
-        let Some(fd) = desc.get_field_by_name(field) else {
+        let desc = bm.msg.message_descriptor();
+        let Some(fd) = desc.field_by_name(field) else {
             return CelValue::error(EvalError::new(
                 EvalErrorKind::FieldNotFound,
                 format!("no such field '{}' on '{}'", field, desc.full_name()),
             ));
         };
         CelValue::Bool(protoarc_wire::descriptor_path::dynamic_has_field(
-            &bm.msg, &fd,
+            &bm.msg, fd,
         ))
     }
 
@@ -631,7 +630,7 @@ pub(crate) fn is_wrapper_type(full_name: &str) -> bool {
 
 fn buffa_singular_to_cel(
     val: &BuffaValue,
-    kind: &Kind,
+    kind: SingularKind,
     strong_enums: bool,
     reg: &BuffaProtoRegistry,
 ) -> Result<CelValue, CelError> {
@@ -644,15 +643,21 @@ fn buffa_singular_to_cel(
         BuffaValue::F32(v) => Ok(CelValue::Double(*v as f64)),
         BuffaValue::F64(v) => Ok(CelValue::Double(*v)),
         BuffaValue::String(s) => Ok(CelValue::String(Arc::from(s.as_str()))),
-        BuffaValue::Bytes(b) => Ok(CelValue::Bytes(Arc::from(b.as_ref()))),
+        BuffaValue::Bytes(b) => Ok(CelValue::Bytes(Arc::from(b.as_slice()))),
         BuffaValue::EnumNumber(n) => {
-            if strong_enums && let Kind::Enum(ed) = kind {
-                Ok(CelValue::Enum(CelEnumValue::new(ed.full_name(), *n)))
+            if strong_enums && let SingularKind::Enum(eidx) = kind {
+                Ok(CelValue::Enum(CelEnumValue::new(
+                    reg.pool.enumeration(eidx).full_name(),
+                    *n,
+                )))
             } else {
                 Ok(CelValue::Int(*n as i64))
             }
         }
-        BuffaValue::Message(m) => reg.wrap_wkt_or_dynamic(m.clone(), m.descriptor().full_name()),
+        BuffaValue::Message(m) => {
+            let full_name = m.message_descriptor().full_name().to_string();
+            reg.wrap_wkt_or_dynamic(m.clone(), &full_name)
+        }
         BuffaValue::List(_) | BuffaValue::Map(_) => Err(CelError::InvalidArgument(
             "nested aggregate value in protobuf field".into(),
         )),
@@ -665,33 +670,39 @@ pub fn buffa_value_to_cel(
     strong_enums: bool,
     reg: &BuffaProtoRegistry,
 ) -> Result<CelValue, CelError> {
+    buffa_value_with_field_kind_to_cel(val, fd.kind(), strong_enums, reg)
+}
+
+fn buffa_value_with_field_kind_to_cel(
+    val: &BuffaValue,
+    kind: FieldKind,
+    strong_enums: bool,
+    reg: &BuffaProtoRegistry,
+) -> Result<CelValue, CelError> {
     match val {
         BuffaValue::List(items) => {
-            let elem_kind = fd.kind();
+            let elem_kind = match kind {
+                FieldKind::List(sk) | FieldKind::Singular(sk) => sk,
+                FieldKind::Map { .. } => {
+                    return Err(CelError::Descriptor(
+                        "expected list or singular field kind for list value".into(),
+                    ));
+                }
+            };
             let elems = items
                 .iter()
-                .map(|item| buffa_singular_to_cel(item, &elem_kind, strong_enums, reg))
+                .map(|item| buffa_singular_to_cel(item, elem_kind, strong_enums, reg))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(CelValue::List(Arc::from(elems)))
         }
         BuffaValue::Map(map) => {
-            let Kind::Message(entry) = fd.kind() else {
+            let FieldKind::Map { value: val_kind, .. } = kind else {
                 return Err(CelError::Descriptor(format!(
-                    "map field '{}' missing entry descriptor",
-                    fd.full_name()
+                    "expected map field kind, got {kind:?}"
                 )));
             };
-            let val_kind = entry
-                .get_field_by_number(2)
-                .ok_or_else(|| {
-                    CelError::Descriptor(format!(
-                        "map entry '{}' missing value field #2",
-                        entry.full_name()
-                    ))
-                })?
-                .kind();
             let mut pairs = Vec::with_capacity(map.len());
-            for (k, v) in map {
+            for (k, v) in map.iter() {
                 let ck = match k {
                     MapKey::Bool(b) => CelMapKey::Bool(*b),
                     MapKey::I32(i) => CelMapKey::Int(*i as i64),
@@ -700,67 +711,34 @@ pub fn buffa_value_to_cel(
                     MapKey::U64(u) => CelMapKey::UInt(*u),
                     MapKey::String(s) => CelMapKey::String(Arc::from(s.as_str())),
                 };
-                let cv = buffa_singular_to_cel(v, &val_kind, strong_enums, reg)?;
+                let cv = buffa_singular_to_cel(v, val_kind, strong_enums, reg)?;
                 pairs.push((ck, cv));
             }
             Ok(CelValue::Map(Arc::new(CelValueMap::from_entries(pairs))))
         }
-        singular => buffa_singular_to_cel(singular, &fd.kind(), strong_enums, reg),
+        singular => {
+            let sk = match kind {
+                FieldKind::Singular(sk) | FieldKind::List(sk) => sk,
+                FieldKind::Map { .. } => {
+                    return Err(CelError::Descriptor(
+                        "expected singular field kind for singular value".into(),
+                    ));
+                }
+            };
+            buffa_singular_to_cel(singular, sk, strong_enums, reg)
+        }
     }
 }
 
-/// Convert a `buffa_reflect::Value` (singular or aggregate) directly to `cel_core::Value` using `Kind`.
+/// Convert a `buffa_descriptor::Value` (singular or aggregate) directly to `cel_core::Value`
+/// using `FieldKind`.
 pub fn buffa_value_with_kind_to_cel(
     val: &BuffaValue,
-    kind: &Kind,
-    pool: &DescriptorPool,
+    kind: FieldKind,
+    pool: &Arc<DescriptorPool>,
 ) -> Result<CelValue, CelError> {
-    let reg = BuffaProtoRegistry::new(pool.clone());
-    match val {
-        BuffaValue::List(items) => {
-            let elems = items
-                .iter()
-                .map(|item| buffa_singular_to_cel(item, kind, true, &reg))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(CelValue::List(Arc::from(elems)))
-        }
-        BuffaValue::Map(map) => {
-            let Kind::Message(entry) = kind else {
-                return Err(CelError::Descriptor(format!(
-                    "expected map entry message descriptor, got {kind:?}"
-                )));
-            };
-            if !entry.is_map_entry() {
-                return Err(CelError::Descriptor(format!(
-                    "message '{}' is not a map entry descriptor",
-                    entry.full_name()
-                )));
-            }
-            let val_kind = entry
-                .get_field_by_number(2)
-                .ok_or_else(|| {
-                    CelError::Descriptor(format!(
-                        "map entry '{}' missing value field #2",
-                        entry.full_name()
-                    ))
-                })?
-                .kind();
-            let mut pairs = Vec::with_capacity(map.len());
-            for (k, v) in map {
-                let ck = match k {
-                    MapKey::Bool(b) => CelMapKey::Bool(*b),
-                    MapKey::I32(i) => CelMapKey::Int(*i as i64),
-                    MapKey::I64(i) => CelMapKey::Int(*i),
-                    MapKey::U32(u) => CelMapKey::UInt(*u as u64),
-                    MapKey::U64(u) => CelMapKey::UInt(*u),
-                    MapKey::String(s) => CelMapKey::String(Arc::from(s.as_str())),
-                };
-                pairs.push((ck, buffa_singular_to_cel(v, &val_kind, true, &reg)?));
-            }
-            Ok(CelValue::Map(Arc::new(CelValueMap::from_entries(pairs))))
-        }
-        singular => buffa_singular_to_cel(singular, kind, true, &reg),
-    }
+    let reg = BuffaProtoRegistry::new(Arc::clone(pool));
+    buffa_value_with_field_kind_to_cel(val, kind, true, &reg)
 }
 
 /// Convert `cel.expr.CheckedExpr` (buffa struct) into `cel_core::Ast`.
@@ -837,12 +815,12 @@ pub fn ast_to_checked_expr(ast: &Ast) -> Result<cel_pb::CheckedExpr, CelError> {
 pub fn eval_checked_expr_detailed(
     checked: &cel_pb::CheckedExpr,
     vars: &[(&str, CelValue)],
-    pool: &DescriptorPool,
+    pool: &Arc<DescriptorPool>,
 ) -> Result<Result<CelValue, EvalError>, CelError> {
     let ast = checked_expr_to_ast(checked)?;
     let env = Env::with_standard_library()
         .with_all_extensions()
-        .with_proto_registry(Arc::new(BuffaProtoRegistry::new(pool.clone())));
+        .with_proto_registry(Arc::new(BuffaProtoRegistry::new(Arc::clone(pool))));
     let program = env
         .program(&ast)
         .map_err(|e| CelError::InvalidArgument(format!("CEL program setup failed: {e}")))?;
@@ -860,7 +838,7 @@ pub fn eval_checked_expr_detailed(
 pub fn eval_checked_expr(
     checked: &cel_pb::CheckedExpr,
     vars: &[(&str, CelValue)],
-    pool: &DescriptorPool,
+    pool: &Arc<DescriptorPool>,
 ) -> Result<CelValue, CelError> {
     match eval_checked_expr_detailed(checked, vars, pool)? {
         Ok(val) => Ok(val),
@@ -870,11 +848,30 @@ pub fn eval_checked_expr(
     }
 }
 
-/// Convert `cel.expr.Value` to `buffa_reflect::Value` matching `BuffaFieldShape`.
+fn set_field_by_number(
+    msg: &mut DynamicMessage,
+    number: u32,
+    val: BuffaValue,
+) -> Result<(), CelError> {
+    let pool = Arc::clone(msg.pool());
+    let fd = pool
+        .message(msg.message_index())
+        .field(number)
+        .ok_or_else(|| {
+            CelError::Descriptor(format!(
+                "message '{}' missing field #{number}",
+                msg.message_descriptor().full_name()
+            ))
+        })?;
+    msg.try_set(fd, val)
+        .map_err(|e| CelError::InvalidArgument(e.to_string()))
+}
+
+/// Convert `cel.expr.Value` to `buffa_descriptor::Value` matching `BuffaFieldShape`.
 pub fn proto_value_to_buffa(
     val: &cel_pb::Value,
-    shape: BuffaFieldShape<'_>,
-    pool: &DescriptorPool,
+    shape: BuffaFieldShape,
+    pool: &Arc<DescriptorPool>,
 ) -> Result<BuffaValue, CelError> {
     match shape {
         BuffaFieldShape::List(elem_kind) => {
@@ -895,7 +892,7 @@ pub fn proto_value_to_buffa(
                     "expected MapValue for map field".to_string(),
                 ));
             };
-            let mut out = HashMap::with_capacity(mv.entries.len());
+            let mut entries = Vec::with_capacity(mv.entries.len());
             for entry in &mv.entries {
                 let k_val = entry
                     .key
@@ -907,35 +904,41 @@ pub fn proto_value_to_buffa(
                     .ok_or_else(|| CelError::InvalidArgument("map entry missing value".into()))?;
                 let mk = proto_value_to_map_key(k_val, key)?;
                 let bv = proto_singular_to_buffa(v_val, value, pool)?;
-                out.insert(mk, bv);
+                entries.push((mk, bv));
             }
-            Ok(BuffaValue::Map(out))
+            Ok(BuffaValue::Map(MapValue::from_entries(entries)))
         }
         BuffaFieldShape::Singular(kind) => proto_singular_to_buffa(val, kind, pool),
     }
 }
 
-fn proto_value_to_map_key(val: &cel_pb::Value, key_kind: &Kind) -> Result<MapKey, CelError> {
+fn proto_value_to_map_key(val: &cel_pb::Value, key_kind: ScalarType) -> Result<MapKey, CelError> {
     let Some(kind) = &val.kind else {
         return Err(CelError::InvalidArgument("empty map key Value".into()));
     };
     match (kind, key_kind) {
-        (cel_pb::value::Kind::BoolValue(b), Kind::Bool) => Ok(MapKey::Bool(*b)),
-        (cel_pb::value::Kind::Int64Value(i), Kind::Int32 | Kind::Sint32 | Kind::Sfixed32) => {
+        (cel_pb::value::Kind::BoolValue(b), ScalarType::Bool) => Ok(MapKey::Bool(*b)),
+        (
+            cel_pb::value::Kind::Int64Value(i),
+            ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32,
+        ) => {
             let narrowed = i32::try_from(*i)
                 .map_err(|_| CelError::InvalidArgument(format!("i32 map key overflow: {i}")))?;
             Ok(MapKey::I32(narrowed))
         }
-        (cel_pb::value::Kind::Int64Value(i), Kind::Int64 | Kind::Sint64 | Kind::Sfixed64) => {
-            Ok(MapKey::I64(*i))
-        }
-        (cel_pb::value::Kind::Uint64Value(u), Kind::Uint32 | Kind::Fixed32) => {
+        (
+            cel_pb::value::Kind::Int64Value(i),
+            ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64,
+        ) => Ok(MapKey::I64(*i)),
+        (cel_pb::value::Kind::Uint64Value(u), ScalarType::Uint32 | ScalarType::Fixed32) => {
             let narrowed = u32::try_from(*u)
                 .map_err(|_| CelError::InvalidArgument(format!("u32 map key overflow: {u}")))?;
             Ok(MapKey::U32(narrowed))
         }
-        (cel_pb::value::Kind::Uint64Value(u), Kind::Uint64 | Kind::Fixed64) => Ok(MapKey::U64(*u)),
-        (cel_pb::value::Kind::StringValue(s), Kind::String) => Ok(MapKey::String(s.clone())),
+        (cel_pb::value::Kind::Uint64Value(u), ScalarType::Uint64 | ScalarType::Fixed64) => {
+            Ok(MapKey::U64(*u))
+        }
+        (cel_pb::value::Kind::StringValue(s), ScalarType::String) => Ok(MapKey::String(s.clone())),
         _ => Err(CelError::InvalidArgument(format!(
             "map key value does not match expected kind {key_kind:?}"
         ))),
@@ -943,50 +946,65 @@ fn proto_value_to_map_key(val: &cel_pb::Value, key_kind: &Kind) -> Result<MapKey
 }
 
 fn build_wrapper_message(
-    desc: &MessageDescriptor,
-    pool: &DescriptorPool,
+    msg_idx: MessageIndex,
+    pool: &Arc<DescriptorPool>,
     inner: BuffaValue,
 ) -> Result<BuffaValue, CelError> {
-    let mut msg = DynamicMessage::new(
-        pool.get_message_by_name(desc.full_name())
-            .unwrap_or_else(|| desc.clone()),
-    );
-    msg.try_set_field_by_number(1, inner)
-        .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
+    let mut msg = DynamicMessage::new(Arc::clone(pool), msg_idx);
+    set_field_by_number(&mut msg, 1, inner)?;
     Ok(BuffaValue::Message(msg))
 }
 
 fn proto_singular_to_buffa(
     val: &cel_pb::Value,
-    target_kind: &Kind,
-    pool: &DescriptorPool,
+    target_kind: SingularKind,
+    pool: &Arc<DescriptorPool>,
 ) -> Result<BuffaValue, CelError> {
     let Some(kind) = &val.kind else {
         return Err(CelError::InvalidArgument("Value.kind must be set".into()));
     };
     match (kind, target_kind) {
-        (cel_pb::value::Kind::BoolValue(b), Kind::Bool) => Ok(BuffaValue::Bool(*b)),
-        (cel_pb::value::Kind::Int64Value(i), Kind::Int32 | Kind::Sint32 | Kind::Sfixed32) => {
+        (cel_pb::value::Kind::BoolValue(b), SingularKind::Scalar(ScalarType::Bool)) => {
+            Ok(BuffaValue::Bool(*b))
+        }
+        (
+            cel_pb::value::Kind::Int64Value(i),
+            SingularKind::Scalar(ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32),
+        ) => {
             let narrowed = i32::try_from(*i)
                 .map_err(|_| CelError::InvalidArgument(format!("i32 overflow: {i}")))?;
             Ok(BuffaValue::I32(narrowed))
         }
-        (cel_pb::value::Kind::Int64Value(i), Kind::Int64 | Kind::Sint64 | Kind::Sfixed64) => {
-            Ok(BuffaValue::I64(*i))
-        }
-        (cel_pb::value::Kind::Uint64Value(u), Kind::Uint32 | Kind::Fixed32) => {
+        (
+            cel_pb::value::Kind::Int64Value(i),
+            SingularKind::Scalar(ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64),
+        ) => Ok(BuffaValue::I64(*i)),
+        (
+            cel_pb::value::Kind::Uint64Value(u),
+            SingularKind::Scalar(ScalarType::Uint32 | ScalarType::Fixed32),
+        ) => {
             let narrowed = u32::try_from(*u)
                 .map_err(|_| CelError::InvalidArgument(format!("u32 overflow: {u}")))?;
             Ok(BuffaValue::U32(narrowed))
         }
-        (cel_pb::value::Kind::Uint64Value(u), Kind::Uint64 | Kind::Fixed64) => {
-            Ok(BuffaValue::U64(*u))
+        (
+            cel_pb::value::Kind::Uint64Value(u),
+            SingularKind::Scalar(ScalarType::Uint64 | ScalarType::Fixed64),
+        ) => Ok(BuffaValue::U64(*u)),
+        (cel_pb::value::Kind::DoubleValue(d), SingularKind::Scalar(ScalarType::Float)) => {
+            Ok(BuffaValue::F32(*d as f32))
         }
-        (cel_pb::value::Kind::DoubleValue(d), Kind::Float) => Ok(BuffaValue::F32(*d as f32)),
-        (cel_pb::value::Kind::DoubleValue(d), Kind::Double) => Ok(BuffaValue::F64(*d)),
-        (cel_pb::value::Kind::StringValue(s), Kind::String) => Ok(BuffaValue::String(s.clone())),
-        (cel_pb::value::Kind::BytesValue(b), Kind::Bytes) => Ok(BuffaValue::Bytes(b.clone())),
-        (cel_pb::value::Kind::EnumValue(ev), Kind::Enum(ed)) => {
+        (cel_pb::value::Kind::DoubleValue(d), SingularKind::Scalar(ScalarType::Double)) => {
+            Ok(BuffaValue::F64(*d))
+        }
+        (cel_pb::value::Kind::StringValue(s), SingularKind::Scalar(ScalarType::String)) => {
+            Ok(BuffaValue::String(s.clone()))
+        }
+        (cel_pb::value::Kind::BytesValue(b), SingularKind::Scalar(ScalarType::Bytes)) => {
+            Ok(BuffaValue::Bytes(b.to_vec()))
+        }
+        (cel_pb::value::Kind::EnumValue(ev), SingularKind::Enum(eidx)) => {
+            let ed = pool.enumeration(eidx);
             if !ev.r#type.is_empty() && ev.r#type != ed.full_name() {
                 return Err(CelError::InvalidArgument(format!(
                     "enum type mismatch: expected '{}', got '{}'",
@@ -996,78 +1014,74 @@ fn proto_singular_to_buffa(
             }
             Ok(BuffaValue::EnumNumber(ev.value))
         }
-        (cel_pb::value::Kind::Int64Value(i), Kind::Enum(_)) => {
+        (cel_pb::value::Kind::Int64Value(i), SingularKind::Enum(_)) => {
             let n = i32::try_from(*i)
                 .map_err(|_| CelError::InvalidArgument(format!("enum i32 overflow: {i}")))?;
             Ok(BuffaValue::EnumNumber(n))
         }
-        (cel_pb::value::Kind::NullValue(_), Kind::Enum(ed))
-            if ed.full_name() == "google.protobuf.NullValue" =>
+        (cel_pb::value::Kind::NullValue(_), SingularKind::Enum(eidx))
+            if pool.enumeration(eidx).full_name() == "google.protobuf.NullValue" =>
         {
             Ok(BuffaValue::EnumNumber(0))
         }
         (cel_pb::value::Kind::NullValue(_), _) => Err(CelError::InvalidArgument(
             "cannot set null into non-null field; remove the field to clear it".to_string(),
         )),
-        (cel_pb::value::Kind::BoolValue(b), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.BoolValue" =>
+        (cel_pb::value::Kind::BoolValue(b), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.BoolValue" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::Bool(*b))
+            build_wrapper_message(midx, pool, BuffaValue::Bool(*b))
         }
-        (cel_pb::value::Kind::Int64Value(i), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.Int32Value" =>
+        (cel_pb::value::Kind::Int64Value(i), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.Int32Value" =>
         {
             let n = i32::try_from(*i)
                 .map_err(|_| CelError::InvalidArgument(format!("i32 overflow: {i}")))?;
-            build_wrapper_message(desc, pool, BuffaValue::I32(n))
+            build_wrapper_message(midx, pool, BuffaValue::I32(n))
         }
-        (cel_pb::value::Kind::Int64Value(i), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.Int64Value" =>
+        (cel_pb::value::Kind::Int64Value(i), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.Int64Value" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::I64(*i))
+            build_wrapper_message(midx, pool, BuffaValue::I64(*i))
         }
-        (cel_pb::value::Kind::Uint64Value(u), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.UInt32Value" =>
+        (cel_pb::value::Kind::Uint64Value(u), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.UInt32Value" =>
         {
             let n = u32::try_from(*u)
                 .map_err(|_| CelError::InvalidArgument(format!("u32 overflow: {u}")))?;
-            build_wrapper_message(desc, pool, BuffaValue::U32(n))
+            build_wrapper_message(midx, pool, BuffaValue::U32(n))
         }
-        (cel_pb::value::Kind::Uint64Value(u), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.UInt64Value" =>
+        (cel_pb::value::Kind::Uint64Value(u), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.UInt64Value" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::U64(*u))
+            build_wrapper_message(midx, pool, BuffaValue::U64(*u))
         }
-        (cel_pb::value::Kind::DoubleValue(d), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.FloatValue" =>
+        (cel_pb::value::Kind::DoubleValue(d), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.FloatValue" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::F32(*d as f32))
+            build_wrapper_message(midx, pool, BuffaValue::F32(*d as f32))
         }
-        (cel_pb::value::Kind::DoubleValue(d), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.DoubleValue" =>
+        (cel_pb::value::Kind::DoubleValue(d), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.DoubleValue" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::F64(*d))
+            build_wrapper_message(midx, pool, BuffaValue::F64(*d))
         }
-        (cel_pb::value::Kind::StringValue(s), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.StringValue" =>
+        (cel_pb::value::Kind::StringValue(s), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.StringValue" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::String(s.clone()))
+            build_wrapper_message(midx, pool, BuffaValue::String(s.clone()))
         }
-        (cel_pb::value::Kind::BytesValue(b), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.BytesValue" =>
+        (cel_pb::value::Kind::BytesValue(b), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.BytesValue" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::Bytes(b.clone()))
+            build_wrapper_message(midx, pool, BuffaValue::Bytes(b.to_vec()))
         }
-        (cel_pb::value::Kind::ObjectValue(any), Kind::Message(desc)) => {
+        (cel_pb::value::Kind::ObjectValue(any), SingularKind::Message(midx)) => {
+            let desc = pool.message(midx);
             if desc.full_name() == "google.protobuf.Any" {
-                let mut msg = DynamicMessage::new(desc.clone());
-                msg.try_set_field_by_number(1, BuffaValue::String(any.type_url.clone()))
-                    .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
-                msg.try_set_field_by_number(
-                    2,
-                    BuffaValue::Bytes(bytes::Bytes::copy_from_slice(&any.value)),
-                )
-                .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
+                let mut msg = DynamicMessage::new(Arc::clone(pool), midx);
+                set_field_by_number(&mut msg, 1, BuffaValue::String(any.type_url.clone()))?;
+                set_field_by_number(&mut msg, 2, BuffaValue::Bytes(any.value.to_vec()))?;
                 return Ok(BuffaValue::Message(msg));
             }
             let inner_name = strip_type_url_prefix(&any.type_url)?;
@@ -1077,12 +1091,11 @@ fn proto_singular_to_buffa(
                     desc.full_name()
                 )));
             }
-            let target_desc = pool
-                .get_message_by_name(inner_name)
-                .unwrap_or_else(|| desc.clone());
-            let decoded = DynamicMessage::decode(target_desc, any.value.as_ref()).map_err(|e| {
-                CelError::InvalidArgument(format!("failed to decode '{inner_name}': {e}"))
-            })?;
+            let target_idx = pool.message_index(inner_name).unwrap_or(midx);
+            let decoded = DynamicMessage::decode(Arc::clone(pool), target_idx, any.value.as_ref())
+                .map_err(|e| {
+                    CelError::InvalidArgument(format!("failed to decode '{inner_name}': {e}"))
+                })?;
             Ok(BuffaValue::Message(decoded))
         }
         _ => Err(CelError::InvalidArgument(format!(
@@ -1091,11 +1104,11 @@ fn proto_singular_to_buffa(
     }
 }
 
-/// Convert `cel_core::Value` to `buffa_reflect::Value` matching `BuffaFieldShape`.
+/// Convert `cel_core::Value` to `buffa_descriptor::Value` matching `BuffaFieldShape`.
 pub fn cel_to_buffa_value(
     val: &CelValue,
-    shape: BuffaFieldShape<'_>,
-    pool: &DescriptorPool,
+    shape: BuffaFieldShape,
+    pool: &Arc<DescriptorPool>,
 ) -> Result<BuffaValue, CelError> {
     match shape {
         BuffaFieldShape::List(elem_kind) => {
@@ -1118,34 +1131,36 @@ pub fn cel_to_buffa_value(
                     val.cel_type().display_name()
                 )));
             };
-            let mut out = HashMap::with_capacity(map.len());
+            let mut entries = Vec::with_capacity(map.len());
             for (k, v) in map.iter() {
                 let mk = cel_map_key_to_buffa(k, key)?;
                 let bv = cel_singular_to_buffa(v, value, pool)?;
-                out.insert(mk, bv);
+                entries.push((mk, bv));
             }
-            Ok(BuffaValue::Map(out))
+            Ok(BuffaValue::Map(MapValue::from_entries(entries)))
         }
         BuffaFieldShape::Singular(kind) => cel_singular_to_buffa(val, kind, pool),
     }
 }
 
-fn cel_map_key_to_buffa(key: &CelMapKey, expected: &Kind) -> Result<MapKey, CelError> {
+fn cel_map_key_to_buffa(key: &CelMapKey, expected: ScalarType) -> Result<MapKey, CelError> {
     match (key, expected) {
-        (CelMapKey::Bool(b), Kind::Bool) => Ok(MapKey::Bool(*b)),
-        (CelMapKey::Int(i), Kind::Int32 | Kind::Sint32 | Kind::Sfixed32) => {
+        (CelMapKey::Bool(b), ScalarType::Bool) => Ok(MapKey::Bool(*b)),
+        (CelMapKey::Int(i), ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32) => {
             let narrowed = i32::try_from(*i)
                 .map_err(|_| CelError::InvalidArgument(format!("i32 map key overflow: {i}")))?;
             Ok(MapKey::I32(narrowed))
         }
-        (CelMapKey::Int(i), Kind::Int64 | Kind::Sint64 | Kind::Sfixed64) => Ok(MapKey::I64(*i)),
-        (CelMapKey::UInt(u), Kind::Uint32 | Kind::Fixed32) => {
+        (CelMapKey::Int(i), ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64) => {
+            Ok(MapKey::I64(*i))
+        }
+        (CelMapKey::UInt(u), ScalarType::Uint32 | ScalarType::Fixed32) => {
             let narrowed = u32::try_from(*u)
                 .map_err(|_| CelError::InvalidArgument(format!("u32 map key overflow: {u}")))?;
             Ok(MapKey::U32(narrowed))
         }
-        (CelMapKey::UInt(u), Kind::Uint64 | Kind::Fixed64) => Ok(MapKey::U64(*u)),
-        (CelMapKey::String(s), Kind::String) => Ok(MapKey::String(s.to_string())),
+        (CelMapKey::UInt(u), ScalarType::Uint64 | ScalarType::Fixed64) => Ok(MapKey::U64(*u)),
+        (CelMapKey::String(s), ScalarType::String) => Ok(MapKey::String(s.to_string())),
         _ => Err(CelError::InvalidArgument(format!(
             "CEL map key {key:?} incompatible with {expected:?}"
         ))),
@@ -1154,30 +1169,47 @@ fn cel_map_key_to_buffa(key: &CelMapKey, expected: &Kind) -> Result<MapKey, CelE
 
 fn cel_singular_to_buffa(
     val: &CelValue,
-    target_kind: &Kind,
-    pool: &DescriptorPool,
+    target_kind: SingularKind,
+    pool: &Arc<DescriptorPool>,
 ) -> Result<BuffaValue, CelError> {
     match (val, target_kind) {
-        (CelValue::Bool(b), Kind::Bool) => Ok(BuffaValue::Bool(*b)),
-        (CelValue::Int(i), Kind::Int32 | Kind::Sint32 | Kind::Sfixed32) => {
+        (CelValue::Bool(b), SingularKind::Scalar(ScalarType::Bool)) => Ok(BuffaValue::Bool(*b)),
+        (
+            CelValue::Int(i),
+            SingularKind::Scalar(ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32),
+        ) => {
             let n = i32::try_from(*i)
                 .map_err(|_| CelError::InvalidArgument(format!("i32 overflow: {i}")))?;
             Ok(BuffaValue::I32(n))
         }
-        (CelValue::Int(i), Kind::Int64 | Kind::Sint64 | Kind::Sfixed64) => Ok(BuffaValue::I64(*i)),
-        (CelValue::UInt(u), Kind::Uint32 | Kind::Fixed32) => {
+        (
+            CelValue::Int(i),
+            SingularKind::Scalar(ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64),
+        ) => Ok(BuffaValue::I64(*i)),
+        (
+            CelValue::UInt(u),
+            SingularKind::Scalar(ScalarType::Uint32 | ScalarType::Fixed32),
+        ) => {
             let n = u32::try_from(*u)
                 .map_err(|_| CelError::InvalidArgument(format!("u32 overflow: {u}")))?;
             Ok(BuffaValue::U32(n))
         }
-        (CelValue::UInt(u), Kind::Uint64 | Kind::Fixed64) => Ok(BuffaValue::U64(*u)),
-        (CelValue::Double(d), Kind::Float) => Ok(BuffaValue::F32(*d as f32)),
-        (CelValue::Double(d), Kind::Double) => Ok(BuffaValue::F64(*d)),
-        (CelValue::String(s), Kind::String) => Ok(BuffaValue::String(s.to_string())),
-        (CelValue::Bytes(b), Kind::Bytes) => {
-            Ok(BuffaValue::Bytes(bytes::Bytes::copy_from_slice(b)))
+        (
+            CelValue::UInt(u),
+            SingularKind::Scalar(ScalarType::Uint64 | ScalarType::Fixed64),
+        ) => Ok(BuffaValue::U64(*u)),
+        (CelValue::Double(d), SingularKind::Scalar(ScalarType::Float)) => {
+            Ok(BuffaValue::F32(*d as f32))
         }
-        (CelValue::Enum(ev), Kind::Enum(ed)) => {
+        (CelValue::Double(d), SingularKind::Scalar(ScalarType::Double)) => Ok(BuffaValue::F64(*d)),
+        (CelValue::String(s), SingularKind::Scalar(ScalarType::String)) => {
+            Ok(BuffaValue::String(s.to_string()))
+        }
+        (CelValue::Bytes(b), SingularKind::Scalar(ScalarType::Bytes)) => {
+            Ok(BuffaValue::Bytes(b.to_vec()))
+        }
+        (CelValue::Enum(ev), SingularKind::Enum(eidx)) => {
+            let ed = pool.enumeration(eidx);
             if ev.type_name.as_ref() != ed.full_name() {
                 return Err(CelError::InvalidArgument(format!(
                     "enum type mismatch: expected '{}', got '{}'",
@@ -1187,27 +1219,26 @@ fn cel_singular_to_buffa(
             }
             Ok(BuffaValue::EnumNumber(ev.value))
         }
-        (CelValue::Int(i), Kind::Enum(_)) => {
+        (CelValue::Int(i), SingularKind::Enum(_)) => {
             let n = i32::try_from(*i)
                 .map_err(|_| CelError::InvalidArgument(format!("enum i32 overflow: {i}")))?;
             Ok(BuffaValue::EnumNumber(n))
         }
-        (CelValue::Message(m), Kind::Message(desc)) => {
+        (CelValue::Message(m), SingularKind::Message(midx)) => {
+            let desc = pool.message(midx);
             if let Some(bm) = m.as_any().downcast_ref::<BuffaMessageValue>() {
                 if desc.full_name() == "google.protobuf.Any" {
                     let any = PbAny {
-                        type_url: canonical_type_url(bm.msg.descriptor().full_name()),
+                        type_url: canonical_type_url(bm.msg.message_descriptor().full_name()),
                         value: bm.msg.encode_to_vec().into(),
                         ..Default::default()
                     };
-                    let mut out = DynamicMessage::new(desc.clone());
-                    out.try_set_field_by_number(1, BuffaValue::String(any.type_url))
-                        .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
-                    out.try_set_field_by_number(2, BuffaValue::Bytes(any.value))
-                        .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
+                    let mut out = DynamicMessage::new(Arc::clone(pool), midx);
+                    set_field_by_number(&mut out, 1, BuffaValue::String(any.type_url))?;
+                    set_field_by_number(&mut out, 2, BuffaValue::Bytes(any.value.to_vec()))?;
                     return Ok(BuffaValue::Message(out));
                 }
-                if bm.msg.descriptor().full_name() == desc.full_name() {
+                if bm.msg.message_descriptor().full_name() == desc.full_name() {
                     return Ok(BuffaValue::Message(bm.msg.clone()));
                 }
             }
@@ -1217,86 +1248,80 @@ fn cel_singular_to_buffa(
                 desc.full_name()
             )))
         }
-        (CelValue::Timestamp(ts), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.Timestamp" =>
+        (CelValue::Timestamp(ts), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.Timestamp" =>
         {
-            let mut msg = DynamicMessage::new(
-                pool.get_message_by_name("google.protobuf.Timestamp")
-                    .unwrap_or_else(|| desc.clone()),
-            );
-            msg.try_set_field_by_number(1, BuffaValue::I64(ts.seconds))
-                .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
-            msg.try_set_field_by_number(2, BuffaValue::I32(ts.nanos))
-                .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
+            let target_idx = pool
+                .message_index("google.protobuf.Timestamp")
+                .unwrap_or(midx);
+            let mut msg = DynamicMessage::new(Arc::clone(pool), target_idx);
+            set_field_by_number(&mut msg, 1, BuffaValue::I64(ts.seconds))?;
+            set_field_by_number(&mut msg, 2, BuffaValue::I32(ts.nanos))?;
             Ok(BuffaValue::Message(msg))
         }
-        (CelValue::Duration(d), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.Duration" =>
+        (CelValue::Duration(d), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.Duration" =>
         {
-            let mut msg = DynamicMessage::new(
-                pool.get_message_by_name("google.protobuf.Duration")
-                    .unwrap_or_else(|| desc.clone()),
-            );
-            msg.try_set_field_by_number(1, BuffaValue::I64(d.seconds))
-                .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
-            msg.try_set_field_by_number(2, BuffaValue::I32(d.nanos))
-                .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
+            let target_idx = pool
+                .message_index("google.protobuf.Duration")
+                .unwrap_or(midx);
+            let mut msg = DynamicMessage::new(Arc::clone(pool), target_idx);
+            set_field_by_number(&mut msg, 1, BuffaValue::I64(d.seconds))?;
+            set_field_by_number(&mut msg, 2, BuffaValue::I32(d.nanos))?;
             Ok(BuffaValue::Message(msg))
         }
-        (CelValue::Bool(b), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.BoolValue" =>
+        (CelValue::Bool(b), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.BoolValue" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::Bool(*b))
+            build_wrapper_message(midx, pool, BuffaValue::Bool(*b))
         }
-        (CelValue::Int(i), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.Int32Value" =>
+        (CelValue::Int(i), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.Int32Value" =>
         {
             let n = i32::try_from(*i)
                 .map_err(|_| CelError::InvalidArgument(format!("i32 overflow: {i}")))?;
-            build_wrapper_message(desc, pool, BuffaValue::I32(n))
+            build_wrapper_message(midx, pool, BuffaValue::I32(n))
         }
-        (CelValue::Int(i), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.Int64Value" =>
+        (CelValue::Int(i), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.Int64Value" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::I64(*i))
+            build_wrapper_message(midx, pool, BuffaValue::I64(*i))
         }
-        (CelValue::UInt(u), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.UInt32Value" =>
+        (CelValue::UInt(u), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.UInt32Value" =>
         {
             let n = u32::try_from(*u)
                 .map_err(|_| CelError::InvalidArgument(format!("u32 overflow: {u}")))?;
-            build_wrapper_message(desc, pool, BuffaValue::U32(n))
+            build_wrapper_message(midx, pool, BuffaValue::U32(n))
         }
-        (CelValue::UInt(u), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.UInt64Value" =>
+        (CelValue::UInt(u), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.UInt64Value" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::U64(*u))
+            build_wrapper_message(midx, pool, BuffaValue::U64(*u))
         }
-        (CelValue::Double(d), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.FloatValue" =>
+        (CelValue::Double(d), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.FloatValue" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::F32(*d as f32))
+            build_wrapper_message(midx, pool, BuffaValue::F32(*d as f32))
         }
-        (CelValue::Double(d), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.DoubleValue" =>
+        (CelValue::Double(d), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.DoubleValue" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::F64(*d))
+            build_wrapper_message(midx, pool, BuffaValue::F64(*d))
         }
-        (CelValue::String(s), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.StringValue" =>
+        (CelValue::String(s), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.StringValue" =>
         {
-            build_wrapper_message(desc, pool, BuffaValue::String(s.to_string()))
+            build_wrapper_message(midx, pool, BuffaValue::String(s.to_string()))
         }
-        (CelValue::Bytes(b), Kind::Message(desc))
-            if desc.full_name() == "google.protobuf.BytesValue" =>
+        (CelValue::Bytes(b), SingularKind::Message(midx))
+            if pool.message(midx).full_name() == "google.protobuf.BytesValue" =>
         {
-            build_wrapper_message(
-                desc,
-                pool,
-                BuffaValue::Bytes(bytes::Bytes::copy_from_slice(b)),
-            )
+            build_wrapper_message(midx, pool, BuffaValue::Bytes(b.to_vec()))
         }
-        (CelValue::Null, Kind::Enum(ed)) if ed.full_name() == "google.protobuf.NullValue" => {
+        (CelValue::Null, SingularKind::Enum(eidx))
+            if pool.enumeration(eidx).full_name() == "google.protobuf.NullValue" =>
+        {
             Ok(BuffaValue::EnumNumber(0))
         }
         (CelValue::Null, _) => Err(CelError::InvalidArgument(
@@ -2043,30 +2068,28 @@ fn cel_type_to_proto(t: &CelType) -> cel_pb::Type {
 
 /// Convert `PbTimestamp` / `PbDuration` helper (exposed for tests).
 pub fn timestamp_to_dynamic(
-    desc: MessageDescriptor,
+    pool: Arc<DescriptorPool>,
+    msg_idx: MessageIndex,
     ts: &PbTimestamp,
 ) -> Result<DynamicMessage, CelError> {
-    let mut msg = DynamicMessage::new(desc);
-    msg.try_set_field_by_number(1, BuffaValue::I64(ts.seconds))
-        .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
-    msg.try_set_field_by_number(2, BuffaValue::I32(ts.nanos))
-        .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
+    let mut msg = DynamicMessage::new(pool, msg_idx);
+    set_field_by_number(&mut msg, 1, BuffaValue::I64(ts.seconds))?;
+    set_field_by_number(&mut msg, 2, BuffaValue::I32(ts.nanos))?;
     Ok(msg)
 }
 
 pub fn duration_to_dynamic(
-    desc: MessageDescriptor,
+    pool: Arc<DescriptorPool>,
+    msg_idx: MessageIndex,
     d: &PbDuration,
 ) -> Result<DynamicMessage, CelError> {
-    let mut msg = DynamicMessage::new(desc);
-    msg.try_set_field_by_number(1, BuffaValue::I64(d.seconds))
-        .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
-    msg.try_set_field_by_number(2, BuffaValue::I32(d.nanos))
-        .map_err(|e| CelError::InvalidArgument(e.to_string()))?;
+    let mut msg = DynamicMessage::new(pool, msg_idx);
+    set_field_by_number(&mut msg, 1, BuffaValue::I64(d.seconds))?;
+    set_field_by_number(&mut msg, 2, BuffaValue::I32(d.nanos))?;
     Ok(msg)
 }
 
-/// Convert a `cel.expr.Value` into a `buffa_reflect::Value` for the terminal target of `path`
+/// Convert a `cel.expr.Value` into a `buffa_descriptor::Value` for the terminal target of `path`
 /// under `root_desc`: an element or map value when the last step carries a subscript, the
 /// whole (singular, repeated or map) field otherwise.
 ///
@@ -2077,18 +2100,9 @@ pub fn decode_value_at_path(
     root_desc: &MessageDescriptor,
     path: &CanonicalFieldPath,
     val: &cel_pb::Value,
-    pool: &DescriptorPool,
+    pool: &Arc<DescriptorPool>,
 ) -> Result<BuffaValue, CelError> {
-    let (fd, _map_entry, kind) = terminal_field_shape(root_desc, path)?;
-    let last_sub = &path
-        .steps
-        .last()
-        .ok_or_else(|| CelError::InvalidArgument("empty FieldPath".into()))?
-        .subscript;
-    let mut slot = None;
-    let shape = match last_sub {
-        Some(_) => BuffaFieldShape::Singular(&kind),
-        None => BuffaFieldShape::from_descriptor(&fd, &mut slot),
-    };
+    let (_fd, kind) = terminal_field_shape(pool, root_desc, path)?;
+    let shape = BuffaFieldShape::from_field_kind(kind);
     proto_value_to_buffa(val, shape, pool)
 }

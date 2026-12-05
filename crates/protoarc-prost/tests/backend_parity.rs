@@ -11,10 +11,10 @@ use protoarc_tree::{
     ProtoArc, ProtoNode, ProtoTree, ProvableTree, RootedTree, Scalar, Sha256Alg, ShardedBlockStore,
     StoreBackedTree, TreeHash, ValueView, WireCodec, verify_proof,
 };
-use protoarc_wire::{BuffaTree, ProtoSchema};
+use protoarc_wire::BuffaTree;
 
 use common::{
-    TypedSnapshot, buffa_snapshot_descriptor, prost_snapshot_descriptor, sample_snapshot,
+    TypedSnapshot, buffa_snapshot_schema, prost_snapshot_descriptor, sample_snapshot,
 };
 
 fn path_height() -> FieldPath {
@@ -151,8 +151,7 @@ fn all_five_backends_produce_identical_roots_and_semantics() {
     let typed = sample_snapshot(8, 12, 256);
     let wire_bytes = typed.encode_to_vec();
 
-    let buffa_desc = buffa_snapshot_descriptor();
-    let buffa_schema = ProtoSchema(buffa_desc.clone());
+    let buffa_schema = buffa_snapshot_schema();
     let prost_desc = prost_snapshot_descriptor();
 
     let arc = ProtoArc::decode_wire(&buffa_schema, &wire_bytes).expect("ProtoArc decode");
@@ -271,9 +270,11 @@ fn all_five_backends_produce_identical_roots_and_semantics() {
 
 mod lists {
     use super::RedactionMode;
+    use std::sync::Arc;
+
     use buffa::Message as _;
+    use buffa_descriptor::ReflectMessageMut as _;
     use buffa_descriptor::generated::descriptor::FileDescriptorSet as BuffaFds;
-    use bytes::Bytes;
     use prost::Message as _;
     use prost_types::field_descriptor_proto::{Label, Type};
     use prost_types::{
@@ -347,15 +348,17 @@ mod lists {
     #[test]
     fn every_backend_computes_the_same_root_for_every_list_kind_and_length() {
         let fds = lists_fds_bytes();
-        let buffa_pool = buffa_reflect::DescriptorPool::from_file_descriptor_set(
-            BuffaFds::decode_from_slice(&fds).unwrap(),
-        )
-        .unwrap();
-        let buffa_desc = buffa_pool.get_message_by_name("lists.Lists").unwrap();
-        let item_desc = buffa_pool.get_message_by_name("lists.Item").unwrap();
+        let buffa_pool = Arc::new(
+            buffa_descriptor::DescriptorPool::new(BuffaFds::decode_from_slice(&fds).unwrap())
+                .unwrap(),
+        );
+        let buffa_schema =
+            ProtoSchema::by_name(Arc::clone(&buffa_pool), "lists.Lists").unwrap();
+        let buffa_desc = buffa_schema.descriptor();
+        let item_idx = buffa_pool.message_index("lists.Item").unwrap();
+        let item_desc = buffa_pool.message(item_idx);
         let prost_pool = prost_reflect::DescriptorPool::decode(fds.as_slice()).unwrap();
         let prost_desc = prost_pool.get_message_by_name("lists.Lists").unwrap();
-        let _schema = ProtoSchema(buffa_desc.clone());
         let sha = Sha256Alg::new();
         let blake = protoarc::Blake3Alg::new();
 
@@ -364,41 +367,49 @@ mod lists {
             let tree_desc = TreeDesc::sha256(mode, provisional_chunk_config());
             for n in [COLLECTION_THRESHOLD, COLLECTION_THRESHOLD + 1, 10_000] {
                 for name in LISTS {
-                    let values: Vec<buffa_reflect::Value> =
+                    let values: Vec<buffa_descriptor::Value> =
                         (0..n)
                             .map(|i| match name {
-                                "varints" => buffa_reflect::Value::I64(i as i64 * 7919 + 1),
-                                "fixeds" => buffa_reflect::Value::U64(i as u64 * 31 + 1),
-                                "names" => buffa_reflect::Value::String(format!("line {i}")),
-                                "blobs" => buffa_reflect::Value::Bytes(Bytes::from(
+                                "varints" => buffa_descriptor::Value::I64(i as i64 * 7919 + 1),
+                                "fixeds" => buffa_descriptor::Value::U64(i as u64 * 31 + 1),
+                                "names" => buffa_descriptor::Value::String(format!("line {i}")),
+                                "blobs" => buffa_descriptor::Value::Bytes(
                                     (i as u32 + 1).to_le_bytes().to_vec(),
-                                )),
-                                "big_blobs" => buffa_reflect::Value::Bytes(Bytes::from(vec![
+                                ),
+                                "big_blobs" => buffa_descriptor::Value::Bytes(vec![
                                     (i % 251) as u8 + 1;
                                     300
-                                ])),
+                                ]),
                                 _ => {
-                                    let mut item =
-                                        buffa_reflect::DynamicMessage::new(item_desc.clone());
-                                    item.set_field_by_name(
-                                        "id",
-                                        buffa_reflect::Value::U64(i as u64 + 1),
+                                    let mut item = buffa_descriptor::DynamicMessage::new(
+                                        Arc::clone(&buffa_pool),
+                                        item_idx,
                                     );
-                                    item.set_field_by_name(
-                                        "name",
-                                        buffa_reflect::Value::String(format!("item-{i}")),
+                                    item.set(
+                                        item_desc.field_by_name("id").unwrap(),
+                                        buffa_descriptor::Value::U64(i as u64 + 1),
                                     );
-                                    buffa_reflect::Value::Message(item)
+                                    item.set(
+                                        item_desc.field_by_name("name").unwrap(),
+                                        buffa_descriptor::Value::String(format!("item-{i}")),
+                                    );
+                                    buffa_descriptor::Value::Message(item)
                                 }
                             })
                             .collect();
-                    let mut msg = buffa_reflect::DynamicMessage::new(buffa_desc.clone());
-                    msg.set_field_by_name(name, buffa_reflect::Value::List(values));
+                    let mut msg = buffa_descriptor::DynamicMessage::new(
+                        Arc::clone(&buffa_pool),
+                        buffa_schema.message_index(),
+                    );
+                    msg.set(
+                        buffa_desc.field_by_name(name).unwrap(),
+                        buffa_descriptor::Value::List(values),
+                    );
                     let wire = msg.encode_to_vec();
 
-                    let arc = protoarc::from_wire(&buffa_desc, &wire, mode).unwrap();
+                    let arc = protoarc::from_wire(&buffa_pool, buffa_desc, &wire, mode).unwrap();
                     let buffa = <BuffaTree as WireCodec<_>>::decode_wire(
-                        &(buffa_desc.clone(), tree_desc),
+                        &(buffa_schema.clone(), tree_desc),
                         &wire,
                     )
                     .unwrap();

@@ -1,11 +1,12 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::sync::Arc;
 
 use buffa::encoding::encode_varint;
 use buffa::unknown_fields::UnknownFieldData;
-use buffa_reflect::{
-    DynamicMessage, FieldDescriptor, Kind, MapKey as BuffaMapKey, MessageDescriptor,
-    Value as BuffaValue,
+use buffa_descriptor::{
+    DescriptorPool, DynamicMessage, FieldDescriptor, FieldKind, MapKey as BuffaMapKey, MapValue,
+    MessageDescriptor, MessageIndex, ReflectError, ReflectMessage, ReflectMessageMut, ScalarType,
+    SingularKind, Value as BuffaValue,
 };
 use thiserror::Error;
 
@@ -41,8 +42,8 @@ pub enum BuffaBackendError {
     TypeMismatch { field_number: u32, detail: String },
     #[error("buffa decode error: {0}")]
     Decode(#[from] buffa::DecodeError),
-    #[error("buffa set field error: {0}")]
-    SetField(#[from] buffa_reflect::SetFieldError),
+    #[error("buffa reflect error: {0}")]
+    Reflect(#[from] ReflectError),
     #[error("tree-hash rule error: {0}")]
     Rule(#[from] RuleError),
     /// A wildcard or range subscript in a path given to `get` or `fork`, which resolve exactly
@@ -65,16 +66,47 @@ fn require_exact(path: &FieldPath) -> Result<(), BuffaBackendError> {
     }
 }
 
-/// Schema handle wrapping a `buffa_reflect::MessageDescriptor` for [`WireCodec`] dispatch
-/// across [`ProtoArc`] and [`BuffaTree`].
+/// Owned schema handle binding a [`MessageIndex`] to its owning [`DescriptorPool`] for
+/// [`WireCodec`] dispatch across [`protoarc_tree::ProtoArc`] and [`BuffaTree`].
 #[derive(Debug, Clone)]
-pub struct ProtoSchema(pub MessageDescriptor);
+pub struct ProtoSchema {
+    pool: Arc<DescriptorPool>,
+    msg_idx: MessageIndex,
+}
+
+impl ProtoSchema {
+    /// Construct a schema handle from a pool and message index.
+    pub fn new(pool: Arc<DescriptorPool>, msg_idx: MessageIndex) -> Self {
+        Self { pool, msg_idx }
+    }
+
+    /// Resolve a message by fully-qualified name in `pool`.
+    pub fn by_name(pool: Arc<DescriptorPool>, full_name: &str) -> Option<Self> {
+        let msg_idx = pool.message_index(full_name)?;
+        Some(Self { pool, msg_idx })
+    }
+
+    /// The owning descriptor pool.
+    pub fn pool(&self) -> &Arc<DescriptorPool> {
+        &self.pool
+    }
+
+    /// The pool-local message index.
+    pub fn message_index(&self) -> MessageIndex {
+        self.msg_idx
+    }
+
+    /// Borrow the linked [`MessageDescriptor`].
+    pub fn descriptor(&self) -> &MessageDescriptor {
+        self.pool.message(self.msg_idx)
+    }
+}
 
 /// Schema marker for schema-less raw wire codecs (`from_wire_raw` / `to_wire_raw`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RawWireSchema;
 
-/// Naive `buffa_reflect::DynamicMessage` backend implementing [`ProtoTree`], [`RootedTree`],
+/// Naive `buffa_descriptor::DynamicMessage` backend implementing [`ProtoTree`], [`RootedTree`],
 /// [`NodeView`], and [`WireCodec`].
 ///
 /// Serves both as a non-COW reference backend and as a direct apples-to-apples benchmark
@@ -95,10 +127,10 @@ fn wire_codec_tree_desc() -> TreeDesc {
 }
 
 impl BuffaTree {
-    /// An empty message of `desc`, hashed under `tree`.
-    pub fn new(desc: MessageDescriptor, tree: TreeDesc) -> Self {
+    /// An empty message for `schema`, hashed under `tree`.
+    pub fn new(schema: &ProtoSchema, tree: TreeDesc) -> Self {
         Self {
-            msg: DynamicMessage::new(desc),
+            msg: DynamicMessage::new(Arc::clone(schema.pool()), schema.message_index()),
             tree,
         }
     }
@@ -131,49 +163,38 @@ impl BuffaTree {
     }
 }
 
-impl WireCodec<MessageDescriptor> for BuffaTree {
+impl WireCodec<ProtoSchema> for BuffaTree {
     type Error = BuffaBackendError;
 
-    fn decode_wire(schema: &MessageDescriptor, bytes: &[u8]) -> Result<Self, Self::Error> {
-        let msg = DynamicMessage::decode(schema.clone(), bytes)?;
+    fn decode_wire(schema: &ProtoSchema, bytes: &[u8]) -> Result<Self, Self::Error> {
+        let msg = DynamicMessage::decode(Arc::clone(schema.pool()), schema.message_index(), bytes)?;
         Ok(Self {
             msg,
             tree: wire_codec_tree_desc(),
         })
     }
 
-    fn encode_wire(&self, _schema: &MessageDescriptor) -> Result<Vec<u8>, Self::Error> {
+    fn encode_wire(&self, _schema: &ProtoSchema) -> Result<Vec<u8>, Self::Error> {
         Ok(self.msg.encode_to_vec())
     }
 }
 
-impl WireCodec<ProtoSchema> for BuffaTree {
+impl WireCodec<(ProtoSchema, TreeDesc)> for BuffaTree {
     type Error = BuffaBackendError;
 
-    fn decode_wire(schema: &ProtoSchema, bytes: &[u8]) -> Result<Self, Self::Error> {
-        Self::decode_wire(&schema.0, bytes)
-    }
-
-    fn encode_wire(&self, schema: &ProtoSchema) -> Result<Vec<u8>, Self::Error> {
-        self.encode_wire(&schema.0)
-    }
-}
-
-impl WireCodec<(MessageDescriptor, TreeDesc)> for BuffaTree {
-    type Error = BuffaBackendError;
-
-    fn decode_wire(
-        schema: &(MessageDescriptor, TreeDesc),
-        bytes: &[u8],
-    ) -> Result<Self, Self::Error> {
-        let msg = DynamicMessage::decode(schema.0.clone(), bytes)?;
+    fn decode_wire(schema: &(ProtoSchema, TreeDesc), bytes: &[u8]) -> Result<Self, Self::Error> {
+        let msg = DynamicMessage::decode(
+            Arc::clone(schema.0.pool()),
+            schema.0.message_index(),
+            bytes,
+        )?;
         Ok(Self {
             msg,
             tree: schema.1,
         })
     }
 
-    fn encode_wire(&self, _schema: &(MessageDescriptor, TreeDesc)) -> Result<Vec<u8>, Self::Error> {
+    fn encode_wire(&self, _schema: &(ProtoSchema, TreeDesc)) -> Result<Vec<u8>, Self::Error> {
         Ok(self.msg.encode_to_vec())
     }
 }
@@ -222,7 +243,7 @@ impl RootedTree for BuffaTree {
 struct BuffaNodeView<'a>(&'a DynamicMessage);
 
 fn buffa_field_present(msg: &DynamicMessage, fd: &FieldDescriptor, val: &BuffaValue) -> bool {
-    if !msg.has_field(fd) {
+    if !msg.has(fd) {
         return false;
     }
     match val {
@@ -232,10 +253,19 @@ fn buffa_field_present(msg: &DynamicMessage, fd: &FieldDescriptor, val: &BuffaVa
     }
 }
 
-fn buffa_sorted_fields(msg: &DynamicMessage) -> Vec<(FieldDescriptor, &BuffaValue)> {
-    let mut fields: Vec<(FieldDescriptor, &BuffaValue)> = msg
+fn buffa_sorted_fields(msg: &DynamicMessage) -> Vec<(&FieldDescriptor, &BuffaValue)> {
+    let mut fields: Vec<(&FieldDescriptor, &BuffaValue)> = msg
+        .message_descriptor()
         .fields()
-        .filter(|(fd, v)| buffa_field_present(msg, fd, v))
+        .iter()
+        .filter_map(|fd| {
+            let val = msg.field_by_number(fd.number())?;
+            if buffa_field_present(msg, fd, val) {
+                Some((fd, val))
+            } else {
+                None
+            }
+        })
         .collect();
     fields.sort_by_key(|(fd, _)| fd.number());
     fields
@@ -248,8 +278,14 @@ impl NodeView<TreeHash> for BuffaNodeView<'_> {
 
     fn field_count(&self) -> usize {
         self.0
+            .message_descriptor()
             .fields()
-            .filter(|(fd, v)| buffa_field_present(self.0, fd, v))
+            .iter()
+            .filter(|fd| {
+                self.0
+                    .field_by_number(fd.number())
+                    .is_some_and(|v| buffa_field_present(self.0, fd, v))
+            })
             .count()
     }
 
@@ -265,7 +301,7 @@ impl NodeView<TreeHash> for BuffaNodeView<'_> {
                 BuffaValue::F32(v) => visitor.visit_scalar(fnum, Scalar::Float(*v))?,
                 BuffaValue::F64(v) => visitor.visit_scalar(fnum, Scalar::Double(*v))?,
                 BuffaValue::EnumNumber(v) => visitor.visit_scalar(fnum, Scalar::Enum(*v))?,
-                BuffaValue::Bytes(b) => visitor.visit_bytes(fnum, b.as_ref())?,
+                BuffaValue::Bytes(b) => visitor.visit_bytes(fnum, b.as_slice())?,
                 BuffaValue::String(s) => visitor.visit_string(fnum, s.as_str())?,
                 BuffaValue::Message(child) => {
                     visitor.visit_message_node(fnum, &BuffaNodeView(child))?;
@@ -282,30 +318,28 @@ impl NodeView<TreeHash> for BuffaNodeView<'_> {
     }
 
     fn unknown_count(&self) -> usize {
-        self.0.unknown_fields().map(|(_, s)| s.len()).sum()
+        self.0.unknown_fields().len()
     }
 
     fn visit_unknown<V: UnknownVisitor>(&self, visitor: &mut V) -> Result<(), V::Error> {
-        for (fnum, set) in self.0.unknown_fields() {
-            for uf in set.iter() {
-                match &uf.data {
-                    UnknownFieldData::Varint(v) => {
-                        let mut buf = Vec::with_capacity(10);
-                        encode_varint(*v, &mut buf);
-                        visitor.visit_unknown(fnum, WireType::Varint, &buf)?;
-                    }
-                    UnknownFieldData::Fixed64(v) => {
-                        visitor.visit_unknown(fnum, WireType::Fixed64, &v.to_le_bytes())?;
-                    }
-                    UnknownFieldData::Fixed32(v) => {
-                        visitor.visit_unknown(fnum, WireType::Fixed32, &v.to_le_bytes())?;
-                    }
-                    UnknownFieldData::LengthDelimited(b) => {
-                        visitor.visit_unknown(fnum, WireType::LengthDelimited, b.as_ref())?;
-                    }
-                    UnknownFieldData::Group(_) => {
-                        return Err(RuleError::InvalidWireType(3).into());
-                    }
+        for uf in self.0.unknown_fields().iter() {
+            match &uf.data {
+                UnknownFieldData::Varint(v) => {
+                    let mut buf = Vec::with_capacity(10);
+                    encode_varint(*v, &mut buf);
+                    visitor.visit_unknown(uf.number, WireType::Varint, &buf)?;
+                }
+                UnknownFieldData::Fixed64(v) => {
+                    visitor.visit_unknown(uf.number, WireType::Fixed64, &v.to_le_bytes())?;
+                }
+                UnknownFieldData::Fixed32(v) => {
+                    visitor.visit_unknown(uf.number, WireType::Fixed32, &v.to_le_bytes())?;
+                }
+                UnknownFieldData::LengthDelimited(b) => {
+                    visitor.visit_unknown(uf.number, WireType::LengthDelimited, b.as_slice())?;
+                }
+                UnknownFieldData::Group(_) => {
+                    return Err(RuleError::InvalidWireType(3).into());
                 }
             }
         }
@@ -328,7 +362,7 @@ impl RepeatedView<TreeHash> for BuffaRepeatedView<'_> {
     }
 }
 
-struct BuffaMapView<'a>(&'a HashMap<BuffaMapKey, BuffaValue>);
+struct BuffaMapView<'a>(&'a MapValue);
 
 fn buffa_map_key_ref(k: &BuffaMapKey) -> MapKeyRef<'_> {
     match k {
@@ -374,7 +408,7 @@ fn visit_buffa_value<V: ValueVisitor<TreeHash>>(
         BuffaValue::F32(v) => visitor.visit_scalar(Scalar::Float(*v)),
         BuffaValue::F64(v) => visitor.visit_scalar(Scalar::Double(*v)),
         BuffaValue::EnumNumber(v) => visitor.visit_scalar(Scalar::Enum(*v)),
-        BuffaValue::Bytes(b) => visitor.visit_bytes(b.as_ref()),
+        BuffaValue::Bytes(b) => visitor.visit_bytes(b.as_slice()),
         BuffaValue::String(s) => visitor.visit_string(s.as_str()),
         BuffaValue::Message(child) => visitor.visit_message_node(&BuffaNodeView(child)),
         BuffaValue::List(_) | BuffaValue::Map(_) => Err(RuleError::NestedCollection.into()),
@@ -391,7 +425,7 @@ fn buffa_value_to_view(val: &BuffaValue) -> ValueView<'_> {
         BuffaValue::F32(v) => ValueView::Scalar(Scalar::Float(*v)),
         BuffaValue::F64(v) => ValueView::Scalar(Scalar::Double(*v)),
         BuffaValue::EnumNumber(v) => ValueView::Scalar(Scalar::Enum(*v)),
-        BuffaValue::Bytes(b) => ValueView::Bytes(Cow::Borrowed(b.as_ref())),
+        BuffaValue::Bytes(b) => ValueView::Bytes(Cow::Borrowed(b.as_slice())),
         BuffaValue::String(s) => ValueView::String(Cow::Borrowed(s.as_str())),
         BuffaValue::Message(_) => ValueView::Message,
         BuffaValue::List(items) => ValueView::Repeated(items.len()),
@@ -400,15 +434,12 @@ fn buffa_value_to_view(val: &BuffaValue) -> ValueView<'_> {
 }
 
 fn get_present_field_ref(msg: &DynamicMessage, number: u32) -> Option<&BuffaValue> {
-    msg.fields()
-        .find(|(fd, v)| fd.number() == number && buffa_field_present(msg, fd, v))
-        .map(|(_, v)| v)
+    let fd = msg.message_descriptor().field(number)?;
+    let val = msg.field_by_number(number)?;
+    buffa_field_present(msg, fd, val).then_some(val)
 }
 
-fn lookup_buffa_map<'a>(
-    entries: &'a HashMap<BuffaMapKey, BuffaValue>,
-    key: &MapKey,
-) -> Option<&'a BuffaValue> {
+fn lookup_buffa_map<'a>(entries: &'a MapValue, key: &MapKey) -> Option<&'a BuffaValue> {
     match key {
         MapKey::Bool(b) => entries.get(&BuffaMapKey::Bool(*b)),
         MapKey::Int(v) => entries.get(&BuffaMapKey::I64(*v)).or_else(|| {
@@ -421,7 +452,7 @@ fn lookup_buffa_map<'a>(
                 .ok()
                 .and_then(|u| entries.get(&BuffaMapKey::U32(u)))
         }),
-        MapKey::String(s) => entries.get(&BuffaMapKey::String(s.clone())),
+        MapKey::String(s) => entries.get_str(s.as_str()),
         _ => None,
     }
 }
@@ -479,28 +510,30 @@ fn get_in_buffa<'a>(
 
 fn map_key_for_kind(
     key: &MapKey,
-    kind: &Kind,
+    kind: ScalarType,
     field_number: u32,
 ) -> Result<BuffaMapKey, BuffaBackendError> {
     match (key, kind) {
-        (MapKey::Bool(b), Kind::Bool) => Ok(BuffaMapKey::Bool(*b)),
-        (MapKey::Int(v), Kind::Int32 | Kind::Sint32 | Kind::Sfixed32) => {
+        (MapKey::Bool(b), ScalarType::Bool) => Ok(BuffaMapKey::Bool(*b)),
+        (MapKey::Int(v), ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32) => {
             let i = i32::try_from(*v).map_err(|_| BuffaBackendError::TypeMismatch {
                 field_number,
                 detail: format!("int32 map key out of range: {v}"),
             })?;
             Ok(BuffaMapKey::I32(i))
         }
-        (MapKey::Int(v), Kind::Int64 | Kind::Sint64 | Kind::Sfixed64) => Ok(BuffaMapKey::I64(*v)),
-        (MapKey::Uint(v), Kind::Uint32 | Kind::Fixed32) => {
+        (MapKey::Int(v), ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64) => {
+            Ok(BuffaMapKey::I64(*v))
+        }
+        (MapKey::Uint(v), ScalarType::Uint32 | ScalarType::Fixed32) => {
             let u = u32::try_from(*v).map_err(|_| BuffaBackendError::TypeMismatch {
                 field_number,
                 detail: format!("uint32 map key out of range: {v}"),
             })?;
             Ok(BuffaMapKey::U32(u))
         }
-        (MapKey::Uint(v), Kind::Uint64 | Kind::Fixed64) => Ok(BuffaMapKey::U64(*v)),
-        (MapKey::String(s), Kind::String) => Ok(BuffaMapKey::String(s.clone())),
+        (MapKey::Uint(v), ScalarType::Uint64 | ScalarType::Fixed64) => Ok(BuffaMapKey::U64(*v)),
+        (MapKey::String(s), ScalarType::String) => Ok(BuffaMapKey::String(s.clone())),
         _ => Err(BuffaBackendError::TypeMismatch {
             field_number,
             detail: format!("incompatible map key {key:?} for kind {kind:?}"),
@@ -509,40 +542,58 @@ fn map_key_for_kind(
 }
 
 fn field_value_to_buffa_singular(
+    pool: &Arc<DescriptorPool>,
     val: &FieldValue,
-    kind: &Kind,
+    kind: SingularKind,
     field_number: u32,
 ) -> Result<BuffaValue, BuffaBackendError> {
     match (val, kind) {
-        (FieldValue::Scalar(Scalar::Bool(b)), Kind::Bool) => Ok(BuffaValue::Bool(*b)),
-        (FieldValue::Scalar(Scalar::Int32(v)), Kind::Int32 | Kind::Sint32 | Kind::Sfixed32) => {
-            Ok(BuffaValue::I32(*v))
+        (FieldValue::Scalar(Scalar::Bool(b)), SingularKind::Scalar(ScalarType::Bool)) => {
+            Ok(BuffaValue::Bool(*b))
         }
-        (FieldValue::Scalar(Scalar::Int64(v)), Kind::Int64 | Kind::Sint64 | Kind::Sfixed64) => {
-            Ok(BuffaValue::I64(*v))
+        (
+            FieldValue::Scalar(Scalar::Int32(v)),
+            SingularKind::Scalar(ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32),
+        ) => Ok(BuffaValue::I32(*v)),
+        (
+            FieldValue::Scalar(Scalar::Int64(v)),
+            SingularKind::Scalar(ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64),
+        ) => Ok(BuffaValue::I64(*v)),
+        (
+            FieldValue::Scalar(Scalar::Uint32(v)),
+            SingularKind::Scalar(ScalarType::Uint32 | ScalarType::Fixed32),
+        ) => Ok(BuffaValue::U32(*v)),
+        (
+            FieldValue::Scalar(Scalar::Uint64(v)),
+            SingularKind::Scalar(ScalarType::Uint64 | ScalarType::Fixed64),
+        ) => Ok(BuffaValue::U64(*v)),
+        (FieldValue::Scalar(Scalar::Float(v)), SingularKind::Scalar(ScalarType::Float)) => {
+            Ok(BuffaValue::F32(*v))
         }
-        (FieldValue::Scalar(Scalar::Uint32(v)), Kind::Uint32 | Kind::Fixed32) => {
-            Ok(BuffaValue::U32(*v))
+        (FieldValue::Scalar(Scalar::Double(v)), SingularKind::Scalar(ScalarType::Double)) => {
+            Ok(BuffaValue::F64(*v))
         }
-        (FieldValue::Scalar(Scalar::Uint64(v)), Kind::Uint64 | Kind::Fixed64) => {
-            Ok(BuffaValue::U64(*v))
+        (FieldValue::Scalar(Scalar::Enum(v)), SingularKind::Enum(_)) => {
+            Ok(BuffaValue::EnumNumber(*v))
         }
-        (FieldValue::Scalar(Scalar::Float(v)), Kind::Float) => Ok(BuffaValue::F32(*v)),
-        (FieldValue::Scalar(Scalar::Double(v)), Kind::Double) => Ok(BuffaValue::F64(*v)),
-        (FieldValue::Scalar(Scalar::Enum(v)), Kind::Enum(_)) => Ok(BuffaValue::EnumNumber(*v)),
-        (FieldValue::Bytes(b), Kind::Bytes) => Ok(BuffaValue::Bytes(b.clone())),
-        (FieldValue::String(s), Kind::String) => Ok(BuffaValue::String(s.as_ref().to_owned())),
-        (FieldValue::Message(NodeRef::Hot(child)), Kind::Message(desc)) => {
-            let mut dm = DynamicMessage::new(desc.clone());
+        (FieldValue::Bytes(b), SingularKind::Scalar(ScalarType::Bytes)) => {
+            Ok(BuffaValue::Bytes(b.to_vec()))
+        }
+        (FieldValue::String(s), SingularKind::Scalar(ScalarType::String)) => {
+            Ok(BuffaValue::String(s.as_ref().to_owned()))
+        }
+        (FieldValue::Message(NodeRef::Hot(child)), SingularKind::Message(sub_idx)) => {
+            let desc = pool.message(sub_idx);
+            let mut dm = DynamicMessage::new(Arc::clone(pool), sub_idx);
             for (&fnum, fv) in child.fields() {
-                let fd = desc.get_field_by_number(fnum).ok_or_else(|| {
+                let fd = desc.field(fnum).ok_or_else(|| {
                     BuffaBackendError::UnknownField {
                         message: desc.full_name().to_owned(),
                         field_number: fnum,
                     }
                 })?;
-                let bv = field_value_to_buffa_field(fv, &fd)?;
-                dm.try_set_field(&fd, bv)?;
+                let bv = field_value_to_buffa_field(pool, fv, fd)?;
+                dm.try_set(fd, bv)?;
             }
             Ok(BuffaValue::Message(dm))
         }
@@ -560,58 +611,77 @@ fn field_value_to_buffa_singular(
 }
 
 fn field_value_to_buffa_field(
+    pool: &Arc<DescriptorPool>,
     val: &FieldValue,
     fd: &FieldDescriptor,
 ) -> Result<BuffaValue, BuffaBackendError> {
-    if fd.is_map() {
-        let FieldValue::Map(entries) = val else {
-            return Err(BuffaBackendError::NotAMap {
-                field_number: fd.number(),
-            });
-        };
-        let Kind::Message(entry_desc) = fd.kind() else {
-            return Err(BuffaBackendError::NotAMap {
-                field_number: fd.number(),
-            });
-        };
-        let key_kind = entry_desc
-            .get_field_by_number(1)
-            .ok_or(BuffaBackendError::NotAMap {
-                field_number: fd.number(),
-            })?
-            .kind();
-        let val_kind = entry_desc
-            .get_field_by_number(2)
-            .ok_or(BuffaBackendError::NotAMap {
-                field_number: fd.number(),
-            })?
-            .kind();
-        let mut out = HashMap::with_capacity(entries.len());
-        for (k, v) in entries.iter() {
-            let bk = map_key_for_kind(k, &key_kind, fd.number())?;
-            let bv = field_value_to_buffa_singular(v, &val_kind, fd.number())?;
-            out.insert(bk, bv);
+    match fd.kind() {
+        FieldKind::Map {
+            key: key_kind,
+            value: val_kind,
+        } => {
+            let FieldValue::Map(entries) = val else {
+                return Err(BuffaBackendError::NotAMap {
+                    field_number: fd.number(),
+                });
+            };
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries.iter() {
+                let bk = map_key_for_kind(k, key_kind, fd.number())?;
+                let bv = field_value_to_buffa_singular(pool, v, val_kind, fd.number())?;
+                out.push((bk, bv));
+            }
+            Ok(BuffaValue::Map(MapValue::from_entries(out)))
         }
-        return Ok(BuffaValue::Map(out));
-    }
-    if fd.is_list() {
-        let FieldValue::Repeated(items) = val else {
-            return Err(BuffaBackendError::NotRepeated {
-                field_number: fd.number(),
-            });
-        };
-        let elem_kind = fd.kind();
-        let mut out = Vec::with_capacity(items.len());
-        for item in items.iter() {
-            out.push(field_value_to_buffa_singular(
-                item,
-                &elem_kind,
-                fd.number(),
-            )?);
+        FieldKind::List(elem_kind) => {
+            let FieldValue::Repeated(items) = val else {
+                return Err(BuffaBackendError::NotRepeated {
+                    field_number: fd.number(),
+                });
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(field_value_to_buffa_singular(
+                    pool,
+                    item,
+                    elem_kind,
+                    fd.number(),
+                )?);
+            }
+            Ok(BuffaValue::List(out))
         }
-        return Ok(BuffaValue::List(out));
+        FieldKind::Singular(sk) => field_value_to_buffa_singular(pool, val, sk, fd.number()),
     }
-    field_value_to_buffa_singular(val, &fd.kind(), fd.number())
+}
+
+fn ensure_container_or_message_mut(
+    msg: &mut DynamicMessage,
+    field_number: u32,
+) -> Result<&mut BuffaValue, BuffaBackendError> {
+    if msg.field_by_number(field_number).is_none() {
+        let pool = Arc::clone(msg.pool());
+        let fd = pool
+            .message(msg.message_index())
+            .field(field_number)
+            .ok_or_else(|| BuffaBackendError::UnknownField {
+                message: pool.message(msg.message_index()).full_name().to_owned(),
+                field_number,
+            })?;
+        let default_val = match fd.kind() {
+            FieldKind::Singular(SingularKind::Message(sub_idx)) => {
+                BuffaValue::Message(DynamicMessage::new(Arc::clone(&pool), sub_idx))
+            }
+            FieldKind::List(_) => BuffaValue::List(Vec::new()),
+            FieldKind::Map { .. } => BuffaValue::Map(MapValue::from_entries(Vec::new())),
+            FieldKind::Singular(_) => {
+                return Err(BuffaBackendError::NotAMessage { field_number });
+            }
+        };
+        msg.try_set(fd, default_val)?;
+    }
+    Ok(msg
+        .field_by_number_mut(field_number)
+        .expect("field just initialized"))
 }
 
 fn apply_steps_buffa(
@@ -620,8 +690,9 @@ fn apply_steps_buffa(
     op: &EditOp,
 ) -> Result<(), BuffaBackendError> {
     let (head, tail) = steps.split_first().ok_or(BuffaBackendError::EmptyPath)?;
-    let desc = msg.descriptor();
-    let fd = desc.get_field_by_number(head.field_number).ok_or_else(|| {
+    let pool = Arc::clone(msg.pool());
+    let desc = pool.message(msg.message_index());
+    let fd = desc.field(head.field_number).ok_or_else(|| {
         BuffaBackendError::UnknownField {
             message: desc.full_name().to_owned(),
             field_number: head.field_number,
@@ -632,11 +703,11 @@ fn apply_steps_buffa(
         match &head.subscript {
             None => match op {
                 EditOp::Set(fv) => {
-                    let bv = field_value_to_buffa_field(fv, &fd)?;
-                    msg.try_set_field(&fd, bv)?;
+                    let bv = field_value_to_buffa_field(&pool, fv, fd)?;
+                    msg.try_set(fd, bv)?;
                 }
                 EditOp::Remove => {
-                    msg.clear_field(&fd);
+                    msg.clear(fd);
                 }
                 _ => {
                     return Err(BuffaBackendError::TypeMismatch {
@@ -646,13 +717,14 @@ fn apply_steps_buffa(
                 }
             },
             Some(Subscript::Index(idx)) => {
-                if !fd.is_list() {
+                let FieldKind::List(elem_kind) = fd.kind() else {
                     return Err(BuffaBackendError::NotRepeated {
                         field_number: head.field_number,
                     });
-                }
-                let elem_kind = fd.kind();
-                let BuffaValue::List(items) = msg.get_field_mut(&fd) else {
+                };
+                let BuffaValue::List(items) =
+                    ensure_container_or_message_mut(msg, head.field_number)?
+                else {
                     return Err(BuffaBackendError::NotRepeated {
                         field_number: head.field_number,
                     });
@@ -665,8 +737,12 @@ fn apply_steps_buffa(
                 }
                 match op {
                     EditOp::Set(fv) => {
-                        items[*idx] =
-                            field_value_to_buffa_singular(fv, &elem_kind, head.field_number)?;
+                        items[*idx] = field_value_to_buffa_singular(
+                            &pool,
+                            fv,
+                            elem_kind,
+                            head.field_number,
+                        )?;
                     }
                     EditOp::Remove => {
                         items.remove(*idx);
@@ -680,41 +756,33 @@ fn apply_steps_buffa(
                 }
             }
             Some(Subscript::Key(k)) => {
-                if !fd.is_map() {
-                    return Err(BuffaBackendError::NotAMap {
-                        field_number: head.field_number,
-                    });
-                }
-                let Kind::Message(entry_desc) = fd.kind() else {
+                let FieldKind::Map {
+                    key: key_kind,
+                    value: val_kind,
+                } = fd.kind()
+                else {
                     return Err(BuffaBackendError::NotAMap {
                         field_number: head.field_number,
                     });
                 };
-                let key_kind = entry_desc
-                    .get_field_by_number(1)
-                    .ok_or(BuffaBackendError::NotAMap {
-                        field_number: head.field_number,
-                    })?
-                    .kind();
-                let val_kind = entry_desc
-                    .get_field_by_number(2)
-                    .ok_or(BuffaBackendError::NotAMap {
-                        field_number: head.field_number,
-                    })?
-                    .kind();
-                let bk = map_key_for_kind(k, &key_kind, head.field_number)?;
-                let BuffaValue::Map(entries) = msg.get_field_mut(&fd) else {
+                let bk = map_key_for_kind(k, key_kind, head.field_number)?;
+                let BuffaValue::Map(entries) =
+                    ensure_container_or_message_mut(msg, head.field_number)?
+                else {
                     return Err(BuffaBackendError::NotAMap {
                         field_number: head.field_number,
                     });
                 };
                 match op {
                     EditOp::Set(fv) => {
-                        let bv = field_value_to_buffa_singular(fv, &val_kind, head.field_number)?;
+                        let bv =
+                            field_value_to_buffa_singular(&pool, fv, val_kind, head.field_number)?;
                         entries.insert(bk, bv);
                     }
                     EditOp::Remove => {
-                        entries.remove(&bk);
+                        let mut vec = std::mem::take(entries).into_entries();
+                        vec.retain(|(ek, _)| ek != &bk);
+                        *entries = MapValue::from_entries(vec);
                     }
                     _ => {
                         return Err(BuffaBackendError::TypeMismatch {
@@ -737,7 +805,14 @@ fn apply_steps_buffa(
     // Descend into nested submessage.
     match &head.subscript {
         None => {
-            let BuffaValue::Message(child) = msg.get_field_mut(&fd) else {
+            if !matches!(fd.kind(), FieldKind::Singular(SingularKind::Message(_))) {
+                return Err(BuffaBackendError::NotAMessage {
+                    field_number: head.field_number,
+                });
+            }
+            let BuffaValue::Message(child) =
+                ensure_container_or_message_mut(msg, head.field_number)?
+            else {
                 return Err(BuffaBackendError::NotAMessage {
                     field_number: head.field_number,
                 });
@@ -745,7 +820,13 @@ fn apply_steps_buffa(
             apply_steps_buffa(child, tail, op)
         }
         Some(Subscript::Index(idx)) => {
-            let BuffaValue::List(items) = msg.get_field_mut(&fd) else {
+            let FieldKind::List(_) = fd.kind() else {
+                return Err(BuffaBackendError::NotRepeated {
+                    field_number: head.field_number,
+                });
+            };
+            let BuffaValue::List(items) = ensure_container_or_message_mut(msg, head.field_number)?
+            else {
                 return Err(BuffaBackendError::NotRepeated {
                     field_number: head.field_number,
                 });
@@ -762,39 +843,44 @@ fn apply_steps_buffa(
             apply_steps_buffa(child, tail, op)
         }
         Some(Subscript::Key(k)) => {
-            let Kind::Message(entry_desc) = fd.kind() else {
+            let FieldKind::Map {
+                key: key_kind,
+                value: val_kind,
+            } = fd.kind()
+            else {
                 return Err(BuffaBackendError::NotAMap {
                     field_number: head.field_number,
                 });
             };
-            let key_kind = entry_desc
-                .get_field_by_number(1)
-                .ok_or(BuffaBackendError::NotAMap {
-                    field_number: head.field_number,
-                })?
-                .kind();
-            let val_kind = entry_desc
-                .get_field_by_number(2)
-                .ok_or(BuffaBackendError::NotAMap {
-                    field_number: head.field_number,
-                })?
-                .kind();
-            let bk = map_key_for_kind(k, &key_kind, head.field_number)?;
-            let BuffaValue::Map(entries) = msg.get_field_mut(&fd) else {
+            let bk = map_key_for_kind(k, key_kind, head.field_number)?;
+            let BuffaValue::Map(entries) =
+                ensure_container_or_message_mut(msg, head.field_number)?
+            else {
                 return Err(BuffaBackendError::NotAMap {
                     field_number: head.field_number,
                 });
             };
-            let entry = entries.entry(bk).or_insert_with(|| match &val_kind {
-                Kind::Message(sub) => BuffaValue::Message(DynamicMessage::new(sub.clone())),
-                _ => BuffaValue::Bool(false),
-            });
-            let BuffaValue::Message(child) = entry else {
-                return Err(BuffaBackendError::NotAMessage {
-                    field_number: head.field_number,
-                });
+            let mut vec = std::mem::take(entries).into_entries();
+            let pos = if let Some(pos) = vec.iter().position(|(ek, _)| ek == &bk) {
+                pos
+            } else {
+                let default_v = match val_kind {
+                    SingularKind::Message(sub_idx) => {
+                        BuffaValue::Message(DynamicMessage::new(Arc::clone(&pool), sub_idx))
+                    }
+                    _ => BuffaValue::Bool(false),
+                };
+                vec.push((bk, default_v));
+                vec.len() - 1
             };
-            apply_steps_buffa(child, tail, op)
+            let res = match &mut vec[pos].1 {
+                BuffaValue::Message(child) => apply_steps_buffa(child, tail, op),
+                _ => Err(BuffaBackendError::NotAMessage {
+                    field_number: head.field_number,
+                }),
+            };
+            *entries = MapValue::from_entries(vec);
+            res
         }
         Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
             Err(BuffaBackendError::InexactSubscript {

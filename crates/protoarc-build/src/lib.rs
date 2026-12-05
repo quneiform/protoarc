@@ -2,7 +2,7 @@
 //! [`protoarc_rule::NodeView<TreeHash>`] implementations (and helper `ProtoArcCompiled` methods)
 //! alongside `buffa-build` generated structs.
 //!
-//! Zero proc-macros, zero `prost`, and zero runtime `buffa-reflect` dependency in generated code.
+//! Zero proc-macros, zero `prost`, and zero runtime reflection dependency in generated code.
 //!
 //! ## Closed-enum note
 //!

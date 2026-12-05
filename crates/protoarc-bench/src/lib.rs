@@ -17,8 +17,8 @@ pub mod runner;
 #[cfg(test)]
 mod tests {
     use protoarc::{
-        Blake3Alg, BuffaTree, CompiledSchema, ProtoArc, ProtoSchema, RedactionMode, RootedTree,
-        Sha256Alg, WireCodec, from_wire, from_wire_compiled, provisional_chunk_config,
+        Blake3Alg, BuffaTree, CompiledSchema, ProtoArc, RedactionMode, RootedTree, Sha256Alg,
+        WireCodec, from_wire, from_wire_compiled, provisional_chunk_config,
     };
     use protoarc_rule::HasherAlg;
 
@@ -32,9 +32,10 @@ mod tests {
         let blake3 = Blake3Alg::new();
 
         for shape in [BenchShape::Wide, BenchShape::Deep, BenchShape::Blob] {
-            let desc = buffa_descriptor(shape.message_name());
-            let compiled_schema = CompiledSchema::from_descriptor(&desc).unwrap();
-            let buffa_schema = ProtoSchema(desc.clone());
+            let buffa_schema = buffa_descriptor(shape.message_name());
+            let compiled_schema =
+                CompiledSchema::from_descriptor(buffa_schema.pool(), buffa_schema.descriptor())
+                    .unwrap();
             let (sample, wire, _workload) = build_fixture(shape, profile);
 
             for (mode, alg) in [
@@ -44,7 +45,8 @@ mod tests {
                 (RedactionMode::PlainHash, &blake3 as &dyn HasherAlg),
             ] {
                 let expected = sample.compiled_tree_hash_in(alg, &cfg, mode);
-                let dyn_arc = from_wire(&desc, &wire, mode).unwrap();
+                let dyn_arc =
+                    from_wire(buffa_schema.pool(), buffa_schema.descriptor(), &wire, mode).unwrap();
                 let cmp_arc = from_wire_compiled(&compiled_schema, &wire, mode).unwrap();
                 assert_eq!(
                     dyn_arc.root_hash(alg).unwrap(),

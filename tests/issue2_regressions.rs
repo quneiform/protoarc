@@ -8,7 +8,7 @@ use buffa_descriptor::generated::descriptor::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet, MessageOptions,
     OneofDescriptorProto, field_descriptor_proto,
 };
-use buffa_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
+use buffa_descriptor::{DescriptorPool, DynamicMessage, MessageIndex};
 use protoarc::{
     ArcError, BlockStore, CanonicalScheme, CosmosAdr027Scheme, DecodeOptions, EditOp,
     EncodingScheme, ExactScheme, FieldDiff, FieldEdit, FieldPath, FieldValue, MapKey, MemStore,
@@ -70,7 +70,7 @@ fn map_entry_desc(
 /// Descriptor exercising all scalar kinds (`sint32`, `sint64`, `fixed32`, `fixed64`,
 /// `sfixed32`, `sfixed64`, `float`, `double`), repeated packed fields, nested messages,
 /// oneofs, and maps with all key types.
-fn build_full_types_pool() -> DescriptorPool {
+fn build_full_types_pool() -> Arc<DescriptorPool> {
     use field_descriptor_proto::{Label, Type};
 
     let sub = DescriptorProto {
@@ -191,7 +191,7 @@ fn build_full_types_pool() -> DescriptorPool {
         file: vec![file],
         ..Default::default()
     };
-    DescriptorPool::decode(fds.encode_to_vec().as_slice()).unwrap()
+    Arc::new(DescriptorPool::decode(fds.encode_to_vec().as_slice()).unwrap())
 }
 
 // ── D1: Float exact bits & Canonical defaults ───────────────────────────────
@@ -199,7 +199,7 @@ fn build_full_types_pool() -> DescriptorPool {
 #[test]
 fn d1_float_exact_bits_hashing_canonical_and_store_roundtrip() {
     let pool = build_full_types_pool();
-    let desc = pool.get_message_by_name("full.Full").unwrap();
+    let desc = pool.message_by_name("full.Full").unwrap();
 
     let pos_zero_f64 = 0.0_f64;
     let neg_zero_f64 = -0.0_f64;
@@ -247,49 +247,57 @@ fn d1_float_exact_bits_hashing_canonical_and_store_roundtrip() {
 
     // +0.0 is default -> rejected under Canonical rule 4; dropped by from_wire.
     assert!(matches!(
-        CanonicalScheme.check(&desc, &wire_pos_zero),
+        CanonicalScheme.check(&pool, desc, &wire_pos_zero),
         Err(SchemeError::NonCanonical { rule: 4, .. })
     ));
     assert_eq!(
-        from_wire(&desc, &wire_pos_zero, RedactionMode::None)
+        from_wire(&pool, desc, &wire_pos_zero, RedactionMode::None)
             .unwrap()
             .tree_hash(),
         ProtoArc::empty(RedactionMode::None).tree_hash()
     );
 
     // -0.0 and NaN are non-default -> accepted under Canonical, preserved by from_wire & encode_node.
-    CanonicalScheme.check(&desc, &wire_neg_zero).unwrap();
+    CanonicalScheme.check(&pool, desc, &wire_neg_zero).unwrap();
     let arc_nz = ProtoArc::from_wire_with_scheme(
         &CanonicalScheme,
-        &desc,
+        &pool,
+        desc,
         &wire_neg_zero,
         RedactionMode::None,
     )
     .unwrap();
     assert_eq!(
-        arc_nz.to_wire_with_scheme(&CanonicalScheme, &desc).unwrap(),
+        arc_nz
+            .to_wire_with_scheme(&CanonicalScheme, &pool, desc)
+            .unwrap(),
         wire_neg_zero
     );
 
-    CanonicalScheme.check(&desc, &wire_nan1).unwrap();
-    let arc_nan1 =
-        ProtoArc::from_wire_with_scheme(&CanonicalScheme, &desc, &wire_nan1, RedactionMode::None)
-            .unwrap();
+    CanonicalScheme.check(&pool, desc, &wire_nan1).unwrap();
+    let arc_nan1 = ProtoArc::from_wire_with_scheme(
+        &CanonicalScheme,
+        &pool,
+        desc,
+        &wire_nan1,
+        RedactionMode::None,
+    )
+    .unwrap();
     assert_eq!(
         arc_nan1
-            .to_wire_with_scheme(&CanonicalScheme, &desc)
+            .to_wire_with_scheme(&CanonicalScheme, &pool, desc)
             .unwrap(),
         wire_nan1
     );
 
     // Cosmos ADR-027 omits -0.0 for implicit-presence floats/doubles (gogoproto behavior).
     assert!(matches!(
-        CosmosAdr027Scheme.check(&desc, &wire_neg_zero),
+        CosmosAdr027Scheme.check(&pool, desc, &wire_neg_zero),
         Err(SchemeError::NonCanonical { rule: 4, .. })
     ));
     assert_eq!(
         CosmosAdr027Scheme
-            .encode_node(&desc, arc_nz.root())
+            .encode_node(&pool, desc, arc_nz.root())
             .unwrap(),
         Vec::<u8>::new()
     );
@@ -326,38 +334,50 @@ fn d1_float_exact_bits_hashing_canonical_and_store_roundtrip() {
 #[test]
 fn d2_all_scalar_types_and_map_keys_roundtrip_and_canonical_defaults() {
     let pool = build_full_types_pool();
-    let desc = pool.get_message_by_name("full.Full").unwrap();
+    let desc = pool.message_by_name("full.Full").unwrap();
 
     // `10 01` (sint32 s32 = -1) must round-trip as `10 01`, never as a 10-byte varint!
     let sint_neg1 = [0x10, 0x01];
-    CanonicalScheme.check(&desc, &sint_neg1).unwrap();
-    let arc = ProtoArc::from_wire(&desc, &sint_neg1, RedactionMode::None).unwrap();
+    CanonicalScheme.check(&pool, desc, &sint_neg1).unwrap();
+    let arc = ProtoArc::from_wire(&pool, desc, &sint_neg1, RedactionMode::None).unwrap();
     assert_eq!(
         arc.get(&FieldPath::fields(&[2])).unwrap(),
         Some(&FieldValue::Scalar(Scalar::Int32(-1)))
     );
     assert_eq!(
-        arc.to_wire_with_scheme(&CanonicalScheme, &desc).unwrap(),
+        arc.to_wire_with_scheme(&CanonicalScheme, &pool, desc)
+            .unwrap(),
         sint_neg1
     );
     assert_eq!(
-        arc.to_wire_with_scheme(&ExactScheme, &desc).unwrap(),
+        arc.to_wire_with_scheme(&ExactScheme, &pool, desc).unwrap(),
         sint_neg1
     );
 
     // Empty input, `08 00` (implicit default int32), and `52 00` (empty packed repeated field 10)
     // all pass Exact and produce the exact same TreeHash!
-    let h_empty = ProtoArc::from_wire_with_scheme(&ExactScheme, &desc, &[], RedactionMode::None)
-        .unwrap()
-        .tree_hash();
-    let h_zero =
-        ProtoArc::from_wire_with_scheme(&ExactScheme, &desc, &[0x08, 0x00], RedactionMode::None)
+    let h_empty =
+        ProtoArc::from_wire_with_scheme(&ExactScheme, &pool, desc, &[], RedactionMode::None)
             .unwrap()
             .tree_hash();
-    let h_empty_list =
-        ProtoArc::from_wire_with_scheme(&ExactScheme, &desc, &[0x52, 0x00], RedactionMode::None)
-            .unwrap()
-            .tree_hash();
+    let h_zero = ProtoArc::from_wire_with_scheme(
+        &ExactScheme,
+        &pool,
+        desc,
+        &[0x08, 0x00],
+        RedactionMode::None,
+    )
+    .unwrap()
+    .tree_hash();
+    let h_empty_list = ProtoArc::from_wire_with_scheme(
+        &ExactScheme,
+        &pool,
+        desc,
+        &[0x52, 0x00],
+        RedactionMode::None,
+    )
+    .unwrap()
+    .tree_hash();
     assert_eq!(h_empty, h_zero);
     assert_eq!(h_empty, h_empty_list);
 
@@ -418,16 +438,16 @@ fn d2_all_scalar_types_and_map_keys_roundtrip_and_canonical_defaults() {
 
     let full_arc = ProtoArc::new(RedactionMode::None, fields, vec![]);
     let wire = full_arc
-        .to_wire_with_scheme(&CanonicalScheme, &desc)
+        .to_wire_with_scheme(&CanonicalScheme, &pool, desc)
         .unwrap();
-    CanonicalScheme.check(&desc, &wire).unwrap();
-    ExactScheme.check(&desc, &wire).unwrap();
+    CanonicalScheme.check(&pool, desc, &wire).unwrap();
+    ExactScheme.check(&pool, desc, &wire).unwrap();
 
-    let decoded = ProtoArc::from_wire(&desc, &wire, RedactionMode::None).unwrap();
+    let decoded = ProtoArc::from_wire(&pool, desc, &wire, RedactionMode::None).unwrap();
     assert_eq!(decoded.tree_hash(), full_arc.tree_hash());
     assert_eq!(
         decoded
-            .to_wire_with_scheme(&CanonicalScheme, &desc)
+            .to_wire_with_scheme(&CanonicalScheme, &pool, desc)
             .unwrap(),
         wire
     );
@@ -601,26 +621,26 @@ fn defect_block_decoder_rejects_unsorted_duplicate_fields_and_map_keys() {
 #[test]
 fn defect_from_wire_rejects_unknown_in_map_entry_and_merges_repeated_singular_submsg() {
     let pool = build_full_types_pool();
-    let desc = pool.get_message_by_name("full.Full").unwrap();
+    let desc = pool.message_by_name("full.Full").unwrap();
 
     // Unknown field 3 inside map entry for field 13 (tag = (13<<3)|2 = 0x6a).
     let map_with_unknown = [0x6a, 0x06, 0x08, 0x02, 0x10, 0x02, 0x18, 0x05];
     assert!(matches!(
-        from_wire(&desc, &map_with_unknown, RedactionMode::None),
+        from_wire(&pool, desc, &map_with_unknown, RedactionMode::None),
         Err(WireError::UnknownFieldInMapEntry {
             field_number: 13,
             entry_field_number: 3
         })
     ));
     assert_eq!(
-        ExactScheme.check(&desc, &map_with_unknown),
+        ExactScheme.check(&pool, desc, &map_with_unknown),
         Err(SchemeError::UnknownField { field_number: 3 })
     );
 
     // Repeated singular sub-message field 12 (tag = (12<<3)|2 = 0x62):
     // first sets sub.x = 5, second is empty (or sets sub.y = "hi") -> must MERGE, keeping sub.x = 5!
     let merged_wire = [0x62, 0x02, 0x08, 0x05, 0x62, 0x04, 0x12, 0x02, b'h', b'i'];
-    let arc = from_wire(&desc, &merged_wire, RedactionMode::None).unwrap();
+    let arc = from_wire(&pool, desc, &merged_wire, RedactionMode::None).unwrap();
     assert_eq!(
         arc.get(&FieldPath::fields(&[12, 1])).unwrap(),
         Some(&FieldValue::Scalar(Scalar::Int32(5)))
@@ -632,7 +652,7 @@ fn defect_from_wire_rejects_unknown_in_map_entry_and_merges_repeated_singular_su
 
     // Second empty sub-message must NOT wipe sub.x = 5!
     let merged_empty_second = [0x62, 0x02, 0x08, 0x05, 0x62, 0x00];
-    let arc2 = from_wire(&desc, &merged_empty_second, RedactionMode::None).unwrap();
+    let arc2 = from_wire(&pool, desc, &merged_empty_second, RedactionMode::None).unwrap();
     assert_eq!(
         arc2.get(&FieldPath::fields(&[12, 1])).unwrap(),
         Some(&FieldValue::Scalar(Scalar::Int32(5)))
@@ -642,14 +662,14 @@ fn defect_from_wire_rejects_unknown_in_map_entry_and_merges_repeated_singular_su
 #[test]
 fn defect_canonical_unknown_field_error_is_deterministic_in_wire_order() {
     let pool = build_full_types_pool();
-    let desc = pool.get_message_by_name("full.Full").unwrap();
+    let desc = pool.message_by_name("full.Full").unwrap();
 
     // Wire has unknown field 50 (tag 400 = [0x90, 0x03]) followed by unknown field 40
     // (tag 320 = [0xc0, 0x02]) -> must always report 50 first!
     let wire = [0x90, 0x03, 0x01, 0xc0, 0x02, 0x01];
     for _ in 0..20 {
         assert_eq!(
-            CanonicalScheme.check(&desc, &wire),
+            CanonicalScheme.check(&pool, desc, &wire),
             Err(SchemeError::UnknownField { field_number: 50 })
         );
     }
@@ -797,11 +817,12 @@ impl XorShift64 {
     }
 }
 
-fn check_canonical_fixed_point(desc: &MessageDescriptor, bytes: &[u8]) {
-    let canonical_res = CanonicalScheme.check(desc, bytes);
-    let exact_res = ExactScheme.check(desc, bytes);
-    let _ = CosmosAdr027Scheme.check(desc, bytes);
-    let _ = from_wire(desc, bytes, RedactionMode::None);
+fn check_canonical_fixed_point(pool: &Arc<DescriptorPool>, msg_idx: MessageIndex, bytes: &[u8]) {
+    let desc = pool.message(msg_idx);
+    let canonical_res = CanonicalScheme.check(pool, desc, bytes);
+    let exact_res = ExactScheme.check(pool, desc, bytes);
+    let _ = CosmosAdr027Scheme.check(pool, desc, bytes);
+    let _ = from_wire(pool, desc, bytes, RedactionMode::None);
     let _ = decode_node_block(bytes);
 
     if canonical_res.is_ok() {
@@ -812,11 +833,16 @@ fn check_canonical_fixed_point(desc: &MessageDescriptor, bytes: &[u8]) {
         );
 
         // Must be a fixed point of Canonical::encode_node(from_wire(bytes, RedactionMode::None)).
-        let arc =
-            ProtoArc::from_wire_with_scheme(&CanonicalScheme, desc, bytes, RedactionMode::None)
-                .expect("from_wire_with_scheme must succeed when Canonical::check passed");
+        let arc = ProtoArc::from_wire_with_scheme(
+            &CanonicalScheme,
+            pool,
+            desc,
+            bytes,
+            RedactionMode::None,
+        )
+        .expect("from_wire_with_scheme must succeed when Canonical::check passed");
         let reencoded_node = CanonicalScheme
-            .encode_node(desc, arc.root())
+            .encode_node(pool, desc, arc.root())
             .expect("Canonical::encode_node must succeed");
         assert_eq!(
             reencoded_node, bytes,
@@ -824,10 +850,10 @@ fn check_canonical_fixed_point(desc: &MessageDescriptor, bytes: &[u8]) {
         );
 
         // Must also be a fixed point of Canonical::encode(DynamicMessage::decode(bytes)).
-        let dyn_msg = DynamicMessage::decode(desc.clone(), bytes)
+        let dyn_msg = DynamicMessage::decode(Arc::clone(pool), msg_idx, bytes)
             .expect("DynamicMessage::decode must succeed when Canonical::check passed");
         let reencoded_dyn = CanonicalScheme
-            .encode(desc, &dyn_msg)
+            .encode(pool, desc, &dyn_msg)
             .expect("Canonical::encode must succeed");
         assert_eq!(
             reencoded_dyn, bytes,
@@ -839,7 +865,8 @@ fn check_canonical_fixed_point(desc: &MessageDescriptor, bytes: &[u8]) {
 #[test]
 fn property_canonical_accepts_implies_exact_and_fixed_point_under_mutations() {
     let pool = build_full_types_pool();
-    let desc = pool.get_message_by_name("full.Full").unwrap();
+    let msg_idx = pool.message_index("full.Full").unwrap();
+    let desc = pool.message(msg_idx);
 
     // Seed corpus of valid canonical messages exercising all field kinds.
     let mut seeds: Vec<Vec<u8>> = vec![vec![]];
@@ -881,7 +908,7 @@ fn property_canonical_accepts_implies_exact_and_fixed_point_under_mutations() {
     );
     f1.insert(20, FieldValue::Scalar(Scalar::Int32(0))); // oneof explicit presence
     let seed1 = ProtoArc::new(RedactionMode::None, f1, vec![])
-        .to_wire_with_scheme(&CanonicalScheme, &desc)
+        .to_wire_with_scheme(&CanonicalScheme, &pool, desc)
         .unwrap();
     seeds.push(seed1);
 
@@ -890,7 +917,7 @@ fn property_canonical_accepts_implies_exact_and_fixed_point_under_mutations() {
     seeds.push(block_seed);
 
     for seed in &seeds {
-        check_canonical_fixed_point(&desc, seed);
+        check_canonical_fixed_point(&pool, msg_idx, seed);
     }
 
     // Mutate seeds deterministically 2,000 times and verify the fixed-point invariant on every one.
@@ -922,6 +949,6 @@ fn property_canonical_accepts_implies_exact_and_fixed_point_under_mutations() {
                 }
             }
         }
-        check_canonical_fixed_point(&desc, &buf);
+        check_canonical_fixed_point(&pool, msg_idx, &buf);
     }
 }

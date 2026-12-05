@@ -1,4 +1,4 @@
-//! Descriptor-guided field paths over `buffa-reflect` `DynamicMessage`s: resolution of
+//! Descriptor-guided field paths over `buffa-descriptor` `DynamicMessage`s: resolution of
 //! numbered paths (protoarc's `protoarc.FieldPath`, `proto/protoarc/path.proto`) into typed
 //! canonical paths, overlap classification, edition-aware presence, reads, writes, removals
 //! and index-preserving projection.
@@ -22,10 +22,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use buffa::Enumeration as _;
-use buffa_descriptor::generated::descriptor::feature_set::FieldPresence;
+use buffa::editions::FieldPresence;
 use buffa_descriptor::generated::descriptor::field_descriptor_proto::Type as ProtoFieldType;
-use buffa_reflect::{
-    DescriptorPool, DynamicMessage, FieldDescriptor, Kind, MapKey, MessageDescriptor,
+use buffa_descriptor::{
+    DescriptorPool, DynamicMessage, FieldDescriptor, FieldKind, MapKey, MapValue,
+    MessageDescriptor, ReflectMessage, ReflectMessageMut, ScalarType, SingularKind,
     Value as BuffaValue,
 };
 use bytes::Bytes;
@@ -219,7 +220,7 @@ fn inexact(field_number: u32, sub: &CanonicalSubscript) -> PathError {
     }
 }
 
-/// Ordered `MapKey` wrapper (`buffa_reflect::MapKey` already derives `Ord`, `Eq`, `Hash`).
+/// Ordered `MapKey` wrapper (`buffa_descriptor::MapKey` already derives `Ord`, `Eq`, `Hash`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CanonicalMapKey(pub MapKey);
 
@@ -298,28 +299,38 @@ pub enum OverlapKind {
     ListIndexShift,
 }
 
-fn kind_to_proto_type(kind: &Kind) -> Result<ProtoFieldType, PathError> {
+fn scalar_to_proto_type(scalar: ScalarType) -> ProtoFieldType {
+    match scalar {
+        ScalarType::Double => ProtoFieldType::TYPE_DOUBLE,
+        ScalarType::Float => ProtoFieldType::TYPE_FLOAT,
+        ScalarType::Int64 => ProtoFieldType::TYPE_INT64,
+        ScalarType::Uint64 => ProtoFieldType::TYPE_UINT64,
+        ScalarType::Int32 => ProtoFieldType::TYPE_INT32,
+        ScalarType::Fixed64 => ProtoFieldType::TYPE_FIXED64,
+        ScalarType::Fixed32 => ProtoFieldType::TYPE_FIXED32,
+        ScalarType::Bool => ProtoFieldType::TYPE_BOOL,
+        ScalarType::String => ProtoFieldType::TYPE_STRING,
+        ScalarType::Bytes => ProtoFieldType::TYPE_BYTES,
+        ScalarType::Uint32 => ProtoFieldType::TYPE_UINT32,
+        ScalarType::Sfixed32 => ProtoFieldType::TYPE_SFIXED32,
+        ScalarType::Sfixed64 => ProtoFieldType::TYPE_SFIXED64,
+        ScalarType::Sint32 => ProtoFieldType::TYPE_SINT32,
+        ScalarType::Sint64 => ProtoFieldType::TYPE_SINT64,
+    }
+}
+
+fn singular_to_proto_type(kind: SingularKind) -> ProtoFieldType {
     match kind {
-        Kind::Double => Ok(ProtoFieldType::TYPE_DOUBLE),
-        Kind::Float => Ok(ProtoFieldType::TYPE_FLOAT),
-        Kind::Int64 => Ok(ProtoFieldType::TYPE_INT64),
-        Kind::Uint64 => Ok(ProtoFieldType::TYPE_UINT64),
-        Kind::Int32 => Ok(ProtoFieldType::TYPE_INT32),
-        Kind::Fixed64 => Ok(ProtoFieldType::TYPE_FIXED64),
-        Kind::Fixed32 => Ok(ProtoFieldType::TYPE_FIXED32),
-        Kind::Bool => Ok(ProtoFieldType::TYPE_BOOL),
-        Kind::String => Ok(ProtoFieldType::TYPE_STRING),
-        Kind::Message(_) => Ok(ProtoFieldType::TYPE_MESSAGE),
-        Kind::Bytes => Ok(ProtoFieldType::TYPE_BYTES),
-        Kind::Uint32 => Ok(ProtoFieldType::TYPE_UINT32),
-        Kind::Enum(_) => Ok(ProtoFieldType::TYPE_ENUM),
-        Kind::Sfixed32 => Ok(ProtoFieldType::TYPE_SFIXED32),
-        Kind::Sfixed64 => Ok(ProtoFieldType::TYPE_SFIXED64),
-        Kind::Sint32 => Ok(ProtoFieldType::TYPE_SINT32),
-        Kind::Sint64 => Ok(ProtoFieldType::TYPE_SINT64),
-        other => Err(PathError::Unsupported(format!(
-            "unsupported protobuf field kind {other:?}"
-        ))),
+        SingularKind::Scalar(s) => scalar_to_proto_type(s),
+        SingularKind::Message(_) => ProtoFieldType::TYPE_MESSAGE,
+        SingularKind::Enum(_) => ProtoFieldType::TYPE_ENUM,
+    }
+}
+
+fn field_kind_to_proto_type(kind: FieldKind) -> ProtoFieldType {
+    match kind {
+        FieldKind::Singular(sk) | FieldKind::List(sk) => singular_to_proto_type(sk),
+        FieldKind::Map { .. } => ProtoFieldType::TYPE_MESSAGE,
     }
 }
 
@@ -530,10 +541,10 @@ impl PathElement {
 /// integer key. Resolution then applies [`resolve_field_path`]'s checks, so a wildcard or
 /// range on a singular field is refused, and so is a range on a map. Field names are not
 /// parsed; a name-resolving form needs a descriptor pool lookup by name and is later work.
-pub fn parse_field_path(
-    pool: &DescriptorPool,
+pub fn parse_field_path<'a>(
+    pool: &'a DescriptorPool,
     text: &str,
-) -> Result<(MessageDescriptor, CanonicalFieldPath), PathError> {
+) -> Result<(&'a MessageDescriptor, CanonicalFieldPath), PathError> {
     let bad = |why: &str| PathError::InvalidArgument(format!("path text {text:?}: {why}"));
     let (schema, mut rest) = match text.find('#') {
         Some(i) => (&text[..i], &text[i..]),
@@ -543,9 +554,9 @@ pub fn parse_field_path(
         return Err(bad("missing schema name"));
     }
     let root = pool
-        .get_message_by_name(schema)
+        .message_by_name(schema)
         .ok_or_else(|| PathError::UnknownSchema(schema.to_string()))?;
-    let mut cur = Some(root.clone());
+    let mut cur = Some(root);
     let mut elements = Vec::new();
     while !rest.is_empty() {
         rest = rest.strip_prefix('#').ok_or_else(|| bad("expected '#'"))?;
@@ -559,31 +570,29 @@ pub fn parse_field_path(
             .ok_or_else(|| bad("a step follows a field that is not a message"))?;
         let fd = u32::try_from(field_number)
             .ok()
-            .and_then(|n| desc.get_field_by_number(n));
+            .and_then(|n| desc.field(n));
         let subscript = match rest.strip_prefix('[') {
             None => None,
             Some(after) => {
                 let close = closing_bracket(after).ok_or_else(|| bad("unclosed '['"))?;
                 let token = &after[..close];
                 rest = &after[close + 1..];
-                let key_kind = match &fd {
-                    Some(fd) if fd.is_map() => Some(map_entry_fields(fd)?.0.kind()),
+                let key_kind = fd.and_then(|f| match f.kind() {
+                    FieldKind::Map { key, .. } => Some(key),
                     _ => None,
-                };
-                Some(parse_subscript(token, key_kind.as_ref()).map_err(|why| bad(&why))?)
+                });
+                Some(parse_subscript(token, key_kind).map_err(|why| bad(&why))?)
             }
         };
         // Descend for the next step; resolution below reports a bad step precisely.
-        if let Some(fd) = &fd {
-            cur = match (&subscript, fd.is_map()) {
-                (Some(_), true) => map_entry_fields(fd)
-                    .ok()
-                    .and_then(|(_, v)| descend_map_value(fd, &v).ok()),
-                (Some(_), false) | (None, false) => match fd.kind() {
-                    Kind::Message(next) => Some(next),
-                    _ => None,
-                },
-                (None, true) => None,
+        if let Some(fd) = fd {
+            cur = match (&subscript, fd.kind()) {
+                (Some(_), FieldKind::Map { value: SingularKind::Message(idx), .. }) => {
+                    Some(pool.message(idx))
+                }
+                (Some(_), FieldKind::List(SingularKind::Message(idx)))
+                | (None, FieldKind::Singular(SingularKind::Message(idx))) => Some(pool.message(idx)),
+                _ => None,
             };
         }
         elements.push(PathElement {
@@ -592,7 +601,7 @@ pub fn parse_field_path(
             ..Default::default()
         });
     }
-    let steps = resolve_steps(&root, &elements, true)?;
+    let steps = resolve_steps(pool, root, &elements, true)?;
     Ok((
         root,
         CanonicalFieldPath {
@@ -621,7 +630,7 @@ fn closing_bracket(s: &str) -> Option<usize> {
 }
 
 /// One subscript token. `key_kind` is the map key kind when the field is a map.
-fn parse_subscript(token: &str, key_kind: Option<&Kind>) -> Result<StructuralSubscript, String> {
+fn parse_subscript(token: &str, key_kind: Option<ScalarType>) -> Result<StructuralSubscript, String> {
     if token == "*" {
         return Ok(StructuralSubscript::Wildcard);
     }
@@ -657,30 +666,32 @@ fn parse_subscript(token: &str, key_kind: Option<&Kind>) -> Result<StructuralSub
     }
 }
 
-fn parse_map_key(token: &str, kind: &Kind) -> Result<StructuralMapKey, String> {
+fn parse_map_key(token: &str, kind: ScalarType) -> Result<StructuralMapKey, String> {
     let not = |what: &str| format!("map key {token:?} is not {what}");
     match kind {
-        Kind::Bool => match token {
+        ScalarType::Bool => match token {
             "true" => Ok(StructuralMapKey::Bool(true)),
             "false" => Ok(StructuralMapKey::Bool(false)),
             _ => Err(not("true or false")),
         },
-        Kind::Int32
-        | Kind::Sint32
-        | Kind::Sfixed32
-        | Kind::Int64
-        | Kind::Sint64
-        | Kind::Sfixed64 => token
+        ScalarType::Int32
+        | ScalarType::Sint32
+        | ScalarType::Sfixed32
+        | ScalarType::Int64
+        | ScalarType::Sint64
+        | ScalarType::Sfixed64 => token
             .parse()
             .map(StructuralMapKey::Int)
             .map_err(|_| not("an integer")),
-        Kind::Uint32 | Kind::Fixed32 | Kind::Uint64 | Kind::Fixed64 => token
-            .strip_suffix('u')
-            .unwrap_or(token)
-            .parse()
-            .map(StructuralMapKey::Uint)
-            .map_err(|_| not("an unsigned integer")),
-        Kind::String => unquote(token).map(StructuralMapKey::String),
+        ScalarType::Uint32 | ScalarType::Fixed32 | ScalarType::Uint64 | ScalarType::Fixed64 => {
+            token
+                .strip_suffix('u')
+                .unwrap_or(token)
+                .parse()
+                .map(StructuralMapKey::Uint)
+                .map_err(|_| not("an unsigned integer"))
+        }
+        ScalarType::String => unquote(token).map(StructuralMapKey::String),
         other => Err(format!("map key kind {other:?} has no text form")),
     }
 }
@@ -729,21 +740,21 @@ fn unquote(token: &str) -> Result<String, String> {
 /// Returns the root descriptor and the typed canonical path. Every intermediate step must
 /// descend into a message, a repeated or map step that is not last must carry a subscript,
 /// and map keys are narrowed to the descriptor's key kind.
-pub fn resolve_field_path(
-    pool: &DescriptorPool,
+pub fn resolve_field_path<'a>(
+    pool: &'a DescriptorPool,
     schema_full_name: &str,
     elements: &[PathElement],
     allow_empty_elements: bool,
-) -> Result<(MessageDescriptor, CanonicalFieldPath), PathError> {
+) -> Result<(&'a MessageDescriptor, CanonicalFieldPath), PathError> {
     if schema_full_name.is_empty() {
         return Err(PathError::InvalidArgument(
             "schema full name must be non-empty".to_string(),
         ));
     }
     let root_desc = pool
-        .get_message_by_name(schema_full_name)
+        .message_by_name(schema_full_name)
         .ok_or_else(|| PathError::UnknownSchema(schema_full_name.to_string()))?;
-    let steps = resolve_steps(&root_desc, elements, allow_empty_elements)?;
+    let steps = resolve_steps(pool, root_desc, elements, allow_empty_elements)?;
     Ok((
         root_desc,
         CanonicalFieldPath {
@@ -755,6 +766,7 @@ pub fn resolve_field_path(
 
 /// Resolve `elements` starting at `root_desc` into canonical steps.
 pub fn resolve_steps(
+    pool: &DescriptorPool,
     root_desc: &MessageDescriptor,
     elements: &[PathElement],
     allow_empty_elements: bool,
@@ -765,7 +777,7 @@ pub fn resolve_steps(
         ));
     }
 
-    let mut cur_desc = root_desc.clone();
+    let mut cur_desc = root_desc;
     let mut steps = Vec::with_capacity(elements.len());
     for (idx, elem) in elements.iter().enumerate() {
         let fnum_i32 = elem.field_number.ok_or_else(|| {
@@ -777,12 +789,13 @@ pub fn resolve_steps(
             .ok_or_else(|| {
                 PathError::InvalidArgument(format!("invalid field_number {fnum_i32}"))
             })?;
-        let fd = cur_desc.get_field_by_number(fnum).ok_or_else(|| {
+        let fd = cur_desc.field(fnum).ok_or_else(|| {
             PathError::InvalidArgument(format!(
                 "field number {fnum} does not exist on '{}'",
                 cur_desc.full_name()
             ))
         })?;
+        let field_full_name = || format!("{}.{}", cur_desc.full_name(), fd.name());
 
         if let Some(name) = &elem.field_name
             && name != fd.name()
@@ -795,7 +808,7 @@ pub fn resolve_steps(
             )));
         }
         if let Some(ft) = &elem.field_type {
-            let expected_i32 = kind_to_proto_type(&fd.kind())?.to_i32();
+            let expected_i32 = field_kind_to_proto_type(fd.kind()).to_i32();
             if ft.to_i32() != expected_i32 {
                 return Err(PathError::InvalidArgument(format!(
                     "field_type mismatch on '{}'#{}: expected {expected_i32}, got {}",
@@ -810,18 +823,20 @@ pub fn resolve_steps(
         let canon_sub = match &elem.subscript {
             None => {
                 if !is_last {
-                    if fd.is_list() || fd.is_map() {
-                        return Err(PathError::InvalidArgument(format!(
-                            "intermediate step '{}' must carry subscript for repeated/map field",
-                            fd.full_name()
-                        )));
-                    }
                     match fd.kind() {
-                        Kind::Message(next) => cur_desc = next,
-                        _ => {
+                        FieldKind::List(_) | FieldKind::Map { .. } => {
+                            return Err(PathError::InvalidArgument(format!(
+                                "intermediate step '{}' must carry subscript for repeated/map field",
+                                field_full_name()
+                            )));
+                        }
+                        FieldKind::Singular(SingularKind::Message(next_idx)) => {
+                            cur_desc = pool.message(next_idx);
+                        }
+                        FieldKind::Singular(_) => {
                             return Err(PathError::InvalidArgument(format!(
                                 "cannot descend through non-message field '{}'",
-                                fd.full_name()
+                                field_full_name()
                             )));
                         }
                     }
@@ -829,59 +844,65 @@ pub fn resolve_steps(
                 None
             }
             Some(StructuralSubscript::Index(i)) => {
-                if !fd.is_list() {
+                let FieldKind::List(elem_kind) = fd.kind() else {
                     return Err(PathError::InvalidArgument(format!(
                         "index subscript requires repeated non-map field '{}'",
-                        fd.full_name()
+                        field_full_name()
                     )));
-                }
+                };
                 if !is_last {
-                    cur_desc = descend_list_element(&fd)?;
+                    cur_desc = descend_list_element(pool, &field_full_name(), elem_kind)?;
                 }
                 Some(CanonicalSubscript::Index(*i as u64))
             }
             Some(StructuralSubscript::Range(r)) => {
-                if !fd.is_list() {
+                let FieldKind::List(elem_kind) = fd.kind() else {
                     return Err(PathError::InvalidArgument(format!(
                         "range subscript requires repeated non-map field '{}'",
-                        fd.full_name()
+                        field_full_name()
                     )));
-                }
+                };
                 if !is_last {
-                    cur_desc = descend_list_element(&fd)?;
+                    cur_desc = descend_list_element(pool, &field_full_name(), elem_kind)?;
                 }
                 Some(CanonicalSubscript::Range(*r))
             }
-            Some(StructuralSubscript::Wildcard) => {
-                if !fd.is_list() && !fd.is_map() {
+            Some(StructuralSubscript::Wildcard) => match fd.kind() {
+                FieldKind::Map { key, value } => {
+                    check_map_types(elem, key, value)?;
+                    if !is_last {
+                        cur_desc = descend_map_value(pool, &field_full_name(), value)?;
+                    }
+                    Some(CanonicalSubscript::Wildcard)
+                }
+                FieldKind::List(elem_kind) => {
+                    if !is_last {
+                        cur_desc = descend_list_element(pool, &field_full_name(), elem_kind)?;
+                    }
+                    Some(CanonicalSubscript::Wildcard)
+                }
+                FieldKind::Singular(_) => {
                     return Err(PathError::InvalidArgument(format!(
                         "wildcard subscript requires a repeated or map field '{}'",
-                        fd.full_name()
+                        field_full_name()
                     )));
                 }
-                if fd.is_map() {
-                    let (key_fd, val_fd) = map_entry_fields(&fd)?;
-                    check_map_types(elem, &key_fd, &val_fd)?;
-                    if !is_last {
-                        cur_desc = descend_map_value(&fd, &val_fd)?;
-                    }
-                } else if !is_last {
-                    cur_desc = descend_list_element(&fd)?;
-                }
-                Some(CanonicalSubscript::Wildcard)
-            }
+            },
             Some(StructuralSubscript::Key(key)) => {
-                if !fd.is_map() {
+                let FieldKind::Map {
+                    key: key_kind,
+                    value: val_kind,
+                } = fd.kind()
+                else {
                     return Err(PathError::InvalidArgument(format!(
                         "map subscript requires map field '{}'",
-                        fd.full_name()
+                        field_full_name()
                     )));
-                }
-                let (key_fd, val_fd) = map_entry_fields(&fd)?;
-                check_map_types(elem, &key_fd, &val_fd)?;
-                let map_key = CanonicalMapKey::from_structural(key, &key_fd.kind())?;
+                };
+                check_map_types(elem, key_kind, val_kind)?;
+                let map_key = CanonicalMapKey::from_structural(key, key_kind)?;
                 if !is_last {
-                    cur_desc = descend_map_value(&fd, &val_fd)?;
+                    cur_desc = descend_map_value(pool, &field_full_name(), val_kind)?;
                 }
                 Some(CanonicalSubscript::MapKey(map_key))
             }
@@ -895,61 +916,47 @@ pub fn resolve_steps(
     Ok(steps)
 }
 
-fn descend_list_element(fd: &FieldDescriptor) -> Result<MessageDescriptor, PathError> {
-    match fd.kind() {
-        Kind::Message(next) => Ok(next),
+fn descend_list_element<'a>(
+    pool: &'a DescriptorPool,
+    field_full_name: &str,
+    elem_kind: SingularKind,
+) -> Result<&'a MessageDescriptor, PathError> {
+    match elem_kind {
+        SingularKind::Message(idx) => Ok(pool.message(idx)),
         _ => Err(PathError::InvalidArgument(format!(
-            "cannot descend through repeated non-message field '{}'",
-            fd.full_name()
+            "cannot descend through repeated non-message field '{field_full_name}'"
         ))),
     }
 }
 
-fn descend_map_value(
-    fd: &FieldDescriptor,
-    val_fd: &FieldDescriptor,
-) -> Result<MessageDescriptor, PathError> {
-    match val_fd.kind() {
-        Kind::Message(next) => Ok(next),
+fn descend_map_value<'a>(
+    pool: &'a DescriptorPool,
+    field_full_name: &str,
+    val_kind: SingularKind,
+) -> Result<&'a MessageDescriptor, PathError> {
+    match val_kind {
+        SingularKind::Message(idx) => Ok(pool.message(idx)),
         _ => Err(PathError::InvalidArgument(format!(
-            "cannot descend through non-message map value on '{}'",
-            fd.full_name()
+            "cannot descend through non-message map value on '{field_full_name}'"
         ))),
     }
-}
-
-/// The key and value fields of map field `fd`'s entry message.
-fn map_entry_fields(fd: &FieldDescriptor) -> Result<(FieldDescriptor, FieldDescriptor), PathError> {
-    let Kind::Message(entry) = fd.kind() else {
-        return Err(PathError::Descriptor(format!(
-            "map field '{}' has no entry message",
-            fd.full_name()
-        )));
-    };
-    let key_fd = entry
-        .get_field_by_number(1)
-        .ok_or_else(|| PathError::Descriptor("map entry missing key".into()))?;
-    let val_fd = entry
-        .get_field_by_number(2)
-        .ok_or_else(|| PathError::Descriptor("map entry missing value".into()))?;
-    Ok((key_fd, val_fd))
 }
 
 /// Refuse `elem` when its `key_type` or `value_type` cross-check disagrees with the map.
 fn check_map_types(
     elem: &PathElement,
-    key_fd: &FieldDescriptor,
-    val_fd: &FieldDescriptor,
+    key_kind: ScalarType,
+    val_kind: SingularKind,
 ) -> Result<(), PathError> {
     if let Some(kt) = &elem.key_type
-        && kt.to_i32() != kind_to_proto_type(&key_fd.kind())?.to_i32()
+        && kt.to_i32() != scalar_to_proto_type(key_kind).to_i32()
     {
         return Err(PathError::InvalidArgument(
             "FieldPathElement.key_type mismatch".into(),
         ));
     }
     if let Some(vt) = &elem.value_type
-        && vt.to_i32() != kind_to_proto_type(&val_fd.kind())?.to_i32()
+        && vt.to_i32() != singular_to_proto_type(val_kind).to_i32()
     {
         return Err(PathError::InvalidArgument(
             "FieldPathElement.value_type mismatch".into(),
@@ -972,26 +979,35 @@ impl CanonicalMapKey {
     }
 
     /// Narrow a structural key to the descriptor's key kind.
-    pub fn from_structural(key: &StructuralMapKey, key_kind: &Kind) -> Result<Self, PathError> {
+    pub fn from_structural(
+        key: &StructuralMapKey,
+        key_kind: ScalarType,
+    ) -> Result<Self, PathError> {
         let typed = match (key, key_kind) {
-            (StructuralMapKey::Bool(b), Kind::Bool) => MapKey::Bool(*b),
-            (StructuralMapKey::Int(i), Kind::Int32 | Kind::Sint32 | Kind::Sfixed32) => {
+            (StructuralMapKey::Bool(b), ScalarType::Bool) => MapKey::Bool(*b),
+            (
+                StructuralMapKey::Int(i),
+                ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32,
+            ) => {
                 let n = i32::try_from(*i).map_err(|_| {
                     PathError::InvalidArgument(format!("i32 map key overflow: {i}"))
                 })?;
                 MapKey::I32(n)
             }
-            (StructuralMapKey::Int(i), Kind::Int64 | Kind::Sint64 | Kind::Sfixed64) => {
-                MapKey::I64(*i)
-            }
-            (StructuralMapKey::Uint(u), Kind::Uint32 | Kind::Fixed32) => {
+            (
+                StructuralMapKey::Int(i),
+                ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64,
+            ) => MapKey::I64(*i),
+            (StructuralMapKey::Uint(u), ScalarType::Uint32 | ScalarType::Fixed32) => {
                 let n = u32::try_from(*u).map_err(|_| {
                     PathError::InvalidArgument(format!("u32 map key overflow: {u}"))
                 })?;
                 MapKey::U32(n)
             }
-            (StructuralMapKey::Uint(u), Kind::Uint64 | Kind::Fixed64) => MapKey::U64(*u),
-            (StructuralMapKey::String(s), Kind::String) => MapKey::String(s.clone()),
+            (StructuralMapKey::Uint(u), ScalarType::Uint64 | ScalarType::Fixed64) => {
+                MapKey::U64(*u)
+            }
+            (StructuralMapKey::String(s), ScalarType::String) => MapKey::String(s.clone()),
             _ => {
                 return Err(PathError::InvalidArgument(format!(
                     "protoarc MapKey {key:?} incompatible with descriptor key kind {key_kind:?}"
@@ -1055,41 +1071,35 @@ pub fn classify_overlap(
     if a.schema_full_name != b.schema_full_name {
         return Ok(OverlapKind::Disjoint);
     }
-    let mut cur_desc = pool
-        .get_message_by_name(&a.schema_full_name)
-        .ok_or_else(|| {
-            PathError::Descriptor(format!(
-                "unknown schema '{}' in classify_overlap",
-                a.schema_full_name
-            ))
-        })?;
+    let mut cur_desc = pool.message_by_name(&a.schema_full_name).ok_or_else(|| {
+        PathError::Descriptor(format!(
+            "unknown schema '{}' in classify_overlap",
+            a.schema_full_name
+        ))
+    })?;
 
     let min_len = a.steps.len().min(b.steps.len());
     for i in 0..min_len {
         let sa = &a.steps[i];
         let sb = &b.steps[i];
         if sa.field_number != sb.field_number {
-            let fa = cur_desc
-                .get_field_by_number(sa.field_number)
-                .ok_or_else(|| {
-                    PathError::Descriptor(format!(
-                        "unknown field #{} on '{}' in classify_overlap",
-                        sa.field_number,
-                        cur_desc.full_name()
-                    ))
-                })?;
-            let fb = cur_desc
-                .get_field_by_number(sb.field_number)
-                .ok_or_else(|| {
-                    PathError::Descriptor(format!(
-                        "unknown field #{} on '{}' in classify_overlap",
-                        sb.field_number,
-                        cur_desc.full_name()
-                    ))
-                })?;
-            if let (Some(oa), Some(ob)) = (fa.containing_oneof(), fb.containing_oneof())
-                && !oa.is_synthetic()
-                && !ob.is_synthetic()
+            let fa = cur_desc.field(sa.field_number).ok_or_else(|| {
+                PathError::Descriptor(format!(
+                    "unknown field #{} on '{}' in classify_overlap",
+                    sa.field_number,
+                    cur_desc.full_name()
+                ))
+            })?;
+            let fb = cur_desc.field(sb.field_number).ok_or_else(|| {
+                PathError::Descriptor(format!(
+                    "unknown field #{} on '{}' in classify_overlap",
+                    sb.field_number,
+                    cur_desc.full_name()
+                ))
+            })?;
+            if let (Some(oa), Some(ob)) = (fa.oneof_index(), fb.oneof_index())
+                && !cur_desc.oneofs()[oa as usize].is_synthetic()
+                && !cur_desc.oneofs()[ob as usize].is_synthetic()
                 && oa == ob
             {
                 return Ok(OverlapKind::OneofSibling);
@@ -1097,15 +1107,13 @@ pub fn classify_overlap(
             return Ok(OverlapKind::Disjoint);
         }
 
-        let fd = cur_desc
-            .get_field_by_number(sa.field_number)
-            .ok_or_else(|| {
-                PathError::Descriptor(format!(
-                    "unknown field #{} on '{}' in classify_overlap",
-                    sa.field_number,
-                    cur_desc.full_name()
-                ))
-            })?;
+        let fd = cur_desc.field(sa.field_number).ok_or_else(|| {
+            PathError::Descriptor(format!(
+                "unknown field #{} on '{}' in classify_overlap",
+                sa.field_number,
+                cur_desc.full_name()
+            ))
+        })?;
         match (&sa.subscript, &sb.subscript) {
             (None, None) => {}
             (None, Some(_)) | (Some(_), None) => {
@@ -1138,34 +1146,28 @@ pub fn classify_overlap(
         }
 
         if i + 1 < min_len {
-            if fd.is_map() {
-                let Kind::Message(entry) = fd.kind() else {
+            cur_desc = match fd.kind() {
+                FieldKind::Map {
+                    value: SingularKind::Message(idx),
+                    ..
+                }
+                | FieldKind::List(SingularKind::Message(idx))
+                | FieldKind::Singular(SingularKind::Message(idx)) => pool.message(idx),
+                FieldKind::Map { .. } => {
                     return Err(PathError::Descriptor(format!(
-                        "map field '{}' missing entry descriptor",
-                        fd.full_name()
+                        "intermediate map value on '{}.{}' is not a message",
+                        cur_desc.full_name(),
+                        fd.name()
                     )));
-                };
-                let vf = entry.get_field_by_number(2).ok_or_else(|| {
-                    PathError::Descriptor(format!(
-                        "map entry '{}' missing value field",
-                        entry.full_name()
-                    ))
-                })?;
-                let Kind::Message(next) = vf.kind() else {
+                }
+                _ => {
                     return Err(PathError::Descriptor(format!(
-                        "intermediate map value on '{}' is not a message",
-                        fd.full_name()
+                        "intermediate field '{}.{}' is not a message",
+                        cur_desc.full_name(),
+                        fd.name()
                     )));
-                };
-                cur_desc = next;
-            } else if let Kind::Message(next) = fd.kind() {
-                cur_desc = next;
-            } else {
-                return Err(PathError::Descriptor(format!(
-                    "intermediate field '{}' is not a message",
-                    fd.full_name()
-                )));
-            }
+                }
+            };
         }
     }
 
@@ -1209,150 +1211,175 @@ pub fn is_terminal_list_index(path: &CanonicalFieldPath) -> bool {
     )
 }
 
-pub fn terminal_field_shape(
-    root_desc: &MessageDescriptor,
+/// Return the terminal field descriptor and effective [`FieldKind`] (unwrapping `List` / `Map`
+/// when the final step carries a subscript).
+pub fn terminal_field_shape<'a>(
+    pool: &'a DescriptorPool,
+    root_desc: &'a MessageDescriptor,
     path: &CanonicalFieldPath,
-) -> Result<(FieldDescriptor, Option<MessageDescriptor>, Kind), PathError> {
-    let mut cur = root_desc.clone();
+) -> Result<(&'a FieldDescriptor, FieldKind), PathError> {
+    let mut cur = root_desc;
     for (idx, step) in path.steps.iter().enumerate() {
-        let fd = cur.get_field_by_number(step.field_number).ok_or_else(|| {
+        let fd = cur.field(step.field_number).ok_or_else(|| {
             PathError::InvalidArgument(format!("unknown field #{}", step.field_number))
         })?;
         let is_last = idx + 1 == path.steps.len();
         if is_last {
-            match &step.subscript {
-                None => {
-                    let map_entry = if fd.is_map() {
-                        match fd.kind() {
-                            Kind::Message(entry) => Some(entry),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let kind = fd.kind();
-                    return Ok((fd, map_entry, kind));
-                }
-                // The element kind of a list; a range names list elements too.
-                Some(CanonicalSubscript::Index(_) | CanonicalSubscript::Range(_)) => {
-                    let kind = fd.kind();
-                    return Ok((fd, None, kind));
-                }
-                Some(CanonicalSubscript::Wildcard) if !fd.is_map() => {
-                    let kind = fd.kind();
-                    return Ok((fd, None, kind));
-                }
+            return match (&step.subscript, fd.kind()) {
+                (None, kind) => Ok((fd, kind)),
+                // The element kind of a list; a range or wildcard names list elements too.
+                (
+                    Some(
+                        CanonicalSubscript::Index(_)
+                        | CanonicalSubscript::Range(_)
+                        | CanonicalSubscript::Wildcard,
+                    ),
+                    FieldKind::List(elem),
+                ) => Ok((fd, FieldKind::Singular(elem))),
                 // The value kind of a map, for one key or every key.
-                Some(CanonicalSubscript::MapKey(_) | CanonicalSubscript::Wildcard) => {
-                    let Kind::Message(entry) = fd.kind() else {
-                        return Err(PathError::InvalidArgument("expected map".into()));
-                    };
-                    let val_fd = entry
-                        .get_field_by_number(2)
-                        .ok_or_else(|| PathError::Descriptor("map missing value".into()))?;
-                    let kind = val_fd.kind();
-                    return Ok((fd, None, kind));
+                (
+                    Some(CanonicalSubscript::MapKey(_) | CanonicalSubscript::Wildcard),
+                    FieldKind::Map { value, .. },
+                ) => Ok((fd, FieldKind::Singular(value))),
+                (Some(CanonicalSubscript::MapKey(_)), _) => {
+                    Err(PathError::InvalidArgument("expected map".into()))
                 }
-            }
+                _ => Err(PathError::InvalidArgument("expected repeated list".into())),
+            };
         }
-        cur = descend_message_descriptor(&fd, step.subscript.is_some())?;
+        cur = descend_message_descriptor(pool, fd, step.subscript.is_some())?;
     }
     Err(PathError::InvalidArgument(
         "empty FieldPath has no terminal field".to_string(),
     ))
 }
 
-fn descend_message_descriptor(
+fn descend_message_descriptor<'a>(
+    pool: &'a DescriptorPool,
     fd: &FieldDescriptor,
     has_subscript: bool,
-) -> Result<MessageDescriptor, PathError> {
-    if fd.is_map() {
-        if !has_subscript {
-            return Err(PathError::InvalidArgument("map step missing key".into()));
+) -> Result<&'a MessageDescriptor, PathError> {
+    match fd.kind() {
+        FieldKind::Map { value, .. } => {
+            if !has_subscript {
+                return Err(PathError::InvalidArgument("map step missing key".into()));
+            }
+            match value {
+                SingularKind::Message(idx) => Ok(pool.message(idx)),
+                _ => Err(PathError::InvalidArgument(
+                    "map value is not a message".into(),
+                )),
+            }
         }
-        let Kind::Message(entry) = fd.kind() else {
-            return Err(PathError::InvalidArgument("expected map entry".into()));
-        };
-        let vf = entry
-            .get_field_by_number(2)
-            .ok_or_else(|| PathError::Descriptor("map entry missing value".into()))?;
-        let Kind::Message(next) = vf.kind() else {
-            return Err(PathError::InvalidArgument(
-                "map value is not a message".into(),
-            ));
-        };
-        Ok(next)
-    } else if let Kind::Message(next) = fd.kind() {
-        Ok(next)
-    } else {
-        Err(PathError::InvalidArgument(
+        FieldKind::List(SingularKind::Message(idx))
+        | FieldKind::Singular(SingularKind::Message(idx)) => Ok(pool.message(idx)),
+        _ => Err(PathError::InvalidArgument(
             "intermediate field is not a message".into(),
-        ))
+        )),
     }
 }
 
-/// Resolve whether `fd` tracks explicit presence, honoring Protobuf Editions
-/// `features.field_presence` (`buffa-reflect 0.9.2` defaults all `"editions"` singular
-/// fields to `supports_presence() == true` without inspecting `FeatureSet`).
+/// Resolve whether `fd` tracks explicit presence using `buffa-descriptor`'s edition-resolved
+/// [`FieldPresence`].
 pub fn field_supports_presence(fd: &FieldDescriptor) -> bool {
-    if fd.is_list() || fd.is_map() {
-        return false;
-    }
-    if fd.containing_oneof().is_some() || matches!(fd.kind(), Kind::Message(_)) {
-        return true;
-    }
-    let file = fd.parent_message().parent_file();
-    if file.syntax() != "editions" {
-        return fd.supports_presence();
-    }
-    let resolve_presence = |fp: Option<FieldPresence>| -> Option<bool> {
-        match fp {
-            Some(FieldPresence::IMPLICIT) => Some(false),
-            Some(FieldPresence::EXPLICIT | FieldPresence::LEGACY_REQUIRED) => Some(true),
-            Some(FieldPresence::FIELD_PRESENCE_UNKNOWN) | None => None,
-        }
-    };
-    if let Some(res) = fd
-        .descriptor_proto()
-        .options
-        .as_option()
-        .and_then(|o| o.features.as_option())
-        .and_then(|f| resolve_presence(f.field_presence))
-    {
-        return res;
-    }
-    let mut cur_msg = Some(fd.parent_message());
-    while let Some(msg) = cur_msg {
-        if let Some(res) = msg
-            .descriptor_proto()
-            .options
-            .as_option()
-            .and_then(|o| o.features.as_option())
-            .and_then(|f| resolve_presence(f.field_presence))
-        {
-            return res;
-        }
-        cur_msg = msg.parent_message();
-    }
-    if let Some(res) = file
-        .descriptor_proto()
-        .options
-        .as_option()
-        .and_then(|o| o.features.as_option())
-        .and_then(|f| resolve_presence(f.field_presence))
-    {
-        return res;
-    }
-    // Edition 2023 default is EXPLICIT.
-    true
+    fd.presence() != FieldPresence::Implicit
 }
 
 /// Exact-bit default check matching `protoarc_rule::Scalar::is_default` (so `-0.0` is non-default).
-pub fn buffa_value_is_exact_default(val: &BuffaValue, kind: &Kind) -> bool {
+pub fn buffa_value_is_exact_default(val: &BuffaValue) -> bool {
     match val {
+        BuffaValue::Bool(v) => !*v,
+        BuffaValue::I32(v) => *v == 0,
+        BuffaValue::I64(v) => *v == 0,
+        BuffaValue::U32(v) => *v == 0,
+        BuffaValue::U64(v) => *v == 0,
+        BuffaValue::EnumNumber(v) => *v == 0,
         BuffaValue::F32(v) => v.to_bits() == 0,
         BuffaValue::F64(v) => v.to_bits() == 0,
-        _ => val.is_default(kind),
+        BuffaValue::String(s) => s.is_empty(),
+        BuffaValue::Bytes(b) => b.is_empty(),
+        BuffaValue::List(l) => l.is_empty(),
+        BuffaValue::Map(m) => m.is_empty(),
+        BuffaValue::Message(_) => false,
+    }
+}
+
+/// Construct the default owned [`BuffaValue`] for a [`SingularKind`].
+pub fn default_singular_value(pool: &Arc<DescriptorPool>, kind: SingularKind) -> BuffaValue {
+    match kind {
+        SingularKind::Scalar(ScalarType::Bool) => BuffaValue::Bool(false),
+        SingularKind::Scalar(ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32) => {
+            BuffaValue::I32(0)
+        }
+        SingularKind::Scalar(ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64) => {
+            BuffaValue::I64(0)
+        }
+        SingularKind::Scalar(ScalarType::Uint32 | ScalarType::Fixed32) => BuffaValue::U32(0),
+        SingularKind::Scalar(ScalarType::Uint64 | ScalarType::Fixed64) => BuffaValue::U64(0),
+        SingularKind::Scalar(ScalarType::Float) => BuffaValue::F32(0.0),
+        SingularKind::Scalar(ScalarType::Double) => BuffaValue::F64(0.0),
+        SingularKind::Scalar(ScalarType::String) => BuffaValue::String(String::new()),
+        SingularKind::Scalar(ScalarType::Bytes) => BuffaValue::Bytes(Vec::new()),
+        SingularKind::Enum(_) => BuffaValue::EnumNumber(0),
+        SingularKind::Message(idx) => {
+            BuffaValue::Message(DynamicMessage::new(Arc::clone(pool), idx))
+        }
+    }
+}
+
+fn value_matches_singular(pool: &DescriptorPool, val: &BuffaValue, kind: SingularKind) -> bool {
+    match (val, kind) {
+        (BuffaValue::Bool(_), SingularKind::Scalar(ScalarType::Bool))
+        | (
+            BuffaValue::I32(_),
+            SingularKind::Scalar(ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32),
+        )
+        | (
+            BuffaValue::I64(_),
+            SingularKind::Scalar(ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64),
+        )
+        | (BuffaValue::U32(_), SingularKind::Scalar(ScalarType::Uint32 | ScalarType::Fixed32))
+        | (BuffaValue::U64(_), SingularKind::Scalar(ScalarType::Uint64 | ScalarType::Fixed64))
+        | (BuffaValue::F32(_), SingularKind::Scalar(ScalarType::Float))
+        | (BuffaValue::F64(_), SingularKind::Scalar(ScalarType::Double))
+        | (BuffaValue::String(_), SingularKind::Scalar(ScalarType::String))
+        | (BuffaValue::Bytes(_), SingularKind::Scalar(ScalarType::Bytes))
+        | (BuffaValue::EnumNumber(_), SingularKind::Enum(_)) => true,
+        (BuffaValue::Message(m), SingularKind::Message(idx)) => {
+            m.message_descriptor().full_name() == pool.message(idx).full_name()
+        }
+        _ => false,
+    }
+}
+
+fn map_key_matches_scalar(key: &MapKey, scalar: ScalarType) -> bool {
+    matches!(
+        (key, scalar),
+        (MapKey::Bool(_), ScalarType::Bool)
+            | (
+                MapKey::I32(_),
+                ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32
+            )
+            | (
+                MapKey::I64(_),
+                ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64
+            )
+            | (MapKey::U32(_), ScalarType::Uint32 | ScalarType::Fixed32)
+            | (MapKey::U64(_), ScalarType::Uint64 | ScalarType::Fixed64)
+            | (MapKey::String(_), ScalarType::String)
+    )
+}
+
+fn value_matches_field(pool: &DescriptorPool, val: &BuffaValue, fd: &FieldDescriptor) -> bool {
+    match (val, fd.kind()) {
+        (BuffaValue::List(items), FieldKind::List(elem)) => {
+            items.iter().all(|item| value_matches_singular(pool, item, elem))
+        }
+        (BuffaValue::Map(entries), FieldKind::Map { key, value }) => entries.iter().all(|(k, v)| {
+            map_key_matches_scalar(k, key) && value_matches_singular(pool, v, value)
+        }),
+        (v, FieldKind::Singular(sk)) => value_matches_singular(pool, v, sk),
+        _ => false,
     }
 }
 
@@ -1360,13 +1387,19 @@ pub fn buffa_value_is_exact_default(val: &BuffaValue, kind: &Kind) -> bool {
 /// scalar/enum fields holding default values report `false` just like `proto3`, while
 /// treating `-0.0` as non-default to match exact-bit `protoarc` semantics.
 pub fn dynamic_has_field(msg: &DynamicMessage, fd: &FieldDescriptor) -> bool {
-    let Some((_, v)) = msg.fields().find(|(f, _)| f.number() == fd.number()) else {
+    let Some(v) = msg.field_by_number(fd.number()) else {
         return false;
     };
-    if field_supports_presence(fd) || fd.is_list() || fd.is_map() {
-        true
-    } else {
-        !buffa_value_is_exact_default(v, &fd.kind())
+    match fd.kind() {
+        FieldKind::List(_) => matches!(v, BuffaValue::List(items) if !items.is_empty()),
+        FieldKind::Map { .. } => matches!(v, BuffaValue::Map(entries) if !entries.is_empty()),
+        FieldKind::Singular(_) => {
+            if field_supports_presence(fd) {
+                true
+            } else {
+                !buffa_value_is_exact_default(v)
+            }
+        }
     }
 }
 
@@ -1382,11 +1415,9 @@ pub fn read_at_path(
         return Ok(Some(BuffaValue::Message(root.clone())));
     }
     let mut cur_msg = root;
-    // Own intermediate clones when traversing inside list/map elements.
-    let mut owned_holder: Option<DynamicMessage>;
     for (idx, step) in path.steps.iter().enumerate() {
-        let desc = cur_msg.descriptor();
-        let fd = desc.get_field_by_number(step.field_number).ok_or_else(|| {
+        let desc = cur_msg.message_descriptor();
+        let fd = desc.field(step.field_number).ok_or_else(|| {
             PathError::InvalidArgument(format!("unknown field #{}", step.field_number))
         })?;
         let is_last = idx + 1 == path.steps.len();
@@ -1394,30 +1425,29 @@ pub fn read_at_path(
         if is_last {
             return match &step.subscript {
                 Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
-                    return Err(inexact(step.field_number, s));
+                    Err(inexact(step.field_number, s))
                 }
                 None => {
-                    if (field_supports_presence(&fd) || fd.is_list() || fd.is_map())
-                        && !dynamic_has_field(cur_msg, &fd)
+                    let is_container = matches!(fd.kind(), FieldKind::List(_) | FieldKind::Map { .. });
+                    if (field_supports_presence(fd) || is_container)
+                        && !dynamic_has_field(cur_msg, fd)
                     {
                         Ok(None)
                     } else {
-                        Ok(Some(cur_msg.get_field(&fd).into_owned()))
+                        Ok(Some(cur_msg.get(fd).to_owned()))
                     }
                 }
                 Some(CanonicalSubscript::Index(i)) => {
                     let Ok(u_idx) = usize::try_from(*i) else {
                         return Ok(None);
                     };
-                    let val = cur_msg.get_field(&fd);
-                    let Some(list) = val.as_list() else {
+                    let Some(BuffaValue::List(list)) = cur_msg.field_by_number(fd.number()) else {
                         return Ok(None);
                     };
                     Ok(list.get(u_idx).cloned())
                 }
                 Some(CanonicalSubscript::MapKey(k)) => {
-                    let val = cur_msg.get_field(&fd);
-                    let Some(map) = val.as_map() else {
+                    let Some(BuffaValue::Map(map)) = cur_msg.field_by_number(fd.number()) else {
                         return Ok(None);
                     };
                     Ok(map.get(k.as_buffa()).cloned())
@@ -1431,41 +1461,34 @@ pub fn read_at_path(
                 return Err(inexact(step.field_number, s));
             }
             None => {
-                if !cur_msg.has_field(&fd) {
+                if !cur_msg.has(fd) {
                     return Ok(None);
                 }
-                let next = match cur_msg.get_field(&fd) {
-                    std::borrow::Cow::Borrowed(BuffaValue::Message(m)) => m.clone(),
-                    std::borrow::Cow::Owned(BuffaValue::Message(m)) => m,
-                    _ => return Ok(None),
+                let Some(BuffaValue::Message(m)) = cur_msg.field_by_number(fd.number()) else {
+                    return Ok(None);
                 };
-                owned_holder = Some(next);
-                cur_msg = owned_holder.as_ref().expect("just set");
+                cur_msg = m;
             }
             Some(CanonicalSubscript::Index(i)) => {
                 let Ok(u_idx) = usize::try_from(*i) else {
                     return Ok(None);
                 };
-                let val = cur_msg.get_field(&fd);
-                let Some(list) = val.as_list() else {
+                let Some(BuffaValue::List(list)) = cur_msg.field_by_number(fd.number()) else {
                     return Ok(None);
                 };
                 let Some(BuffaValue::Message(m)) = list.get(u_idx) else {
                     return Ok(None);
                 };
-                owned_holder = Some(m.clone());
-                cur_msg = owned_holder.as_ref().expect("just set");
+                cur_msg = m;
             }
             Some(CanonicalSubscript::MapKey(k)) => {
-                let val = cur_msg.get_field(&fd);
-                let Some(map) = val.as_map() else {
+                let Some(BuffaValue::Map(map)) = cur_msg.field_by_number(fd.number()) else {
                     return Ok(None);
                 };
                 let Some(BuffaValue::Message(m)) = map.get(k.as_buffa()) else {
                     return Ok(None);
                 };
-                owned_holder = Some(m.clone());
-                cur_msg = owned_holder.as_ref().expect("just set");
+                cur_msg = m;
             }
         }
     }
@@ -1476,48 +1499,39 @@ pub fn read_at_path(
 pub fn read_for_expr(
     root: &DynamicMessage,
     path: &CanonicalFieldPath,
-) -> Result<(BuffaValue, Kind, bool, Option<MessageDescriptor>), PathError> {
+) -> Result<(BuffaValue, FieldKind), PathError> {
     path.require_exact()?;
     if path.steps.is_empty() {
         return Err(PathError::InvalidArgument(
             "expression FieldPath cannot be empty".into(),
         ));
     }
+    let pool = Arc::clone(root.pool());
     let mut cur_msg = root;
     let mut owned_holder: Option<DynamicMessage>;
     for (idx, step) in path.steps.iter().enumerate() {
-        let desc = cur_msg.descriptor();
-        let fd = desc.get_field_by_number(step.field_number).ok_or_else(|| {
+        let desc = cur_msg.message_descriptor();
+        let fd = desc.field(step.field_number).ok_or_else(|| {
             PathError::InvalidArgument(format!("unknown field #{}", step.field_number))
         })?;
         let is_last = idx + 1 == path.steps.len();
 
         if is_last {
-            return match &step.subscript {
-                Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
-                    return Err(inexact(step.field_number, s));
+            return match (&step.subscript, fd.kind()) {
+                (Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))), _) => {
+                    Err(inexact(step.field_number, s))
                 }
-                None => {
-                    let map_entry = if fd.is_map() {
-                        match fd.kind() {
-                            Kind::Message(entry) => Some(entry),
-                            _ => None,
+                (None, kind) => Ok((cur_msg.get(fd).to_owned(), kind)),
+                (Some(CanonicalSubscript::Index(i)), FieldKind::List(elem_kind)) => {
+                    let list = match cur_msg.field_by_number(fd.number()) {
+                        Some(BuffaValue::List(l)) => l.as_slice(),
+                        None => &[],
+                        _ => {
+                            return Err(PathError::InvalidArgument(
+                                "expected repeated list".into(),
+                            ));
                         }
-                    } else {
-                        None
                     };
-                    Ok((
-                        cur_msg.get_field(&fd).into_owned(),
-                        fd.kind(),
-                        fd.is_list(),
-                        map_entry,
-                    ))
-                }
-                Some(CanonicalSubscript::Index(i)) => {
-                    let val = cur_msg.get_field(&fd);
-                    let list = val.as_list().ok_or_else(|| {
-                        PathError::InvalidArgument("expected repeated list".into())
-                    })?;
                     let u_idx = usize::try_from(*i).map_err(|_| PathError::IndexOutOfRange {
                         index: *i,
                         len: list.len(),
@@ -1526,57 +1540,48 @@ pub fn read_for_expr(
                         index: *i,
                         len: list.len(),
                     })?;
-                    Ok((elem, fd.kind(), false, None))
+                    Ok((elem, FieldKind::Singular(elem_kind)))
                 }
-                Some(CanonicalSubscript::MapKey(k)) => {
-                    let Kind::Message(entry) = fd.kind() else {
-                        return Err(PathError::InvalidArgument("expected map field".into()));
-                    };
-                    let val_fd = entry
-                        .get_field_by_number(2)
-                        .ok_or_else(|| PathError::Descriptor("map missing value".into()))?;
-                    let val_kind = val_fd.kind();
-                    let cur_val = cur_msg
-                        .get_field(&fd)
-                        .as_map()
-                        .and_then(|m| m.get(k.as_buffa()).cloned())
-                        .unwrap_or_else(|| BuffaValue::default_value(&val_kind));
-                    Ok((cur_val, val_kind, false, None))
+                (Some(CanonicalSubscript::Index(_)), _) => {
+                    Err(PathError::InvalidArgument("expected repeated list".into()))
+                }
+                (Some(CanonicalSubscript::MapKey(k)), FieldKind::Map { value: val_kind, .. }) => {
+                    let cur_val = match cur_msg.field_by_number(fd.number()) {
+                        Some(BuffaValue::Map(m)) => m.get(k.as_buffa()).cloned(),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| default_singular_value(&pool, val_kind));
+                    Ok((cur_val, FieldKind::Singular(val_kind)))
+                }
+                (Some(CanonicalSubscript::MapKey(_)), _) => {
+                    Err(PathError::InvalidArgument("expected map field".into()))
                 }
             };
         }
 
-        match &step.subscript {
-            Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
+        match (&step.subscript, fd.kind()) {
+            (Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))), _) => {
                 return Err(inexact(step.field_number, s));
             }
-            None => {
-                let next = if cur_msg.has_field(&fd) {
-                    match cur_msg.get_field(&fd) {
-                        std::borrow::Cow::Borrowed(BuffaValue::Message(m)) => m.clone(),
-                        std::borrow::Cow::Owned(BuffaValue::Message(m)) => m,
-                        _ => {
-                            return Err(PathError::InvalidArgument(
-                                "intermediate field is not a message".into(),
-                            ));
-                        }
-                    }
+            (None, FieldKind::Singular(SingularKind::Message(sub_idx))) => {
+                if let Some(BuffaValue::Message(m)) = cur_msg.field_by_number(fd.number()) {
+                    cur_msg = m;
                 } else {
-                    let Kind::Message(sub_desc) = fd.kind() else {
-                        return Err(PathError::InvalidArgument(
-                            "intermediate field is not a message".into(),
-                        ));
-                    };
-                    DynamicMessage::new(sub_desc)
-                };
-                owned_holder = Some(next);
-                cur_msg = owned_holder.as_ref().expect("just set");
+                    owned_holder = Some(DynamicMessage::new(Arc::clone(&pool), sub_idx));
+                    cur_msg = owned_holder.as_ref().expect("just set");
+                }
             }
-            Some(CanonicalSubscript::Index(i)) => {
-                let val = cur_msg.get_field(&fd);
-                let list = val
-                    .as_list()
-                    .ok_or_else(|| PathError::InvalidArgument("expected list".into()))?;
+            (None, _) => {
+                return Err(PathError::InvalidArgument(
+                    "intermediate field is not a message".into(),
+                ));
+            }
+            (Some(CanonicalSubscript::Index(i)), FieldKind::List(_)) => {
+                let list = match cur_msg.field_by_number(fd.number()) {
+                    Some(BuffaValue::List(l)) => l.as_slice(),
+                    None => &[],
+                    _ => return Err(PathError::InvalidArgument("expected list".into())),
+                };
                 let u_idx = usize::try_from(*i).map_err(|_| PathError::IndexOutOfRange {
                     index: *i,
                     len: list.len(),
@@ -1590,29 +1595,35 @@ pub fn read_for_expr(
                         "element is not a message".into(),
                     ));
                 };
-                owned_holder = Some(m.clone());
-                cur_msg = owned_holder.as_ref().expect("just set");
+                cur_msg = m;
             }
-            Some(CanonicalSubscript::MapKey(k)) => {
-                let Kind::Message(entry) = fd.kind() else {
-                    return Err(PathError::InvalidArgument("expected map".into()));
+            (Some(CanonicalSubscript::Index(_)), _) => {
+                return Err(PathError::InvalidArgument("expected list".into()));
+            }
+            (
+                Some(CanonicalSubscript::MapKey(k)),
+                FieldKind::Map {
+                    value: SingularKind::Message(sub_idx),
+                    ..
+                },
+            ) => {
+                let next = match cur_msg.field_by_number(fd.number()) {
+                    Some(BuffaValue::Map(m)) => match m.get(k.as_buffa()) {
+                        Some(BuffaValue::Message(sub)) => sub.clone(),
+                        _ => DynamicMessage::new(Arc::clone(&pool), sub_idx),
+                    },
+                    _ => DynamicMessage::new(Arc::clone(&pool), sub_idx),
                 };
-                let val_fd = entry
-                    .get_field_by_number(2)
-                    .ok_or_else(|| PathError::Descriptor("map missing value".into()))?;
-                let Kind::Message(sub_desc) = val_fd.kind() else {
-                    return Err(PathError::InvalidArgument(
-                        "map value is not a message".into(),
-                    ));
-                };
-                let next = cur_msg
-                    .get_field(&fd)
-                    .as_map()
-                    .and_then(|m| m.get(k.as_buffa()))
-                    .and_then(|v| v.as_message().cloned())
-                    .unwrap_or_else(|| DynamicMessage::new(sub_desc));
                 owned_holder = Some(next);
                 cur_msg = owned_holder.as_ref().expect("just set");
+            }
+            (Some(CanonicalSubscript::MapKey(_)), FieldKind::Map { .. }) => {
+                return Err(PathError::InvalidArgument(
+                    "map value is not a message".into(),
+                ));
+            }
+            (Some(CanonicalSubscript::MapKey(_)), _) => {
+                return Err(PathError::InvalidArgument("expected map".into()));
             }
         }
     }
@@ -1632,57 +1643,93 @@ pub fn write_at_path(
             "FieldPath cannot be empty".into(),
         ));
     }
-    let root_desc = root.descriptor();
-    let (term_fd, _map_entry, term_kind) = terminal_field_shape(&root_desc, path)?;
+    let pool = Arc::clone(root.pool());
+    let root_desc = pool.message(root.message_index());
+    let (term_fd, _term_kind) = terminal_field_shape(&pool, root_desc, path)?;
     let last_sub = &path
         .steps
         .last()
         .ok_or_else(|| PathError::InvalidArgument("FieldPath cannot be empty".into()))?
         .subscript;
     let omit_implicit_default = last_sub.is_none()
-        && !term_fd.is_list()
-        && !term_fd.is_map()
-        && !field_supports_presence(&term_fd)
-        && buffa_value_is_exact_default(&val, &term_kind);
+        && matches!(term_fd.kind(), FieldKind::Singular(_))
+        && !field_supports_presence(term_fd)
+        && buffa_value_is_exact_default(&val);
     write_steps(root, &path.steps, val, omit_implicit_default)
 }
 
 fn validate_absent_implicit_default_tail(
+    pool: &DescriptorPool,
     start_desc: &MessageDescriptor,
     tail: &[CanonicalStep],
     val: &BuffaValue,
 ) -> Result<bool, PathError> {
-    let mut cur = start_desc.clone();
+    let mut cur = start_desc;
     let mut needs_vivification = false;
     for (idx, step) in tail.iter().enumerate() {
-        let fd = cur.get_field_by_number(step.field_number).ok_or_else(|| {
+        let fd = cur.field(step.field_number).ok_or_else(|| {
             PathError::InvalidArgument(format!("unknown field #{}", step.field_number))
         })?;
         let is_last = idx + 1 == tail.len();
         if let Some(CanonicalSubscript::Index(i)) = &step.subscript {
-            if !fd.is_list() {
+            if !matches!(fd.kind(), FieldKind::List(_)) {
                 return Err(PathError::InvalidArgument("expected repeated list".into()));
             }
             return Err(PathError::IndexOutOfRange { index: *i, len: 0 });
         }
         if is_last {
-            if !val.is_valid_for_field(&fd) {
+            if !value_matches_field(pool, val, fd) {
                 return Err(PathError::InvalidArgument(format!(
-                    "invalid value {val:?} for field '{}'",
-                    fd.full_name()
+                    "invalid value {val:?} for field '{}.{}'",
+                    cur.full_name(),
+                    fd.name()
                 )));
             }
             return Ok(needs_vivification);
         }
+        let is_real_oneof = fd
+            .oneof_index()
+            .is_some_and(|o| !cur.oneofs()[o as usize].is_synthetic());
         if matches!(step.subscript, Some(CanonicalSubscript::MapKey(_)))
-            || (step.subscript.is_none()
-                && fd.containing_oneof().is_some_and(|oo| !oo.is_synthetic()))
+            || (step.subscript.is_none() && is_real_oneof)
         {
             needs_vivification = true;
         }
-        cur = descend_message_descriptor(&fd, step.subscript.is_some())?;
+        cur = descend_message_descriptor(pool, fd, step.subscript.is_some())?;
     }
     Ok(needs_vivification)
+}
+
+fn ensure_field_slot(
+    msg: &mut DynamicMessage,
+    field_number: u32,
+) -> Result<&mut BuffaValue, PathError> {
+    if msg.field_by_number(field_number).is_none() {
+        let pool = Arc::clone(msg.pool());
+        let fd = pool
+            .message(msg.message_index())
+            .field(field_number)
+            .ok_or_else(|| {
+                PathError::InvalidArgument(format!("unknown field #{field_number}"))
+            })?;
+        let init = match fd.kind() {
+            FieldKind::Singular(SingularKind::Message(sub_idx)) => {
+                BuffaValue::Message(DynamicMessage::new(Arc::clone(&pool), sub_idx))
+            }
+            FieldKind::List(_) => BuffaValue::List(Vec::new()),
+            FieldKind::Map { .. } => BuffaValue::Map(MapValue::from_entries(Vec::new())),
+            FieldKind::Singular(_) => {
+                return Err(PathError::InvalidArgument(
+                    "intermediate field is not a message".into(),
+                ));
+            }
+        };
+        msg.try_set(fd, init)
+            .map_err(|e| PathError::InvalidArgument(e.to_string()))?;
+    }
+    Ok(msg
+        .field_by_number_mut(field_number)
+        .expect("field just initialized"))
 }
 
 fn write_steps(
@@ -1691,32 +1738,34 @@ fn write_steps(
     val: BuffaValue,
     omit_implicit_default: bool,
 ) -> Result<(), PathError> {
-    let desc = msg.descriptor();
+    let pool = Arc::clone(msg.pool());
+    let desc = pool.message(msg.message_index());
     let step = &steps[0];
-    let fd = desc.get_field_by_number(step.field_number).ok_or_else(|| {
+    let fd = desc.field(step.field_number).ok_or_else(|| {
         PathError::InvalidArgument(format!("unknown field #{}", step.field_number))
     })?;
 
     if steps.len() == 1 {
         return match &step.subscript {
             Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
-                return Err(inexact(step.field_number, s));
+                Err(inexact(step.field_number, s))
             }
             None => {
-                let clear_implicit_default = !fd.is_list()
-                    && !fd.is_map()
-                    && !field_supports_presence(&fd)
-                    && buffa_value_is_exact_default(&val, &fd.kind());
-                msg.try_set_field(&fd, val)
+                let clear_implicit_default = matches!(fd.kind(), FieldKind::Singular(_))
+                    && !field_supports_presence(fd)
+                    && buffa_value_is_exact_default(&val);
+                msg.try_set(fd, val)
                     .map_err(|e| PathError::InvalidArgument(e.to_string()))?;
                 if clear_implicit_default {
-                    msg.clear_field(&fd);
+                    msg.clear(fd);
                 }
                 Ok(())
             }
             Some(CanonicalSubscript::Index(i)) => {
-                let slot = msg.get_field_mut(&fd);
-                let Some(list) = slot.as_list_mut() else {
+                if !matches!(fd.kind(), FieldKind::List(_)) {
+                    return Err(PathError::InvalidArgument("expected repeated list".into()));
+                }
+                let BuffaValue::List(list) = ensure_field_slot(msg, fd.number())? else {
                     return Err(PathError::InvalidArgument("expected repeated list".into()));
                 };
                 let u_idx = usize::try_from(*i).map_err(|_| PathError::IndexOutOfRange {
@@ -1733,8 +1782,10 @@ fn write_steps(
                 Ok(())
             }
             Some(CanonicalSubscript::MapKey(k)) => {
-                let slot = msg.get_field_mut(&fd);
-                let Some(map) = slot.as_map_mut() else {
+                if !matches!(fd.kind(), FieldKind::Map { .. }) {
+                    return Err(PathError::InvalidArgument("expected map field".into()));
+                }
+                let BuffaValue::Map(map) = ensure_field_slot(msg, fd.number())? else {
                     return Err(PathError::InvalidArgument("expected map field".into()));
                 };
                 map.insert(k.as_buffa().clone(), val);
@@ -1748,17 +1799,18 @@ fn write_steps(
             Err(inexact(step.field_number, s))
         }
         None => {
-            if omit_implicit_default && !msg.has_field(&fd) {
-                let next_desc = descend_message_descriptor(&fd, false)?;
+            if omit_implicit_default && !msg.has(fd) {
+                let next_desc = descend_message_descriptor(&pool, fd, false)?;
                 let tail_needs_vivification =
-                    validate_absent_implicit_default_tail(&next_desc, &steps[1..], &val)?;
-                let this_is_real_oneof = fd.containing_oneof().is_some_and(|oo| !oo.is_synthetic());
+                    validate_absent_implicit_default_tail(&pool, next_desc, &steps[1..], &val)?;
+                let this_is_real_oneof = fd
+                    .oneof_index()
+                    .is_some_and(|o| !desc.oneofs()[o as usize].is_synthetic());
                 if !this_is_real_oneof && !tail_needs_vivification {
                     return Ok(());
                 }
             }
-            let slot = msg.get_field_mut(&fd);
-            let Some(sub_msg) = slot.as_message_mut() else {
+            let BuffaValue::Message(sub_msg) = ensure_field_slot(msg, fd.number())? else {
                 return Err(PathError::InvalidArgument(
                     "intermediate field is not a message".into(),
                 ));
@@ -1766,8 +1818,10 @@ fn write_steps(
             write_steps(sub_msg, &steps[1..], val, omit_implicit_default)
         }
         Some(CanonicalSubscript::Index(i)) => {
-            let slot = msg.get_field_mut(&fd);
-            let Some(list) = slot.as_list_mut() else {
+            if !matches!(fd.kind(), FieldKind::List(_)) {
+                return Err(PathError::InvalidArgument("expected repeated list".into()));
+            }
+            let BuffaValue::List(list) = ensure_field_slot(msg, fd.number())? else {
                 return Err(PathError::InvalidArgument("expected repeated list".into()));
             };
             let u_idx = usize::try_from(*i).map_err(|_| PathError::IndexOutOfRange {
@@ -1780,7 +1834,7 @@ fn write_steps(
                     len: list.len(),
                 });
             };
-            let Some(sub_msg) = item.as_message_mut() else {
+            let BuffaValue::Message(sub_msg) = item else {
                 return Err(PathError::InvalidArgument(
                     "repeated element is not a message".into(),
                 ));
@@ -1788,30 +1842,38 @@ fn write_steps(
             write_steps(sub_msg, &steps[1..], val, omit_implicit_default)
         }
         Some(CanonicalSubscript::MapKey(k)) => {
-            let Kind::Message(entry) = fd.kind() else {
-                return Err(PathError::InvalidArgument("expected map".into()));
-            };
-            let vf = entry
-                .get_field_by_number(2)
-                .ok_or_else(|| PathError::Descriptor("map missing value".into()))?;
-            let Kind::Message(sub_desc) = vf.kind() else {
+            let FieldKind::Map {
+                value: SingularKind::Message(sub_idx),
+                ..
+            } = fd.kind()
+            else {
                 return Err(PathError::InvalidArgument(
                     "map value is not a message".into(),
                 ));
             };
-            let slot = msg.get_field_mut(&fd);
-            let Some(map) = slot.as_map_mut() else {
+            let BuffaValue::Map(map) = ensure_field_slot(msg, fd.number())? else {
                 return Err(PathError::InvalidArgument("expected map".into()));
             };
-            let entry_val = map
-                .entry(k.as_buffa().clone())
-                .or_insert_with(|| BuffaValue::Message(DynamicMessage::new(sub_desc)));
-            let Some(sub_msg) = entry_val.as_message_mut() else {
-                return Err(PathError::InvalidArgument(
-                    "map value is not a message".into(),
+            let mut vec = std::mem::take(map).into_entries();
+            let pos = if let Some(pos) = vec.iter().position(|(ek, _)| ek == k.as_buffa()) {
+                pos
+            } else {
+                vec.push((
+                    k.as_buffa().clone(),
+                    BuffaValue::Message(DynamicMessage::new(Arc::clone(&pool), sub_idx)),
                 ));
+                vec.len() - 1
             };
-            write_steps(sub_msg, &steps[1..], val, omit_implicit_default)
+            let res = match &mut vec[pos].1 {
+                BuffaValue::Message(sub_msg) => {
+                    write_steps(sub_msg, &steps[1..], val, omit_implicit_default)
+                }
+                _ => Err(PathError::InvalidArgument(
+                    "map value is not a message".into(),
+                )),
+            };
+            *map = MapValue::from_entries(vec);
+            res
         }
     }
 }
@@ -1831,55 +1893,55 @@ pub fn remove_at_path(
 }
 
 fn remove_steps(msg: &mut DynamicMessage, steps: &[CanonicalStep]) -> Result<(), PathError> {
-    let desc = msg.descriptor();
+    let pool = Arc::clone(msg.pool());
+    let desc = pool.message(msg.message_index());
     let step = &steps[0];
-    let fd = desc.get_field_by_number(step.field_number).ok_or_else(|| {
+    let fd = desc.field(step.field_number).ok_or_else(|| {
         PathError::InvalidArgument(format!("unknown field #{}", step.field_number))
     })?;
 
     if steps.len() == 1 {
         return match &step.subscript {
             Some(s @ (CanonicalSubscript::Wildcard | CanonicalSubscript::Range(_))) => {
-                return Err(inexact(step.field_number, s));
+                Err(inexact(step.field_number, s))
             }
             None => {
-                if fd.containing_oneof().is_some() && !msg.has_field(&fd) {
+                if fd.oneof_index().is_some() && !msg.has(fd) {
                     return Ok(());
                 }
-                msg.clear_field(&fd);
+                msg.clear(fd);
                 Ok(())
             }
             Some(CanonicalSubscript::Index(i)) => {
-                let len = msg
-                    .fields()
-                    .find(|(f, _)| f.number() == fd.number())
-                    .and_then(|(_, v)| v.as_list())
-                    .map(|l| l.len())
-                    .unwrap_or(0);
+                let len = match msg.field_by_number(fd.number()) {
+                    Some(BuffaValue::List(l)) => l.len(),
+                    _ => 0,
+                };
                 let u_idx = usize::try_from(*i)
                     .map_err(|_| PathError::IndexOutOfRange { index: *i, len })?;
                 if u_idx >= len {
                     return Err(PathError::IndexOutOfRange { index: *i, len });
                 }
-                let slot = msg.get_field_mut(&fd);
-                let list = slot.as_list_mut().expect("checked list");
-                list.remove(u_idx);
+                if let Some(BuffaValue::List(list)) = msg.field_by_number_mut(fd.number()) {
+                    list.remove(u_idx);
+                }
                 Ok(())
             }
             Some(CanonicalSubscript::MapKey(k)) => {
-                if !msg.has_field(&fd) {
+                if !msg.has(fd) {
                     return Ok(());
                 }
-                let slot = msg.get_field_mut(&fd);
-                if let Some(map) = slot.as_map_mut() {
-                    map.remove(k.as_buffa());
+                if let Some(BuffaValue::Map(map)) = msg.field_by_number_mut(fd.number()) {
+                    let mut vec = std::mem::take(map).into_entries();
+                    vec.retain(|(ek, _)| ek != k.as_buffa());
+                    *map = MapValue::from_entries(vec);
                 }
                 Ok(())
             }
         };
     }
 
-    if !msg.has_field(&fd) {
+    if !msg.has(fd) {
         if let Some(CanonicalSubscript::Index(i)) = &step.subscript {
             return Err(PathError::IndexOutOfRange { index: *i, len: 0 });
         }
@@ -1891,33 +1953,40 @@ fn remove_steps(msg: &mut DynamicMessage, steps: &[CanonicalStep]) -> Result<(),
             Err(inexact(step.field_number, s))
         }
         None => {
-            let slot = msg.get_field_mut(&fd);
-            if let Some(sub) = slot.as_message_mut() {
+            if let Some(BuffaValue::Message(sub)) = msg.field_by_number_mut(fd.number()) {
                 remove_steps(sub, &steps[1..])?;
             }
             Ok(())
         }
         Some(CanonicalSubscript::Index(i)) => {
-            let len = msg.get_field(&fd).as_list().map(|l| l.len()).unwrap_or(0);
+            let len = match msg.field_by_number(fd.number()) {
+                Some(BuffaValue::List(l)) => l.len(),
+                _ => 0,
+            };
             let u_idx =
                 usize::try_from(*i).map_err(|_| PathError::IndexOutOfRange { index: *i, len })?;
             if u_idx >= len {
                 return Err(PathError::IndexOutOfRange { index: *i, len });
             }
-            let slot = msg.get_field_mut(&fd);
-            let list = slot.as_list_mut().expect("checked list");
-            if let Some(sub) = list[u_idx].as_message_mut() {
+            if let Some(BuffaValue::List(list)) = msg.field_by_number_mut(fd.number())
+                && let BuffaValue::Message(sub) = &mut list[u_idx]
+            {
                 remove_steps(sub, &steps[1..])?;
             }
             Ok(())
         }
         Some(CanonicalSubscript::MapKey(k)) => {
-            let slot = msg.get_field_mut(&fd);
-            if let Some(map) = slot.as_map_mut()
-                && let Some(val) = map.get_mut(k.as_buffa())
-                && let Some(sub) = val.as_message_mut()
-            {
-                remove_steps(sub, &steps[1..])?;
+            if let Some(BuffaValue::Map(map)) = msg.field_by_number_mut(fd.number()) {
+                let mut vec = std::mem::take(map).into_entries();
+                let res = if let Some((_, BuffaValue::Message(sub))) =
+                    vec.iter_mut().find(|(ek, _)| ek == k.as_buffa())
+                {
+                    remove_steps(sub, &steps[1..])
+                } else {
+                    Ok(())
+                };
+                *map = MapValue::from_entries(vec);
+                res?;
             }
             Ok(())
         }
@@ -1933,8 +2002,7 @@ pub fn project_message(
     for p in paths {
         p.require_exact()?;
     }
-    let root_desc = root.descriptor();
-    let schema_name = root_desc.full_name();
+    let schema_name = root.message_descriptor().full_name();
     let matching: Vec<&CanonicalFieldPath> = paths
         .iter()
         .filter(|p| p.schema_full_name == schema_name)
@@ -1947,7 +2015,7 @@ pub fn project_message(
     }
 
     let step_slices: Vec<&[CanonicalStep]> = matching.iter().map(|p| p.steps.as_slice()).collect();
-    let mut out = DynamicMessage::new(root.descriptor());
+    let mut out = DynamicMessage::new(Arc::clone(root.pool()), root.message_index());
     let any_copied = project_steps(root, &mut out, &step_slices)?;
     if any_copied { Ok(Some(out)) } else { Ok(None) }
 }
@@ -1957,7 +2025,8 @@ fn project_steps(
     dst: &mut DynamicMessage,
     paths: &[&[CanonicalStep]],
 ) -> Result<bool, PathError> {
-    let desc = src.descriptor();
+    let pool = Arc::clone(src.pool());
+    let desc = pool.message(src.message_index());
     let mut by_field: BTreeMap<u32, Vec<&[CanonicalStep]>> = BTreeMap::new();
     for p in paths {
         if !p.is_empty() {
@@ -1967,13 +2036,13 @@ fn project_steps(
 
     let mut copied_any = false;
     for (fnum, group) in by_field {
-        let fd = desc.get_field_by_number(fnum).ok_or_else(|| {
+        let fd = desc.field(fnum).ok_or_else(|| {
             PathError::InvalidArgument(format!(
                 "unknown field #{fnum} on '{}' during projection",
                 desc.full_name()
             ))
         })?;
-        if !dynamic_has_field(src, &fd) {
+        if !dynamic_has_field(src, fd) {
             continue;
         }
         // If any path ends at this field without subscript, copy the whole field.
@@ -1981,107 +2050,112 @@ fn project_steps(
             .iter()
             .any(|p| p.len() == 1 && p[0].subscript.is_none())
         {
-            let val = src.get_field(&fd).into_owned();
-            dst.try_set_field(&fd, val)
+            let val = src.get(fd).to_owned();
+            dst.try_set(fd, val)
                 .map_err(|e| PathError::InvalidArgument(e.to_string()))?;
             copied_any = true;
             continue;
         }
 
-        if fd.is_list() {
-            let src_val = src.get_field(&fd);
-            let Some(src_list) = src_val.as_list() else {
-                continue;
-            };
-            let mut by_idx: BTreeMap<usize, Vec<&[CanonicalStep]>> = BTreeMap::new();
-            for p in &group {
-                if let Some(CanonicalSubscript::Index(i)) = p[0].subscript
-                    && let Ok(u_idx) = usize::try_from(i)
-                    && u_idx < src_list.len()
-                {
-                    by_idx.entry(u_idx).or_default().push(&p[1..]);
-                }
-            }
-            if by_idx.is_empty() {
-                continue;
-            }
-            let mut projected_elems: BTreeMap<usize, BuffaValue> = BTreeMap::new();
-            for (i, sub_paths) in by_idx {
-                let item = &src_list[i];
-                if sub_paths.iter().any(|sp| sp.is_empty()) {
-                    projected_elems.insert(i, item.clone());
-                } else if let BuffaValue::Message(sub_src) = item {
-                    let mut sub_dst = DynamicMessage::new(sub_src.descriptor());
-                    if project_steps(sub_src, &mut sub_dst, &sub_paths)? {
-                        projected_elems.insert(i, BuffaValue::Message(sub_dst));
+        match fd.kind() {
+            FieldKind::List(elem_kind) => {
+                let Some(BuffaValue::List(src_list)) = src.field_by_number(fd.number()) else {
+                    continue;
+                };
+                let mut by_idx: BTreeMap<usize, Vec<&[CanonicalStep]>> = BTreeMap::new();
+                for p in &group {
+                    if let Some(CanonicalSubscript::Index(i)) = p[0].subscript
+                        && let Ok(u_idx) = usize::try_from(i)
+                        && u_idx < src_list.len()
+                    {
+                        by_idx.entry(u_idx).or_default().push(&p[1..]);
                     }
-                } else {
-                    projected_elems.insert(i, item.clone());
                 }
-            }
-            if projected_elems.is_empty() {
-                continue;
-            }
-            let max_idx = *projected_elems.keys().next_back().expect("non-empty");
-            let elem_kind = fd.kind();
-            let mut out_list = Vec::with_capacity(max_idx + 1);
-            for i in 0..=max_idx {
-                out_list.push(
-                    projected_elems
-                        .remove(&i)
-                        .unwrap_or_else(|| BuffaValue::default_value(&elem_kind)),
-                );
-            }
-            dst.try_set_field(&fd, BuffaValue::List(out_list))
-                .map_err(|e| PathError::InvalidArgument(e.to_string()))?;
-            copied_any = true;
-        } else if fd.is_map() {
-            let src_val = src.get_field(&fd);
-            let Some(src_map) = src_val.as_map() else {
-                continue;
-            };
-            let mut by_key: BTreeMap<CanonicalMapKey, Vec<&[CanonicalStep]>> = BTreeMap::new();
-            for p in &group {
-                if let Some(CanonicalSubscript::MapKey(k)) = &p[0].subscript
-                    && src_map.contains_key(k.as_buffa())
-                {
-                    by_key.entry(k.clone()).or_default().push(&p[1..]);
+                if by_idx.is_empty() {
+                    continue;
                 }
-            }
-            if by_key.is_empty() {
-                continue;
-            }
-            let mut out_map = HashMap::new();
-            for (k, sub_paths) in by_key {
-                let v = &src_map[k.as_buffa()];
-                if sub_paths.iter().any(|sp| sp.is_empty()) {
-                    out_map.insert(k.0, v.clone());
-                } else if let BuffaValue::Message(sub_src) = v {
-                    let mut sub_dst = DynamicMessage::new(sub_src.descriptor());
-                    if project_steps(sub_src, &mut sub_dst, &sub_paths)? {
-                        out_map.insert(k.0, BuffaValue::Message(sub_dst));
+                let mut projected_elems: BTreeMap<usize, BuffaValue> = BTreeMap::new();
+                for (i, sub_paths) in by_idx {
+                    let item = &src_list[i];
+                    if sub_paths.iter().any(|sp| sp.is_empty()) {
+                        projected_elems.insert(i, item.clone());
+                    } else if let BuffaValue::Message(sub_src) = item {
+                        let mut sub_dst =
+                            DynamicMessage::new(Arc::clone(&pool), sub_src.message_index());
+                        if project_steps(sub_src, &mut sub_dst, &sub_paths)? {
+                            projected_elems.insert(i, BuffaValue::Message(sub_dst));
+                        }
+                    } else {
+                        projected_elems.insert(i, item.clone());
                     }
-                } else {
-                    out_map.insert(k.0, v.clone());
                 }
-            }
-            if !out_map.is_empty() {
-                dst.try_set_field(&fd, BuffaValue::Map(out_map))
+                if projected_elems.is_empty() {
+                    continue;
+                }
+                let max_idx = *projected_elems.keys().next_back().expect("non-empty");
+                let mut out_list = Vec::with_capacity(max_idx + 1);
+                for i in 0..=max_idx {
+                    out_list.push(
+                        projected_elems
+                            .remove(&i)
+                            .unwrap_or_else(|| default_singular_value(&pool, elem_kind)),
+                    );
+                }
+                dst.try_set(fd, BuffaValue::List(out_list))
                     .map_err(|e| PathError::InvalidArgument(e.to_string()))?;
                 copied_any = true;
             }
-        } else if let Kind::Message(sub_desc) = fd.kind() {
-            let src_val = src.get_field(&fd);
-            let Some(sub_src) = src_val.as_message() else {
-                continue;
-            };
-            let sub_paths: Vec<&[CanonicalStep]> = group.iter().map(|p| &p[1..]).collect();
-            let mut sub_dst = DynamicMessage::new(sub_desc);
-            if project_steps(sub_src, &mut sub_dst, &sub_paths)? {
-                dst.try_set_field(&fd, BuffaValue::Message(sub_dst))
-                    .map_err(|e| PathError::InvalidArgument(e.to_string()))?;
-                copied_any = true;
+            FieldKind::Map { .. } => {
+                let Some(BuffaValue::Map(src_map)) = src.field_by_number(fd.number()) else {
+                    continue;
+                };
+                let mut by_key: BTreeMap<CanonicalMapKey, Vec<&[CanonicalStep]>> = BTreeMap::new();
+                for p in &group {
+                    if let Some(CanonicalSubscript::MapKey(k)) = &p[0].subscript
+                        && src_map.get(k.as_buffa()).is_some()
+                    {
+                        by_key.entry(k.clone()).or_default().push(&p[1..]);
+                    }
+                }
+                if by_key.is_empty() {
+                    continue;
+                }
+                let mut out_entries = Vec::new();
+                for (k, sub_paths) in by_key {
+                    let Some(v) = src_map.get(k.as_buffa()) else {
+                        continue;
+                    };
+                    if sub_paths.iter().any(|sp| sp.is_empty()) {
+                        out_entries.push((k.0, v.clone()));
+                    } else if let BuffaValue::Message(sub_src) = v {
+                        let mut sub_dst =
+                            DynamicMessage::new(Arc::clone(&pool), sub_src.message_index());
+                        if project_steps(sub_src, &mut sub_dst, &sub_paths)? {
+                            out_entries.push((k.0, BuffaValue::Message(sub_dst)));
+                        }
+                    } else {
+                        out_entries.push((k.0, v.clone()));
+                    }
+                }
+                if !out_entries.is_empty() {
+                    dst.try_set(fd, BuffaValue::Map(MapValue::from_entries(out_entries)))
+                        .map_err(|e| PathError::InvalidArgument(e.to_string()))?;
+                    copied_any = true;
+                }
             }
+            FieldKind::Singular(SingularKind::Message(sub_idx)) => {
+                let Some(BuffaValue::Message(sub_src)) = src.field_by_number(fd.number()) else {
+                    continue;
+                };
+                let sub_paths: Vec<&[CanonicalStep]> = group.iter().map(|p| &p[1..]).collect();
+                let mut sub_dst = DynamicMessage::new(Arc::clone(&pool), sub_idx);
+                if project_steps(sub_src, &mut sub_dst, &sub_paths)? {
+                    dst.try_set(fd, BuffaValue::Message(sub_dst))
+                        .map_err(|e| PathError::InvalidArgument(e.to_string()))?;
+                    copied_any = true;
+                }
+            }
+            FieldKind::Singular(_) => {}
         }
     }
     Ok(copied_any)

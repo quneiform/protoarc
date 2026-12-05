@@ -10,7 +10,7 @@ use buffa_descriptor::generated::descriptor::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet, MessageOptions,
     OneofDescriptorProto,
 };
-use buffa_reflect::{DescriptorPool, MessageDescriptor};
+use buffa_descriptor::DescriptorPool;
 use protoarc_rule::{FieldPath, IndexRange, MapKey, PathStep, Subscript};
 use protoarc_tree::{
     FieldKind, FieldKindTable, FieldValue, Mask, NodeRef, ProtoArc, ProtoNode, RedactionMode,
@@ -173,15 +173,11 @@ fn pool() -> DescriptorPool {
         ],
         ..Default::default()
     };
-    DescriptorPool::from_file_descriptor_set(FileDescriptorSet {
+    DescriptorPool::new(FileDescriptorSet {
         file: vec![file],
         ..Default::default()
     })
     .expect("test descriptor pool")
-}
-
-fn order_desc() -> MessageDescriptor {
-    pool().get_message_by_name("acme.Order").unwrap()
 }
 
 /// The same schema, by hand.
@@ -363,7 +359,9 @@ fn masks() -> Vec<Mask> {
 }
 
 fn wire(arc: &ProtoArc) -> Vec<u8> {
-    to_wire_with_scheme(&ExactScheme, &order_desc(), arc).unwrap()
+    let p = pool();
+    let desc = p.message_by_name("acme.Order").unwrap();
+    to_wire_with_scheme(&ExactScheme, &p, desc, arc).unwrap()
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -376,7 +374,9 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// recursive schema is described once per message type.
 #[test]
 fn field_kinds_from_a_descriptor_match_the_hand_built_table() {
-    let from_desc = field_kinds(&order_desc()).unwrap();
+    let p = pool();
+    let desc = p.message_by_name("acme.Order").unwrap();
+    let from_desc = field_kinds(&p, desc).unwrap();
     let by_hand = hand_kinds();
     for mode in MODES {
         let arc = order(mode);
@@ -395,8 +395,8 @@ fn field_kinds_from_a_descriptor_match_the_hand_built_table() {
     );
     assert!(both.apply(&Mask::default(), &from_desc).is_err());
 
-    let tree_desc = pool().get_message_by_name("acme.Tree").unwrap();
-    let tree_kinds = field_kinds(&tree_desc).unwrap();
+    let tree_desc = p.message_by_name("acme.Tree").unwrap();
+    let tree_kinds = field_kinds(&p, tree_desc).unwrap();
     let leaf = node(RedactionMode::None, vec![(2, s("leaf"))]);
     let mid = node(
         RedactionMode::None,
@@ -419,7 +419,7 @@ fn field_kinds_from_a_descriptor_match_the_hand_built_table() {
         .unwrap();
     assert!(!labels.nothing_set());
     assert!(!contains(
-        &to_wire_with_scheme(&ExactScheme, &tree_desc, &labels).unwrap(),
+        &to_wire_with_scheme(&ExactScheme, &p, tree_desc, &labels).unwrap(),
         b"mid"
     ));
 }
@@ -479,7 +479,9 @@ fn mask_from_proto_converts_select_and_drop() {
 /// E5.A7 case 4: one `Mask` and the chain give the same root and the same materialized bytes.
 #[test]
 fn a7_4_one_mask_and_the_chain_materialize_the_same_bytes() {
-    let kinds = field_kinds(&order_desc()).unwrap();
+    let p = pool();
+    let desc = p.message_by_name("acme.Order").unwrap();
+    let kinds = field_kinds(&p, desc).unwrap();
     for mode in MODES {
         let arc = order(mode);
         let users = path(vec![f(12)]);
@@ -501,8 +503,9 @@ fn a7_4_one_mask_and_the_chain_materialize_the_same_bytes() {
 /// lists from 0 and holds no planted secret.
 #[test]
 fn a7_7_materializing_omits_stubs_and_reindexes_stubbed_lists() {
-    let desc = order_desc();
-    let kinds = field_kinds(&desc).unwrap();
+    let p = pool();
+    let desc = p.message_by_name("acme.Order").unwrap();
+    let kinds = field_kinds(&p, desc).unwrap();
     for mode in MODES {
         let arc = order(mode);
         let control = wire(&arc);
@@ -528,7 +531,7 @@ fn a7_7_materializing_omits_stubs_and_reindexes_stubbed_lists() {
         let out = arc
             .apply(&Mask::selecting(vec![path(vec![last_ten()])]), &kinds)
             .unwrap();
-        let back = from_wire(&desc, &wire(&out), RedactionMode::None).unwrap();
+        let back = from_wire(&p, desc, &wire(&out), RedactionMode::None).unwrap();
         let Some(FieldValue::Repeated(items)) = back.root().get_field(11) else {
             panic!("history")
         };
@@ -552,7 +555,7 @@ fn a7_7_materializing_omits_stubs_and_reindexes_stubbed_lists() {
                 &kinds,
             )
             .unwrap();
-        let back = from_wire(&desc, &wire(&out), RedactionMode::None).unwrap();
+        let back = from_wire(&p, desc, &wire(&out), RedactionMode::None).unwrap();
         let Some(FieldValue::Repeated(codes)) = back.root().get_field(8) else {
             panic!("codes")
         };

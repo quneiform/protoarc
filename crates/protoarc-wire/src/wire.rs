@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use buffa::encoding::encode_varint;
-use buffa_descriptor::generated::descriptor::FeatureSet;
-use buffa_descriptor::generated::descriptor::feature_set::FieldPresence;
-use buffa_reflect::{FieldDescriptor, Kind, MessageDescriptor};
+use buffa::editions::FieldPresence;
+use buffa_descriptor::{
+    DescriptorPool, FieldDescriptor, FieldKind, MessageDescriptor, MessageIndex, ScalarType,
+    SingularKind,
+};
 use bytes::Bytes;
 use thiserror::Error;
 
@@ -71,11 +73,12 @@ pub(crate) enum DecodeMode {
 
 /// Descriptor-guided protobuf wire decoding into an arc of redaction `mode`.
 pub fn from_wire(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     bytes: &[u8],
     redaction: RedactionMode,
 ) -> Result<ProtoArc, WireError> {
-    let node = decode_message(desc, bytes, 0, DecodeMode::Exact, 0)?;
+    let node = decode_message(pool, desc, bytes, 0, DecodeMode::Exact, 0)?;
     in_mode(ProtoArc::from_node(Arc::new(node)), redaction)
 }
 
@@ -83,16 +86,17 @@ pub fn from_wire(
 /// `mode`.
 pub fn from_wire_with_scheme(
     scheme: &dyn EncodingScheme,
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     bytes: &[u8],
     redaction: RedactionMode,
 ) -> Result<ProtoArc, WireError> {
     if let Some(mode) = builtin_mode_for_scheme(scheme) {
-        let node = decode_message(desc, bytes, 0, mode, 0)?;
+        let node = decode_message(pool, desc, bytes, 0, mode, 0)?;
         return in_mode(ProtoArc::from_node(Arc::new(node)), redaction);
     }
-    scheme.check(desc, bytes)?;
-    from_wire(desc, bytes, redaction)
+    scheme.check(pool, desc, bytes)?;
+    from_wire(pool, desc, bytes, redaction)
 }
 
 /// The decoder builds mode `NONE` nodes; an arc of another mode is rebuilt from them (the
@@ -104,10 +108,11 @@ fn in_mode(arc: ProtoArc, redaction: RedactionMode) -> Result<ProtoArc, WireErro
 /// Encode a [`ProtoArc`] into protobuf wire bytes according to `scheme` and `desc`.
 pub fn to_wire_with_scheme(
     scheme: &dyn EncodingScheme,
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     arc: &ProtoArc,
 ) -> Result<Vec<u8>, WireError> {
-    Ok(scheme.encode_node(desc, arc.root())?)
+    Ok(scheme.encode_node(pool, desc, arc.root())?)
 }
 
 fn builtin_mode_for_scheme(scheme: &dyn EncodingScheme) -> Option<DecodeMode> {
@@ -169,13 +174,15 @@ pub(crate) fn encode_tag(field_number: u32, wire_type: WireType, out: &mut Vec<u
 
 /// Compute the SHA-256 structural [`TreeHash`] of a redaction `mode` tree directly from raw
 /// wire bytes and `desc` without allocating a `ProtoNode` tree (bit-exact with
-/// `from_wire(desc, bytes, mode)?.tree_hash()`).
+/// `from_wire(pool, desc, bytes, mode)?.tree_hash()`).
 pub fn root_from_wire(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     bytes: &[u8],
     redaction: RedactionMode,
 ) -> Result<TreeHash, WireError> {
     root_from_wire_with(
+        pool,
         desc,
         bytes,
         &Sha256Alg::new(),
@@ -187,19 +194,21 @@ pub fn root_from_wire(
 /// Compute the structural [`TreeHash`] of a redaction `mode` tree under `alg` and
 /// `chunk_cfg` directly from raw wire bytes and `desc` without allocating a `ProtoNode` tree.
 pub fn root_from_wire_with(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     bytes: &[u8],
     alg: &dyn HasherAlg,
     chunk_cfg: &ChunkTreeConfig,
     redaction: RedactionMode,
 ) -> Result<TreeHash, WireError> {
-    let mut roots = roots_from_wire(desc, bytes, &[alg], chunk_cfg, redaction)?;
+    let mut roots = roots_from_wire(pool, desc, bytes, &[alg], chunk_cfg, redaction)?;
     Ok(roots.pop().expect("single algorithm root"))
 }
 
 /// Compute one structural [`TreeHash`] of a redaction `mode` tree per algorithm in `algs`
 /// in a single wire scan without allocating a `ProtoNode` tree.
 pub fn roots_from_wire(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     bytes: &[u8],
     algs: &[&dyn HasherAlg],
@@ -211,6 +220,7 @@ pub fn roots_from_wire(
         return Ok(Vec::new());
     }
     hash_wire_slices(
+        pool,
         desc,
         &[bytes],
         0,
@@ -226,6 +236,7 @@ pub fn roots_from_wire(
 /// without allocating a `ProtoNode` tree.
 pub fn root_from_wire_with_scheme(
     scheme: &dyn EncodingScheme,
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     bytes: &[u8],
     algs: &[&dyn HasherAlg],
@@ -236,13 +247,13 @@ pub fn root_from_wire_with_scheme(
     if let Some(mode) = builtin_mode_for_scheme(scheme) {
         if algs.is_empty() {
             // Still validate wire conformance even if caller asks for 0 roots.
-            validate_message_wire(desc, bytes, mode)?;
+            validate_message_wire(pool, desc, bytes, mode)?;
             return Ok(Vec::new());
         }
-        return hash_wire_slices(desc, &[bytes], 0, mode, algs, chunk_cfg, redaction, 0);
+        return hash_wire_slices(pool, desc, &[bytes], 0, mode, algs, chunk_cfg, redaction, 0);
     }
-    scheme.check(desc, bytes)?;
-    roots_from_wire(desc, bytes, algs, chunk_cfg, redaction)
+    scheme.check(pool, desc, bytes)?;
+    roots_from_wire(pool, desc, bytes, algs, chunk_cfg, redaction)
 }
 
 enum ScannedField<'a> {
@@ -250,18 +261,18 @@ enum ScannedField<'a> {
     Bytes(&'a [u8]),
     String(&'a str),
     Message {
-        desc: MessageDescriptor,
+        desc: MessageIndex,
         slices: Vec<(&'a [u8], usize)>,
     },
     RepeatedScalar(Vec<Scalar>),
     RepeatedBytes(Vec<&'a [u8]>),
     RepeatedString(Vec<&'a str>),
     RepeatedMessage {
-        desc: MessageDescriptor,
+        desc: MessageIndex,
         items: Vec<(&'a [u8], usize)>,
     },
     Map {
-        val_desc: Option<MessageDescriptor>,
+        val_desc: Option<MessageIndex>,
         entries: BTreeMap<MapKeyRef<'a>, ScannedMapVal<'a>>,
     },
 }
@@ -448,6 +459,7 @@ impl MapView<TreeHash> for WireMapView<'_> {
 
 #[allow(clippy::too_many_arguments)]
 fn hash_wire_slices<'a>(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     slices: &[&'a [u8]],
     base_offset: usize,
@@ -458,10 +470,12 @@ fn hash_wire_slices<'a>(
     depth: usize,
 ) -> Result<Vec<TreeHash>, WireError> {
     let slice_pairs: Vec<(&'a [u8], usize)> = slices.iter().map(|&s| (s, base_offset)).collect();
-    hash_wire_slice_pairs(desc, &slice_pairs, mode, algs, chunk_cfg, redaction, depth)
+    hash_wire_slice_pairs(pool, desc, &slice_pairs, mode, algs, chunk_cfg, redaction, depth)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hash_wire_slice_pairs(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     slices: &[(&[u8], usize)],
     mode: DecodeMode,
@@ -470,7 +484,7 @@ fn hash_wire_slice_pairs(
     redaction: RedactionMode,
     depth: usize,
 ) -> Result<Vec<TreeHash>, WireError> {
-    let (scanned_fields, unknowns) = scan_wire_slices(desc, slices, mode, depth)?;
+    let (scanned_fields, unknowns) = scan_wire_slices(pool, desc, slices, mode, depth)?;
 
     let mut hashed_fields = BTreeMap::new();
     for (num, sf) in scanned_fields {
@@ -485,11 +499,12 @@ fn hash_wire_slice_pairs(
                 hashed_fields.insert(num, HashedWireField::String(s));
             }
             ScannedField::Message {
-                desc: sub_desc,
+                desc: sub_idx,
                 slices: sub_slices,
             } => {
                 let child_hashes = hash_wire_slice_pairs(
-                    &sub_desc,
+                    pool,
+                    pool.message(sub_idx),
                     &sub_slices,
                     mode,
                     algs,
@@ -515,14 +530,16 @@ fn hash_wire_slice_pairs(
                 }
             }
             ScannedField::RepeatedMessage {
-                desc: sub_desc,
+                desc: sub_idx,
                 items,
             } => {
                 if !items.is_empty() {
+                    let sub_desc = pool.message(sub_idx);
                     let mut out = Vec::with_capacity(items.len());
                     for (item_slice, item_offset) in items {
                         out.push(hash_wire_slice_pairs(
-                            &sub_desc,
+                            pool,
+                            sub_desc,
                             &[(item_slice, item_offset)],
                             mode,
                             algs,
@@ -545,9 +562,10 @@ fn hash_wire_slice_pairs(
                             ScannedMapVal::Bytes(b) => HashedWireMapVal::Bytes(b),
                             ScannedMapVal::String(s) => HashedWireMapVal::String(s),
                             ScannedMapVal::Message { slices: sub_slices } => {
-                                let sub_desc = val_desc.as_ref().expect("map message desc");
+                                let sub_desc = pool.message(val_desc.expect("map message desc"));
                                 let hashes = if sub_slices.is_empty() {
                                     hash_wire_slice_pairs(
+                                        pool,
                                         sub_desc,
                                         &[(&[], 0)],
                                         mode,
@@ -558,6 +576,7 @@ fn hash_wire_slice_pairs(
                                     )?
                                 } else {
                                     hash_wire_slice_pairs(
+                                        pool,
                                         sub_desc,
                                         &sub_slices,
                                         mode,
@@ -591,38 +610,47 @@ fn hash_wire_slice_pairs(
 }
 
 fn validate_wire_slices(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     slices: &[(&[u8], usize)],
     mode: DecodeMode,
     depth: usize,
 ) -> Result<(), WireError> {
-    let (fields, _) = scan_wire_slices(desc, slices, mode, depth)?;
+    let (fields, _) = scan_wire_slices(pool, desc, slices, mode, depth)?;
     for (_, sf) in fields {
         match sf {
             ScannedField::Message {
-                desc: sub_desc,
+                desc: sub_idx,
                 slices: sub_slices,
             } => {
-                validate_wire_slices(&sub_desc, &sub_slices, mode, depth + 1)?;
+                validate_wire_slices(pool, pool.message(sub_idx), &sub_slices, mode, depth + 1)?;
             }
             ScannedField::RepeatedMessage {
-                desc: sub_desc,
+                desc: sub_idx,
                 items,
             } => {
+                let sub_desc = pool.message(sub_idx);
                 for (item_slice, item_offset) in items {
-                    validate_wire_slices(&sub_desc, &[(item_slice, item_offset)], mode, depth + 1)?;
+                    validate_wire_slices(
+                        pool,
+                        sub_desc,
+                        &[(item_slice, item_offset)],
+                        mode,
+                        depth + 1,
+                    )?;
                 }
             }
             ScannedField::Map {
-                val_desc: Some(sub_desc),
+                val_desc: Some(sub_idx),
                 entries,
                 ..
             } => {
+                let sub_desc = pool.message(sub_idx);
                 for (_, v) in entries {
                     if let ScannedMapVal::Message { slices: sub_slices } = v
                         && !sub_slices.is_empty()
                     {
-                        validate_wire_slices(&sub_desc, &sub_slices, mode, depth + 2)?;
+                        validate_wire_slices(pool, sub_desc, &sub_slices, mode, depth + 2)?;
                     }
                 }
             }
@@ -634,6 +662,7 @@ fn validate_wire_slices(
 
 #[allow(clippy::type_complexity)]
 fn scan_wire_slices<'a>(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     slices: &[(&'a [u8], usize)],
     mode: DecodeMode,
@@ -652,7 +681,7 @@ fn scan_wire_slices<'a>(
     let strict = mode != DecodeMode::Exact;
     let mut fields: BTreeMap<u32, ScannedField<'a>> = BTreeMap::new();
     let mut unknowns: Vec<(u32, WireType, &'a [u8])> = Vec::new();
-    let mut oneofs: BTreeMap<i32, u32> = BTreeMap::new();
+    let mut oneofs: BTreeMap<u16, u32> = BTreeMap::new();
 
     for &(bytes, base_offset) in slices {
         let mut cursor = bytes;
@@ -674,7 +703,7 @@ fn scan_wire_slices<'a>(
             let field_number = parse_field_number(tag)?;
             let wire_type = parse_wire_type(tag)?;
 
-            let Some(field) = desc.get_field_by_number(field_number) else {
+            let Some(field) = desc.field(field_number) else {
                 if strict {
                     return Err(WireError::Scheme(SchemeError::UnknownField {
                         field_number,
@@ -685,14 +714,22 @@ fn scan_wire_slices<'a>(
                 continue;
             };
 
-            if mode == DecodeMode::CosmosAdr027 && field.is_map() {
+            let field_kind = field.kind();
+            let is_map = matches!(field_kind, FieldKind::Map { .. });
+            let is_list = matches!(field_kind, FieldKind::List(_));
+
+            if mode == DecodeMode::CosmosAdr027 && is_map {
                 return Err(WireError::Scheme(SchemeError::Unsupported(
                     "Cosmos ADR-027 rejects map fields".into(),
                 )));
             }
 
             if strict {
-                let repeatable = field.is_map() || (field.is_list() && !field.is_packable());
+                let repeatable = match field_kind {
+                    FieldKind::Map { .. } => true,
+                    FieldKind::List(elem) => !is_packable_singular(elem),
+                    FieldKind::Singular(_) => false,
+                };
                 if let Some(prev) = last_field_number {
                     if field_number < prev {
                         return Err(WireError::Scheme(SchemeError::NonCanonical {
@@ -707,7 +744,7 @@ fn scan_wire_slices<'a>(
                         return Err(WireError::Scheme(SchemeError::NonCanonical {
                             offset: record_offset,
                             rule: 1,
-                            detail: if field.is_list() {
+                            detail: if is_list {
                                 format!("duplicate packed repeated field {field_number}")
                             } else {
                                 format!("duplicate singular field {field_number}")
@@ -735,302 +772,314 @@ fn scan_wire_slices<'a>(
                 last_field_number = Some(field_number);
             }
 
-            if let Some(oneof) = field.containing_oneof()
-                && !oneof.is_synthetic()
-            {
-                let oneof_idx = field.descriptor_proto().oneof_index.unwrap_or(0);
-                if let Some(&prev_member) = oneofs.get(&oneof_idx)
-                    && prev_member != field_number
-                {
-                    if strict {
-                        return Err(WireError::Scheme(SchemeError::NonCanonical {
-                            offset: record_offset,
-                            rule: 6,
-                            detail: format!(
-                                "oneof `{}` has multiple members on wire ({prev_member} and {field_number})",
-                                oneof.name()
-                            ),
-                        }));
-                    }
-                    if let Some(ScannedField::Message {
-                        desc: ev_desc,
-                        slices: ev_slices,
-                    }) = fields.remove(&prev_member)
+            if let Some(oneof_idx) = field.oneof_index() {
+                let oneof = &desc.oneofs()[oneof_idx as usize];
+                if !oneof.is_synthetic() {
+                    if let Some(&prev_member) = oneofs.get(&oneof_idx)
+                        && prev_member != field_number
                     {
-                        validate_wire_slices(&ev_desc, &ev_slices, mode, depth + 1)?;
-                    }
-                }
-                oneofs.insert(oneof_idx, field_number);
-            }
-
-            // Map field
-            if field.is_map() {
-                if wire_type != WireType::LengthDelimited {
-                    return Err(WireError::WireTypeMismatch {
-                        field_number,
-                        expected: WireType::LengthDelimited,
-                        actual: wire_type,
-                    });
-                }
-                let (payload, payload_offset) =
-                    read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
-                let Kind::Message(entry_desc) = field.kind() else {
-                    return Err(WireError::Malformed(format!(
-                        "map field {field_number} lacks entry descriptor"
-                    )));
-                };
-                let val_desc = entry_desc
-                    .get_field_by_number(2)
-                    .and_then(|f| match f.kind() {
-                        Kind::Message(d) => Some(d),
-                        _ => None,
-                    });
-                let (key, val) = scan_map_entry(
-                    field_number,
-                    &entry_desc,
-                    payload,
-                    payload_offset,
-                    record_offset,
-                    mode,
-                    depth + 1,
-                )?;
-
-                let entry = fields
-                    .entry(field_number)
-                    .or_insert_with(|| ScannedField::Map {
-                        val_desc: val_desc.clone(),
-                        entries: BTreeMap::new(),
-                    });
-                let ScannedField::Map { entries, .. } = entry else {
-                    unreachable!()
-                };
-
-                if strict {
-                    if let Some(&prev_key) = last_map_keys.get(&field_number) {
-                        if key == prev_key || entries.contains_key(&key) {
+                        if strict {
                             return Err(WireError::Scheme(SchemeError::NonCanonical {
                                 offset: record_offset,
-                                rule: 5,
-                                detail: format!("duplicate map key in field {field_number}"),
-                            }));
-                        }
-                        if key < prev_key {
-                            return Err(WireError::Scheme(SchemeError::NonCanonical {
-                                offset: record_offset,
-                                rule: 5,
+                                rule: 6,
                                 detail: format!(
-                                    "map entries in field {field_number} are not sorted by key"
+                                    "oneof `{}` has multiple members on wire ({prev_member} and {field_number})",
+                                    oneof.name()
                                 ),
                             }));
                         }
+                        if let Some(ScannedField::Message {
+                            desc: ev_idx,
+                            slices: ev_slices,
+                        }) = fields.remove(&prev_member)
+                        {
+                            validate_wire_slices(
+                                pool,
+                                pool.message(ev_idx),
+                                &ev_slices,
+                                mode,
+                                depth + 1,
+                            )?;
+                        }
                     }
-                    last_map_keys.insert(field_number, key);
+                    oneofs.insert(oneof_idx, field_number);
                 }
-                if let Some(ScannedMapVal::Message { slices: old_slices }) =
-                    entries.insert(key, val)
-                    && let Some(ref vd) = val_desc
-                    && !old_slices.is_empty()
-                {
-                    validate_wire_slices(vd, &old_slices, mode, depth + 2)?;
-                }
-                continue;
             }
 
-            // Repeated field
-            if field.is_list() {
-                let kind = field.kind();
-                if field.is_packable() && wire_type == WireType::LengthDelimited {
+            match field_kind {
+                // Map field
+                FieldKind::Map {
+                    key: key_kind,
+                    value: val_kind,
+                } => {
+                    if wire_type != WireType::LengthDelimited {
+                        return Err(WireError::WireTypeMismatch {
+                            field_number,
+                            expected: WireType::LengthDelimited,
+                            actual: wire_type,
+                        });
+                    }
                     let (payload, payload_offset) =
                         read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
-                    if strict && payload.is_empty() {
-                        return Err(WireError::Scheme(SchemeError::NonCanonical {
-                            offset: record_offset,
-                            rule: 3,
-                            detail: format!(
-                                "empty packed repeated field {field_number} must be omitted"
-                            ),
-                        }));
-                    }
+                    let val_desc = match val_kind {
+                        SingularKind::Message(idx) => Some(idx),
+                        _ => None,
+                    };
+                    let (key, val) = scan_map_entry(
+                        field_number,
+                        key_kind,
+                        val_kind,
+                        payload,
+                        payload_offset,
+                        record_offset,
+                        mode,
+                        depth + 1,
+                    )?;
+
                     let entry = fields
                         .entry(field_number)
-                        .or_insert_with(|| ScannedField::RepeatedScalar(Vec::new()));
-                    let ScannedField::RepeatedScalar(list) = entry else {
+                        .or_insert_with(|| ScannedField::Map {
+                            val_desc,
+                            entries: BTreeMap::new(),
+                        });
+                    let ScannedField::Map { entries, .. } = entry else {
                         unreachable!()
                     };
-                    scan_packed_scalars(&kind, payload, payload_offset, strict, list)?;
-                    continue;
+
+                    if strict {
+                        if let Some(&prev_key) = last_map_keys.get(&field_number) {
+                            if key == prev_key || entries.contains_key(&key) {
+                                return Err(WireError::Scheme(SchemeError::NonCanonical {
+                                    offset: record_offset,
+                                    rule: 5,
+                                    detail: format!("duplicate map key in field {field_number}"),
+                                }));
+                            }
+                            if key < prev_key {
+                                return Err(WireError::Scheme(SchemeError::NonCanonical {
+                                    offset: record_offset,
+                                    rule: 5,
+                                    detail: format!(
+                                        "map entries in field {field_number} are not sorted by key"
+                                    ),
+                                }));
+                            }
+                        }
+                        last_map_keys.insert(field_number, key);
+                    }
+                    if let Some(ScannedMapVal::Message { slices: old_slices }) =
+                        entries.insert(key, val)
+                        && let Some(vd_idx) = val_desc
+                        && !old_slices.is_empty()
+                    {
+                        validate_wire_slices(
+                            pool,
+                            pool.message(vd_idx),
+                            &old_slices,
+                            mode,
+                            depth + 2,
+                        )?;
+                    }
                 }
 
-                let expected_wt = wire_type_for_kind(&kind)?;
-                if wire_type != expected_wt {
-                    return Err(WireError::WireTypeMismatch {
-                        field_number,
-                        expected: expected_wt,
-                        actual: wire_type,
-                    });
-                }
-                if strict && field.is_packable() {
-                    return Err(WireError::Scheme(SchemeError::NonCanonical {
-                        offset: record_offset,
-                        rule: 3,
-                        detail: format!("repeated packable field {field_number} is unpacked"),
-                    }));
-                }
-
-                match kind {
-                    Kind::String => {
-                        let (payload, _) =
-                            read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
-                        let s = std::str::from_utf8(payload).map_err(|_| WireError::InvalidUtf8)?;
-                        let entry = fields
-                            .entry(field_number)
-                            .or_insert_with(|| ScannedField::RepeatedString(Vec::new()));
-                        let ScannedField::RepeatedString(list) = entry else {
-                            unreachable!()
-                        };
-                        list.push(s);
-                    }
-                    Kind::Bytes => {
-                        let (payload, _) =
-                            read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
-                        let entry = fields
-                            .entry(field_number)
-                            .or_insert_with(|| ScannedField::RepeatedBytes(Vec::new()));
-                        let ScannedField::RepeatedBytes(list) = entry else {
-                            unreachable!()
-                        };
-                        list.push(payload);
-                    }
-                    Kind::Message(sub_desc) => {
+                // Repeated field
+                FieldKind::List(elem_kind) => {
+                    let packable = is_packable_singular(elem_kind);
+                    if packable && wire_type == WireType::LengthDelimited {
                         let (payload, payload_offset) =
                             read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
-                        if depth + 1 > MAX_WIRE_DEPTH {
-                            return Err(WireError::MaxDepthExceeded(MAX_WIRE_DEPTH));
+                        if strict && payload.is_empty() {
+                            return Err(WireError::Scheme(SchemeError::NonCanonical {
+                                offset: record_offset,
+                                rule: 3,
+                                detail: format!(
+                                    "empty packed repeated field {field_number} must be omitted"
+                                ),
+                            }));
                         }
-                        let entry = fields.entry(field_number).or_insert_with(|| {
-                            ScannedField::RepeatedMessage {
-                                desc: sub_desc.clone(),
-                                items: Vec::new(),
-                            }
-                        });
-                        let ScannedField::RepeatedMessage { items, .. } = entry else {
-                            unreachable!()
-                        };
-                        items.push((payload, payload_offset));
-                    }
-                    _ => {
-                        let val_offset = base_offset + (bytes.len() - cursor.len());
-                        let s = scan_scalar(&kind, wire_type, &mut cursor, val_offset, strict)?;
                         let entry = fields
                             .entry(field_number)
                             .or_insert_with(|| ScannedField::RepeatedScalar(Vec::new()));
                         let ScannedField::RepeatedScalar(list) = entry else {
                             unreachable!()
                         };
-                        list.push(s);
+                        scan_packed_scalars(elem_kind, payload, payload_offset, strict, list)?;
+                        continue;
                     }
-                }
-                continue;
-            }
 
-            // Singular field
-            let kind = field.kind();
-            let expected_wt = wire_type_for_kind(&kind)?;
-            if wire_type != expected_wt {
-                return Err(WireError::WireTypeMismatch {
-                    field_number,
-                    expected: expected_wt,
-                    actual: wire_type,
-                });
-            }
-
-            match kind {
-                Kind::Message(sub_desc) => {
-                    let (payload, payload_offset) =
-                        read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
-                    if depth + 1 > MAX_WIRE_DEPTH {
-                        return Err(WireError::MaxDepthExceeded(MAX_WIRE_DEPTH));
+                    let expected_wt = wire_type_for_singular(elem_kind);
+                    if wire_type != expected_wt {
+                        return Err(WireError::WireTypeMismatch {
+                            field_number,
+                            expected: expected_wt,
+                            actual: wire_type,
+                        });
                     }
-                    match fields.get_mut(&field_number) {
-                        Some(ScannedField::Message {
-                            slices: existing, ..
-                        }) => {
-                            existing.push((payload, payload_offset));
+                    if strict && packable {
+                        return Err(WireError::Scheme(SchemeError::NonCanonical {
+                            offset: record_offset,
+                            rule: 3,
+                            detail: format!("repeated packable field {field_number} is unpacked"),
+                        }));
+                    }
+
+                    match elem_kind {
+                        SingularKind::Scalar(ScalarType::String) => {
+                            let (payload, _) =
+                                read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
+                            let s =
+                                std::str::from_utf8(payload).map_err(|_| WireError::InvalidUtf8)?;
+                            let entry = fields
+                                .entry(field_number)
+                                .or_insert_with(|| ScannedField::RepeatedString(Vec::new()));
+                            let ScannedField::RepeatedString(list) = entry else {
+                                unreachable!()
+                            };
+                            list.push(s);
+                        }
+                        SingularKind::Scalar(ScalarType::Bytes) => {
+                            let (payload, _) =
+                                read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
+                            let entry = fields
+                                .entry(field_number)
+                                .or_insert_with(|| ScannedField::RepeatedBytes(Vec::new()));
+                            let ScannedField::RepeatedBytes(list) = entry else {
+                                unreachable!()
+                            };
+                            list.push(payload);
+                        }
+                        SingularKind::Message(sub_idx) => {
+                            let (payload, payload_offset) =
+                                read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
+                            if depth + 1 > MAX_WIRE_DEPTH {
+                                return Err(WireError::MaxDepthExceeded(MAX_WIRE_DEPTH));
+                            }
+                            let entry = fields.entry(field_number).or_insert_with(|| {
+                                ScannedField::RepeatedMessage {
+                                    desc: sub_idx,
+                                    items: Vec::new(),
+                                }
+                            });
+                            let ScannedField::RepeatedMessage { items, .. } = entry else {
+                                unreachable!()
+                            };
+                            items.push((payload, payload_offset));
                         }
                         _ => {
-                            fields.insert(
-                                field_number,
-                                ScannedField::Message {
-                                    desc: sub_desc,
-                                    slices: vec![(payload, payload_offset)],
-                                },
-                            );
+                            let val_offset = base_offset + (bytes.len() - cursor.len());
+                            let s = scan_scalar(elem_kind, wire_type, &mut cursor, val_offset, strict)?;
+                            let entry = fields
+                                .entry(field_number)
+                                .or_insert_with(|| ScannedField::RepeatedScalar(Vec::new()));
+                            let ScannedField::RepeatedScalar(list) = entry else {
+                                unreachable!()
+                            };
+                            list.push(s);
                         }
                     }
                 }
-                Kind::String => {
-                    let (payload, _) =
-                        read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
-                    let s = std::str::from_utf8(payload).map_err(|_| WireError::InvalidUtf8)?;
-                    let explicit = field_has_explicit_presence(&field);
-                    if !explicit && s.is_empty() {
-                        if strict {
-                            return Err(WireError::Scheme(SchemeError::NonCanonical {
-                                offset: record_offset,
-                                rule: 4,
-                                detail: format!(
-                                    "implicit-presence field {field_number} written with default value"
-                                ),
-                            }));
-                        }
-                        fields.remove(&field_number);
-                    } else {
-                        fields.insert(field_number, ScannedField::String(s));
+
+                // Singular field
+                FieldKind::Singular(sk) => {
+                    let expected_wt = wire_type_for_singular(sk);
+                    if wire_type != expected_wt {
+                        return Err(WireError::WireTypeMismatch {
+                            field_number,
+                            expected: expected_wt,
+                            actual: wire_type,
+                        });
                     }
-                }
-                Kind::Bytes => {
-                    let (payload, _) =
-                        read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
-                    let explicit = field_has_explicit_presence(&field);
-                    if !explicit && payload.is_empty() {
-                        if strict {
-                            return Err(WireError::Scheme(SchemeError::NonCanonical {
-                                offset: record_offset,
-                                rule: 4,
-                                detail: format!(
-                                    "implicit-presence field {field_number} written with default value"
-                                ),
-                            }));
-                        }
-                        fields.remove(&field_number);
-                    } else {
-                        fields.insert(field_number, ScannedField::Bytes(payload));
-                    }
-                }
-                _ => {
-                    let val_offset = base_offset + (bytes.len() - cursor.len());
-                    let s = scan_scalar(&kind, wire_type, &mut cursor, val_offset, strict)?;
-                    let explicit = field_has_explicit_presence(&field);
-                    if !explicit {
-                        let is_def = match mode {
-                            DecodeMode::CosmosAdr027 => is_cosmos_default_scalar(&s),
-                            DecodeMode::Canonical | DecodeMode::Exact => s.is_default(),
-                        };
-                        if is_def {
-                            if strict {
-                                return Err(WireError::Scheme(SchemeError::NonCanonical {
-                                    offset: record_offset,
-                                    rule: 4,
-                                    detail: format!(
-                                        "implicit-presence field {field_number} written with default value"
-                                    ),
-                                }));
+
+                    match sk {
+                        SingularKind::Message(sub_idx) => {
+                            let (payload, payload_offset) =
+                                read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
+                            if depth + 1 > MAX_WIRE_DEPTH {
+                                return Err(WireError::MaxDepthExceeded(MAX_WIRE_DEPTH));
                             }
-                            fields.remove(&field_number);
-                            continue;
+                            match fields.get_mut(&field_number) {
+                                Some(ScannedField::Message {
+                                    slices: existing, ..
+                                }) => {
+                                    existing.push((payload, payload_offset));
+                                }
+                                _ => {
+                                    fields.insert(
+                                        field_number,
+                                        ScannedField::Message {
+                                            desc: sub_idx,
+                                            slices: vec![(payload, payload_offset)],
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        SingularKind::Scalar(ScalarType::String) => {
+                            let (payload, _) =
+                                read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
+                            let s =
+                                std::str::from_utf8(payload).map_err(|_| WireError::InvalidUtf8)?;
+                            let explicit = field_has_explicit_presence(field);
+                            if !explicit && s.is_empty() {
+                                if strict {
+                                    return Err(WireError::Scheme(SchemeError::NonCanonical {
+                                        offset: record_offset,
+                                        rule: 4,
+                                        detail: format!(
+                                            "implicit-presence field {field_number} written with default value"
+                                        ),
+                                    }));
+                                }
+                                fields.remove(&field_number);
+                            } else {
+                                fields.insert(field_number, ScannedField::String(s));
+                            }
+                        }
+                        SingularKind::Scalar(ScalarType::Bytes) => {
+                            let (payload, _) =
+                                read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
+                            let explicit = field_has_explicit_presence(field);
+                            if !explicit && payload.is_empty() {
+                                if strict {
+                                    return Err(WireError::Scheme(SchemeError::NonCanonical {
+                                        offset: record_offset,
+                                        rule: 4,
+                                        detail: format!(
+                                            "implicit-presence field {field_number} written with default value"
+                                        ),
+                                    }));
+                                }
+                                fields.remove(&field_number);
+                            } else {
+                                fields.insert(field_number, ScannedField::Bytes(payload));
+                            }
+                        }
+                        _ => {
+                            let val_offset = base_offset + (bytes.len() - cursor.len());
+                            let s = scan_scalar(sk, wire_type, &mut cursor, val_offset, strict)?;
+                            let explicit = field_has_explicit_presence(field);
+                            if !explicit {
+                                let is_def = match mode {
+                                    DecodeMode::CosmosAdr027 => is_cosmos_default_scalar(&s),
+                                    DecodeMode::Canonical | DecodeMode::Exact => s.is_default(),
+                                };
+                                if is_def {
+                                    if strict {
+                                        return Err(WireError::Scheme(SchemeError::NonCanonical {
+                                            offset: record_offset,
+                                            rule: 4,
+                                            detail: format!(
+                                                "implicit-presence field {field_number} written with default value"
+                                            ),
+                                        }));
+                                    }
+                                    fields.remove(&field_number);
+                                    continue;
+                                }
+                            }
+                            fields.insert(field_number, ScannedField::Scalar(s));
                         }
                     }
-                    fields.insert(field_number, ScannedField::Scalar(s));
                 }
             }
         }
@@ -1040,13 +1089,13 @@ fn scan_wire_slices<'a>(
 }
 
 fn scan_packed_scalars(
-    kind: &Kind,
+    kind: SingularKind,
     payload: &[u8],
     base_offset: usize,
     strict: bool,
     out: &mut Vec<Scalar>,
 ) -> Result<(), WireError> {
-    let wt = wire_type_for_kind(kind)?;
+    let wt = wire_type_for_singular(kind);
     let mut cursor = payload;
     match wt {
         WireType::Varint => {
@@ -1089,7 +1138,7 @@ fn scan_packed_scalars(
 }
 
 fn scan_scalar(
-    kind: &Kind,
+    kind: SingularKind,
     wire_type: WireType,
     cursor: &mut &[u8],
     val_offset: usize,
@@ -1106,9 +1155,11 @@ fn scan_scalar(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_map_entry<'a>(
     map_field_number: u32,
-    entry_desc: &MessageDescriptor,
+    key_scalar: ScalarType,
+    val_kind: SingularKind,
     payload: &'a [u8],
     payload_offset: usize,
     record_offset: usize,
@@ -1119,14 +1170,7 @@ fn scan_map_entry<'a>(
         return Err(WireError::MaxDepthExceeded(MAX_WIRE_DEPTH));
     }
     let strict = mode != DecodeMode::Exact;
-    let key_field = entry_desc
-        .get_field_by_number(1)
-        .ok_or_else(|| WireError::Malformed("map entry missing key field 1".into()))?;
-    let val_field = entry_desc
-        .get_field_by_number(2)
-        .ok_or_else(|| WireError::Malformed("map entry missing value field 2".into()))?;
-    let key_kind = key_field.kind();
-    let val_kind = val_field.kind();
+    let key_kind = SingularKind::Scalar(key_scalar);
 
     let mut cursor = payload;
     let mut last_num: Option<u32> = None;
@@ -1180,7 +1224,7 @@ fn scan_map_entry<'a>(
         last_num = Some(num);
 
         if num == 1 {
-            let expected_wt = wire_type_for_kind(&key_kind)?;
+            let expected_wt = wire_type_for_singular(key_kind);
             if wt != expected_wt {
                 return Err(WireError::WireTypeMismatch {
                     field_number: 1,
@@ -1190,7 +1234,7 @@ fn scan_map_entry<'a>(
             }
             seen_key = true;
             key_ref = Some(scan_map_key_ref(
-                &key_kind,
+                key_scalar,
                 wt,
                 &mut cursor,
                 payload,
@@ -1198,7 +1242,7 @@ fn scan_map_entry<'a>(
                 strict,
             )?);
         } else {
-            let expected_wt = wire_type_for_kind(&val_kind)?;
+            let expected_wt = wire_type_for_singular(val_kind);
             if wt != expected_wt {
                 return Err(WireError::WireTypeMismatch {
                     field_number: 2,
@@ -1207,8 +1251,8 @@ fn scan_map_entry<'a>(
                 });
             }
             seen_val = true;
-            match &val_kind {
-                Kind::Message(_) => {
+            match val_kind {
+                SingularKind::Message(_) => {
                     let (sub_payload, sub_offset) =
                         read_length_delimited(&mut cursor, payload, payload_offset, strict)?;
                     if depth + 1 > MAX_WIRE_DEPTH {
@@ -1216,20 +1260,20 @@ fn scan_map_entry<'a>(
                     }
                     val_msg_slices.push((sub_payload, sub_offset));
                 }
-                Kind::String => {
+                SingularKind::Scalar(ScalarType::String) => {
                     let (sub_payload, _) =
                         read_length_delimited(&mut cursor, payload, payload_offset, strict)?;
                     let s = std::str::from_utf8(sub_payload).map_err(|_| WireError::InvalidUtf8)?;
                     val_non_msg = Some(ScannedMapVal::String(s));
                 }
-                Kind::Bytes => {
+                SingularKind::Scalar(ScalarType::Bytes) => {
                     let (sub_payload, _) =
                         read_length_delimited(&mut cursor, payload, payload_offset, strict)?;
                     val_non_msg = Some(ScannedMapVal::Bytes(sub_payload));
                 }
                 _ => {
                     let val_offset = payload_offset + (payload.len() - cursor.len());
-                    let s = scan_scalar(&val_kind, wt, &mut cursor, val_offset, strict)?;
+                    let s = scan_scalar(val_kind, wt, &mut cursor, val_offset, strict)?;
                     val_non_msg = Some(ScannedMapVal::Scalar(s));
                 }
             }
@@ -1244,32 +1288,32 @@ fn scan_map_entry<'a>(
         }));
     }
 
-    let key = key_ref.unwrap_or_else(|| default_map_key_ref(&key_kind));
+    let key = key_ref.unwrap_or_else(|| default_map_key_ref(key_scalar));
     let val = match val_kind {
-        Kind::Message(_) => ScannedMapVal::Message {
+        SingularKind::Message(_) => ScannedMapVal::Message {
             slices: val_msg_slices,
         },
-        _ => val_non_msg.unwrap_or_else(|| default_scanned_map_val(&val_kind)),
+        _ => val_non_msg.unwrap_or_else(|| default_scanned_map_val(val_kind)),
     };
 
     Ok((key, val))
 }
 
 fn scan_map_key_ref<'a>(
-    kind: &Kind,
+    kind: ScalarType,
     wt: WireType,
     cursor: &mut &'a [u8],
     full_buf: &[u8],
     base_offset: usize,
     strict: bool,
 ) -> Result<MapKeyRef<'a>, WireError> {
-    if matches!(kind, Kind::String) {
+    if matches!(kind, ScalarType::String) {
         let (payload, _) = read_length_delimited(cursor, full_buf, base_offset, strict)?;
         let s = std::str::from_utf8(payload).map_err(|_| WireError::InvalidUtf8)?;
         return Ok(MapKeyRef::String(s));
     }
     let val_offset = base_offset + (full_buf.len() - cursor.len());
-    let s = scan_scalar(kind, wt, cursor, val_offset, strict)?;
+    let s = scan_scalar(SingularKind::Scalar(kind), wt, cursor, val_offset, strict)?;
     match s {
         Scalar::Bool(b) => Ok(MapKeyRef::Bool(b)),
         Scalar::Int32(i) => Ok(MapKeyRef::Int(i64::from(i))),
@@ -1280,34 +1324,45 @@ fn scan_map_key_ref<'a>(
     }
 }
 
-fn default_map_key_ref(kind: &Kind) -> MapKeyRef<'static> {
+fn default_map_key_ref(kind: ScalarType) -> MapKeyRef<'static> {
     match kind {
-        Kind::Bool => MapKeyRef::Bool(false),
-        Kind::Int32
-        | Kind::Sint32
-        | Kind::Sfixed32
-        | Kind::Int64
-        | Kind::Sint64
-        | Kind::Sfixed64 => MapKeyRef::Int(0),
-        Kind::Uint32 | Kind::Fixed32 | Kind::Uint64 | Kind::Fixed64 => MapKeyRef::Uint(0),
-        Kind::String => MapKeyRef::String(""),
+        ScalarType::Bool => MapKeyRef::Bool(false),
+        ScalarType::Int32
+        | ScalarType::Sint32
+        | ScalarType::Sfixed32
+        | ScalarType::Int64
+        | ScalarType::Sint64
+        | ScalarType::Sfixed64 => MapKeyRef::Int(0),
+        ScalarType::Uint32 | ScalarType::Fixed32 | ScalarType::Uint64 | ScalarType::Fixed64 => {
+            MapKeyRef::Uint(0)
+        }
+        ScalarType::String => MapKeyRef::String(""),
         _ => MapKeyRef::Uint(0),
     }
 }
 
-fn default_scanned_map_val(kind: &Kind) -> ScannedMapVal<'static> {
+fn default_scanned_map_val(kind: SingularKind) -> ScannedMapVal<'static> {
     match kind {
-        Kind::Bool => ScannedMapVal::Scalar(Scalar::Bool(false)),
-        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => ScannedMapVal::Scalar(Scalar::Int32(0)),
-        Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => ScannedMapVal::Scalar(Scalar::Int64(0)),
-        Kind::Uint32 | Kind::Fixed32 => ScannedMapVal::Scalar(Scalar::Uint32(0)),
-        Kind::Uint64 | Kind::Fixed64 => ScannedMapVal::Scalar(Scalar::Uint64(0)),
-        Kind::Float => ScannedMapVal::Scalar(Scalar::Float(0.0)),
-        Kind::Double => ScannedMapVal::Scalar(Scalar::Double(0.0)),
-        Kind::Enum(_) => ScannedMapVal::Scalar(Scalar::Enum(0)),
-        Kind::String => ScannedMapVal::String(""),
-        Kind::Bytes => ScannedMapVal::Bytes(&[]),
-        _ => ScannedMapVal::Bytes(&[]),
+        SingularKind::Scalar(ScalarType::Bool) => ScannedMapVal::Scalar(Scalar::Bool(false)),
+        SingularKind::Scalar(ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32) => {
+            ScannedMapVal::Scalar(Scalar::Int32(0))
+        }
+        SingularKind::Scalar(ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64) => {
+            ScannedMapVal::Scalar(Scalar::Int64(0))
+        }
+        SingularKind::Scalar(ScalarType::Uint32 | ScalarType::Fixed32) => {
+            ScannedMapVal::Scalar(Scalar::Uint32(0))
+        }
+        SingularKind::Scalar(ScalarType::Uint64 | ScalarType::Fixed64) => {
+            ScannedMapVal::Scalar(Scalar::Uint64(0))
+        }
+        SingularKind::Scalar(ScalarType::Float) => ScannedMapVal::Scalar(Scalar::Float(0.0)),
+        SingularKind::Scalar(ScalarType::Double) => ScannedMapVal::Scalar(Scalar::Double(0.0)),
+        SingularKind::Enum(_) => ScannedMapVal::Scalar(Scalar::Enum(0)),
+        SingularKind::Scalar(ScalarType::String) => ScannedMapVal::String(""),
+        SingularKind::Scalar(ScalarType::Bytes) | SingularKind::Message(_) => {
+            ScannedMapVal::Bytes(&[])
+        }
     }
 }
 
@@ -1417,82 +1472,59 @@ pub(crate) fn unzigzag64(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
-pub(crate) fn wire_type_for_kind(kind: &Kind) -> Result<WireType, WireError> {
-    match kind {
-        Kind::Bool
-        | Kind::Int32
-        | Kind::Int64
-        | Kind::Uint32
-        | Kind::Uint64
-        | Kind::Sint32
-        | Kind::Sint64
-        | Kind::Enum(_) => Ok(WireType::Varint),
-        Kind::Fixed64 | Kind::Sfixed64 | Kind::Double => Ok(WireType::Fixed64),
-        Kind::Fixed32 | Kind::Sfixed32 | Kind::Float => Ok(WireType::Fixed32),
-        Kind::String | Kind::Bytes | Kind::Message(_) => Ok(WireType::LengthDelimited),
-        other => Err(WireError::Malformed(format!(
-            "unsupported protobuf field kind {other:?}"
-        ))),
-    }
+pub(crate) fn is_packable_singular(kind: SingularKind) -> bool {
+    !matches!(
+        kind,
+        SingularKind::Scalar(ScalarType::String | ScalarType::Bytes) | SingularKind::Message(_)
+    )
 }
 
-fn presence_from_features(features: Option<&FeatureSet>) -> Option<bool> {
-    match features.and_then(|f| f.field_presence)? {
-        FieldPresence::EXPLICIT | FieldPresence::LEGACY_REQUIRED => Some(true),
-        FieldPresence::IMPLICIT => Some(false),
-        FieldPresence::FIELD_PRESENCE_UNKNOWN => None,
+pub(crate) fn wire_type_for_singular(kind: SingularKind) -> WireType {
+    match kind {
+        SingularKind::Scalar(
+            ScalarType::Bool
+            | ScalarType::Int32
+            | ScalarType::Int64
+            | ScalarType::Uint32
+            | ScalarType::Uint64
+            | ScalarType::Sint32
+            | ScalarType::Sint64,
+        )
+        | SingularKind::Enum(_) => WireType::Varint,
+        SingularKind::Scalar(ScalarType::Fixed64 | ScalarType::Sfixed64 | ScalarType::Double) => {
+            WireType::Fixed64
+        }
+        SingularKind::Scalar(ScalarType::Fixed32 | ScalarType::Sfixed32 | ScalarType::Float) => {
+            WireType::Fixed32
+        }
+        SingularKind::Scalar(ScalarType::String | ScalarType::Bytes) | SingularKind::Message(_) => {
+            WireType::LengthDelimited
+        }
     }
 }
 
 pub(crate) fn field_has_explicit_presence(field: &FieldDescriptor) -> bool {
-    if field.is_list() || field.is_map() {
-        return false;
-    }
-    if field.containing_oneof().is_some() || matches!(field.kind(), Kind::Message(_)) {
-        return true;
-    }
-    let parent_msg = field.parent_message();
-    let parent_file = parent_msg.parent_file();
-    let field_feat = field
-        .descriptor_proto()
-        .options
-        .as_option()
-        .and_then(|o| o.features.as_option());
-    let msg_feat = parent_msg
-        .descriptor_proto()
-        .options
-        .as_option()
-        .and_then(|o| o.features.as_option());
-    let file_feat = parent_file
-        .descriptor_proto()
-        .options
-        .as_option()
-        .and_then(|o| o.features.as_option());
-
-    presence_from_features(field_feat)
-        .or_else(|| presence_from_features(msg_feat))
-        .or_else(|| presence_from_features(file_feat))
-        .unwrap_or_else(|| field.supports_presence())
+    field.presence() != FieldPresence::Implicit
 }
 
 // ── Single-pass descriptor-guided ProtoNode decoder & validator ─────────────
 
-enum DecodedField {
+enum DecodedField<'p> {
     Value(FieldValue),
-    Message(MessageAcc),
+    Message(MessageAcc<'p>),
     Repeated(Vec<FieldValue>),
     Map(BTreeMap<MapKey, FieldValue>),
 }
 
-struct MessageAcc {
-    desc: MessageDescriptor,
-    fields: BTreeMap<u32, DecodedField>,
+struct MessageAcc<'p> {
+    desc: &'p MessageDescriptor,
+    fields: BTreeMap<u32, DecodedField<'p>>,
     unknown: Vec<UnknownField>,
-    oneofs: BTreeMap<String, u32>,
+    oneofs: BTreeMap<u16, u32>,
 }
 
-impl MessageAcc {
-    fn new(desc: MessageDescriptor) -> Self {
+impl<'p> MessageAcc<'p> {
+    fn new(desc: &'p MessageDescriptor) -> Self {
         Self {
             desc,
             fields: BTreeMap::new(),
@@ -1504,12 +1536,12 @@ impl MessageAcc {
     fn into_node(self) -> ProtoNode {
         let mut fields = BTreeMap::new();
         for (num, val) in self.fields {
-            let Some(fd) = self.desc.get_field_by_number(num) else {
+            let Some(fd) = self.desc.field(num) else {
                 continue;
             };
             match val {
                 DecodedField::Value(fv) => {
-                    if !field_has_explicit_presence(&fd) && is_canonical_default_value(&fv) {
+                    if !field_has_explicit_presence(fd) && is_canonical_default_value(&fv) {
                         continue;
                     }
                     fields.insert(num, fv);
@@ -1555,11 +1587,12 @@ pub(crate) fn is_cosmos_default_scalar(s: &Scalar) -> bool {
 }
 
 pub(crate) fn validate_message_wire(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     bytes: &[u8],
     mode: DecodeMode,
 ) -> Result<(), SchemeError> {
-    decode_message(desc, bytes, 0, mode, 0)
+    decode_message(pool, desc, bytes, 0, mode, 0)
         .map(|_| ())
         .map_err(wire_error_to_scheme_error)
 }
@@ -1578,19 +1611,21 @@ fn wire_error_to_scheme_error(err: WireError) -> SchemeError {
 }
 
 fn decode_message(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     bytes: &[u8],
     base_offset: usize,
     mode: DecodeMode,
     depth: usize,
 ) -> Result<ProtoNode, WireError> {
-    let mut acc = MessageAcc::new(desc.clone());
-    merge_message_bytes(&mut acc, bytes, base_offset, mode, depth)?;
+    let mut acc = MessageAcc::new(desc);
+    merge_message_bytes(pool, &mut acc, bytes, base_offset, mode, depth)?;
     Ok(acc.into_node())
 }
 
-fn merge_message_bytes(
-    acc: &mut MessageAcc,
+fn merge_message_bytes<'p>(
+    pool: &'p DescriptorPool,
+    acc: &mut MessageAcc<'p>,
     bytes: &[u8],
     base_offset: usize,
     mode: DecodeMode,
@@ -1601,7 +1636,7 @@ fn merge_message_bytes(
     }
 
     let strict = mode != DecodeMode::Exact;
-    let desc = acc.desc.clone();
+    let desc = acc.desc;
     let mut cursor = bytes;
     let mut last_field_number: Option<u32> = None;
     let mut seen_fields: BTreeSet<u32> = BTreeSet::new();
@@ -1621,7 +1656,7 @@ fn merge_message_bytes(
         let field_number = parse_field_number(tag)?;
         let wire_type = parse_wire_type(tag)?;
 
-        let Some(field) = desc.get_field_by_number(field_number) else {
+        let Some(field) = desc.field(field_number) else {
             if strict {
                 return Err(WireError::Scheme(SchemeError::UnknownField {
                     field_number,
@@ -1636,14 +1671,22 @@ fn merge_message_bytes(
             continue;
         };
 
-        if mode == DecodeMode::CosmosAdr027 && field.is_map() {
+        let field_kind = field.kind();
+        let is_map = matches!(field_kind, FieldKind::Map { .. });
+        let is_list = matches!(field_kind, FieldKind::List(_));
+
+        if mode == DecodeMode::CosmosAdr027 && is_map {
             return Err(WireError::Scheme(SchemeError::Unsupported(
                 "Cosmos ADR-027 rejects map fields".into(),
             )));
         }
 
         if strict {
-            let repeatable = field.is_map() || (field.is_list() && !field.is_packable());
+            let repeatable = match field_kind {
+                FieldKind::Map { .. } => true,
+                FieldKind::List(elem) => !is_packable_singular(elem),
+                FieldKind::Singular(_) => false,
+            };
             if let Some(prev) = last_field_number {
                 if field_number < prev {
                     return Err(WireError::Scheme(SchemeError::NonCanonical {
@@ -1656,7 +1699,7 @@ fn merge_message_bytes(
                     return Err(WireError::Scheme(SchemeError::NonCanonical {
                         offset: record_offset,
                         rule: 1,
-                        detail: if field.is_list() {
+                        detail: if is_list {
                             format!("duplicate packed repeated field {field_number}")
                         } else {
                             format!("duplicate singular field {field_number}")
@@ -1684,99 +1727,136 @@ fn merge_message_bytes(
             last_field_number = Some(field_number);
         }
 
-        if let Some(oneof) = field.containing_oneof()
-            && !oneof.is_synthetic()
-        {
-            if let Some(&prev_member) = acc.oneofs.get(oneof.name())
-                && prev_member != field_number
-            {
-                if strict {
-                    return Err(WireError::Scheme(SchemeError::NonCanonical {
-                        offset: record_offset,
-                        rule: 6,
-                        detail: format!(
-                            "oneof `{}` has multiple members on wire ({prev_member} and {field_number})",
-                            oneof.name()
-                        ),
-                    }));
-                }
-                acc.fields.remove(&prev_member);
-            }
-            acc.oneofs.insert(oneof.name().to_owned(), field_number);
-        }
-
-        if field.is_map() {
-            if wire_type != WireType::LengthDelimited {
-                return Err(WireError::WireTypeMismatch {
-                    field_number,
-                    expected: WireType::LengthDelimited,
-                    actual: wire_type,
-                });
-            }
-            let (payload, payload_offset) =
-                read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
-            let Kind::Message(entry_desc) = field.kind() else {
-                return Err(WireError::Malformed(format!(
-                    "map field {field_number} lacks entry descriptor"
-                )));
-            };
-            let (key, val) = decode_map_entry(
-                field_number,
-                &entry_desc,
-                payload,
-                payload_offset,
-                record_offset,
-                mode,
-                depth + 1,
-            )?;
-
-            let entry = acc
-                .fields
-                .entry(field_number)
-                .or_insert_with(|| DecodedField::Map(BTreeMap::new()));
-            let DecodedField::Map(map) = entry else {
-                unreachable!()
-            };
-
-            if strict {
-                if let Some(prev_key) = last_map_keys.get(&field_number) {
-                    if &key == prev_key || map.contains_key(&key) {
+        if let Some(oneof_idx) = field.oneof_index() {
+            let oneof = &desc.oneofs()[oneof_idx as usize];
+            if !oneof.is_synthetic() {
+                if let Some(&prev_member) = acc.oneofs.get(&oneof_idx)
+                    && prev_member != field_number
+                {
+                    if strict {
                         return Err(WireError::Scheme(SchemeError::NonCanonical {
                             offset: record_offset,
-                            rule: 5,
-                            detail: format!("duplicate map key in field {field_number}"),
-                        }));
-                    }
-                    if &key < prev_key {
-                        return Err(WireError::Scheme(SchemeError::NonCanonical {
-                            offset: record_offset,
-                            rule: 5,
+                            rule: 6,
                             detail: format!(
-                                "map entries in field {field_number} are not sorted by key"
+                                "oneof `{}` has multiple members on wire ({prev_member} and {field_number})",
+                                oneof.name()
                             ),
                         }));
                     }
+                    acc.fields.remove(&prev_member);
                 }
-                last_map_keys.insert(field_number, key.clone());
+                acc.oneofs.insert(oneof_idx, field_number);
             }
-            map.insert(key, val);
-            continue;
         }
 
-        if field.is_list() {
-            let kind = field.kind();
-            if field.is_packable() && wire_type == WireType::LengthDelimited {
+        match field_kind {
+            FieldKind::Map {
+                key: key_kind,
+                value: val_kind,
+            } => {
+                if wire_type != WireType::LengthDelimited {
+                    return Err(WireError::WireTypeMismatch {
+                        field_number,
+                        expected: WireType::LengthDelimited,
+                        actual: wire_type,
+                    });
+                }
                 let (payload, payload_offset) =
                     read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
-                if strict && payload.is_empty() {
+                let (key, val) = decode_map_entry(
+                    pool,
+                    field_number,
+                    key_kind,
+                    val_kind,
+                    payload,
+                    payload_offset,
+                    record_offset,
+                    mode,
+                    depth + 1,
+                )?;
+
+                let entry = acc
+                    .fields
+                    .entry(field_number)
+                    .or_insert_with(|| DecodedField::Map(BTreeMap::new()));
+                let DecodedField::Map(map) = entry else {
+                    unreachable!()
+                };
+
+                if strict {
+                    if let Some(prev_key) = last_map_keys.get(&field_number) {
+                        if &key == prev_key || map.contains_key(&key) {
+                            return Err(WireError::Scheme(SchemeError::NonCanonical {
+                                offset: record_offset,
+                                rule: 5,
+                                detail: format!("duplicate map key in field {field_number}"),
+                            }));
+                        }
+                        if &key < prev_key {
+                            return Err(WireError::Scheme(SchemeError::NonCanonical {
+                                offset: record_offset,
+                                rule: 5,
+                                detail: format!(
+                                    "map entries in field {field_number} are not sorted by key"
+                                ),
+                            }));
+                        }
+                    }
+                    last_map_keys.insert(field_number, key.clone());
+                }
+                map.insert(key, val);
+            }
+
+            FieldKind::List(elem_kind) => {
+                let packable = is_packable_singular(elem_kind);
+                if packable && wire_type == WireType::LengthDelimited {
+                    let (payload, payload_offset) =
+                        read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
+                    if strict && payload.is_empty() {
+                        return Err(WireError::Scheme(SchemeError::NonCanonical {
+                            offset: record_offset,
+                            rule: 3,
+                            detail: format!(
+                                "empty packed repeated field {field_number} must be omitted"
+                            ),
+                        }));
+                    }
+                    let entry = acc
+                        .fields
+                        .entry(field_number)
+                        .or_insert_with(|| DecodedField::Repeated(Vec::new()));
+                    let DecodedField::Repeated(list) = entry else {
+                        unreachable!()
+                    };
+                    decode_packed_elements(elem_kind, payload, payload_offset, strict, list)?;
+                    continue;
+                }
+
+                let expected_wt = wire_type_for_singular(elem_kind);
+                if wire_type != expected_wt {
+                    return Err(WireError::WireTypeMismatch {
+                        field_number,
+                        expected: expected_wt,
+                        actual: wire_type,
+                    });
+                }
+                if strict && packable {
                     return Err(WireError::Scheme(SchemeError::NonCanonical {
                         offset: record_offset,
                         rule: 3,
-                        detail: format!(
-                            "empty packed repeated field {field_number} must be omitted"
-                        ),
+                        detail: format!("repeated packable field {field_number} is unpacked"),
                     }));
                 }
+                let item = decode_singular_value(
+                    pool,
+                    elem_kind,
+                    wire_type,
+                    &mut cursor,
+                    bytes,
+                    base_offset,
+                    mode,
+                    depth + 1,
+                )?;
                 let entry = acc
                     .fields
                     .entry(field_number)
@@ -1784,102 +1864,83 @@ fn merge_message_bytes(
                 let DecodedField::Repeated(list) = entry else {
                     unreachable!()
                 };
-                decode_packed_elements(&kind, payload, payload_offset, strict, list)?;
-                continue;
+                list.push(item);
             }
 
-            let expected_wt = wire_type_for_kind(&kind)?;
-            if wire_type != expected_wt {
-                return Err(WireError::WireTypeMismatch {
-                    field_number,
-                    expected: expected_wt,
-                    actual: wire_type,
-                });
-            }
-            if strict && field.is_packable() {
-                return Err(WireError::Scheme(SchemeError::NonCanonical {
-                    offset: record_offset,
-                    rule: 3,
-                    detail: format!("repeated packable field {field_number} is unpacked"),
-                }));
-            }
-            let item = decode_singular_value(
-                &kind,
-                wire_type,
-                &mut cursor,
-                bytes,
-                base_offset,
-                mode,
-                depth + 1,
-            )?;
-            let entry = acc
-                .fields
-                .entry(field_number)
-                .or_insert_with(|| DecodedField::Repeated(Vec::new()));
-            let DecodedField::Repeated(list) = entry else {
-                unreachable!()
-            };
-            list.push(item);
-            continue;
-        }
-
-        let kind = field.kind();
-        let expected_wt = wire_type_for_kind(&kind)?;
-        if wire_type != expected_wt {
-            return Err(WireError::WireTypeMismatch {
-                field_number,
-                expected: expected_wt,
-                actual: wire_type,
-            });
-        }
-
-        if let Kind::Message(sub_desc) = kind {
-            let (payload, payload_offset) =
-                read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
-            match acc.fields.get_mut(&field_number) {
-                Some(DecodedField::Message(existing)) => {
-                    merge_message_bytes(existing, payload, payload_offset, mode, depth + 1)?;
+            FieldKind::Singular(sk) => {
+                let expected_wt = wire_type_for_singular(sk);
+                if wire_type != expected_wt {
+                    return Err(WireError::WireTypeMismatch {
+                        field_number,
+                        expected: expected_wt,
+                        actual: wire_type,
+                    });
                 }
-                _ => {
-                    let mut sub = MessageAcc::new(sub_desc);
-                    merge_message_bytes(&mut sub, payload, payload_offset, mode, depth + 1)?;
-                    acc.fields.insert(field_number, DecodedField::Message(sub));
+
+                if let SingularKind::Message(sub_idx) = sk {
+                    let (payload, payload_offset) =
+                        read_length_delimited(&mut cursor, bytes, base_offset, strict)?;
+                    match acc.fields.get_mut(&field_number) {
+                        Some(DecodedField::Message(existing)) => {
+                            merge_message_bytes(
+                                pool,
+                                existing,
+                                payload,
+                                payload_offset,
+                                mode,
+                                depth + 1,
+                            )?;
+                        }
+                        _ => {
+                            let mut sub = MessageAcc::new(pool.message(sub_idx));
+                            merge_message_bytes(
+                                pool,
+                                &mut sub,
+                                payload,
+                                payload_offset,
+                                mode,
+                                depth + 1,
+                            )?;
+                            acc.fields.insert(field_number, DecodedField::Message(sub));
+                        }
+                    }
+                    continue;
                 }
+
+                let val = decode_singular_value(
+                    pool,
+                    sk,
+                    wire_type,
+                    &mut cursor,
+                    bytes,
+                    base_offset,
+                    mode,
+                    depth + 1,
+                )?;
+
+                if strict && !field_has_explicit_presence(field) {
+                    let is_default = match mode {
+                        DecodeMode::Canonical => is_canonical_default_value(&val),
+                        DecodeMode::CosmosAdr027 => match &val {
+                            FieldValue::Scalar(s) => is_cosmos_default_scalar(s),
+                            other => is_canonical_default_value(other),
+                        },
+                        DecodeMode::Exact => false,
+                    };
+                    if is_default {
+                        return Err(WireError::Scheme(SchemeError::NonCanonical {
+                            offset: record_offset,
+                            rule: 4,
+                            detail: format!(
+                                "implicit-presence field {field_number} written with default value"
+                            ),
+                        }));
+                    }
+                }
+
+                acc.fields.insert(field_number, DecodedField::Value(val));
             }
-            continue;
         }
-
-        let val = decode_singular_value(
-            &kind,
-            wire_type,
-            &mut cursor,
-            bytes,
-            base_offset,
-            mode,
-            depth + 1,
-        )?;
-
-        if strict && !field_has_explicit_presence(&field) {
-            let is_default = match mode {
-                DecodeMode::Canonical => is_canonical_default_value(&val),
-                DecodeMode::CosmosAdr027 => match &val {
-                    FieldValue::Scalar(s) => is_cosmos_default_scalar(s),
-                    other => is_canonical_default_value(other),
-                },
-                DecodeMode::Exact => false,
-            };
-            if is_default {
-                return Err(WireError::Scheme(SchemeError::NonCanonical {
-                    offset: record_offset,
-                    rule: 4,
-                    detail: format!(
-                        "implicit-presence field {field_number} written with default value"
-                    ),
-                }));
-            }
-        }
-
-        acc.fields.insert(field_number, DecodedField::Value(val));
     }
 
     Ok(())
@@ -1911,13 +1972,13 @@ fn read_length_delimited<'a>(
 }
 
 fn decode_packed_elements(
-    kind: &Kind,
+    kind: SingularKind,
     payload: &[u8],
     base_offset: usize,
     strict: bool,
     out: &mut Vec<FieldValue>,
 ) -> Result<(), WireError> {
-    let wt = wire_type_for_kind(kind)?;
+    let wt = wire_type_for_singular(kind);
     let mut cursor = payload;
     match wt {
         WireType::Varint => {
@@ -1957,8 +2018,10 @@ fn decode_packed_elements(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_singular_value(
-    kind: &Kind,
+    pool: &DescriptorPool,
+    kind: SingularKind,
     wire_type: WireType,
     cursor: &mut &[u8],
     full_buf: &[u8],
@@ -1978,13 +2041,16 @@ fn decode_singular_value(
             let (payload, payload_offset) =
                 read_length_delimited(cursor, full_buf, base_offset, strict)?;
             match kind {
-                Kind::String => {
+                SingularKind::Scalar(ScalarType::String) => {
                     let s = std::str::from_utf8(payload).map_err(|_| WireError::InvalidUtf8)?;
                     Ok(FieldValue::string(s))
                 }
-                Kind::Bytes => Ok(FieldValue::Bytes(Bytes::copy_from_slice(payload))),
-                Kind::Message(sub_desc) => {
-                    let child = decode_message(sub_desc, payload, payload_offset, mode, depth)?;
+                SingularKind::Scalar(ScalarType::Bytes) => {
+                    Ok(FieldValue::Bytes(Bytes::copy_from_slice(payload)))
+                }
+                SingularKind::Message(sub_idx) => {
+                    let child =
+                        decode_message(pool, pool.message(sub_idx), payload, payload_offset, mode, depth)?;
                     Ok(FieldValue::Message(NodeRef::hot(child)))
                 }
                 other => Err(WireError::Malformed(format!(
@@ -1997,7 +2063,7 @@ fn decode_singular_value(
 }
 
 fn decode_varint_scalar(
-    kind: &Kind,
+    kind: SingularKind,
     cursor: &mut &[u8],
     val_offset: usize,
     strict: bool,
@@ -2011,7 +2077,7 @@ fn decode_varint_scalar(
         }));
     }
     match kind {
-        Kind::Bool => {
+        SingularKind::Scalar(ScalarType::Bool) => {
             if strict && v > 1 {
                 return Err(WireError::Scheme(SchemeError::NonCanonical {
                     offset: val_offset,
@@ -2021,7 +2087,7 @@ fn decode_varint_scalar(
             }
             Ok(Scalar::Bool(v != 0))
         }
-        Kind::Int32 => {
+        SingularKind::Scalar(ScalarType::Int32) => {
             let i = v as i32;
             if strict && v != (i as i64 as u64) {
                 return Err(WireError::Scheme(SchemeError::NonCanonical {
@@ -2036,7 +2102,7 @@ fn decode_varint_scalar(
             }
             Ok(Scalar::Int32(i))
         }
-        Kind::Enum(_) => {
+        SingularKind::Enum(_) => {
             let i = v as i32;
             if strict && v != (i as i64 as u64) {
                 return Err(WireError::Scheme(SchemeError::NonCanonical {
@@ -2051,8 +2117,8 @@ fn decode_varint_scalar(
             }
             Ok(Scalar::Enum(i))
         }
-        Kind::Int64 => Ok(Scalar::Int64(v as i64)),
-        Kind::Uint32 => {
+        SingularKind::Scalar(ScalarType::Int64) => Ok(Scalar::Int64(v as i64)),
+        SingularKind::Scalar(ScalarType::Uint32) => {
             if strict && v > u64::from(u32::MAX) {
                 return Err(WireError::Scheme(SchemeError::NonCanonical {
                     offset: val_offset,
@@ -2062,8 +2128,8 @@ fn decode_varint_scalar(
             }
             Ok(Scalar::Uint32(v as u32))
         }
-        Kind::Uint64 => Ok(Scalar::Uint64(v)),
-        Kind::Sint32 => {
+        SingularKind::Scalar(ScalarType::Uint64) => Ok(Scalar::Uint64(v)),
+        SingularKind::Scalar(ScalarType::Sint32) => {
             if strict && v > u64::from(u32::MAX) {
                 return Err(WireError::Scheme(SchemeError::NonCanonical {
                     offset: val_offset,
@@ -2073,14 +2139,14 @@ fn decode_varint_scalar(
             }
             Ok(Scalar::Int32(unzigzag32(v as u32)))
         }
-        Kind::Sint64 => Ok(Scalar::Int64(unzigzag64(v))),
+        SingularKind::Scalar(ScalarType::Sint64) => Ok(Scalar::Int64(unzigzag64(v))),
         other => Err(WireError::Malformed(format!(
             "unexpected varint kind {other:?}"
         ))),
     }
 }
 
-fn decode_fixed32_scalar(kind: &Kind, cursor: &mut &[u8]) -> Result<Scalar, WireError> {
+fn decode_fixed32_scalar(kind: SingularKind, cursor: &mut &[u8]) -> Result<Scalar, WireError> {
     if cursor.len() < 4 {
         return Err(WireError::UnexpectedEof);
     }
@@ -2088,16 +2154,16 @@ fn decode_fixed32_scalar(kind: &Kind, cursor: &mut &[u8]) -> Result<Scalar, Wire
     *cursor = rest;
     let arr: [u8; 4] = head.try_into().expect("4 bytes");
     match kind {
-        Kind::Fixed32 => Ok(Scalar::Uint32(u32::from_le_bytes(arr))),
-        Kind::Sfixed32 => Ok(Scalar::Int32(i32::from_le_bytes(arr))),
-        Kind::Float => Ok(Scalar::Float(f32::from_le_bytes(arr))),
+        SingularKind::Scalar(ScalarType::Fixed32) => Ok(Scalar::Uint32(u32::from_le_bytes(arr))),
+        SingularKind::Scalar(ScalarType::Sfixed32) => Ok(Scalar::Int32(i32::from_le_bytes(arr))),
+        SingularKind::Scalar(ScalarType::Float) => Ok(Scalar::Float(f32::from_le_bytes(arr))),
         other => Err(WireError::Malformed(format!(
             "unexpected fixed32 kind {other:?}"
         ))),
     }
 }
 
-fn decode_fixed64_scalar(kind: &Kind, cursor: &mut &[u8]) -> Result<Scalar, WireError> {
+fn decode_fixed64_scalar(kind: SingularKind, cursor: &mut &[u8]) -> Result<Scalar, WireError> {
     if cursor.len() < 8 {
         return Err(WireError::UnexpectedEof);
     }
@@ -2105,18 +2171,21 @@ fn decode_fixed64_scalar(kind: &Kind, cursor: &mut &[u8]) -> Result<Scalar, Wire
     *cursor = rest;
     let arr: [u8; 8] = head.try_into().expect("8 bytes");
     match kind {
-        Kind::Fixed64 => Ok(Scalar::Uint64(u64::from_le_bytes(arr))),
-        Kind::Sfixed64 => Ok(Scalar::Int64(i64::from_le_bytes(arr))),
-        Kind::Double => Ok(Scalar::Double(f64::from_le_bytes(arr))),
+        SingularKind::Scalar(ScalarType::Fixed64) => Ok(Scalar::Uint64(u64::from_le_bytes(arr))),
+        SingularKind::Scalar(ScalarType::Sfixed64) => Ok(Scalar::Int64(i64::from_le_bytes(arr))),
+        SingularKind::Scalar(ScalarType::Double) => Ok(Scalar::Double(f64::from_le_bytes(arr))),
         other => Err(WireError::Malformed(format!(
             "unexpected fixed64 kind {other:?}"
         ))),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_map_entry(
+    pool: &DescriptorPool,
     map_field_number: u32,
-    entry_desc: &MessageDescriptor,
+    key_scalar: ScalarType,
+    val_kind: SingularKind,
     payload: &[u8],
     payload_offset: usize,
     record_offset: usize,
@@ -2127,21 +2196,14 @@ fn decode_map_entry(
         return Err(WireError::MaxDepthExceeded(MAX_WIRE_DEPTH));
     }
     let strict = mode != DecodeMode::Exact;
-    let key_field = entry_desc
-        .get_field_by_number(1)
-        .ok_or_else(|| WireError::Malformed("map entry missing key field 1".into()))?;
-    let val_field = entry_desc
-        .get_field_by_number(2)
-        .ok_or_else(|| WireError::Malformed("map entry missing value field 2".into()))?;
-    let key_kind = key_field.kind();
-    let val_kind = val_field.kind();
+    let key_kind = SingularKind::Scalar(key_scalar);
 
     let mut cursor = payload;
     let mut last_num: Option<u32> = None;
     let mut seen_key = false;
     let mut seen_val = false;
     let mut key_val: Option<FieldValue> = None;
-    let mut val_msg: Option<MessageAcc> = None;
+    let mut val_msg: Option<MessageAcc<'_>> = None;
     let mut val_non_msg: Option<FieldValue> = None;
 
     while !cursor.is_empty() {
@@ -2188,7 +2250,7 @@ fn decode_map_entry(
         last_num = Some(num);
 
         if num == 1 {
-            let expected_wt = wire_type_for_kind(&key_kind)?;
+            let expected_wt = wire_type_for_singular(key_kind);
             if wt != expected_wt {
                 return Err(WireError::WireTypeMismatch {
                     field_number: 1,
@@ -2198,7 +2260,8 @@ fn decode_map_entry(
             }
             seen_key = true;
             key_val = Some(decode_singular_value(
-                &key_kind,
+                pool,
+                key_kind,
                 wt,
                 &mut cursor,
                 payload,
@@ -2207,7 +2270,7 @@ fn decode_map_entry(
                 depth + 1,
             )?);
         } else {
-            let expected_wt = wire_type_for_kind(&val_kind)?;
+            let expected_wt = wire_type_for_singular(val_kind);
             if wt != expected_wt {
                 return Err(WireError::WireTypeMismatch {
                     field_number: 2,
@@ -2216,22 +2279,23 @@ fn decode_map_entry(
                 });
             }
             seen_val = true;
-            if let Kind::Message(ref sub_desc) = val_kind {
+            if let SingularKind::Message(sub_idx) = val_kind {
                 let (sub_payload, sub_offset) =
                     read_length_delimited(&mut cursor, payload, payload_offset, strict)?;
                 match &mut val_msg {
                     Some(existing) => {
-                        merge_message_bytes(existing, sub_payload, sub_offset, mode, depth + 1)?;
+                        merge_message_bytes(pool, existing, sub_payload, sub_offset, mode, depth + 1)?;
                     }
                     None => {
-                        let mut sub = MessageAcc::new(sub_desc.clone());
-                        merge_message_bytes(&mut sub, sub_payload, sub_offset, mode, depth + 1)?;
+                        let mut sub = MessageAcc::new(pool.message(sub_idx));
+                        merge_message_bytes(pool, &mut sub, sub_payload, sub_offset, mode, depth + 1)?;
                         val_msg = Some(sub);
                     }
                 }
             } else {
                 val_non_msg = Some(decode_singular_value(
-                    &val_kind,
+                    pool,
+                    val_kind,
                     wt,
                     &mut cursor,
                     payload,
@@ -2251,36 +2315,43 @@ fn decode_map_entry(
         }));
     }
 
-    let key_fv = key_val.unwrap_or_else(|| default_field_value(&key_kind));
+    let key_fv = key_val.unwrap_or_else(|| default_field_value(key_kind));
     let key = field_value_to_map_key(&key_fv)?;
 
     let value = match val_kind {
-        Kind::Message(_) => match val_msg {
+        SingularKind::Message(_) => match val_msg {
             Some(sub) => FieldValue::Message(NodeRef::hot(sub.into_node())),
             None => FieldValue::Message(NodeRef::hot(ProtoNode::empty(RedactionMode::None))),
         },
-        _ => val_non_msg.unwrap_or_else(|| default_field_value(&val_kind)),
+        _ => val_non_msg.unwrap_or_else(|| default_field_value(val_kind)),
     };
 
     Ok((key, value))
 }
 
-fn default_field_value(kind: &Kind) -> FieldValue {
+fn default_field_value(kind: SingularKind) -> FieldValue {
     match kind {
-        Kind::Bool => FieldValue::Scalar(Scalar::Bool(false)),
-        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => FieldValue::Scalar(Scalar::Int32(0)),
-        Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => FieldValue::Scalar(Scalar::Int64(0)),
-        Kind::Uint32 | Kind::Fixed32 => FieldValue::Scalar(Scalar::Uint32(0)),
-        Kind::Uint64 | Kind::Fixed64 => FieldValue::Scalar(Scalar::Uint64(0)),
-        Kind::Float => FieldValue::Scalar(Scalar::Float(0.0)),
-        Kind::Double => FieldValue::Scalar(Scalar::Double(0.0)),
-        Kind::Enum(_) => FieldValue::Scalar(Scalar::Enum(0)),
-        Kind::String => FieldValue::string(""),
-        Kind::Bytes => FieldValue::Bytes(Bytes::new()),
-        Kind::Message(_) => {
+        SingularKind::Scalar(ScalarType::Bool) => FieldValue::Scalar(Scalar::Bool(false)),
+        SingularKind::Scalar(ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32) => {
+            FieldValue::Scalar(Scalar::Int32(0))
+        }
+        SingularKind::Scalar(ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64) => {
+            FieldValue::Scalar(Scalar::Int64(0))
+        }
+        SingularKind::Scalar(ScalarType::Uint32 | ScalarType::Fixed32) => {
+            FieldValue::Scalar(Scalar::Uint32(0))
+        }
+        SingularKind::Scalar(ScalarType::Uint64 | ScalarType::Fixed64) => {
+            FieldValue::Scalar(Scalar::Uint64(0))
+        }
+        SingularKind::Scalar(ScalarType::Float) => FieldValue::Scalar(Scalar::Float(0.0)),
+        SingularKind::Scalar(ScalarType::Double) => FieldValue::Scalar(Scalar::Double(0.0)),
+        SingularKind::Enum(_) => FieldValue::Scalar(Scalar::Enum(0)),
+        SingularKind::Scalar(ScalarType::String) => FieldValue::string(""),
+        SingularKind::Scalar(ScalarType::Bytes) => FieldValue::Bytes(Bytes::new()),
+        SingularKind::Message(_) => {
             FieldValue::Message(NodeRef::hot(ProtoNode::empty(RedactionMode::None)))
         }
-        _ => FieldValue::Bytes(Bytes::new()),
     }
 }
 

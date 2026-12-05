@@ -6,7 +6,9 @@ use buffa_descriptor::generated::descriptor::{
     DescriptorProto, EnumDescriptorProto, EnumValueDescriptorProto, FieldDescriptorProto,
     FileDescriptorProto, FileDescriptorSet, MessageOptions,
 };
-use buffa_reflect::{DescriptorPool, DynamicMessage, MapKey, Value as BuffaValue};
+use buffa_descriptor::{
+    DescriptorPool, DynamicMessage, MapKey, MapValue, ReflectMessageMut, Value as BuffaValue,
+};
 use protoarc_cel::cel_core::{self, Value as CelValue};
 use protoarc_cel::{
     BuffaMessageValue, CEL_EXPR_FDS, CelEvalCache, CelProgram, ProtoArcMessageValue,
@@ -36,7 +38,7 @@ fn field(
     }
 }
 
-fn acme_pool() -> DescriptorPool {
+fn acme_pool() -> Arc<DescriptorPool> {
     let opt = |n, num, t| field(n, num, Label::LABEL_OPTIONAL, t, None);
     let opt_msg = |n, num, tn| field(n, num, Label::LABEL_OPTIONAL, FType::TYPE_MESSAGE, Some(tn));
     let order = DescriptorProto {
@@ -126,61 +128,73 @@ fn acme_pool() -> DescriptorPool {
         ],
         ..Default::default()
     });
-    DescriptorPool::from_file_descriptor_set(fds).unwrap()
+    Arc::new(DescriptorPool::new(fds).unwrap())
 }
 
-fn sample_order(pool: &DescriptorPool) -> DynamicMessage {
-    let od = pool.get_message_by_name("acme.Order").unwrap();
-    let sd = pool.get_message_by_name("acme.Shipping").unwrap();
-    let ld = pool.get_message_by_name("acme.OrderLine").unwrap();
-    let td = pool
-        .get_message_by_name("google.protobuf.Timestamp")
+fn set_by_name(msg: &mut DynamicMessage, name: &str, val: BuffaValue) {
+    let pool = Arc::clone(msg.pool());
+    let fd = pool
+        .message(msg.message_index())
+        .field_by_name(name)
         .unwrap();
-    let dd = pool
-        .get_message_by_name("google.protobuf.Duration")
-        .unwrap();
-    let wd = pool
-        .get_message_by_name("google.protobuf.StringValue")
-        .unwrap();
+    msg.set(fd, val);
+}
 
-    let mut ship = DynamicMessage::new(sd);
-    ship.set_field_by_name("city", BuffaValue::String("Denver".into()));
-    let mut line = DynamicMessage::new(ld);
-    line.set_field_by_name("sku", BuffaValue::String("WIDGET".into()));
-    line.set_field_by_name("qty", BuffaValue::I32(3));
-    let mut ts = DynamicMessage::new(td);
-    ts.set_field_by_name("seconds", BuffaValue::I64(1_700_000_000));
-    let mut dur = DynamicMessage::new(dd);
-    dur.set_field_by_name("seconds", BuffaValue::I64(600));
-    let mut note = DynamicMessage::new(wd);
-    note.set_field_by_name("value", BuffaValue::String("rush".into()));
+fn sample_order(pool: &Arc<DescriptorPool>) -> DynamicMessage {
+    let od = pool.message_index("acme.Order").unwrap();
+    let sd = pool.message_index("acme.Shipping").unwrap();
+    let ld = pool.message_index("acme.OrderLine").unwrap();
+    let td = pool.message_index("google.protobuf.Timestamp").unwrap();
+    let dd = pool.message_index("google.protobuf.Duration").unwrap();
+    let wd = pool.message_index("google.protobuf.StringValue").unwrap();
 
-    let mut msg = DynamicMessage::new(od);
-    msg.set_field_by_name("id", BuffaValue::String("ord-1".into()));
-    msg.set_field_by_name("count", BuffaValue::I64(42));
-    msg.set_field_by_name("status", BuffaValue::EnumNumber(2));
-    msg.set_field_by_name("shipping", BuffaValue::Message(ship));
-    msg.set_field_by_name("lines", BuffaValue::List(vec![BuffaValue::Message(line)]));
-    msg.set_field_by_name(
-        "counts",
-        BuffaValue::Map([(MapKey::String("a".into()), BuffaValue::I32(5))].into()),
+    let mut ship = DynamicMessage::new(Arc::clone(pool), sd);
+    set_by_name(&mut ship, "city", BuffaValue::String("Denver".into()));
+    let mut line = DynamicMessage::new(Arc::clone(pool), ld);
+    set_by_name(&mut line, "sku", BuffaValue::String("WIDGET".into()));
+    set_by_name(&mut line, "qty", BuffaValue::I32(3));
+    let mut ts = DynamicMessage::new(Arc::clone(pool), td);
+    set_by_name(&mut ts, "seconds", BuffaValue::I64(1_700_000_000));
+    let mut dur = DynamicMessage::new(Arc::clone(pool), dd);
+    set_by_name(&mut dur, "seconds", BuffaValue::I64(600));
+    let mut note = DynamicMessage::new(Arc::clone(pool), wd);
+    set_by_name(&mut note, "value", BuffaValue::String("rush".into()));
+
+    let mut msg = DynamicMessage::new(Arc::clone(pool), od);
+    set_by_name(&mut msg, "id", BuffaValue::String("ord-1".into()));
+    set_by_name(&mut msg, "count", BuffaValue::I64(42));
+    set_by_name(&mut msg, "status", BuffaValue::EnumNumber(2));
+    set_by_name(&mut msg, "shipping", BuffaValue::Message(ship));
+    set_by_name(
+        &mut msg,
+        "lines",
+        BuffaValue::List(vec![BuffaValue::Message(line)]),
     );
-    msg.set_field_by_name("created_at", BuffaValue::Message(ts));
-    msg.set_field_by_name("ttl", BuffaValue::Message(dur));
-    msg.set_field_by_name("note", BuffaValue::Message(note));
+    set_by_name(
+        &mut msg,
+        "counts",
+        BuffaValue::Map(MapValue::from_entries(vec![(
+            MapKey::String("a".into()),
+            BuffaValue::I32(5),
+        )])),
+    );
+    set_by_name(&mut msg, "created_at", BuffaValue::Message(ts));
+    set_by_name(&mut msg, "ttl", BuffaValue::Message(dur));
+    set_by_name(&mut msg, "note", BuffaValue::Message(note));
     msg
 }
 
 #[test]
 fn protoarc_cel_parity_extensions_and_cache() {
     let pool = acme_pool();
-    let od = pool.get_message_by_name("acme.Order").unwrap();
+    let od_idx = pool.message_index("acme.Order").unwrap();
+    let od = pool.message(od_idx);
     let dyn_msg = sample_order(&pool);
     let wire = dyn_msg.encode_to_vec();
-    let arc = from_wire(&od, &wire, RedactionMode::None).unwrap();
+    let arc = from_wire(&pool, od, &wire, RedactionMode::None).unwrap();
 
-    let empty_dyn = DynamicMessage::new(od.clone());
-    let empty_arc = from_wire(&od, &empty_dyn.encode_to_vec(), RedactionMode::None).unwrap();
+    let empty_dyn = DynamicMessage::new(Arc::clone(&pool), od_idx);
+    let empty_arc = from_wire(&pool, od, &empty_dyn.encode_to_vec(), RedactionMode::None).unwrap();
 
     let order_ty = cel_core::proto_message_to_cel_type("acme.Order");
     let prog = CelProgram::compile_source(
@@ -198,8 +212,8 @@ fn protoarc_cel_parity_extensions_and_cache() {
 
     let buffa_val = CelValue::Message(Box::new(BuffaMessageValue::new(dyn_msg)));
     let buffa_empty = CelValue::Message(Box::new(BuffaMessageValue::new(empty_dyn)));
-    let arc_msg = ProtoArcMessageValue::new(arc.clone(), od.clone());
-    let arc_empty = ProtoArcMessageValue::new(empty_arc, od.clone()).into_cel_value();
+    let arc_msg = ProtoArcMessageValue::new(arc.clone(), Arc::clone(&pool), od_idx);
+    let arc_empty = ProtoArcMessageValue::new(empty_arc, Arc::clone(&pool), od_idx).into_cel_value();
     assert_eq!(
         prog.eval(&[("o", buffa_val), ("e", buffa_empty)]).unwrap(),
         CelValue::Bool(true)
@@ -239,8 +253,8 @@ fn protoarc_cel_parity_extensions_and_cache() {
     let fork_ba = arc.fork(&count_diff).unwrap().fork(&city_diff).unwrap();
     assert_eq!(fork_ab.tree_hash(), fork_ba.tree_hash());
 
-    let after_ab = ProtoArcMessageValue::new(fork_ab.clone(), od.clone());
-    let after_ba = ProtoArcMessageValue::new(fork_ba.clone(), od);
+    let after_ab = ProtoArcMessageValue::new(fork_ab.clone(), Arc::clone(&pool), od_idx);
+    let after_ba = ProtoArcMessageValue::new(fork_ba.clone(), Arc::clone(&pool), od_idx);
     assert_eq!(
         diff_protoarc_paths(&arc_msg, &after_ab).unwrap(),
         vec!["shipping.city".to_string(), "counts[a]".to_string()]
@@ -317,12 +331,13 @@ fn protoarc_cel_parity_extensions_and_cache() {
 #[test]
 fn protoarc_cel_handles_plain_hash_stubs_and_cold_repeated_collections() {
     let pool = acme_pool();
-    let od = pool.get_message_by_name("acme.Order").unwrap();
+    let od_idx = pool.message_index("acme.Order").unwrap();
+    let od = pool.message(od_idx);
     let wire = sample_order(&pool).encode_to_vec();
-    let kinds = field_kinds(&od).unwrap();
+    let kinds = field_kinds(&pool, od).unwrap();
 
     // Redact `count` (field 2) under PlainHash so field 2 becomes a Stub.
-    let ph_arc = from_wire(&od, &wire, RedactionMode::PlainHash)
+    let ph_arc = from_wire(&pool, od, &wire, RedactionMode::PlainHash)
         .unwrap()
         .apply(
             &Mask::selecting(vec![FieldPath::new(vec![PathStep::field(1)])]),
@@ -332,7 +347,7 @@ fn protoarc_cel_handles_plain_hash_stubs_and_cold_repeated_collections() {
         .into_arc();
 
     let order_ty = cel_core::proto_message_to_cel_type("acme.Order");
-    let ph_val = ProtoArcMessageValue::new(ph_arc.clone(), od.clone()).into_cel_value();
+    let ph_val = ProtoArcMessageValue::new(ph_arc.clone(), Arc::clone(&pool), od_idx).into_cel_value();
 
     let has_count =
         CelProgram::compile_source("has(o.count)", &[("o", order_ty.clone())], &pool).unwrap();
@@ -370,7 +385,7 @@ fn protoarc_cel_handles_plain_hash_stubs_and_cold_repeated_collections() {
         cold_fields.clone(),
         Vec::new(),
     ));
-    let cold_val_a = ProtoArcMessageValue::from_node(cold_node_a, od.clone());
+    let cold_val_a = ProtoArcMessageValue::from_node(cold_node_a, Arc::clone(&pool), od_idx);
 
     let has_lines =
         CelProgram::compile_source("has(o.lines)", &[("o", order_ty.clone())], &pool).unwrap();
@@ -402,7 +417,8 @@ fn protoarc_cel_handles_plain_hash_stubs_and_cold_repeated_collections() {
             cold_fields,
             Vec::new(),
         )),
-        od,
+        Arc::clone(&pool),
+        od_idx,
     );
     assert_eq!(
         diff_protoarc_paths(&cold_val_a, &cold_val_b).unwrap(),
@@ -413,7 +429,7 @@ fn protoarc_cel_handles_plain_hash_stubs_and_cold_repeated_collections() {
 #[test]
 fn protoarc_cel_strict_stubs_and_fallible_tree_hash() {
     let pool = acme_pool();
-    let od = pool.get_message_by_name("acme.Order").unwrap();
+    let od_idx = pool.message_index("acme.Order").unwrap();
     let order_ty = cel_core::proto_message_to_cel_type("acme.Order");
 
     // 1. Strict stubs mode rejects `has()` on redacted Stub and ColdRepeated fields.
@@ -435,7 +451,8 @@ fn protoarc_cel_strict_stubs_and_fallible_tree_hash() {
             fields,
             Vec::new(),
         )),
-        od.clone(),
+        Arc::clone(&pool),
+        od_idx,
     )
     .with_strict_stubs(true)
     .into_cel_value();
@@ -473,7 +490,8 @@ fn protoarc_cel_strict_stubs_and_fallible_tree_hash() {
             b3_fields.clone(),
             Vec::new(),
         )),
-        od.clone(),
+        Arc::clone(&pool),
+        od_idx,
     );
     let b3_b = ProtoArcMessageValue::from_node(
         Arc::new(ProtoNode::new(
@@ -481,7 +499,8 @@ fn protoarc_cel_strict_stubs_and_fallible_tree_hash() {
             b3_fields,
             Vec::new(),
         )),
-        od.clone(),
+        Arc::clone(&pool),
+        od_idx,
     );
 
     let eq_prog = CelProgram::compile_source(
@@ -513,11 +532,13 @@ fn protoarc_cel_strict_stubs_and_fallible_tree_hash() {
     // 3. Different RedactionMode fails closed in eq_message.
     let empty_none = ProtoArcMessageValue::from_node(
         Arc::new(ProtoNode::empty(RedactionMode::None)),
-        od.clone(),
+        Arc::clone(&pool),
+        od_idx,
     );
     let empty_ph = ProtoArcMessageValue::from_node(
         Arc::new(ProtoNode::empty(RedactionMode::PlainHash)),
-        od,
+        Arc::clone(&pool),
+        od_idx,
     );
     assert_eq!(
         eq_prog

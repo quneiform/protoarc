@@ -20,7 +20,7 @@ pub mod proto {
     pub use self::protoarc::*;
 }
 
-use buffa_reflect::MessageDescriptor;
+use buffa_descriptor::{DescriptorPool, MessageDescriptor};
 use protoarc_tree::{ProtoArc, RedactionMode, WireCodec};
 
 pub use buffa_backend::{BuffaBackendError, BuffaTree, ProtoSchema};
@@ -52,6 +52,7 @@ pub use wire::{
 /// Extension methods adding `buffa` descriptor-guided wire decode/encode onto [`ProtoArc`].
 pub trait ProtoArcWireExt: Sized {
     fn from_wire(
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
         bytes: &[u8],
         mode: RedactionMode,
@@ -59,6 +60,7 @@ pub trait ProtoArcWireExt: Sized {
 
     fn from_wire_with_scheme(
         scheme: &dyn EncodingScheme,
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
         bytes: &[u8],
         mode: RedactionMode,
@@ -67,6 +69,7 @@ pub trait ProtoArcWireExt: Sized {
     fn to_wire_with_scheme(
         &self,
         scheme: &dyn EncodingScheme,
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
     ) -> Result<Vec<u8>, WireError>;
 
@@ -77,28 +80,31 @@ pub trait ProtoArcWireExt: Sized {
 
 impl ProtoArcWireExt for ProtoArc {
     fn from_wire(
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
         bytes: &[u8],
         mode: RedactionMode,
     ) -> Result<Self, WireError> {
-        from_wire(desc, bytes, mode)
+        from_wire(pool, desc, bytes, mode)
     }
 
     fn from_wire_with_scheme(
         scheme: &dyn EncodingScheme,
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
         bytes: &[u8],
         mode: RedactionMode,
     ) -> Result<Self, WireError> {
-        from_wire_with_scheme(scheme, desc, bytes, mode)
+        from_wire_with_scheme(scheme, pool, desc, bytes, mode)
     }
 
     fn to_wire_with_scheme(
         &self,
         scheme: &dyn EncodingScheme,
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
     ) -> Result<Vec<u8>, WireError> {
-        to_wire_with_scheme(scheme, desc, self)
+        to_wire_with_scheme(scheme, pool, desc, self)
     }
 
     fn from_wire_raw(bytes: &[u8], mode: RedactionMode) -> Result<Self, WireError> {
@@ -116,11 +122,11 @@ impl WireCodec<ProtoSchema> for ProtoArc {
     type Error = WireError;
 
     fn decode_wire(schema: &ProtoSchema, bytes: &[u8]) -> Result<Self, Self::Error> {
-        from_wire(&schema.0, bytes, RedactionMode::None)
+        from_wire(schema.pool(), schema.descriptor(), bytes, RedactionMode::None)
     }
 
     fn encode_wire(&self, schema: &ProtoSchema) -> Result<Vec<u8>, Self::Error> {
-        to_wire_with_scheme(&ExactScheme, &schema.0, self)
+        to_wire_with_scheme(&ExactScheme, schema.pool(), schema.descriptor(), self)
     }
 }
 

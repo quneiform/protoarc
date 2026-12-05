@@ -1,5 +1,10 @@
+use std::sync::Arc;
+
 use buffa::Message as _;
-use buffa_reflect::{DescriptorPool, DynamicMessage, Value as ReflectValue};
+use buffa_descriptor::{
+    DescriptorPool, DynamicMessage, ReflectMessage as _, ReflectMessageMut as _,
+    Value as ReflectValue,
+};
 use protoarc::{FieldDiff, FieldEdit, FieldPath, FieldValue, PathStep, RedactionMode, Scalar};
 use protoarc_bench::alloc::{PeakCountingAlloc, measure};
 use protoarc_bench::fixture::{BenchShape, build_fixture, build_snapshot_fds_bytes, profile_for};
@@ -14,7 +19,7 @@ use protoarc_wire::from_wire;
 #[global_allocator]
 static ALLOC: PeakCountingAlloc = PeakCountingAlloc;
 
-fn snapshot_pool() -> DescriptorPool {
+fn snapshot_pool() -> Arc<DescriptorPool> {
     let mut fds = buffa_descriptor::generated::descriptor::FileDescriptorSet::decode_from_slice(
         &build_snapshot_fds_bytes(),
     )
@@ -23,23 +28,23 @@ fn snapshot_pool() -> DescriptorPool {
         buffa_descriptor::generated::descriptor::FileDescriptorSet::decode_from_slice(CEL_EXPR_FDS)
             .unwrap();
     fds.file.extend(cel_fds.file);
-    DescriptorPool::from_file_descriptor_set(fds).unwrap()
+    Arc::new(DescriptorPool::new(fds).unwrap())
 }
 
 fn diff_dynamic_paths(prefix: &str, a: &DynamicMessage, b: &DynamicMessage, out: &mut Vec<String>) {
     if a == b {
         return;
     }
-    for f in a.descriptor().fields() {
-        let va = a.get_field(&f);
-        let vb = b.get_field(&f);
+    for f in a.message_descriptor().fields() {
+        let va = a.field_by_number(f.number());
+        let vb = b.field_by_number(f.number());
         let name = if prefix.is_empty() {
             f.name().to_string()
         } else {
             format!("{prefix}.{}", f.name())
         };
-        match (va.as_ref(), vb.as_ref()) {
-            (ReflectValue::Message(am), ReflectValue::Message(bm)) => {
+        match (va, vb) {
+            (Some(ReflectValue::Message(am)), Some(ReflectValue::Message(bm))) => {
                 diff_dynamic_paths(&name, am, bm, out);
             }
             (x, y) if x == y => {}
@@ -48,7 +53,7 @@ fn diff_dynamic_paths(prefix: &str, a: &DynamicMessage, b: &DynamicMessage, out:
     }
 }
 
-fn bench_case(pool: &DescriptorPool, shape: BenchShape, size: &str) {
+fn bench_case(pool: &Arc<DescriptorPool>, shape: BenchShape, size: &str) {
     let (policy_src, guard_src, edit_path) = match shape {
         BenchShape::Wide => (
             "state.header.height > 0u && has(state.accounts) && state.accounts['acct_0001'].balance > 0u",
@@ -64,11 +69,13 @@ fn bench_case(pool: &DescriptorPool, shape: BenchShape, size: &str) {
     };
     let (_, wire, _) = build_fixture(shape, profile_for(size));
     let msg_name = shape.message_name();
-    let desc = pool.get_message_by_name(msg_name).unwrap();
-    let dyn_base = DynamicMessage::decode(desc.clone(), wire.as_slice()).unwrap();
-    let arc_base = from_wire(&desc, &wire, RedactionMode::None).unwrap();
+    let msg_idx = pool.message_index(msg_name).unwrap();
+    let desc = pool.message(msg_idx);
+    let dyn_base = DynamicMessage::decode(Arc::clone(pool), msg_idx, wire.as_slice()).unwrap();
+    let arc_base = from_wire(pool, desc, &wire, RedactionMode::None).unwrap();
     let buffa_mv = CelValue::Message(Box::new(BuffaMessageValue::new(dyn_base.clone())));
-    let arc_mv = ProtoArcMessageValue::new(arc_base.clone(), desc.clone()).into_cel_value();
+    let arc_mv =
+        ProtoArcMessageValue::new(arc_base.clone(), Arc::clone(pool), msg_idx).into_cel_value();
 
     let state_ty = protoarc_cel::cel_core::proto_message_to_cel_type(msg_name);
     let ast = protoarc_cel_env(pool)
@@ -123,14 +130,14 @@ fn bench_case(pool: &DescriptorPool, shape: BenchShape, size: &str) {
         for i in 0..64u64 {
             let mut forked = dyn_base.clone();
             if shape == BenchShape::Wide {
-                if let Some(ReflectValue::Message(mut h)) =
-                    forked.get_field_by_number(1).map(|c| c.into_owned())
-                {
-                    h.set_field_by_number(2, ReflectValue::U64(1_000_000 + (i % 32)));
-                    forked.set_field_by_number(1, ReflectValue::Message(h));
+                if let Some(ReflectValue::Message(h)) = forked.field_by_number_mut(1) {
+                    let h_idx = h.message_index();
+                    let fd = pool.message(h_idx).field(2).unwrap();
+                    h.set(fd, ReflectValue::U64(1_000_000 + (i % 32)));
                 }
             } else {
-                forked.set_field_by_number(1, ReflectValue::U64(1_000_000 + (i % 32)));
+                let fd = desc.field(1).unwrap();
+                forked.set(fd, ReflectValue::U64(1_000_000 + (i % 32)));
             }
             let v = CelValue::Message(Box::new(BuffaMessageValue::new(forked)));
             if prog.eval(&[("state", v)]).unwrap() == CelValue::Bool(true) {
@@ -143,7 +150,8 @@ fn bench_case(pool: &DescriptorPool, shape: BenchShape, size: &str) {
         let mut ok = 0usize;
         for d in &diffs {
             let forked = arc_base.fork(d).unwrap();
-            let v = ProtoArcMessageValue::new(forked, desc.clone()).into_cel_value();
+            let v =
+                ProtoArcMessageValue::new(forked, Arc::clone(pool), msg_idx).into_cel_value();
             if prog.eval(&[("state", v)]).unwrap() == CelValue::Bool(true) {
                 ok += 1;
             }
@@ -162,7 +170,8 @@ fn bench_case(pool: &DescriptorPool, shape: BenchShape, size: &str) {
         for d in &diffs {
             let forked = arc_base.fork(d).unwrap();
             let h = forked.tree_hash();
-            let v = ProtoArcMessageValue::new(forked, desc.clone()).into_cel_value();
+            let v =
+                ProtoArcMessageValue::new(forked, Arc::clone(pool), msg_idx).into_cel_value();
             if prog.eval_cached(h, 1, &[("state", v)], &cache).unwrap() == CelValue::Bool(true) {
                 ok += 1;
             }
@@ -173,18 +182,18 @@ fn bench_case(pool: &DescriptorPool, shape: BenchShape, size: &str) {
 
     let mut dyn_after = dyn_base.clone();
     if shape == BenchShape::Wide {
-        if let Some(ReflectValue::Message(mut h)) =
-            dyn_after.get_field_by_number(1).map(|c| c.into_owned())
-        {
-            h.set_field_by_number(2, ReflectValue::U64(9_999_999));
-            dyn_after.set_field_by_number(1, ReflectValue::Message(h));
+        if let Some(ReflectValue::Message(h)) = dyn_after.field_by_number_mut(1) {
+            let h_idx = h.message_index();
+            let fd = pool.message(h_idx).field(2).unwrap();
+            h.set(fd, ReflectValue::U64(9_999_999));
         }
     } else {
-        dyn_after.set_field_by_number(1, ReflectValue::U64(9_999_999));
+        let fd = desc.field(1).unwrap();
+        dyn_after.set(fd, ReflectValue::U64(9_999_999));
     }
     let arc_after = arc_base.fork(&diffs[1]).unwrap();
-    let arc_pm = ProtoArcMessageValue::new(arc_base.clone(), desc.clone());
-    let after_pm = ProtoArcMessageValue::new(arc_after.clone(), desc.clone());
+    let arc_pm = ProtoArcMessageValue::new(arc_base.clone(), Arc::clone(pool), msg_idx);
+    let after_pm = ProtoArcMessageValue::new(arc_after.clone(), Arc::clone(pool), msg_idx);
     let mut dyn_paths = Vec::new();
     diff_dynamic_paths("", &dyn_base, &dyn_after, &mut dyn_paths);
     assert_eq!(diff_protoarc_paths(&arc_pm, &after_pm).unwrap(), dyn_paths);

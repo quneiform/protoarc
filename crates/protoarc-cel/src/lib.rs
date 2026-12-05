@@ -1,9 +1,9 @@
-//! `protoarc-cel` — a CEL bridge over `buffa-reflect` descriptor pools and `cel-core`.
+//! `protoarc-cel` — a CEL bridge over `buffa-descriptor` reflection pools and `cel-core`.
 //!
 //! - [`bridge::BuffaProtoRegistry`] resolves CEL types and builds messages from a
-//!   `buffa_reflect::DescriptorPool`, so `cel-core` can check and evaluate expressions over
+//!   `buffa_descriptor::DescriptorPool`, so `cel-core` can check and evaluate expressions over
 //!   runtime-described messages.
-//! - Conversions between `buffa_reflect::Value`, `cel_core::Value` and `cel.expr.Value`.
+//! - Conversions between `buffa_descriptor::Value`, `cel_core::Value` and `cel.expr.Value`.
 //! - Conversions between `cel.expr.CheckedExpr` and `cel_core::Ast`, and evaluation of a
 //!   checked expression with bound variables.
 //! - [`arc_value::ProtoArcMessageValue`] for lazy CEL evaluation over immutable [`protoarc_tree::ProtoArc`]s.

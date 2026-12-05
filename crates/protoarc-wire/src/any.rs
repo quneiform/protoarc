@@ -3,8 +3,10 @@
 //! Type URLs use the canonical `type.googleapis.com/` prefix. Unpacking checks the prefix,
 //! resolves the message by full name, and decodes the payload.
 
+use std::sync::Arc;
+
 use buffa::{Message, MessageName};
-use buffa_reflect::{DescriptorPool, DynamicMessage};
+use buffa_descriptor::{DescriptorPool, DynamicMessage, ReflectMessage};
 use buffa_types::google::protobuf::Any;
 use thiserror::Error;
 
@@ -56,21 +58,26 @@ pub fn strip_type_url_prefix(type_url: &str) -> Result<&str, AnyError> {
 /// Pack a runtime message under its descriptor's full name.
 pub fn pack_dynamic_any(msg: &DynamicMessage) -> Any {
     Any {
-        type_url: canonical_type_url(msg.descriptor().full_name()),
+        type_url: canonical_type_url(msg.message_descriptor().full_name()),
         value: msg.encode_to_vec().into(),
         ..Default::default()
     }
 }
 
 /// Unpack into a runtime message, resolving the type URL against `pool`.
-pub fn unpack_dynamic_any(any: &Any, pool: &DescriptorPool) -> Result<DynamicMessage, AnyError> {
+pub fn unpack_dynamic_any(
+    any: &Any,
+    pool: &Arc<DescriptorPool>,
+) -> Result<DynamicMessage, AnyError> {
     let full_name = strip_type_url_prefix(&any.type_url)?;
-    let desc = pool
-        .get_message_by_name(full_name)
+    let msg_idx = pool
+        .message_index(full_name)
         .ok_or_else(|| AnyError::UnknownSchema(full_name.to_string()))?;
-    DynamicMessage::decode(desc, any.value.as_ref()).map_err(|e| AnyError::Decode {
-        full_name: full_name.to_string(),
-        message: e.to_string(),
+    DynamicMessage::decode(Arc::clone(pool), msg_idx, any.value.as_ref()).map_err(|e| {
+        AnyError::Decode {
+            full_name: full_name.to_string(),
+            message: e.to_string(),
+        }
     })
 }
 

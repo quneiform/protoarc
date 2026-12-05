@@ -1,9 +1,9 @@
-//! CEL bridge over `buffa-reflect` descriptor pools.
+//! CEL bridge over `buffa-descriptor` reflection pools.
 //!
 //! Ported from the qune core CEL tests: compile, `CheckedExpr` round trip and evaluation,
 //! leading-dot type names, message construction with `null` fields, the nine wrapper types
 //! and `NullValue`, integer narrowing, enum typing, `ObjectValue` typing, and value
-//! conversion by `Kind` for lists and maps.
+//! conversion by `FieldKind` for lists and maps.
 
 use std::sync::Arc;
 
@@ -13,7 +13,10 @@ use buffa_descriptor::generated::descriptor::{
     DescriptorProto, EnumDescriptorProto, EnumValueDescriptorProto, FieldDescriptorProto,
     FileDescriptorProto, FileDescriptorSet, MessageOptions,
 };
-use buffa_reflect::{DescriptorPool, DynamicMessage, Kind, MapKey, Value as BuffaValue};
+use buffa_descriptor::{
+    DescriptorPool, DynamicMessage, FieldKind, MapKey, MapValue, ReflectMessage, ReflectMessageMut,
+    ScalarType, SingularKind, Value as BuffaValue,
+};
 use bytes::Bytes;
 use protoarc_cel::cel_core::{self, CelType, Env, Value as CelValue};
 use protoarc_cel::expr as cel_pb;
@@ -61,13 +64,13 @@ fn opt_msg(name: &str, number: i32, type_name: &str) -> FieldDescriptorProto {
 }
 
 /// `cel.expr` and its imported well-known types, plus the test files.
-fn pool_with(files: Vec<FileDescriptorProto>) -> DescriptorPool {
+fn pool_with(files: Vec<FileDescriptorProto>) -> Arc<DescriptorPool> {
     let mut fds = FileDescriptorSet::decode_from_slice(CEL_EXPR_FDS).expect("CEL_EXPR_FDS");
     fds.file.extend(files);
-    DescriptorPool::from_file_descriptor_set(fds).expect("test descriptor pool")
+    Arc::new(DescriptorPool::new(fds).expect("test descriptor pool"))
 }
 
-fn acme_pool() -> DescriptorPool {
+fn acme_pool() -> Arc<DescriptorPool> {
     let order = DescriptorProto {
         name: Some("Order".to_string()),
         field: vec![
@@ -193,13 +196,13 @@ fn acme_pool() -> DescriptorPool {
     ])
 }
 
-fn env(pool: &DescriptorPool) -> Env {
+fn env(pool: &Arc<DescriptorPool>) -> Env {
     Env::with_standard_library()
         .with_all_extensions()
-        .with_proto_registry(Arc::new(BuffaProtoRegistry::new(pool.clone())))
+        .with_proto_registry(Arc::new(BuffaProtoRegistry::new(Arc::clone(pool))))
 }
 
-fn compile(src: &str, vars: &[(&str, CelType)], pool: &DescriptorPool) -> cel_pb::CheckedExpr {
+fn compile(src: &str, vars: &[(&str, CelType)], pool: &Arc<DescriptorPool>) -> cel_pb::CheckedExpr {
     let mut e = env(pool);
     for (name, ty) in vars {
         e = e.with_variable(*name, ty.clone());
@@ -219,23 +222,33 @@ fn path(schema: &str, elems: Vec<PathElement>, pool: &DescriptorPool) -> Canonic
 }
 
 fn inner_of(v: &BuffaValue) -> BuffaValue {
-    v.as_message()
-        .expect("wrapper message")
-        .get_field_by_number(1)
-        .expect("wrapper value")
-        .into_owned()
+    let BuffaValue::Message(msg) = v else {
+        panic!("expected wrapper message");
+    };
+    msg.field_by_number(1).expect("wrapper value").clone()
+}
+
+fn set_by_name(msg: &mut DynamicMessage, name: &str, val: BuffaValue) {
+    let pool = Arc::clone(msg.pool());
+    let fd = pool
+        .message(msg.message_index())
+        .field_by_name(name)
+        .unwrap();
+    msg.try_set(fd, val).unwrap();
+}
+
+fn has_by_name(msg: &DynamicMessage, name: &str) -> bool {
+    let fd = msg.message_descriptor().field_by_name(name).unwrap();
+    msg.has(fd)
 }
 
 #[test]
 fn predicate_compiles_round_trips_the_wire_and_evaluates() {
     let pool = acme_pool();
-    let mut order = DynamicMessage::new(pool.get_message_by_name("acme.Order").unwrap());
-    order
-        .try_set_field_by_name("count", BuffaValue::I64(40))
-        .unwrap();
-    order
-        .try_set_field_by_name("status", BuffaValue::EnumNumber(2))
-        .unwrap();
+    let order_idx = pool.message_index("acme.Order").unwrap();
+    let mut order = DynamicMessage::new(Arc::clone(&pool), order_idx);
+    set_by_name(&mut order, "count", BuffaValue::I64(40));
+    set_by_name(&mut order, "status", BuffaValue::EnumNumber(2));
 
     let checked = compile(
         "self.count >= 40 && self.status == 2",
@@ -257,7 +270,8 @@ fn predicate_compiles_round_trips_the_wire_and_evaluates() {
         &pool,
     );
     let empty = CelValue::Message(Box::new(BuffaMessageValue::new(DynamicMessage::new(
-        pool.get_message_by_name("acme.Order").unwrap(),
+        Arc::clone(&pool),
+        order_idx,
     ))));
     assert!(matches!(
         eval_checked_expr_detailed(&div, &[("self", empty.clone())], &pool),
@@ -324,15 +338,16 @@ fn leading_dot_type_names_and_null_fields_in_construction() {
         .downcast_ref::<BuffaMessageValue>()
         .unwrap()
         .dynamic();
-    assert!(!held.has_field_by_name("i32"));
-    assert!(held.has_field_by_name("str_v"));
+    assert!(!has_by_name(held, "i32"));
+    assert!(has_by_name(held, "str_v"));
 }
 
 #[test]
 fn wrapper_expressions_evaluate_and_convert_back_to_buffa() {
     let pool = acme_pool();
-    let holders = pool.get_message_by_name("acme.WktHolders").unwrap();
-    let kind_of = |name: &str| holders.get_field_by_name(name).unwrap().kind();
+    let holders = pool.message_by_name("acme.WktHolders").unwrap();
+    let kind_of = |name: &str| holders.field_by_name(name).unwrap().kind();
+    let shape_of = |name: &str| BuffaFieldShape::from_field_kind(kind_of(name));
     let cases: [(&str, &str, CelType, BuffaValue); 9] = [
         ("b", "!self", CelType::Bool, BuffaValue::Bool(false)),
         (
@@ -356,7 +371,7 @@ fn wrapper_expressions_evaluate_and_convert_back_to_buffa() {
             "bytes_v",
             "b'cd'",
             CelType::Bytes,
-            BuffaValue::Bytes(Bytes::from_static(b"cd")),
+            BuffaValue::Bytes(b"cd".to_vec()),
         ),
     ];
     let inputs = [
@@ -373,67 +388,45 @@ fn wrapper_expressions_evaluate_and_convert_back_to_buffa() {
     for ((name, src, ty, expected), input) in cases.into_iter().zip(inputs) {
         let checked = compile(src, &[("self", ty)], &pool);
         let out = eval_checked_expr(&checked, &[("self", input)], &pool).unwrap();
-        let kind = kind_of(name);
-        let bv = cel_to_buffa_value(&out, BuffaFieldShape::Singular(&kind), &pool).unwrap();
+        let bv = cel_to_buffa_value(&out, shape_of(name), &pool).unwrap();
         assert_eq!(inner_of(&bv), expected, "field {name}");
     }
 
     // Overflow into Int32Value / UInt32Value, and null into a non-NullValue field.
-    let i32_kind = kind_of("i32");
-    let u32_kind = kind_of("u32");
-    let null_kind = kind_of("null_v");
+    let i32_shape = shape_of("i32");
+    let u32_shape = shape_of("u32");
+    let null_shape = shape_of("null_v");
     assert!(matches!(
-        cel_to_buffa_value(
-            &CelValue::Int(i64::from(i32::MAX) + 1),
-            BuffaFieldShape::Singular(&i32_kind),
-            &pool
-        ),
+        cel_to_buffa_value(&CelValue::Int(i64::from(i32::MAX) + 1), i32_shape, &pool),
         Err(CelError::InvalidArgument(_))
     ));
     assert!(matches!(
-        cel_to_buffa_value(
-            &CelValue::UInt(u64::from(u32::MAX) + 1),
-            BuffaFieldShape::Singular(&u32_kind),
-            &pool
-        ),
+        cel_to_buffa_value(&CelValue::UInt(u64::from(u32::MAX) + 1), u32_shape, &pool),
         Err(CelError::InvalidArgument(_))
     ));
     assert!(matches!(
-        cel_to_buffa_value(&CelValue::Null, BuffaFieldShape::Singular(&i32_kind), &pool),
+        cel_to_buffa_value(&CelValue::Null, i32_shape, &pool),
         Err(CelError::InvalidArgument(_))
     ));
     assert_eq!(
-        cel_to_buffa_value(
-            &CelValue::Null,
-            BuffaFieldShape::Singular(&null_kind),
-            &pool
-        )
-        .unwrap(),
+        cel_to_buffa_value(&CelValue::Null, null_shape, &pool).unwrap(),
         BuffaValue::EnumNumber(0)
     );
 
     // Timestamp and Duration convert to their messages and back.
-    let ts = cel_to_buffa_value(
-        &CelValue::timestamp(12, 34),
-        BuffaFieldShape::Singular(&kind_of("ts")),
-        &pool,
-    )
-    .unwrap();
-    let ts_msg = ts.as_message().unwrap();
-    assert_eq!(ts_msg.get_field_by_number(1).unwrap().as_i64(), Some(12));
-    assert_eq!(ts_msg.get_field_by_number(2).unwrap().as_i32(), Some(34));
+    let ts = cel_to_buffa_value(&CelValue::timestamp(12, 34), shape_of("ts"), &pool).unwrap();
+    let BuffaValue::Message(ts_msg) = &ts else {
+        panic!("expected timestamp message");
+    };
+    assert_eq!(ts_msg.field_by_number(1), Some(&BuffaValue::I64(12)));
+    assert_eq!(ts_msg.field_by_number(2), Some(&BuffaValue::I32(34)));
     assert_eq!(
-        buffa_value_with_kind_to_cel(&ts, &kind_of("ts"), &pool).unwrap(),
+        buffa_value_with_kind_to_cel(&ts, kind_of("ts"), &pool).unwrap(),
         CelValue::timestamp(12, 34)
     );
-    let dur = cel_to_buffa_value(
-        &CelValue::duration(5, 6),
-        BuffaFieldShape::Singular(&kind_of("dur")),
-        &pool,
-    )
-    .unwrap();
+    let dur = cel_to_buffa_value(&CelValue::duration(5, 6), shape_of("dur"), &pool).unwrap();
     assert_eq!(
-        buffa_value_with_kind_to_cel(&dur, &kind_of("dur"), &pool).unwrap(),
+        buffa_value_with_kind_to_cel(&dur, kind_of("dur"), &pool).unwrap(),
         CelValue::duration(5, 6)
     );
 }
@@ -441,7 +434,7 @@ fn wrapper_expressions_evaluate_and_convert_back_to_buffa() {
 #[test]
 fn proto_values_write_all_wrappers_and_null_value() {
     let pool = acme_pool();
-    let root = pool.get_message_by_name("acme.WktHolders").unwrap();
+    let root = pool.message_by_name("acme.WktHolders").unwrap();
     let cases = [
         (
             1,
@@ -474,12 +467,12 @@ fn proto_values_write_all_wrappers_and_null_value() {
         (
             9,
             cel_pb::value::Kind::BytesValue(Bytes::from_static(b"ab")),
-            BuffaValue::Bytes(Bytes::from_static(b"ab")),
+            BuffaValue::Bytes(b"ab".to_vec()),
         ),
     ];
     for (fnum, kind, expected) in cases {
         let p = path("acme.WktHolders", vec![PathElement::field(fnum)], &pool);
-        let bv = decode_value_at_path(&root, &p, &pv(kind), &pool).unwrap();
+        let bv = decode_value_at_path(root, &p, &pv(kind), &pool).unwrap();
         assert_eq!(inner_of(&bv), expected, "field #{fnum}");
     }
     let null_path = path("acme.WktHolders", vec![PathElement::field(10)], &pool);
@@ -487,13 +480,13 @@ fn proto_values_write_all_wrappers_and_null_value() {
         buffa_types::google::protobuf::NullValue::NULL_VALUE,
     )));
     assert_eq!(
-        decode_value_at_path(&root, &null_path, &null, &pool).unwrap(),
+        decode_value_at_path(root, &null_path, &null, &pool).unwrap(),
         BuffaValue::EnumNumber(0)
     );
     // Null into a wrapper field is refused.
     let i32_path = path("acme.WktHolders", vec![PathElement::field(2)], &pool);
     assert!(matches!(
-        decode_value_at_path(&root, &i32_path, &null, &pool),
+        decode_value_at_path(root, &i32_path, &null, &pool),
         Err(CelError::InvalidArgument(_))
     ));
     // An empty path has no terminal field.
@@ -502,7 +495,7 @@ fn proto_values_write_all_wrappers_and_null_value() {
         steps: vec![],
     };
     assert!(matches!(
-        decode_value_at_path(&root, &empty, &null, &pool),
+        decode_value_at_path(root, &empty, &null, &pool),
         Err(CelError::Path(PathError::InvalidArgument(_)))
     ));
 }
@@ -510,7 +503,7 @@ fn proto_values_write_all_wrappers_and_null_value() {
 #[test]
 fn int_narrowing_enum_typing_and_object_value_typing() {
     let pool = acme_pool();
-    let order = pool.get_message_by_name("acme.Order").unwrap();
+    let order = pool.message_by_name("acme.Order").unwrap();
 
     // lines[0].qty is int32: an i64 above i32::MAX is refused.
     let qty = path(
@@ -523,7 +516,7 @@ fn int_narrowing_enum_typing_and_object_value_typing() {
     );
     assert!(matches!(
         decode_value_at_path(
-            &order,
+            order,
             &qty,
             &pv(cel_pb::value::Kind::Int64Value(i64::from(i32::MAX) + 1)),
             &pool
@@ -531,7 +524,7 @@ fn int_narrowing_enum_typing_and_object_value_typing() {
         Err(CelError::InvalidArgument(_))
     ));
     assert_eq!(
-        decode_value_at_path(&order, &qty, &pv(cel_pb::value::Kind::Int64Value(3)), &pool).unwrap(),
+        decode_value_at_path(order, &qty, &pv(cel_pb::value::Kind::Int64Value(3)), &pool).unwrap(),
         BuffaValue::I32(3)
     );
 
@@ -545,7 +538,7 @@ fn int_narrowing_enum_typing_and_object_value_typing() {
         },
     )));
     assert!(matches!(
-        decode_value_at_path(&order, &status, &wrong_enum, &pool),
+        decode_value_at_path(order, &status, &wrong_enum, &pool),
         Err(CelError::InvalidArgument(_))
     ));
     let right_enum = pv(cel_pb::value::Kind::EnumValue(Box::new(
@@ -556,37 +549,36 @@ fn int_narrowing_enum_typing_and_object_value_typing() {
         },
     )));
     assert_eq!(
-        decode_value_at_path(&order, &status, &right_enum, &pool).unwrap(),
+        decode_value_at_path(order, &status, &right_enum, &pool).unwrap(),
         BuffaValue::EnumNumber(2)
     );
 
     // ObjectValue must carry the field's message type; Any fields take any message.
-    let line_desc = pool.get_message_by_name("acme.OrderLine").unwrap();
-    let line = DynamicMessage::new(line_desc.clone());
+    let line_idx = pool.message_index("acme.OrderLine").unwrap();
+    let line = DynamicMessage::new(Arc::clone(&pool), line_idx);
     let shipping = path("acme.Order", vec![PathElement::field(4)], &pool);
     let object = pv(cel_pb::value::Kind::ObjectValue(Box::new(
         pack_dynamic_any(&line),
     )));
     assert!(matches!(
-        decode_value_at_path(&order, &shipping, &object, &pool),
+        decode_value_at_path(order, &shipping, &object, &pool),
         Err(CelError::InvalidArgument(_))
     ));
     let payload = path("acme.Order", vec![PathElement::field(7)], &pool);
-    let packed = decode_value_at_path(&order, &payload, &object, &pool).unwrap();
+    let packed = decode_value_at_path(order, &payload, &object, &pool).unwrap();
+    let BuffaValue::Message(packed_msg) = &packed else {
+        panic!("expected Any message");
+    };
     assert_eq!(
-        packed
-            .as_message()
-            .unwrap()
-            .get_field_by_number(1)
-            .unwrap()
-            .as_str(),
-        Some("type.googleapis.com/acme.OrderLine")
+        packed_msg.field_by_number(1),
+        Some(&BuffaValue::String(
+            "type.googleapis.com/acme.OrderLine".into()
+        ))
     );
 
     // A whole repeated field takes a ListValue of objects.
-    let mut l0 = DynamicMessage::new(line_desc);
-    l0.try_set_field_by_name("sku", BuffaValue::String("A".into()))
-        .unwrap();
+    let mut l0 = DynamicMessage::new(Arc::clone(&pool), line_idx);
+    set_by_name(&mut l0, "sku", BuffaValue::String("A".into()));
     let lines = path("acme.Order", vec![PathElement::field(5)], &pool);
     let list = pv(cel_pb::value::Kind::ListValue(Box::new(
         cel_pb::ListValue {
@@ -597,7 +589,7 @@ fn int_narrowing_enum_typing_and_object_value_typing() {
         },
     )));
     assert_eq!(
-        decode_value_at_path(&order, &lines, &list, &pool).unwrap(),
+        decode_value_at_path(order, &lines, &list, &pool).unwrap(),
         BuffaValue::List(vec![BuffaValue::Message(l0)])
     );
 
@@ -613,7 +605,7 @@ fn int_narrowing_enum_typing_and_object_value_typing() {
     };
     assert_eq!(
         decode_value_at_path(
-            &order,
+            order,
             &count_a,
             &pv(cel_pb::value::Kind::Int64Value(9)),
             &pool
@@ -631,7 +623,7 @@ fn int_narrowing_enum_typing_and_object_value_typing() {
         }],
         ..Default::default()
     })));
-    let BuffaValue::Map(m) = decode_value_at_path(&order, &counts, &map, &pool).unwrap() else {
+    let BuffaValue::Map(m) = decode_value_at_path(order, &counts, &map, &pool).unwrap() else {
         panic!("expected map");
     };
     assert_eq!(
@@ -639,9 +631,12 @@ fn int_narrowing_enum_typing_and_object_value_typing() {
         Some(&BuffaValue::I32(9))
     );
     let scalar_for_map = pv(cel_pb::value::Kind::Int64Value(1));
-    let shape_kind = Kind::Int32;
     assert!(matches!(
-        proto_value_to_buffa(&scalar_for_map, BuffaFieldShape::List(&shape_kind), &pool),
+        proto_value_to_buffa(
+            &scalar_for_map,
+            BuffaFieldShape::List(SingularKind::Scalar(ScalarType::Int32)),
+            &pool
+        ),
         Err(CelError::InvalidArgument(_))
     ));
 }
@@ -649,13 +644,13 @@ fn int_narrowing_enum_typing_and_object_value_typing() {
 #[test]
 fn values_by_kind_convert_lists_maps_and_refuse_non_entries() {
     let pool = acme_pool();
-    let order = pool.get_message_by_name("acme.Order").unwrap();
-    let counts_kind = order.get_field_by_name("counts").unwrap().kind();
-    let status_kind = order.get_field_by_name("status").unwrap().kind();
+    let order = pool.message_by_name("acme.Order").unwrap();
+    let counts_kind = order.field_by_name("counts").unwrap().kind();
+    let status_kind = order.field_by_name("status").unwrap().kind();
 
     let list = buffa_value_with_kind_to_cel(
         &BuffaValue::List(vec![BuffaValue::I64(1), BuffaValue::I64(2)]),
-        &Kind::Int64,
+        FieldKind::List(SingularKind::Scalar(ScalarType::Int64)),
         &pool,
     )
     .unwrap();
@@ -664,9 +659,8 @@ fn values_by_kind_convert_lists_maps_and_refuse_non_entries() {
         CelValue::List(Arc::from(vec![CelValue::Int(1), CelValue::Int(2)]))
     );
 
-    let mut entries = std::collections::HashMap::new();
-    entries.insert(MapKey::String("a".into()), BuffaValue::I32(3));
-    let map = buffa_value_with_kind_to_cel(&BuffaValue::Map(entries), &counts_kind, &pool).unwrap();
+    let entries = MapValue::from_entries(vec![(MapKey::String("a".into()), BuffaValue::I32(3))]);
+    let map = buffa_value_with_kind_to_cel(&BuffaValue::Map(entries), counts_kind, &pool).unwrap();
     let CelValue::Map(m) = map else {
         panic!("expected CEL map");
     };
@@ -675,27 +669,27 @@ fn values_by_kind_convert_lists_maps_and_refuse_non_entries() {
         Some(&CelValue::Int(3))
     );
 
-    // A map value with a non-entry kind is a descriptor error.
-    let ship_kind = order.get_field_by_name("shipping").unwrap().kind();
+    // A map value with a non-map kind is a descriptor error.
+    let ship_kind = order.field_by_name("shipping").unwrap().kind();
     assert!(matches!(
         buffa_value_with_kind_to_cel(
-            &BuffaValue::Map(std::collections::HashMap::new()),
-            &ship_kind,
+            &BuffaValue::Map(MapValue::from_entries(Vec::new())),
+            ship_kind,
             &pool
         ),
         Err(CelError::Descriptor(_))
     ));
     assert!(matches!(
         buffa_value_with_kind_to_cel(
-            &BuffaValue::Map(std::collections::HashMap::new()),
-            &Kind::Int64,
+            &BuffaValue::Map(MapValue::from_entries(Vec::new())),
+            FieldKind::Singular(SingularKind::Scalar(ScalarType::Int64)),
             &pool
         ),
         Err(CelError::Descriptor(_))
     ));
 
     // Enums convert to strongly typed CEL enums by kind.
-    let e = buffa_value_with_kind_to_cel(&BuffaValue::EnumNumber(2), &status_kind, &pool).unwrap();
+    let e = buffa_value_with_kind_to_cel(&BuffaValue::EnumNumber(2), status_kind, &pool).unwrap();
     assert_eq!(
         e,
         CelValue::Enum(cel_core::EnumValue::new("acme.OrderStatus", 2))
@@ -705,21 +699,21 @@ fn values_by_kind_convert_lists_maps_and_refuse_non_entries() {
 #[test]
 fn corrupt_any_and_bad_paths_fail_explicitly() {
     let pool = acme_pool();
-    let order_desc = pool.get_message_by_name("acme.Order").unwrap();
+    let order_idx = pool.message_index("acme.Order").unwrap();
+    let order_desc = pool.message(order_idx);
 
     // A corrupt google.protobuf.Any inside a message fails evaluation instead of
     // surfacing the raw Any.
-    let any_desc = pool.get_message_by_name("google.protobuf.Any").unwrap();
-    let mut bad_any = DynamicMessage::new(any_desc);
-    bad_any
-        .try_set_field_by_name("type_url", BuffaValue::String("bad-no-slash".into()))
-        .unwrap();
-    bad_any
-        .try_set_field_by_name("value", BuffaValue::Bytes(Bytes::from_static(b"\x01\x02")))
-        .unwrap();
-    let mut ord = DynamicMessage::new(order_desc.clone());
-    ord.try_set_field_by_name("payload", BuffaValue::Message(bad_any))
-        .unwrap();
+    let any_idx = pool.message_index("google.protobuf.Any").unwrap();
+    let mut bad_any = DynamicMessage::new(Arc::clone(&pool), any_idx);
+    set_by_name(
+        &mut bad_any,
+        "type_url",
+        BuffaValue::String("bad-no-slash".into()),
+    );
+    set_by_name(&mut bad_any, "value", BuffaValue::Bytes(vec![0x01, 0x02]));
+    let mut ord = DynamicMessage::new(Arc::clone(&pool), order_idx);
+    set_by_name(&mut ord, "payload", BuffaValue::Message(bad_any));
     let checked = compile(
         "self.payload",
         &[("self", CelType::message("acme.Order"))],
@@ -747,7 +741,7 @@ fn corrupt_any_and_bad_paths_fail_explicitly() {
             ..Default::default()
         },
     )));
-    let err = decode_value_at_path(&order_desc, &shipping, &object, &pool).unwrap_err();
+    let err = decode_value_at_path(order_desc, &shipping, &object, &pool).unwrap_err();
     assert_eq!(
         err,
         CelError::InvalidArgument(
@@ -769,7 +763,7 @@ fn corrupt_any_and_bad_paths_fail_explicitly() {
         }],
     };
     let err = decode_value_at_path(
-        &order_desc,
+        order_desc,
         &foreign,
         &pv(cel_pb::value::Kind::Int64Value(1)),
         &pool,

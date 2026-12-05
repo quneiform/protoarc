@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use buffa::{Message as BuffaMessage, MessageField};
 use buffa_descriptor::generated::descriptor::FileDescriptorSet as BuffaFds;
 use bytes::Bytes;
@@ -350,11 +352,12 @@ pub fn build_snapshot_fds_bytes() -> Vec<u8> {
     include_bytes!(concat!(env!("OUT_DIR"), "/bench_snapshot.fds")).to_vec()
 }
 
-pub fn buffa_descriptor(full_name: &str) -> buffa_reflect::MessageDescriptor {
+pub fn buffa_descriptor(full_name: &str) -> protoarc::ProtoSchema {
     let fds = BuffaFds::decode_from_slice(&build_snapshot_fds_bytes()).expect("decode buffa FDS");
-    buffa_reflect::DescriptorPool::from_file_descriptor_set(fds)
-        .expect("build buffa DescriptorPool")
-        .get_message_by_name(full_name)
+    let pool = Arc::new(
+        buffa_descriptor::DescriptorPool::new(fds).expect("build buffa DescriptorPool"),
+    );
+    protoarc::ProtoSchema::by_name(pool, full_name)
         .unwrap_or_else(|| panic!("{full_name} in buffa pool"))
 }
 

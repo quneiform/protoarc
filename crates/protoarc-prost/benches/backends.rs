@@ -13,10 +13,10 @@ use protoarc_tree::{
     CountingBlockStore, FieldDiff, FieldEdit, FieldPath, FieldValue, MapKey, PathStep, ProtoArc,
     ProtoTree, RootedTree, Scalar, ShardedBlockStore, StoreBackedTree, TreeHash, WireCodec,
 };
-use protoarc_wire::{BuffaTree, ProtoSchema};
+use protoarc_wire::BuffaTree;
 
 use common::{
-    TypedSnapshot, buffa_snapshot_descriptor, prost_snapshot_descriptor, sample_snapshot,
+    TypedSnapshot, buffa_snapshot_schema, prost_snapshot_descriptor, sample_snapshot,
 };
 
 // ── Allocation tracking global allocator ─────────────────────────────────────
@@ -218,8 +218,7 @@ fn fmt_cell(m: Option<Metrics>) -> String {
 fn main() {
     let snapshot = sample_snapshot(64, 64, 512);
     let wire_bytes = snapshot.encode_to_vec();
-    let buffa_desc = buffa_snapshot_descriptor();
-    let buffa_schema = ProtoSchema(buffa_desc.clone());
+    let buffa_schema = buffa_snapshot_schema();
     let prost_desc = prost_snapshot_descriptor();
     let (point_3, batch_8, diff) = bench_paths();
 

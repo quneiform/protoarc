@@ -240,7 +240,7 @@ pub trait ColdTree: RootedTree + Sized {
 
 /// Protobuf wire serialization and deserialization parameterized by `Schema`.
 ///
-/// Dynamic descriptor backends use a descriptor (`buffa_reflect::MessageDescriptor`,
+/// Dynamic descriptor backends use a descriptor (`protoarc_wire::ProtoSchema`,
 /// `prost_reflect::MessageDescriptor`); compile-time typed structs and raw-wire codecs use `()`.
 pub trait WireCodec<Schema: ?Sized = ()>: Sized {
     type Error: std::error::Error + Send + Sync + 'static;

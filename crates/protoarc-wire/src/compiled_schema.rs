@@ -1,12 +1,15 @@
 //! Precompiled descriptor lookup tables (`CompiledSchema`) and digest-keyed registry
 //! (`CompiledSchemaRegistry`) for fast runtime protobuf wire decoding without repeated
-//! `buffa_reflect` descriptor walks.
+//! `buffa_descriptor` descriptor walks.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use buffa::encoding::encode_varint;
-use buffa_reflect::{FieldDescriptor, Kind, MessageDescriptor};
+use buffa_descriptor::{
+    DescriptorPool, FieldDescriptor, FieldKind as DescFieldKind, MessageDescriptor, ScalarType,
+    SingularKind,
+};
 use bytes::Bytes;
 use protoarc_rule::{MapKey, RedactionMode, Scalar, UnknownField, WireType};
 use protoarc_tree::{
@@ -242,10 +245,13 @@ pub struct CompiledSchema {
 
 impl CompiledSchema {
     /// Compile `desc` and all transitively reachable nested message types into flat tables.
-    pub fn from_descriptor(desc: &MessageDescriptor) -> Result<Self, WireError> {
+    pub fn from_descriptor(
+        pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+    ) -> Result<Self, WireError> {
         let mut messages = Vec::new();
         let mut by_name = HashMap::new();
-        let root_id = compile_message_recursive(desc, &mut messages, &mut by_name)?;
+        let root_id = compile_message_recursive(pool, desc, &mut messages, &mut by_name)?;
         debug_assert_eq!(root_id, 0);
         let schema_digest = compute_compiled_digest(&messages);
         Ok(Self {
@@ -358,51 +364,50 @@ impl CompiledSchemaRegistry {
 }
 
 fn compile_value_kind(
-    kind: Kind,
+    pool: &DescriptorPool,
+    kind: SingularKind,
     messages: &mut Vec<CompiledMessage>,
     by_name: &mut HashMap<String, usize>,
 ) -> Result<CompiledValueKind, WireError> {
     match kind {
-        Kind::Double => Ok(CompiledValueKind::Double),
-        Kind::Float => Ok(CompiledValueKind::Float),
-        Kind::Int64 => Ok(CompiledValueKind::Int64),
-        Kind::Uint64 => Ok(CompiledValueKind::Uint64),
-        Kind::Int32 => Ok(CompiledValueKind::Int32),
-        Kind::Fixed64 => Ok(CompiledValueKind::Fixed64),
-        Kind::Fixed32 => Ok(CompiledValueKind::Fixed32),
-        Kind::Bool => Ok(CompiledValueKind::Bool),
-        Kind::String => Ok(CompiledValueKind::String),
-        Kind::Bytes => Ok(CompiledValueKind::Bytes),
-        Kind::Uint32 => Ok(CompiledValueKind::Uint32),
-        Kind::Sfixed32 => Ok(CompiledValueKind::Sfixed32),
-        Kind::Sfixed64 => Ok(CompiledValueKind::Sfixed64),
-        Kind::Sint32 => Ok(CompiledValueKind::Sint32),
-        Kind::Sint64 => Ok(CompiledValueKind::Sint64),
-        Kind::Enum(_) => Ok(CompiledValueKind::Enum),
-        Kind::Message(sub) => {
-            let sub_id = compile_message_recursive(&sub, messages, by_name)?;
+        SingularKind::Scalar(ScalarType::Double) => Ok(CompiledValueKind::Double),
+        SingularKind::Scalar(ScalarType::Float) => Ok(CompiledValueKind::Float),
+        SingularKind::Scalar(ScalarType::Int64) => Ok(CompiledValueKind::Int64),
+        SingularKind::Scalar(ScalarType::Uint64) => Ok(CompiledValueKind::Uint64),
+        SingularKind::Scalar(ScalarType::Int32) => Ok(CompiledValueKind::Int32),
+        SingularKind::Scalar(ScalarType::Fixed64) => Ok(CompiledValueKind::Fixed64),
+        SingularKind::Scalar(ScalarType::Fixed32) => Ok(CompiledValueKind::Fixed32),
+        SingularKind::Scalar(ScalarType::Bool) => Ok(CompiledValueKind::Bool),
+        SingularKind::Scalar(ScalarType::String) => Ok(CompiledValueKind::String),
+        SingularKind::Scalar(ScalarType::Bytes) => Ok(CompiledValueKind::Bytes),
+        SingularKind::Scalar(ScalarType::Uint32) => Ok(CompiledValueKind::Uint32),
+        SingularKind::Scalar(ScalarType::Sfixed32) => Ok(CompiledValueKind::Sfixed32),
+        SingularKind::Scalar(ScalarType::Sfixed64) => Ok(CompiledValueKind::Sfixed64),
+        SingularKind::Scalar(ScalarType::Sint32) => Ok(CompiledValueKind::Sint32),
+        SingularKind::Scalar(ScalarType::Sint64) => Ok(CompiledValueKind::Sint64),
+        SingularKind::Enum(_) => Ok(CompiledValueKind::Enum),
+        SingularKind::Message(sub_idx) => {
+            let sub = pool.message(sub_idx);
+            let sub_id = compile_message_recursive(pool, sub, messages, by_name)?;
             Ok(CompiledValueKind::Message(sub_id))
         }
-        other => Err(WireError::Malformed(format!(
-            "unsupported field kind in CompiledSchema: {other:?}"
-        ))),
     }
 }
 
-fn compile_map_key_kind(kind: Kind) -> Result<CompiledMapKeyKind, WireError> {
+fn compile_map_key_kind(kind: ScalarType) -> Result<CompiledMapKeyKind, WireError> {
     match kind {
-        Kind::Int32 => Ok(CompiledMapKeyKind::Int32),
-        Kind::Int64 => Ok(CompiledMapKeyKind::Int64),
-        Kind::Uint32 => Ok(CompiledMapKeyKind::Uint32),
-        Kind::Uint64 => Ok(CompiledMapKeyKind::Uint64),
-        Kind::Sint32 => Ok(CompiledMapKeyKind::Sint32),
-        Kind::Sint64 => Ok(CompiledMapKeyKind::Sint64),
-        Kind::Fixed32 => Ok(CompiledMapKeyKind::Fixed32),
-        Kind::Fixed64 => Ok(CompiledMapKeyKind::Fixed64),
-        Kind::Sfixed32 => Ok(CompiledMapKeyKind::Sfixed32),
-        Kind::Sfixed64 => Ok(CompiledMapKeyKind::Sfixed64),
-        Kind::Bool => Ok(CompiledMapKeyKind::Bool),
-        Kind::String => Ok(CompiledMapKeyKind::String),
+        ScalarType::Int32 => Ok(CompiledMapKeyKind::Int32),
+        ScalarType::Int64 => Ok(CompiledMapKeyKind::Int64),
+        ScalarType::Uint32 => Ok(CompiledMapKeyKind::Uint32),
+        ScalarType::Uint64 => Ok(CompiledMapKeyKind::Uint64),
+        ScalarType::Sint32 => Ok(CompiledMapKeyKind::Sint32),
+        ScalarType::Sint64 => Ok(CompiledMapKeyKind::Sint64),
+        ScalarType::Fixed32 => Ok(CompiledMapKeyKind::Fixed32),
+        ScalarType::Fixed64 => Ok(CompiledMapKeyKind::Fixed64),
+        ScalarType::Sfixed32 => Ok(CompiledMapKeyKind::Sfixed32),
+        ScalarType::Sfixed64 => Ok(CompiledMapKeyKind::Sfixed64),
+        ScalarType::Bool => Ok(CompiledMapKeyKind::Bool),
+        ScalarType::String => Ok(CompiledMapKeyKind::String),
         other => Err(WireError::Malformed(format!(
             "unsupported map key kind: {other:?}"
         ))),
@@ -410,34 +415,27 @@ fn compile_map_key_kind(kind: Kind) -> Result<CompiledMapKeyKind, WireError> {
 }
 
 fn compile_field(
+    pool: &DescriptorPool,
     field: &FieldDescriptor,
     oneof_group: Option<u32>,
     messages: &mut Vec<CompiledMessage>,
     by_name: &mut HashMap<String, usize>,
 ) -> Result<CompiledField, WireError> {
     let explicit_presence = field_has_explicit_presence(field);
-    let kind = if field.is_map() {
-        let Kind::Message(entry_desc) = field.kind() else {
-            return Err(WireError::Malformed(format!(
-                "map field {} lacks entry descriptor",
-                field.number()
-            )));
-        };
-        let key_field = entry_desc
-            .get_field_by_number(1)
-            .ok_or_else(|| WireError::Malformed("map entry missing key field 1".into()))?;
-        let val_field = entry_desc
-            .get_field_by_number(2)
-            .ok_or_else(|| WireError::Malformed("map entry missing value field 2".into()))?;
-        let key = compile_map_key_kind(key_field.kind())?;
-        let value = compile_value_kind(val_field.kind(), messages, by_name)?;
-        CompiledFieldKind::Map { key, value }
-    } else if field.is_list() {
-        let elem = compile_value_kind(field.kind(), messages, by_name)?;
-        CompiledFieldKind::Repeated(elem)
-    } else {
-        let val = compile_value_kind(field.kind(), messages, by_name)?;
-        CompiledFieldKind::Singular(val)
+    let kind = match field.kind() {
+        DescFieldKind::Map { key, value } => {
+            let key = compile_map_key_kind(key)?;
+            let value = compile_value_kind(pool, value, messages, by_name)?;
+            CompiledFieldKind::Map { key, value }
+        }
+        DescFieldKind::List(elem) => {
+            let elem = compile_value_kind(pool, elem, messages, by_name)?;
+            CompiledFieldKind::Repeated(elem)
+        }
+        DescFieldKind::Singular(sk) => {
+            let val = compile_value_kind(pool, sk, messages, by_name)?;
+            CompiledFieldKind::Singular(val)
+        }
     };
 
     Ok(CompiledField {
@@ -449,6 +447,7 @@ fn compile_field(
 }
 
 fn compile_message_recursive(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     messages: &mut Vec<CompiledMessage>,
     by_name: &mut HashMap<String, usize>,
@@ -464,16 +463,19 @@ fn compile_message_recursive(
         overflow_fields: BTreeMap::new(),
     });
 
-    let mut oneof_ids: BTreeMap<String, u32> = BTreeMap::new();
+    let mut oneof_ids: BTreeMap<u16, u32> = BTreeMap::new();
     let mut fields_to_place = Vec::new();
     let mut max_fast = 0usize;
 
     for f in desc.fields() {
-        let oneof_group = f.containing_oneof().filter(|o| !o.is_synthetic()).map(|o| {
-            let next_id = oneof_ids.len() as u32;
-            *oneof_ids.entry(o.name().to_owned()).or_insert(next_id)
-        });
-        let compiled = compile_field(&f, oneof_group, messages, by_name)?;
+        let oneof_group = f
+            .oneof_index()
+            .filter(|&o_idx| !desc.oneofs()[o_idx as usize].is_synthetic())
+            .map(|o_idx| {
+                let next_id = oneof_ids.len() as u32;
+                *oneof_ids.entry(o_idx).or_insert(next_id)
+            });
+        let compiled = compile_field(pool, f, oneof_group, messages, by_name)?;
         let num = compiled.number as usize;
         if num <= FAST_FIELD_LIMIT {
             max_fast = max_fast.max(num);

@@ -4,15 +4,17 @@
 //! `ShardedBlockStore`) with zero `prost` dependency so `qm test protoarc`
 //! verifies parity directly in the production dependency graph.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use buffa_descriptor::generated::descriptor::field_descriptor_proto::{Label, Type as FType};
 use buffa_descriptor::generated::descriptor::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet, MessageOptions,
 };
-use buffa_reflect::{DescriptorPool, DynamicMessage, MapKey as BuffaMapKey, Value as BuffaValue};
-use bytes::Bytes;
+use buffa_descriptor::{
+    DescriptorPool, DynamicMessage, MapKey as BuffaMapKey, MapValue, MessageIndex,
+    ReflectMessageMut, Value as BuffaValue,
+};
 use protoarc_rule::{FieldPath, MapKey, PathStep, Scalar, Sha256Alg, TreeHash};
 use protoarc_tree::{
     CountingBlockStore, DecodeOptions, FieldDiff, FieldEdit, FieldValue, NodeRef, ProtoArc,
@@ -59,7 +61,16 @@ fn map_entry(name: &str, key: FType, value: FType, value_type: Option<&str>) -> 
     }
 }
 
-fn snapshot_pool() -> DescriptorPool {
+fn set_by_name(msg: &mut DynamicMessage, name: &str, val: BuffaValue) {
+    let pool = Arc::clone(msg.pool());
+    let fd = pool
+        .message(msg.message_index())
+        .field_by_name(name)
+        .unwrap();
+    msg.set(fd, val);
+}
+
+fn snapshot_pool() -> Arc<DescriptorPool> {
     let header_desc = DescriptorProto {
         name: Some("Header".to_string()),
         field: vec![
@@ -131,63 +142,69 @@ fn snapshot_pool() -> DescriptorPool {
         }],
         ..Default::default()
     };
-    let mut pool = DescriptorPool::new();
-    pool.add_file_descriptor_set(fds).expect("descriptor pool");
-    pool
+    Arc::new(DescriptorPool::new(fds).expect("descriptor pool"))
 }
 
-fn sample_wire_bytes(pool: &DescriptorPool) -> (buffa_reflect::MessageDescriptor, Vec<u8>) {
-    let desc = pool
-        .get_message_by_name("parity.Snapshot")
-        .expect("Snapshot")
-        .clone();
-    let header_desc = pool
-        .get_message_by_name("parity.Header")
-        .expect("Header")
-        .clone();
-    let tx_desc = pool.get_message_by_name("parity.Tx").expect("Tx").clone();
-    let acct_desc = pool
-        .get_message_by_name("parity.Account")
-        .expect("Account")
-        .clone();
+fn sample_wire_bytes(pool: &Arc<DescriptorPool>) -> (ProtoSchema, Vec<u8>) {
+    let snap_idx = pool.message_index("parity.Snapshot").expect("Snapshot");
+    let header_idx = pool.message_index("parity.Header").expect("Header");
+    let tx_idx = pool.message_index("parity.Tx").expect("Tx");
+    let acct_idx = pool.message_index("parity.Account").expect("Account");
 
-    let mut header = DynamicMessage::new(header_desc);
-    header.set_field_by_name("chain_id", BuffaValue::U64(42));
-    header.set_field_by_name("height", BuffaValue::U64(1_000_000));
-    header.set_field_by_name(
+    let mut header = DynamicMessage::new(Arc::clone(pool), header_idx);
+    set_by_name(&mut header, "chain_id", BuffaValue::U64(42));
+    set_by_name(&mut header, "height", BuffaValue::U64(1_000_000));
+    set_by_name(
+        &mut header,
         "proposer",
         BuffaValue::String("validator-alpha-01".to_string()),
     );
 
     let mut txs = Vec::with_capacity(8);
     for i in 0..8usize {
-        let mut tx = DynamicMessage::new(tx_desc.clone());
-        tx.set_field_by_name("hash", BuffaValue::Bytes(Bytes::from(vec![i as u8; 32])));
-        tx.set_field_by_name(
+        let mut tx = DynamicMessage::new(Arc::clone(pool), tx_idx);
+        set_by_name(&mut tx, "hash", BuffaValue::Bytes(vec![i as u8; 32]));
+        set_by_name(
+            &mut tx,
             "payload",
-            BuffaValue::Bytes(Bytes::from(vec![(i as u8).wrapping_mul(7); 256])),
+            BuffaValue::Bytes(vec![(i as u8).wrapping_mul(7); 256]),
         );
         txs.push(BuffaValue::Message(tx));
     }
 
-    let mut accounts = HashMap::new();
+    let mut accounts = Vec::new();
     for i in 0..12usize {
-        let mut acct = DynamicMessage::new(acct_desc.clone());
-        acct.set_field_by_name("balance", BuffaValue::U64(50_000 + (i as u64) * 1_000));
-        acct.set_field_by_name("nonce", BuffaValue::U64(i as u64));
-        acct.set_field_by_name("label", BuffaValue::String(format!("Account {i:04}")));
-        accounts.insert(
+        let mut acct = DynamicMessage::new(Arc::clone(pool), acct_idx);
+        set_by_name(
+            &mut acct,
+            "balance",
+            BuffaValue::U64(50_000 + (i as u64) * 1_000),
+        );
+        set_by_name(&mut acct, "nonce", BuffaValue::U64(i as u64));
+        set_by_name(&mut acct, "label", BuffaValue::String(format!("Account {i:04}")));
+        accounts.push((
             BuffaMapKey::String(format!("acct_{i:04}")),
             BuffaValue::Message(acct),
-        );
+        ));
     }
 
-    let mut snapshot = DynamicMessage::new(desc.clone());
-    snapshot.set_field_by_name("header", BuffaValue::Message(header));
-    snapshot.set_field_by_name("txs", BuffaValue::List(txs));
-    snapshot.set_field_by_name("accounts", BuffaValue::Map(accounts));
-    snapshot.set_field_by_name("tag", BuffaValue::String("epoch-05-baseline".to_string()));
-    (desc, snapshot.encode_to_vec())
+    let mut snapshot = DynamicMessage::new(Arc::clone(pool), snap_idx);
+    set_by_name(&mut snapshot, "header", BuffaValue::Message(header));
+    set_by_name(&mut snapshot, "txs", BuffaValue::List(txs));
+    set_by_name(
+        &mut snapshot,
+        "accounts",
+        BuffaValue::Map(MapValue::from_entries(accounts)),
+    );
+    set_by_name(
+        &mut snapshot,
+        "tag",
+        BuffaValue::String("epoch-05-baseline".to_string()),
+    );
+    (
+        ProtoSchema::new(Arc::clone(pool), snap_idx),
+        snapshot.encode_to_vec(),
+    )
 }
 
 fn path_height() -> FieldPath {
@@ -306,8 +323,7 @@ fn run_tree_checks<T: ProtoTree + RootedTree>(tree: &T) -> (TreeHash, TreeHash) 
 #[test]
 fn production_backends_match_roots_proofs_and_sparse_store_reads() {
     let pool = snapshot_pool();
-    let (desc, wire_bytes) = sample_wire_bytes(&pool);
-    let schema = ProtoSchema(desc);
+    let (schema, wire_bytes) = sample_wire_bytes(&pool);
 
     let arc = ProtoArc::decode_wire(&schema, &wire_bytes).expect("ProtoArc decode");
     let buffa = BuffaTree::decode_wire(&schema, &wire_bytes).expect("BuffaTree decode");
@@ -379,10 +395,7 @@ fn production_backends_match_roots_proofs_and_sparse_store_reads() {
 
 // ── core/E5.0.2, E5.A3 (b): list collections, ProtoArc and BuffaTree ─────────
 
-fn lists_desc() -> (
-    buffa_reflect::MessageDescriptor,
-    buffa_reflect::MessageDescriptor,
-) {
+fn lists_desc() -> (Arc<DescriptorPool>, MessageIndex, MessageIndex) {
     let item = DescriptorProto {
         name: Some("Item".to_string()),
         field: vec![
@@ -421,19 +434,17 @@ fn lists_desc() -> (
         }],
         ..Default::default()
     };
-    let mut pool = DescriptorPool::new();
-    pool.add_file_descriptor_set(fds).expect("descriptor pool");
-    (
-        pool.get_message_by_name("lists.Lists").unwrap().clone(),
-        pool.get_message_by_name("lists.Item").unwrap().clone(),
-    )
+    let pool = Arc::new(DescriptorPool::new(fds).expect("descriptor pool"));
+    let lists_idx = pool.message_index("lists.Lists").unwrap();
+    let item_idx = pool.message_index("lists.Item").unwrap();
+    (pool, lists_idx, item_idx)
 }
 
 #[test]
 fn proto_arc_and_buffa_tree_roots_agree_for_every_list_kind_and_length() {
     use protoarc_tree::{COLLECTION_THRESHOLD, TreeDesc};
-    let (desc, item_desc) = lists_desc();
-    let schema = ProtoSchema(desc.clone());
+    let (pool, lists_idx, item_idx) = lists_desc();
+    let schema = ProtoSchema::new(Arc::clone(&pool), lists_idx);
     let tree_desc = TreeDesc::sha256(RedactionMode::None, provisional_chunk_config());
     let sha = Sha256Alg::new();
     let names = ["varints", "fixeds", "names", "blobs", "big_blobs", "items"];
@@ -444,20 +455,18 @@ fn proto_arc_and_buffa_tree_roots_agree_for_every_list_kind_and_length() {
                     "varints" => BuffaValue::I64(i as i64 * 7919 + 1),
                     "fixeds" => BuffaValue::U64(i as u64 * 31 + 1),
                     "names" => BuffaValue::String(format!("line {i}")),
-                    "blobs" => {
-                        BuffaValue::Bytes(Bytes::from((i as u32 + 1).to_le_bytes().to_vec()))
-                    }
-                    "big_blobs" => BuffaValue::Bytes(Bytes::from(vec![(i % 251) as u8 + 1; 300])),
+                    "blobs" => BuffaValue::Bytes((i as u32 + 1).to_le_bytes().to_vec()),
+                    "big_blobs" => BuffaValue::Bytes(vec![(i % 251) as u8 + 1; 300]),
                     _ => {
-                        let mut item = DynamicMessage::new(item_desc.clone());
-                        item.set_field_by_name("id", BuffaValue::U64(i as u64 + 1));
-                        item.set_field_by_name("name", BuffaValue::String(format!("item-{i}")));
+                        let mut item = DynamicMessage::new(Arc::clone(&pool), item_idx);
+                        set_by_name(&mut item, "id", BuffaValue::U64(i as u64 + 1));
+                        set_by_name(&mut item, "name", BuffaValue::String(format!("item-{i}")));
                         BuffaValue::Message(item)
                     }
                 })
                 .collect();
-            let mut msg = DynamicMessage::new(desc.clone());
-            msg.set_field_by_name(name, BuffaValue::List(values));
+            let mut msg = DynamicMessage::new(Arc::clone(&pool), lists_idx);
+            set_by_name(&mut msg, name, BuffaValue::List(values));
             let wire = msg.encode_to_vec();
             let arc = ProtoArc::decode_wire(&schema, &wire).unwrap();
             let buffa = BuffaTree::from_dynamic(msg, tree_desc);
@@ -492,10 +501,10 @@ fn plain_hash_roots_agree_across_backends_under_sha256_and_blake3() {
     let ph = RedactionMode::PlainHash;
     let tree_desc = TreeDesc::sha256(ph, provisional_chunk_config());
 
-    let check = |desc: &buffa_reflect::MessageDescriptor, wire: &[u8], what: &str| {
-        let arc = from_wire(desc, wire, ph).unwrap();
+    let check = |schema: &ProtoSchema, wire: &[u8], what: &str| {
+        let arc = from_wire(schema.pool(), schema.descriptor(), wire, ph).unwrap();
         assert_eq!(arc.mode(), ph);
-        let buffa = BuffaTree::decode_wire(&(desc.clone(), tree_desc), wire).unwrap();
+        let buffa = BuffaTree::decode_wire(&(schema.clone(), tree_desc), wire).unwrap();
         let roots = arc.roots(&algs).unwrap();
         for alg in algs {
             let id = alg.algorithm_id();
@@ -519,15 +528,16 @@ fn plain_hash_roots_agree_across_backends_under_sha256_and_blake3() {
             roots[&AlgorithmId::BLAKE3],
             "{what}"
         );
-        let none = from_wire(desc, wire, RedactionMode::None).unwrap();
+        let none = from_wire(schema.pool(), schema.descriptor(), wire, RedactionMode::None).unwrap();
         assert_ne!(none.tree_hash(), roots[&AlgorithmId::SHA256], "{what}");
     };
 
     let pool = snapshot_pool();
-    let (desc, wire_bytes) = sample_wire_bytes(&pool);
-    check(&desc, &wire_bytes, "snapshot");
+    let (schema, wire_bytes) = sample_wire_bytes(&pool);
+    check(&schema, &wire_bytes, "snapshot");
 
-    let (desc, item_desc) = lists_desc();
+    let (pool, lists_idx, item_idx) = lists_desc();
+    let lists_schema = ProtoSchema::new(Arc::clone(&pool), lists_idx);
     let names = ["varints", "fixeds", "names", "blobs", "big_blobs", "items"];
     for n in [COLLECTION_THRESHOLD, COLLECTION_THRESHOLD + 1, 1_000] {
         for name in names {
@@ -536,21 +546,19 @@ fn plain_hash_roots_agree_across_backends_under_sha256_and_blake3() {
                     "varints" => BuffaValue::I64(i as i64 * 7919 + 1),
                     "fixeds" => BuffaValue::U64(i as u64 * 31 + 1),
                     "names" => BuffaValue::String(format!("line {i}")),
-                    "blobs" => {
-                        BuffaValue::Bytes(Bytes::from((i as u32 + 1).to_le_bytes().to_vec()))
-                    }
-                    "big_blobs" => BuffaValue::Bytes(Bytes::from(vec![(i % 251) as u8 + 1; 300])),
+                    "blobs" => BuffaValue::Bytes((i as u32 + 1).to_le_bytes().to_vec()),
+                    "big_blobs" => BuffaValue::Bytes(vec![(i % 251) as u8 + 1; 300]),
                     _ => {
-                        let mut item = DynamicMessage::new(item_desc.clone());
-                        item.set_field_by_name("id", BuffaValue::U64(i as u64 + 1));
-                        item.set_field_by_name("name", BuffaValue::String(format!("item-{i}")));
+                        let mut item = DynamicMessage::new(Arc::clone(&pool), item_idx);
+                        set_by_name(&mut item, "id", BuffaValue::U64(i as u64 + 1));
+                        set_by_name(&mut item, "name", BuffaValue::String(format!("item-{i}")));
                         BuffaValue::Message(item)
                     }
                 })
                 .collect();
-            let mut msg = DynamicMessage::new(desc.clone());
-            msg.set_field_by_name(name, BuffaValue::List(values));
-            check(&desc, &msg.encode_to_vec(), &format!("{name} x{n}"));
+            let mut msg = DynamicMessage::new(Arc::clone(&pool), lists_idx);
+            set_by_name(&mut msg, name, BuffaValue::List(values));
+            check(&lists_schema, &msg.encode_to_vec(), &format!("{name} x{n}"));
         }
     }
 }

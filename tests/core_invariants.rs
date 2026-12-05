@@ -5,7 +5,7 @@ use buffa_descriptor::generated::descriptor::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
     field_descriptor_proto,
 };
-use buffa_reflect::DescriptorPool;
+use buffa_descriptor::DescriptorPool;
 use protoarc::{
     ArcError, EditOp, FieldDiff, FieldEdit, FieldKind, FieldKindTable, FieldPath, FieldValue,
     HashAlgorithm, MapKey, NodeRef, PathStep, ProofValue, ProtoArc, ProtoArcWireExt, ProtoNode,
@@ -362,7 +362,7 @@ fn build_sample_descriptor_pool() -> DescriptorPool {
 fn descriptor_guided_from_wire_canonicalizes_reordered_wire_bytes() {
     let pool = build_sample_descriptor_pool();
     let desc = pool
-        .get_message_by_name("test.Sample")
+        .message_by_name("test.Sample")
         .expect("test.Sample descriptor");
 
     // Encode Inner with fields in order [1, 2] vs [2, 1].
@@ -401,8 +401,10 @@ fn descriptor_guided_from_wire_canonicalizes_reordered_wire_bytes() {
     assert_ne!(wire_a, wire_b);
 
     // Descriptor-guided decoding produces identical ProtoNodes and identical TreeHashes.
-    let arc_a = ProtoArc::from_wire(&desc, &wire_a, RedactionMode::None).expect("from_wire A");
-    let arc_b = ProtoArc::from_wire(&desc, &wire_b, RedactionMode::None).expect("from_wire B");
+    let arc_a =
+        ProtoArc::from_wire(&pool, desc, &wire_a, RedactionMode::None).expect("from_wire A");
+    let arc_b =
+        ProtoArc::from_wire(&pool, desc, &wire_b, RedactionMode::None).expect("from_wire B");
     assert_eq!(arc_a.tree_hash(), arc_b.tree_hash());
     assert_eq!(arc_a, arc_b);
 

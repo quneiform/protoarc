@@ -46,8 +46,9 @@ fn bench_hash_algs_and_modes() {
         (BenchShape::Blob, "XXXXL", 1, 3),
     ] {
         let msg = shape.message_name();
-        let desc = buffa_descriptor(msg);
-        let schema = CompiledSchema::from_descriptor(&desc).unwrap();
+        let proto_schema = buffa_descriptor(msg);
+        let (pool, desc) = (proto_schema.pool(), proto_schema.descriptor());
+        let schema = CompiledSchema::from_descriptor(pool, desc).unwrap();
         let (_, wire, workload) = build_fixture(shape, profile_for(sz));
 
         for mode in [RedactionMode::None, RedactionMode::PlainHash] {
@@ -56,21 +57,21 @@ fn bench_hash_algs_and_modes() {
             let h_b3 = arc.root().hash_for(&b3).unwrap();
             assert_eq!(
                 h_sha,
-                root_from_wire_with(&desc, &wire, &sha, &cfg, mode).unwrap()
+                root_from_wire_with(pool, desc, &wire, &sha, &cfg, mode).unwrap()
             );
             assert_eq!(
                 h_b3,
-                root_from_wire_with(&desc, &wire, &b3, &cfg, mode).unwrap()
+                root_from_wire_with(pool, desc, &wire, &b3, &cfg, mode).unwrap()
             );
 
             let wf_sha = measure(warm, iters, || {
-                root_from_wire_with(&desc, &wire, &sha, &cfg, mode).unwrap()
+                root_from_wire_with(pool, desc, &wire, &sha, &cfg, mode).unwrap()
             });
             let wf_b3 = measure(warm, iters, || {
-                root_from_wire_with(&desc, &wire, &b3, &cfg, mode).unwrap()
+                root_from_wire_with(pool, desc, &wire, &b3, &cfg, mode).unwrap()
             });
             let wf_dual = measure(warm, iters, || {
-                roots_from_wire(&desc, &wire, &[&sha, &b3], &cfg, mode).unwrap()
+                roots_from_wire(pool, desc, &wire, &[&sha, &b3], &cfg, mode).unwrap()
             });
             let pf_sha = measure(warm, iters * 4, || {
                 arc.fork(&workload.diff)
@@ -117,8 +118,9 @@ fn bench_hash_algs_and_modes() {
 
 fn bench_chunk_configs() {
     println!("## 2. ChunkTreeConfig Sweep on Blob (v3 PA3* blocks)\n");
-    let desc = buffa_descriptor("bench.v1.BlobBundle");
-    let schema = CompiledSchema::from_descriptor(&desc).unwrap();
+    let proto_schema = buffa_descriptor("bench.v1.BlobBundle");
+    let (pool, desc) = (proto_schema.pool(), proto_schema.descriptor());
+    let schema = CompiledSchema::from_descriptor(pool, desc).unwrap();
     let sha = Sha256Alg::new();
     let configs = [
         ("256B / 4KB / arity 4", 256, 4096, 4),
@@ -145,7 +147,7 @@ fn bench_chunk_configs() {
             let blocks = store.inner().total_blocks();
 
             let h_cold = measure(warm, iters, || {
-                root_from_wire_with(&desc, &wire, &sha, &c_cfg, RedactionMode::None).unwrap()
+                root_from_wire_with(pool, desc, &wire, &sha, &c_cfg, RedactionMode::None).unwrap()
             });
             store.reset_counters();
             let cold_get = measure(1, iters, || {
@@ -210,8 +212,10 @@ fn bench_store_cache_modes() {
     let cfg = provisional_chunk_config();
     let mut rows = Vec::new();
     for shape in [BenchShape::Wide, BenchShape::Blob] {
-        let desc = buffa_descriptor(shape.message_name());
-        let schema = CompiledSchema::from_descriptor(&desc).unwrap();
+        let proto_schema = buffa_descriptor(shape.message_name());
+        let schema =
+            CompiledSchema::from_descriptor(proto_schema.pool(), proto_schema.descriptor())
+                .unwrap();
         let (_, wire, workload) = build_fixture(shape, profile_for("XL"));
         let arc = ProtoArc::decode_wire(&schema, &wire).unwrap();
         let backing = Arc::new(CountingBlockStore::new(ShardedBlockStore::in_memory(16)));
@@ -317,17 +321,19 @@ fn bench_schemes() {
         (BenchShape::Wide, &[&ExactScheme, &CanonicalScheme]),
     ];
     for &(shape, schemes) in cases {
-        let desc = buffa_descriptor(shape.message_name());
+        let proto_schema = buffa_descriptor(shape.message_name());
+        let (pool, desc) = (proto_schema.pool(), proto_schema.descriptor());
         let (_, raw_wire, _) = build_fixture(shape, profile_for("XL"));
-        let base_arc = from_wire(&desc, &raw_wire, RedactionMode::None).unwrap();
+        let base_arc = from_wire(pool, desc, &raw_wire, RedactionMode::None).unwrap();
         let expected =
-            root_from_wire_with(&desc, &raw_wire, &sha, &cfg, RedactionMode::None).unwrap();
+            root_from_wire_with(pool, desc, &raw_wire, &sha, &cfg, RedactionMode::None).unwrap();
         for &scheme in schemes {
-            let canon = base_arc.to_wire_with_scheme(scheme, &desc).unwrap();
+            let canon = base_arc.to_wire_with_scheme(scheme, pool, desc).unwrap();
             assert_eq!(
                 root_from_wire_with_scheme(
                     scheme,
-                    &desc,
+                    pool,
+                    desc,
                     &canon,
                     &[&sha],
                     &cfg,
@@ -337,15 +343,16 @@ fn bench_schemes() {
                 expected
             );
             let dec = measure(2, 12, || {
-                from_wire_with_scheme(scheme, &desc, &canon, RedactionMode::None).unwrap()
+                from_wire_with_scheme(scheme, pool, desc, &canon, RedactionMode::None).unwrap()
             });
             let enc = measure(2, 12, || {
-                base_arc.to_wire_with_scheme(scheme, &desc).unwrap()
+                base_arc.to_wire_with_scheme(scheme, pool, desc).unwrap()
             });
             let root_m = measure(2, 12, || {
                 root_from_wire_with_scheme(
                     scheme,
-                    &desc,
+                    pool,
+                    desc,
                     &canon,
                     &[&sha],
                     &cfg,

@@ -9,23 +9,25 @@
 //! - Callers may also implement [`EncodingScheme`] directly for custom schemes.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use buffa::encoding::encode_varint;
-use buffa_reflect::{
-    DynamicMessage, FieldDescriptor, Kind, MapKey as ReflectMapKey, MessageDescriptor,
-    Value as ReflectValue,
+use buffa::unknown_fields::{UnknownField as BuffaUnknownField, UnknownFieldData};
+use buffa_descriptor::{
+    DescriptorPool, DynamicMessage, FieldDescriptor, FieldKind, MapKey as ReflectMapKey, MapValue,
+    MessageDescriptor, ReflectMessage, ScalarType, SingularKind, Value as ReflectValue,
 };
 use thiserror::Error;
 
 use protoarc_tree::{
-    FieldValue, MapKey, NodeKind, NodeRef, ProtoNode, Scalar, UnknownField, WireType,
+    FieldValue, MapKey, NodeKind, NodeRef, ProtoNode, RedactionMode, Scalar, UnknownField, WireType,
 };
 
 use crate::wire::{
-    DecodeMode, encode_tag, encode_unknown_fields, field_has_explicit_presence,
-    is_canonical_default_value, is_cosmos_default_scalar, validate_message_wire,
-    wire_type_for_kind, zigzag32, zigzag64,
+    DecodeMode, encode_tag, encode_unknown_fields, field_has_explicit_presence, from_wire,
+    is_canonical_default_value, is_cosmos_default_scalar, is_packable_singular, parse_field_number,
+    parse_wire_type, read_varint, read_wire_payload, validate_message_wire, wire_type_for_singular,
+    zigzag32, zigzag64,
 };
 
 /// Errors returned by [`EncodingScheme::check`], [`EncodingScheme::encode`], and
@@ -57,12 +59,18 @@ pub trait EncodingScheme {
     /// SemVer version of this scheme definition (e.g. `"1.0.0"`).
     fn version(&self) -> &str;
 
-    /// Verify that `bytes` conforms to this scheme for message type `desc`.
-    fn check(&self, desc: &MessageDescriptor, bytes: &[u8]) -> Result<(), SchemeError>;
+    /// Verify that `bytes` conforms to this scheme for message type `desc` in `pool`.
+    fn check(
+        &self,
+        pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+        bytes: &[u8],
+    ) -> Result<(), SchemeError>;
 
     /// Encode `msg` (of type `desc`) into wire bytes conforming to this scheme.
     fn encode(
         &self,
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
         msg: &DynamicMessage,
     ) -> Result<Vec<u8>, SchemeError>;
@@ -70,6 +78,7 @@ pub trait EncodingScheme {
     /// Encode a [`ProtoNode`] (of type `desc`) into wire bytes conforming to this scheme.
     fn encode_node(
         &self,
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
         node: &ProtoNode,
     ) -> Result<Vec<u8>, SchemeError>;
@@ -88,19 +97,25 @@ impl EncodingScheme for ExactScheme {
         "1.0.0"
     }
 
-    fn check(&self, desc: &MessageDescriptor, bytes: &[u8]) -> Result<(), SchemeError> {
-        validate_message_wire(desc, bytes, DecodeMode::Exact)
+    fn check(
+        &self,
+        pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+        bytes: &[u8],
+    ) -> Result<(), SchemeError> {
+        validate_message_wire(pool, desc, bytes, DecodeMode::Exact)
     }
 
     fn encode(
         &self,
+        _pool: &DescriptorPool,
         desc: &MessageDescriptor,
         msg: &DynamicMessage,
     ) -> Result<Vec<u8>, SchemeError> {
-        if msg.descriptor() != *desc {
+        if msg.message_descriptor().full_name() != desc.full_name() {
             return Err(SchemeError::Unsupported(format!(
                 "message descriptor `{}` does not match target `{}`",
-                msg.descriptor().full_name(),
+                msg.message_descriptor().full_name(),
                 desc.full_name()
             )));
         }
@@ -109,11 +124,12 @@ impl EncodingScheme for ExactScheme {
 
     fn encode_node(
         &self,
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
         node: &ProtoNode,
     ) -> Result<Vec<u8>, SchemeError> {
         let mut out = Vec::new();
-        encode_proto_node(desc, node, EncodeMode::Exact, &mut out)?;
+        encode_proto_node(pool, desc, node, EncodeMode::Exact, &mut out)?;
         Ok(out)
     }
 }
@@ -131,12 +147,18 @@ impl EncodingScheme for CanonicalScheme {
         "1.0.0"
     }
 
-    fn check(&self, desc: &MessageDescriptor, bytes: &[u8]) -> Result<(), SchemeError> {
-        validate_message_wire(desc, bytes, DecodeMode::Canonical)
+    fn check(
+        &self,
+        pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+        bytes: &[u8],
+    ) -> Result<(), SchemeError> {
+        validate_message_wire(pool, desc, bytes, DecodeMode::Canonical)
     }
 
     fn encode(
         &self,
+        _pool: &DescriptorPool,
         desc: &MessageDescriptor,
         msg: &DynamicMessage,
     ) -> Result<Vec<u8>, SchemeError> {
@@ -145,11 +167,12 @@ impl EncodingScheme for CanonicalScheme {
 
     fn encode_node(
         &self,
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
         node: &ProtoNode,
     ) -> Result<Vec<u8>, SchemeError> {
         let mut out = Vec::new();
-        encode_proto_node(desc, node, EncodeMode::Canonical, &mut out)?;
+        encode_proto_node(pool, desc, node, EncodeMode::Canonical, &mut out)?;
         Ok(out)
     }
 }
@@ -168,12 +191,18 @@ impl EncodingScheme for CosmosAdr027Scheme {
         "1.0.0"
     }
 
-    fn check(&self, desc: &MessageDescriptor, bytes: &[u8]) -> Result<(), SchemeError> {
-        validate_message_wire(desc, bytes, DecodeMode::CosmosAdr027)
+    fn check(
+        &self,
+        pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+        bytes: &[u8],
+    ) -> Result<(), SchemeError> {
+        validate_message_wire(pool, desc, bytes, DecodeMode::CosmosAdr027)
     }
 
     fn encode(
         &self,
+        _pool: &DescriptorPool,
         desc: &MessageDescriptor,
         msg: &DynamicMessage,
     ) -> Result<Vec<u8>, SchemeError> {
@@ -182,16 +211,17 @@ impl EncodingScheme for CosmosAdr027Scheme {
 
     fn encode_node(
         &self,
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
         node: &ProtoNode,
     ) -> Result<Vec<u8>, SchemeError> {
         let mut out = Vec::new();
-        encode_proto_node(desc, node, EncodeMode::CosmosAdr027, &mut out)?;
+        encode_proto_node(pool, desc, node, EncodeMode::CosmosAdr027, &mut out)?;
         Ok(out)
     }
 }
 
-// ── ImplementationScheme (§8.2 / qune.core.ImplementationEncoding) ──────────
+// ── ImplementationScheme (§8.2) ─────────────────────────────────────────────
 
 /// Semantic version (`major.minor.patch[-prerelease]`) with SemVer 2.0.0 precedence.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -321,9 +351,9 @@ impl PackageVersionRange {
 
 /// Implementation-defined encoding scheme (`protoarc.encoding.Implementation` `1.0.0`).
 ///
-/// Parameterized by `(ecosystem, package, versions, options)` matching `qune.core.ImplementationEncoding`.
-/// Verified for the linked `("cargo", "buffa", [0.9.0, 0.10.0), [])` release profile; unverified
-/// packages, ranges, or options return [`SchemeError::Unsupported`].
+/// Parameterized by `(ecosystem, package, versions, options)`. Verified for the linked
+/// `("cargo", "buffa", [0.9.0, 0.10.0), [])` release profile; unverified packages, ranges,
+/// or options return [`SchemeError::Unsupported`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImplementationScheme {
     ecosystem: String,
@@ -439,13 +469,19 @@ impl EncodingScheme for ImplementationScheme {
         "1.0.0"
     }
 
-    fn check(&self, desc: &MessageDescriptor, bytes: &[u8]) -> Result<(), SchemeError> {
+    fn check(
+        &self,
+        pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+        bytes: &[u8],
+    ) -> Result<(), SchemeError> {
         self.verify_supported_profile()?;
-        ExactScheme.check(desc, bytes)?;
-        let msg = DynamicMessage::decode(desc.clone(), bytes)
+        ExactScheme.check(pool, desc, bytes)?;
+        check_wire_no_implicit_defaults(pool, desc, bytes, 0)?;
+        let arc = from_wire(pool, desc, bytes, RedactionMode::None)
             .map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
-        check_no_implicit_defaults(&msg)?;
-        let reencoded = msg.encode_to_vec();
+        let mut reencoded = Vec::new();
+        encode_proto_node(pool, desc, arc.root(), EncodeMode::Buffa09, &mut reencoded)?;
         if reencoded == bytes {
             return Ok(());
         }
@@ -463,14 +499,15 @@ impl EncodingScheme for ImplementationScheme {
 
     fn encode(
         &self,
+        _pool: &DescriptorPool,
         desc: &MessageDescriptor,
         msg: &DynamicMessage,
     ) -> Result<Vec<u8>, SchemeError> {
         self.verify_supported_profile()?;
-        if msg.descriptor() != *desc {
+        if msg.message_descriptor().full_name() != desc.full_name() {
             return Err(SchemeError::Unsupported(format!(
                 "message descriptor `{}` does not match target `{}`",
-                msg.descriptor().full_name(),
+                msg.message_descriptor().full_name(),
                 desc.full_name()
             )));
         }
@@ -481,12 +518,13 @@ impl EncodingScheme for ImplementationScheme {
 
     fn encode_node(
         &self,
+        pool: &DescriptorPool,
         desc: &MessageDescriptor,
         node: &ProtoNode,
     ) -> Result<Vec<u8>, SchemeError> {
         self.verify_supported_profile()?;
         let mut out = Vec::new();
-        encode_proto_node(desc, node, EncodeMode::Buffa09, &mut out)?;
+        encode_proto_node(pool, desc, node, EncodeMode::Buffa09, &mut out)?;
         Ok(out)
     }
 }
@@ -499,8 +537,106 @@ enum EncodeMode {
     Buffa09,
 }
 
-fn wire_type_checked(kind: &Kind) -> Result<WireType, SchemeError> {
-    wire_type_for_kind(kind).map_err(|e| SchemeError::Unsupported(e.to_string()))
+/// Scan raw wire bytes (already validated by `ExactScheme`) to reject any implicit-presence
+/// singular field written on the wire with its default value (rule 4).
+fn check_wire_no_implicit_defaults(
+    pool: &DescriptorPool,
+    desc: &MessageDescriptor,
+    bytes: &[u8],
+    base_offset: usize,
+) -> Result<(), SchemeError> {
+    let mut cursor = bytes;
+    while !cursor.is_empty() {
+        let record_offset = base_offset + (bytes.len() - cursor.len());
+        let (tag, _) =
+            read_varint(&mut cursor).map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
+        let field_number =
+            parse_field_number(tag).map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
+        let wire_type =
+            parse_wire_type(tag).map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
+        let payload = read_wire_payload(wire_type, &mut cursor)
+            .map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
+        let Some(field) = desc.field(field_number) else {
+            continue;
+        };
+        match field.kind() {
+            FieldKind::Map { value, .. } => {
+                if let SingularKind::Message(sub_idx) = value {
+                    let sub_desc = pool.message(sub_idx);
+                    let mut entry_cursor = payload;
+                    while !entry_cursor.is_empty() {
+                        let (etag, _) = read_varint(&mut entry_cursor)
+                            .map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
+                        let enum_num = parse_field_number(etag)
+                            .map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
+                        let ewt = parse_wire_type(etag)
+                            .map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
+                        let epayload = read_wire_payload(ewt, &mut entry_cursor)
+                            .map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
+                        if enum_num == 2 && ewt == WireType::LengthDelimited {
+                            check_wire_no_implicit_defaults(pool, sub_desc, epayload, record_offset)?;
+                        }
+                    }
+                }
+            }
+            FieldKind::List(SingularKind::Message(sub_idx)) => {
+                check_wire_no_implicit_defaults(
+                    pool,
+                    pool.message(sub_idx),
+                    payload,
+                    record_offset,
+                )?;
+            }
+            FieldKind::List(_) => {}
+            FieldKind::Singular(SingularKind::Message(sub_idx)) => {
+                check_wire_no_implicit_defaults(
+                    pool,
+                    pool.message(sub_idx),
+                    payload,
+                    record_offset,
+                )?;
+            }
+            FieldKind::Singular(sk) => {
+                if !field_has_explicit_presence(field) {
+                    let is_default = match sk {
+                        SingularKind::Scalar(ScalarType::String | ScalarType::Bytes) => {
+                            payload.is_empty()
+                        }
+                        SingularKind::Scalar(
+                            ScalarType::Bool
+                            | ScalarType::Int32
+                            | ScalarType::Int64
+                            | ScalarType::Uint32
+                            | ScalarType::Uint64
+                            | ScalarType::Sint32
+                            | ScalarType::Sint64,
+                        )
+                        | SingularKind::Enum(_) => {
+                            let mut p = payload;
+                            read_varint(&mut p).is_ok_and(|(v, _)| v == 0)
+                        }
+                        SingularKind::Scalar(
+                            ScalarType::Fixed32 | ScalarType::Sfixed32 | ScalarType::Float,
+                        ) => payload == [0, 0, 0, 0],
+                        SingularKind::Scalar(
+                            ScalarType::Fixed64 | ScalarType::Sfixed64 | ScalarType::Double,
+                        ) => payload == [0, 0, 0, 0, 0, 0, 0, 0],
+                        SingularKind::Message(_) => false,
+                    };
+                    if is_default {
+                        return Err(SchemeError::NonCanonical {
+                            offset: record_offset,
+                            rule: 4,
+                            detail: format!(
+                                "implicit-presence field {field_number} written with default value"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ── DynamicMessage deterministic encoder ────────────────────────────────────
@@ -510,10 +646,10 @@ fn encode_dynamic_deterministic(
     msg: &DynamicMessage,
     mode: EncodeMode,
 ) -> Result<Vec<u8>, SchemeError> {
-    if msg.descriptor() != *desc {
+    if msg.message_descriptor().full_name() != desc.full_name() {
         return Err(SchemeError::Unsupported(format!(
             "message descriptor `{}` does not match target `{}`",
-            msg.descriptor().full_name(),
+            msg.message_descriptor().full_name(),
             desc.full_name()
         )));
     }
@@ -522,75 +658,67 @@ fn encode_dynamic_deterministic(
     Ok(out)
 }
 
-fn check_no_implicit_defaults(msg: &DynamicMessage) -> Result<(), SchemeError> {
-    for (fd, val) in msg.fields() {
-        if fd.is_map() {
-            if let ReflectValue::Map(entries) = val {
-                for v in entries.values() {
-                    if let ReflectValue::Message(sub) = v {
-                        check_no_implicit_defaults(sub)?;
-                    }
-                }
-            }
-            continue;
+fn encode_buffa_unknown_field(uf: &BuffaUnknownField, out: &mut Vec<u8>) -> Result<(), SchemeError> {
+    match &uf.data {
+        UnknownFieldData::Varint(v) => {
+            encode_tag(uf.number, WireType::Varint, out);
+            encode_varint(*v, out);
         }
-        if fd.is_list() {
-            if let ReflectValue::List(items) = val {
-                for item in items {
-                    if let ReflectValue::Message(sub) = item {
-                        check_no_implicit_defaults(sub)?;
-                    }
-                }
-            }
-            continue;
+        UnknownFieldData::Fixed64(v) => {
+            encode_tag(uf.number, WireType::Fixed64, out);
+            out.extend_from_slice(&v.to_le_bytes());
         }
-        if !field_has_explicit_presence(&fd) && reflect_is_default(val, EncodeMode::Buffa09) {
-            return Err(SchemeError::NonCanonical {
-                offset: 0,
-                rule: 4,
-                detail: format!(
-                    "implicit-presence field {} written with default value",
-                    fd.number()
-                ),
-            });
+        UnknownFieldData::Fixed32(v) => {
+            encode_tag(uf.number, WireType::Fixed32, out);
+            out.extend_from_slice(&v.to_le_bytes());
         }
-        if let ReflectValue::Message(sub) = val {
-            check_no_implicit_defaults(sub)?;
+        UnknownFieldData::LengthDelimited(b) => {
+            encode_tag(uf.number, WireType::LengthDelimited, out);
+            encode_varint(b.len() as u64, out);
+            out.extend_from_slice(b.as_slice());
+        }
+        UnknownFieldData::Group(_) => {
+            return Err(SchemeError::Unsupported("group unknown field".into()));
         }
     }
     Ok(())
 }
 
 fn encode_dynamic_buffa09(msg: &DynamicMessage, out: &mut Vec<u8>) -> Result<(), SchemeError> {
-    let mut known: BTreeMap<u32, (FieldDescriptor, &ReflectValue)> = BTreeMap::new();
-    for (fd, val) in msg.fields() {
-        known.insert(fd.number(), (fd, val));
+    let desc = msg.message_descriptor();
+    let mut known: BTreeMap<u32, (&FieldDescriptor, &ReflectValue)> = BTreeMap::new();
+    for fd in desc.fields() {
+        if let Some(val) = msg.field_by_number(fd.number()) {
+            known.insert(fd.number(), (fd, val));
+        }
     }
-    let mut unknown = BTreeMap::new();
-    for (num, set) in msg.unknown_fields() {
-        unknown.insert(num, set);
+    let mut unknown: BTreeMap<u32, Vec<&BuffaUnknownField>> = BTreeMap::new();
+    for uf in msg.unknown_fields().iter() {
+        unknown.entry(uf.number).or_default().push(uf);
     }
 
     let mut all_nums: BTreeSet<u32> = known.keys().copied().collect();
     all_nums.extend(unknown.keys().copied());
 
-    let mut seen_oneofs: BTreeSet<String> = BTreeSet::new();
+    let mut seen_oneofs: BTreeSet<u16> = BTreeSet::new();
     for num in all_nums {
-        if let Some((fd, val)) = known.get(&num) {
-            if let Some(oneof) = fd.containing_oneof()
-                && !oneof.is_synthetic()
-                && !seen_oneofs.insert(oneof.name().to_owned())
-            {
-                return Err(SchemeError::NonCanonical {
-                    offset: out.len(),
-                    rule: 6,
-                    detail: format!("multiple members set for oneof `{}`", oneof.name()),
-                });
+        if let Some(&(fd, val)) = known.get(&num) {
+            if let Some(oneof_idx) = fd.oneof_index() {
+                let oneof = &desc.oneofs()[oneof_idx as usize];
+                if !oneof.is_synthetic() && !seen_oneofs.insert(oneof_idx) {
+                    return Err(SchemeError::NonCanonical {
+                        offset: out.len(),
+                        rule: 6,
+                        detail: format!("multiple members set for oneof `{}`", oneof.name()),
+                    });
+                }
             }
             encode_dynamic_field(fd, val, EncodeMode::Buffa09, out)?;
         }
-        if let Some(set) = unknown.get(&num) {
-            set.encode(num, out);
+        if let Some(ufs) = unknown.get(&num) {
+            for uf in ufs {
+                encode_buffa_unknown_field(uf, out)?;
+            }
         }
     }
     Ok(())
@@ -604,28 +732,31 @@ fn encode_dynamic_message(
     if mode == EncodeMode::Buffa09 {
         return encode_dynamic_buffa09(msg, out);
     }
-    if let Some(field_number) = msg.unknown_fields().map(|(n, _)| n).min() {
+    if let Some(field_number) = msg.unknown_fields().iter().map(|u| u.number).min() {
         return Err(SchemeError::UnknownField { field_number });
     }
 
-    let mut sorted: BTreeMap<u32, (FieldDescriptor, &ReflectValue)> = BTreeMap::new();
-    for (fd, val) in msg.fields() {
-        sorted.insert(fd.number(), (fd, val));
+    let desc = msg.message_descriptor();
+    let mut sorted: BTreeMap<u32, (&FieldDescriptor, &ReflectValue)> = BTreeMap::new();
+    for fd in desc.fields() {
+        if let Some(val) = msg.field_by_number(fd.number()) {
+            sorted.insert(fd.number(), (fd, val));
+        }
     }
 
-    let mut seen_oneofs: BTreeSet<String> = BTreeSet::new();
+    let mut seen_oneofs: BTreeSet<u16> = BTreeSet::new();
     for (_num, (fd, val)) in sorted {
-        if let Some(oneof) = fd.containing_oneof()
-            && !oneof.is_synthetic()
-            && !seen_oneofs.insert(oneof.name().to_owned())
-        {
-            return Err(SchemeError::NonCanonical {
-                offset: out.len(),
-                rule: 6,
-                detail: format!("multiple members set for oneof `{}`", oneof.name()),
-            });
+        if let Some(oneof_idx) = fd.oneof_index() {
+            let oneof = &desc.oneofs()[oneof_idx as usize];
+            if !oneof.is_synthetic() && !seen_oneofs.insert(oneof_idx) {
+                return Err(SchemeError::NonCanonical {
+                    offset: out.len(),
+                    rule: 6,
+                    detail: format!("multiple members set for oneof `{}`", oneof.name()),
+                });
+            }
         }
-        encode_dynamic_field(&fd, val, mode, out)?;
+        encode_dynamic_field(fd, val, mode, out)?;
     }
     Ok(())
 }
@@ -660,41 +791,42 @@ fn encode_dynamic_field(
     mode: EncodeMode,
     out: &mut Vec<u8>,
 ) -> Result<(), SchemeError> {
-    if field.is_map() {
-        if mode == EncodeMode::CosmosAdr027 {
-            return Err(SchemeError::Unsupported(
-                "Cosmos ADR-027 rejects map fields".into(),
-            ));
+    match field.kind() {
+        FieldKind::Map { key, value } => {
+            if mode == EncodeMode::CosmosAdr027 {
+                return Err(SchemeError::Unsupported(
+                    "Cosmos ADR-027 rejects map fields".into(),
+                ));
+            }
+            let ReflectValue::Map(entries) = val else {
+                return Err(SchemeError::MalformedWire(format!(
+                    "expected map value for field {}",
+                    field.number()
+                )));
+            };
+            encode_dynamic_map(field.number(), key, value, entries, mode, out)
         }
-        let ReflectValue::Map(entries) = val else {
-            return Err(SchemeError::MalformedWire(format!(
-                "expected map value for field {}",
-                field.number()
-            )));
-        };
-        return encode_dynamic_map(field, entries, mode, out);
+        FieldKind::List(elem_kind) => {
+            let ReflectValue::List(items) = val else {
+                return Err(SchemeError::MalformedWire(format!(
+                    "expected list value for field {}",
+                    field.number()
+                )));
+            };
+            encode_dynamic_list(field, elem_kind, items, mode, out)
+        }
+        FieldKind::Singular(sk) => {
+            if !field_has_explicit_presence(field) && reflect_is_default(val, mode) {
+                return Ok(());
+            }
+            encode_dynamic_singular(field.number(), sk, val, mode, out)
+        }
     }
-
-    if field.is_list() {
-        let ReflectValue::List(items) = val else {
-            return Err(SchemeError::MalformedWire(format!(
-                "expected list value for field {}",
-                field.number()
-            )));
-        };
-        return encode_dynamic_list(field, items, mode, out);
-    }
-
-    let kind = field.kind();
-    if !field_has_explicit_presence(field) && reflect_is_default(val, mode) {
-        return Ok(());
-    }
-
-    encode_dynamic_singular(field.number(), &kind, val, mode, out)
 }
 
 fn encode_dynamic_list(
     field: &FieldDescriptor,
+    elem_kind: SingularKind,
     items: &[ReflectValue],
     mode: EncodeMode,
     out: &mut Vec<u8>,
@@ -702,61 +834,49 @@ fn encode_dynamic_list(
     if items.is_empty() {
         return Ok(());
     }
-    let kind = field.kind();
+    let packable = is_packable_singular(elem_kind);
     let should_pack = if mode == EncodeMode::Buffa09 {
-        field.is_packed() && field.is_packable()
+        field.is_packed() && packable
     } else {
-        field.is_packable()
+        packable
     };
     if should_pack {
         let mut packed = Vec::new();
         for item in items {
-            write_reflect_scalar(&kind, item, &mut packed)?;
+            write_reflect_scalar(elem_kind, item, &mut packed)?;
         }
         encode_tag(field.number(), WireType::LengthDelimited, out);
         encode_varint(packed.len() as u64, out);
         out.extend_from_slice(&packed);
     } else {
         for item in items {
-            encode_dynamic_singular(field.number(), &kind, item, mode, out)?;
+            encode_dynamic_singular(field.number(), elem_kind, item, mode, out)?;
         }
     }
     Ok(())
 }
 
 fn encode_dynamic_map(
-    field: &FieldDescriptor,
-    entries: &HashMap<ReflectMapKey, ReflectValue>,
+    field_number: u32,
+    key_scalar: ScalarType,
+    val_kind: SingularKind,
+    entries: &MapValue,
     mode: EncodeMode,
     out: &mut Vec<u8>,
 ) -> Result<(), SchemeError> {
     if entries.is_empty() {
         return Ok(());
     }
-    let Kind::Message(entry_desc) = field.kind() else {
-        return Err(SchemeError::MalformedWire(format!(
-            "map field {} does not have a message descriptor",
-            field.number()
-        )));
-    };
-    let key_field = entry_desc
-        .get_field_by_number(1)
-        .ok_or_else(|| SchemeError::MalformedWire("map entry missing key field 1".into()))?;
-    let val_field = entry_desc
-        .get_field_by_number(2)
-        .ok_or_else(|| SchemeError::MalformedWire("map entry missing value field 2".into()))?;
-    let key_kind = key_field.kind();
-    let val_kind = val_field.kind();
-
     let mut sorted_entries: Vec<(&ReflectMapKey, &ReflectValue)> = entries.iter().collect();
     sorted_entries.sort_by_key(|(a, _)| *a);
 
+    let key_kind = SingularKind::Scalar(key_scalar);
     for (k, v) in sorted_entries {
         let mut entry_buf = Vec::new();
         let key_val = reflect_map_key_to_value(k);
-        encode_dynamic_singular(1, &key_kind, &key_val, mode, &mut entry_buf)?;
-        encode_dynamic_singular(2, &val_kind, v, mode, &mut entry_buf)?;
-        encode_tag(field.number(), WireType::LengthDelimited, out);
+        encode_dynamic_singular(1, key_kind, &key_val, mode, &mut entry_buf)?;
+        encode_dynamic_singular(2, val_kind, v, mode, &mut entry_buf)?;
+        encode_tag(field_number, WireType::LengthDelimited, out);
         encode_varint(entry_buf.len() as u64, out);
         out.extend_from_slice(&entry_buf);
     }
@@ -765,13 +885,13 @@ fn encode_dynamic_map(
 
 fn encode_dynamic_singular(
     field_number: u32,
-    kind: &Kind,
+    kind: SingularKind,
     val: &ReflectValue,
     mode: EncodeMode,
     out: &mut Vec<u8>,
 ) -> Result<(), SchemeError> {
     match (kind, val) {
-        (Kind::Message(_), ReflectValue::Message(sub)) => {
+        (SingularKind::Message(_), ReflectValue::Message(sub)) => {
             let mut sub_buf = Vec::new();
             encode_dynamic_message(sub, mode, &mut sub_buf)?;
             encode_tag(field_number, WireType::LengthDelimited, out);
@@ -779,27 +899,27 @@ fn encode_dynamic_singular(
             out.extend_from_slice(&sub_buf);
             Ok(())
         }
-        (Kind::String, ReflectValue::String(s)) => {
+        (SingularKind::Scalar(ScalarType::String), ReflectValue::String(s)) => {
             encode_tag(field_number, WireType::LengthDelimited, out);
             encode_varint(s.len() as u64, out);
             out.extend_from_slice(s.as_bytes());
             Ok(())
         }
-        (Kind::Bytes, ReflectValue::Bytes(b)) => {
+        (SingularKind::Scalar(ScalarType::Bytes), ReflectValue::Bytes(b)) => {
             encode_tag(field_number, WireType::LengthDelimited, out);
             encode_varint(b.len() as u64, out);
-            out.extend_from_slice(b.as_ref());
+            out.extend_from_slice(b.as_slice());
             Ok(())
         }
         _ => {
-            encode_tag(field_number, wire_type_checked(kind)?, out);
+            encode_tag(field_number, wire_type_for_singular(kind), out);
             write_reflect_scalar(kind, val, out)
         }
     }
 }
 
 fn write_reflect_scalar(
-    kind: &Kind,
+    kind: SingularKind,
     val: &ReflectValue,
     out: &mut Vec<u8>,
 ) -> Result<(), SchemeError> {
@@ -835,6 +955,7 @@ fn reflect_map_key_to_value(key: &ReflectMapKey) -> ReflectValue {
 // ── ProtoNode descriptor-guided encoder ─────────────────────────────────────
 
 fn encode_proto_node(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     node: &ProtoNode,
     mode: EncodeMode,
@@ -855,28 +976,29 @@ fn encode_proto_node(
     }
 
     if mode == EncodeMode::Buffa09 {
-        return encode_proto_node_buffa09(desc, node, out);
+        return encode_proto_node_buffa09(pool, desc, node, out);
     }
 
-    let mut seen_oneofs: BTreeSet<String> = BTreeSet::new();
+    let mut seen_oneofs: BTreeSet<u16> = BTreeSet::new();
     for (&field_number, value) in node.fields() {
-        let Some(field) = desc.get_field_by_number(field_number) else {
+        let Some(field) = desc.field(field_number) else {
             return Err(SchemeError::UnknownField { field_number });
         };
 
         if mode != EncodeMode::Exact
-            && let Some(oneof) = field.containing_oneof()
-            && !oneof.is_synthetic()
-            && !seen_oneofs.insert(oneof.name().to_owned())
+            && let Some(oneof_idx) = field.oneof_index()
         {
-            return Err(SchemeError::NonCanonical {
-                offset: out.len(),
-                rule: 6,
-                detail: format!("multiple members set for oneof `{}`", oneof.name()),
-            });
+            let oneof = &desc.oneofs()[oneof_idx as usize];
+            if !oneof.is_synthetic() && !seen_oneofs.insert(oneof_idx) {
+                return Err(SchemeError::NonCanonical {
+                    offset: out.len(),
+                    rule: 6,
+                    detail: format!("multiple members set for oneof `{}`", oneof.name()),
+                });
+            }
         }
 
-        encode_proto_field(&field, value, mode, out)?;
+        encode_proto_field(pool, field, value, mode, out)?;
     }
 
     if mode == EncodeMode::Exact {
@@ -890,6 +1012,7 @@ fn encode_proto_node(
 /// (ascending field numbers interleaving known and unknown fields, `field.is_packed()` check,
 /// `+0.0` (`to_bits() == 0`) default omission while preserving `-0.0`, sorted map keys).
 fn encode_proto_node_buffa09(
+    pool: &DescriptorPool,
     desc: &MessageDescriptor,
     node: &ProtoNode,
     out: &mut Vec<u8>,
@@ -902,23 +1025,23 @@ fn encode_proto_node_buffa09(
     let mut all_nums: BTreeSet<u32> = node.fields().keys().copied().collect();
     all_nums.extend(unknown_by_num.keys().copied());
 
-    let mut seen_oneofs: BTreeSet<String> = BTreeSet::new();
+    let mut seen_oneofs: BTreeSet<u16> = BTreeSet::new();
     for num in all_nums {
         if let Some(value) = node.fields().get(&num) {
-            let Some(field) = desc.get_field_by_number(num) else {
+            let Some(field) = desc.field(num) else {
                 return Err(SchemeError::UnknownField { field_number: num });
             };
-            if let Some(oneof) = field.containing_oneof()
-                && !oneof.is_synthetic()
-                && !seen_oneofs.insert(oneof.name().to_owned())
-            {
-                return Err(SchemeError::NonCanonical {
-                    offset: out.len(),
-                    rule: 6,
-                    detail: format!("multiple members set for oneof `{}`", oneof.name()),
-                });
+            if let Some(oneof_idx) = field.oneof_index() {
+                let oneof = &desc.oneofs()[oneof_idx as usize];
+                if !oneof.is_synthetic() && !seen_oneofs.insert(oneof_idx) {
+                    return Err(SchemeError::NonCanonical {
+                        offset: out.len(),
+                        rule: 6,
+                        detail: format!("multiple members set for oneof `{}`", oneof.name()),
+                    });
+                }
             }
-            encode_proto_field(&field, value, EncodeMode::Buffa09, out)?;
+            encode_proto_field(pool, field, value, EncodeMode::Buffa09, out)?;
         }
         if let Some(unks) = unknown_by_num.get(&num) {
             for u in unks {
@@ -934,6 +1057,7 @@ fn encode_proto_node_buffa09(
 }
 
 fn encode_proto_field(
+    pool: &DescriptorPool,
     field: &FieldDescriptor,
     value: &FieldValue,
     mode: EncodeMode,
@@ -946,141 +1070,131 @@ fn encode_proto_field(
         return Ok(());
     }
     let is_stub = |v: &FieldValue| matches!(v, FieldValue::Stub(_));
-    if field.is_map() {
-        if mode == EncodeMode::CosmosAdr027 {
-            return Err(SchemeError::Unsupported(
-                "Cosmos ADR-027 rejects map fields".into(),
-            ));
+    match field.kind() {
+        FieldKind::Map {
+            key: key_scalar,
+            value: val_kind,
+        } => {
+            if mode == EncodeMode::CosmosAdr027 {
+                return Err(SchemeError::Unsupported(
+                    "Cosmos ADR-027 rejects map fields".into(),
+                ));
+            }
+            let FieldValue::Map(entries) = value else {
+                return Err(SchemeError::MalformedWire(format!(
+                    "expected map value for field {}",
+                    field.number()
+                )));
+            };
+            if entries.is_empty() {
+                return Ok(());
+            }
+            let key_kind = SingularKind::Scalar(key_scalar);
+            for (k, v) in entries.iter().filter(|(_, v)| !is_stub(v)) {
+                let mut entry_buf = Vec::new();
+                let key_fv = map_key_to_field_value(k, key_scalar)?;
+                encode_proto_singular(pool, 1, key_kind, &key_fv, mode, &mut entry_buf)?;
+                encode_proto_singular(pool, 2, val_kind, v, mode, &mut entry_buf)?;
+                encode_tag(field.number(), WireType::LengthDelimited, out);
+                encode_varint(entry_buf.len() as u64, out);
+                out.extend_from_slice(&entry_buf);
+            }
+            Ok(())
         }
-        let FieldValue::Map(entries) = value else {
-            return Err(SchemeError::MalformedWire(format!(
-                "expected map value for field {}",
-                field.number()
-            )));
-        };
-        if entries.is_empty() {
-            return Ok(());
+        FieldKind::List(elem_kind) => {
+            let FieldValue::Repeated(all_items) = value else {
+                return Err(SchemeError::MalformedWire(format!(
+                    "expected repeated value for field {}",
+                    field.number()
+                )));
+            };
+            let items: Vec<&FieldValue> = all_items.iter().filter(|v| !is_stub(v)).collect();
+            if items.is_empty() {
+                return Ok(());
+            }
+            let packable = is_packable_singular(elem_kind);
+            let should_pack = if mode == EncodeMode::Buffa09 {
+                field.is_packed() && packable
+            } else {
+                packable
+            };
+            if should_pack {
+                let mut packed = Vec::new();
+                for item in items.iter() {
+                    let FieldValue::Scalar(s) = item else {
+                        return Err(SchemeError::MalformedWire(format!(
+                            "expected scalar element in packed field {}",
+                            field.number()
+                        )));
+                    };
+                    write_scalar_payload(elem_kind, *s, &mut packed)?;
+                }
+                encode_tag(field.number(), WireType::LengthDelimited, out);
+                encode_varint(packed.len() as u64, out);
+                out.extend_from_slice(&packed);
+            } else {
+                for item in items.iter() {
+                    encode_proto_singular(pool, field.number(), elem_kind, item, mode, out)?;
+                }
+            }
+            Ok(())
         }
-        let Kind::Message(entry_desc) = field.kind() else {
-            return Err(SchemeError::MalformedWire(format!(
-                "map field {} lacks entry descriptor",
-                field.number()
-            )));
-        };
-        let key_field = entry_desc
-            .get_field_by_number(1)
-            .ok_or_else(|| SchemeError::MalformedWire("map entry missing key field 1".into()))?;
-        let val_field = entry_desc
-            .get_field_by_number(2)
-            .ok_or_else(|| SchemeError::MalformedWire("map entry missing value field 2".into()))?;
-        let key_kind = key_field.kind();
-        let val_kind = val_field.kind();
-
-        for (k, v) in entries.iter().filter(|(_, v)| !is_stub(v)) {
-            let mut entry_buf = Vec::new();
-            let key_fv = map_key_to_field_value(k, &key_kind)?;
-            encode_proto_singular(1, &key_kind, &key_fv, mode, &mut entry_buf)?;
-            encode_proto_singular(2, &val_kind, v, mode, &mut entry_buf)?;
-            encode_tag(field.number(), WireType::LengthDelimited, out);
-            encode_varint(entry_buf.len() as u64, out);
-            out.extend_from_slice(&entry_buf);
-        }
-        return Ok(());
-    }
-
-    if field.is_list() {
-        let FieldValue::Repeated(all_items) = value else {
-            return Err(SchemeError::MalformedWire(format!(
-                "expected repeated value for field {}",
-                field.number()
-            )));
-        };
-        let items: Vec<&FieldValue> = all_items.iter().filter(|v| !is_stub(v)).collect();
-        if items.is_empty() {
-            return Ok(());
-        }
-        let kind = field.kind();
-        let should_pack = if mode == EncodeMode::Buffa09 {
-            field.is_packed() && field.is_packable()
-        } else {
-            field.is_packable()
-        };
-        if should_pack {
-            let mut packed = Vec::new();
-            for item in items.iter() {
-                let FieldValue::Scalar(s) = item else {
-                    return Err(SchemeError::MalformedWire(format!(
-                        "expected scalar element in packed field {}",
-                        field.number()
-                    )));
+        FieldKind::Singular(sk) => {
+            if !field_has_explicit_presence(field) {
+                let is_default = match mode {
+                    EncodeMode::CosmosAdr027 => match value {
+                        FieldValue::Scalar(s) => is_cosmos_default_scalar(s),
+                        other => is_canonical_default_value(other),
+                    },
+                    EncodeMode::Canonical | EncodeMode::Exact | EncodeMode::Buffa09 => {
+                        is_canonical_default_value(value)
+                    }
                 };
-                write_scalar_payload(&kind, *s, &mut packed)?;
+                if is_default {
+                    return Ok(());
+                }
             }
-            encode_tag(field.number(), WireType::LengthDelimited, out);
-            encode_varint(packed.len() as u64, out);
-            out.extend_from_slice(&packed);
-        } else {
-            for item in items.iter() {
-                encode_proto_singular(field.number(), &kind, item, mode, out)?;
-            }
-        }
-        return Ok(());
-    }
-
-    let kind = field.kind();
-    if !field_has_explicit_presence(field) {
-        let is_default = match mode {
-            EncodeMode::CosmosAdr027 => match value {
-                FieldValue::Scalar(s) => is_cosmos_default_scalar(s),
-                other => is_canonical_default_value(other),
-            },
-            EncodeMode::Canonical | EncodeMode::Exact | EncodeMode::Buffa09 => {
-                is_canonical_default_value(value)
-            }
-        };
-        if is_default {
-            return Ok(());
+            encode_proto_singular(pool, field.number(), sk, value, mode, out)
         }
     }
-
-    encode_proto_singular(field.number(), &kind, value, mode, out)
 }
 
 fn encode_proto_singular(
+    pool: &DescriptorPool,
     field_number: u32,
-    kind: &Kind,
+    kind: SingularKind,
     value: &FieldValue,
     mode: EncodeMode,
     out: &mut Vec<u8>,
 ) -> Result<(), SchemeError> {
     match (kind, value) {
-        (Kind::Message(sub_desc), FieldValue::Message(NodeRef::Hot(child))) => {
+        (SingularKind::Message(sub_idx), FieldValue::Message(NodeRef::Hot(child))) => {
             let mut sub_buf = Vec::new();
-            encode_proto_node(sub_desc, child, mode, &mut sub_buf)?;
+            encode_proto_node(pool, pool.message(sub_idx), child, mode, &mut sub_buf)?;
             encode_tag(field_number, WireType::LengthDelimited, out);
             encode_varint(sub_buf.len() as u64, out);
             out.extend_from_slice(&sub_buf);
             Ok(())
         }
-        (Kind::Message(_), FieldValue::Message(NodeRef::Cold(_)))
-        | (Kind::Bytes, FieldValue::ColdBytes(_))
-        | (Kind::String, FieldValue::ColdString(_)) => Err(SchemeError::Unsupported(
-            "cannot encode cold node or cold bytes without hydration".into(),
-        )),
-        (Kind::String, FieldValue::String(s)) => {
+        (SingularKind::Message(_), FieldValue::Message(NodeRef::Cold(_)))
+        | (SingularKind::Scalar(ScalarType::Bytes), FieldValue::ColdBytes(_))
+        | (SingularKind::Scalar(ScalarType::String), FieldValue::ColdString(_)) => Err(
+            SchemeError::Unsupported("cannot encode cold node or cold bytes without hydration".into()),
+        ),
+        (SingularKind::Scalar(ScalarType::String), FieldValue::String(s)) => {
             encode_tag(field_number, WireType::LengthDelimited, out);
             encode_varint(s.len() as u64, out);
             out.extend_from_slice(s.as_bytes());
             Ok(())
         }
-        (Kind::Bytes, FieldValue::Bytes(b)) => {
+        (SingularKind::Scalar(ScalarType::Bytes), FieldValue::Bytes(b)) => {
             encode_tag(field_number, WireType::LengthDelimited, out);
             encode_varint(b.len() as u64, out);
             out.extend_from_slice(b);
             Ok(())
         }
         (_, FieldValue::Scalar(s)) => {
-            encode_tag(field_number, wire_type_checked(kind)?, out);
+            encode_tag(field_number, wire_type_for_singular(kind), out);
             write_scalar_payload(kind, *s, out)
         }
         _ => Err(SchemeError::MalformedWire(format!(
@@ -1089,50 +1203,78 @@ fn encode_proto_singular(
     }
 }
 
-fn map_key_to_field_value(key: &MapKey, kind: &Kind) -> Result<FieldValue, SchemeError> {
+fn map_key_to_field_value(key: &MapKey, kind: ScalarType) -> Result<FieldValue, SchemeError> {
     match (kind, key) {
-        (Kind::Bool, MapKey::Bool(b)) => Ok(FieldValue::Scalar(Scalar::Bool(*b))),
-        (Kind::Int32 | Kind::Sint32 | Kind::Sfixed32, MapKey::Int(i)) => {
+        (ScalarType::Bool, MapKey::Bool(b)) => Ok(FieldValue::Scalar(Scalar::Bool(*b))),
+        (ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32, MapKey::Int(i)) => {
             let v = i32::try_from(*i).map_err(|_| {
                 SchemeError::MalformedWire(format!("i32 map key out of range: {i}"))
             })?;
             Ok(FieldValue::Scalar(Scalar::Int32(v)))
         }
-        (Kind::Int64 | Kind::Sint64 | Kind::Sfixed64, MapKey::Int(i)) => {
+        (ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64, MapKey::Int(i)) => {
             Ok(FieldValue::Scalar(Scalar::Int64(*i)))
         }
-        (Kind::Uint32 | Kind::Fixed32, MapKey::Uint(u)) => {
+        (ScalarType::Uint32 | ScalarType::Fixed32, MapKey::Uint(u)) => {
             let v = u32::try_from(*u).map_err(|_| {
                 SchemeError::MalformedWire(format!("u32 map key out of range: {u}"))
             })?;
             Ok(FieldValue::Scalar(Scalar::Uint32(v)))
         }
-        (Kind::Uint64 | Kind::Fixed64, MapKey::Uint(u)) => {
+        (ScalarType::Uint64 | ScalarType::Fixed64, MapKey::Uint(u)) => {
             Ok(FieldValue::Scalar(Scalar::Uint64(*u)))
         }
-        (Kind::String, MapKey::String(s)) => Ok(FieldValue::string(s)),
+        (ScalarType::String, MapKey::String(s)) => Ok(FieldValue::string(s)),
         _ => Err(SchemeError::MalformedWire(format!(
             "map key {key:?} does not match key kind {kind:?}"
         ))),
     }
 }
 
-fn write_scalar_payload(kind: &Kind, scalar: Scalar, out: &mut Vec<u8>) -> Result<(), SchemeError> {
+fn write_scalar_payload(
+    kind: SingularKind,
+    scalar: Scalar,
+    out: &mut Vec<u8>,
+) -> Result<(), SchemeError> {
     match (kind, scalar) {
-        (Kind::Bool, Scalar::Bool(b)) => encode_varint(u64::from(b), out),
-        (Kind::Int32, Scalar::Int32(v)) => encode_varint(v as i64 as u64, out),
-        (Kind::Int64, Scalar::Int64(v)) => encode_varint(v as u64, out),
-        (Kind::Uint32, Scalar::Uint32(v)) => encode_varint(u64::from(v), out),
-        (Kind::Uint64, Scalar::Uint64(v)) => encode_varint(v, out),
-        (Kind::Sint32, Scalar::Int32(v)) => encode_varint(u64::from(zigzag32(v)), out),
-        (Kind::Sint64, Scalar::Int64(v)) => encode_varint(zigzag64(v), out),
-        (Kind::Enum(_), Scalar::Enum(v)) => encode_varint(v as i64 as u64, out),
-        (Kind::Fixed64, Scalar::Uint64(v)) => out.extend_from_slice(&v.to_le_bytes()),
-        (Kind::Sfixed64, Scalar::Int64(v)) => out.extend_from_slice(&v.to_le_bytes()),
-        (Kind::Double, Scalar::Double(v)) => out.extend_from_slice(&v.to_bits().to_le_bytes()),
-        (Kind::Fixed32, Scalar::Uint32(v)) => out.extend_from_slice(&v.to_le_bytes()),
-        (Kind::Sfixed32, Scalar::Int32(v)) => out.extend_from_slice(&v.to_le_bytes()),
-        (Kind::Float, Scalar::Float(v)) => out.extend_from_slice(&v.to_bits().to_le_bytes()),
+        (SingularKind::Scalar(ScalarType::Bool), Scalar::Bool(b)) => {
+            encode_varint(u64::from(b), out)
+        }
+        (SingularKind::Scalar(ScalarType::Int32), Scalar::Int32(v)) => {
+            encode_varint(v as i64 as u64, out)
+        }
+        (SingularKind::Scalar(ScalarType::Int64), Scalar::Int64(v)) => {
+            encode_varint(v as u64, out)
+        }
+        (SingularKind::Scalar(ScalarType::Uint32), Scalar::Uint32(v)) => {
+            encode_varint(u64::from(v), out)
+        }
+        (SingularKind::Scalar(ScalarType::Uint64), Scalar::Uint64(v)) => encode_varint(v, out),
+        (SingularKind::Scalar(ScalarType::Sint32), Scalar::Int32(v)) => {
+            encode_varint(u64::from(zigzag32(v)), out)
+        }
+        (SingularKind::Scalar(ScalarType::Sint64), Scalar::Int64(v)) => {
+            encode_varint(zigzag64(v), out)
+        }
+        (SingularKind::Enum(_), Scalar::Enum(v)) => encode_varint(v as i64 as u64, out),
+        (SingularKind::Scalar(ScalarType::Fixed64), Scalar::Uint64(v)) => {
+            out.extend_from_slice(&v.to_le_bytes())
+        }
+        (SingularKind::Scalar(ScalarType::Sfixed64), Scalar::Int64(v)) => {
+            out.extend_from_slice(&v.to_le_bytes())
+        }
+        (SingularKind::Scalar(ScalarType::Double), Scalar::Double(v)) => {
+            out.extend_from_slice(&v.to_bits().to_le_bytes())
+        }
+        (SingularKind::Scalar(ScalarType::Fixed32), Scalar::Uint32(v)) => {
+            out.extend_from_slice(&v.to_le_bytes())
+        }
+        (SingularKind::Scalar(ScalarType::Sfixed32), Scalar::Int32(v)) => {
+            out.extend_from_slice(&v.to_le_bytes())
+        }
+        (SingularKind::Scalar(ScalarType::Float), Scalar::Float(v)) => {
+            out.extend_from_slice(&v.to_bits().to_le_bytes())
+        }
         _ => {
             return Err(SchemeError::MalformedWire(format!(
                 "scalar {scalar:?} does not match field kind {kind:?}"
