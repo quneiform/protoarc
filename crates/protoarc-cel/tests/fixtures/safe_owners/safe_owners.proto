@@ -1,0 +1,39 @@
+// The two messages of the Safe owner-list rule: what it is given and what it gives.
+//
+// Where they were taken from is in README.md. Apache-2.0.
+
+edition = "2023";
+package example.safe.v1;
+
+option features.field_presence = IMPLICIT;
+
+// One storage slot of the account, as a storage proof showed it. Whoever builds this message
+// has already checked the proof; the rule reads the key and the word and trusts both.
+message ProvenSlot {
+  bytes key = 1;   // 32 bytes: the slot, big-endian
+  // 32 bytes: the word the slot holds. A slot the proof shows absent is written as 32 zero
+  // bytes, which is what a contract reading it gets.
+  bytes word = 2;
+}
+
+// What the rule is given.
+message SafeOwnersInput {
+  // The slots in the rule's order: the proxy's singleton (slot 0), ownerCount (slot 3),
+  // threshold (slot 4), the owners mapping's entry for the sentinel 0x1, then the entry for
+  // each owner that entry and the ones after it name, until one names the sentinel again.
+  repeated ProvenSlot slots = 1;
+  // The singleton addresses the rule is allowed to read as a Safe, 20 bytes each. A proxy
+  // whose slot 0 holds any other address is refused: its storage may have another layout.
+  repeated bytes singletons = 2;
+}
+
+// A Safe's owners and threshold (Safe 1.3.0 and 1.4.1 share the layout).
+message SafeOwners {
+  // The owners in the order the Safe's linked list holds them from the sentinel, which is the
+  // order its own getOwners() returns. Each is 20 bytes: the low 20 bytes of a stored word
+  // whose high 12 bytes the rule refuses unless they are zero.
+  repeated bytes owners = 1;
+  // A uint256 on chain. The rule refuses a word above 2^64 - 1, a threshold of zero and a
+  // threshold above the number of owners.
+  uint64 threshold = 2;
+}

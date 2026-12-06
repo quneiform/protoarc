@@ -1,0 +1,2574 @@
+{
+  "input_message": "example.safe.v1.SafeOwnersInput",
+  "output_message": "example.safe.v1.SafeOwners",
+  "cases": [
+    {
+      "name": "recorded_safe",
+      "what": "The recorded Safe 1.4.1 proxy: three owners, threshold 2.",
+      "origin": "spike test anvil_fixture_safe_owners_and_threshold_are_proven",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAX8jTJpDMkdTDnZ06vL0WmJ+HVwc="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAA85/W5RqtiPb0zmq4gnJ5z/+5ImY="
+          },
+          {
+            "key": "vED79DlM0A94+ul2OwwscbIepELEL9rcW3IFNyQOusE=",
+            "word": "AAAAAAAAAAAAAAAAcJl5cMUYEtw6AQx9AbUODRfcecg="
+          },
+          {
+            "key": "b/q5bUAJzjjfaPTcBFg1aGF3cyEv/ES++f6uzilit2Y=",
+            "word": "AAAAAAAAAAAAAAAAPETN3bapAPorWF3SmeA9EvpCk7w="
+          },
+          {
+            "key": "vRn/UG2StFY5Fw5i8aEgc5IaQ1jDzNBdRYRRn3jWUQM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f875707"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+          },
+          {
+            "key": "bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1",
+            "word": "00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8"
+          },
+          {
+            "key": "6ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b766",
+            "word": "0000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+          },
+          {
+            "key": "bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d65103",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a20000000000000000000000000000000000000000000000000000000000000000012200000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f8757070a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000030a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000020a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb922660a440a20bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1122000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c80a440a206ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b76612200000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0a440a20bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d651031220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "output": {
+        "owners": [
+          "85/W5RqtiPb0zmq4gnJ5z/+5ImY=",
+          "cJl5cMUYEtw6AQx9AbUODRfcecg=",
+          "PETN3bapAPorWF3SmeA9EvpCk7w="
+        ],
+        "threshold": "2"
+      },
+      "output_hex": {
+        "owners": [
+          "f39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+          "70997970c51812dc3a010c7d01b50e0d17dc79c8",
+          "3c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+        ],
+        "threshold": 2
+      },
+      "output_wire_hex": "0a14f39fd6e51aad88f6f4ce6ab8827279cfffb922660a1470997970c51812dc3a010c7d01b50e0d17dc79c80a143c44cdddb6a900fa2b585dd299e03d12fa4293bc1002"
+    },
+    {
+      "name": "recorded_threshold_slot_replaced_by_owner_count",
+      "what": "Slot 2 replaced by a copy of slot 1.",
+      "origin": "spike test safe_tamper_cases_are_refused_naming_the_node_or_the_link",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAX8jTJpDMkdTDnZ06vL0WmJ+HVwc="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAA85/W5RqtiPb0zmq4gnJ5z/+5ImY="
+          },
+          {
+            "key": "vED79DlM0A94+ul2OwwscbIepELEL9rcW3IFNyQOusE=",
+            "word": "AAAAAAAAAAAAAAAAcJl5cMUYEtw6AQx9AbUODRfcecg="
+          },
+          {
+            "key": "b/q5bUAJzjjfaPTcBFg1aGF3cyEv/ES++f6uzilit2Y=",
+            "word": "AAAAAAAAAAAAAAAAPETN3bapAPorWF3SmeA9EvpCk7w="
+          },
+          {
+            "key": "vRn/UG2StFY5Fw5i8aEgc5IaQ1jDzNBdRYRRn3jWUQM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f875707"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+          },
+          {
+            "key": "bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1",
+            "word": "00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8"
+          },
+          {
+            "key": "6ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b766",
+            "word": "0000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+          },
+          {
+            "key": "bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d65103",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a20000000000000000000000000000000000000000000000000000000000000000012200000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f8757070a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000030a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000030a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb922660a440a20bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1122000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c80a440a206ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b76612200000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0a440a20bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d651031220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "the safe_owners slot rule takes threshold, slot 4, third",
+        "path": "slots[2].key",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 2
+          },
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots[2].key"
+      }
+    },
+    {
+      "name": "recorded_two_links_exchanged",
+      "what": "Slots 4 and 5 exchanged.",
+      "origin": "spike test safe_tamper_cases_are_refused_naming_the_node_or_the_link",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAX8jTJpDMkdTDnZ06vL0WmJ+HVwc="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAA85/W5RqtiPb0zmq4gnJ5z/+5ImY="
+          },
+          {
+            "key": "b/q5bUAJzjjfaPTcBFg1aGF3cyEv/ES++f6uzilit2Y=",
+            "word": "AAAAAAAAAAAAAAAAPETN3bapAPorWF3SmeA9EvpCk7w="
+          },
+          {
+            "key": "vED79DlM0A94+ul2OwwscbIepELEL9rcW3IFNyQOusE=",
+            "word": "AAAAAAAAAAAAAAAAcJl5cMUYEtw6AQx9AbUODRfcecg="
+          },
+          {
+            "key": "vRn/UG2StFY5Fw5i8aEgc5IaQ1jDzNBdRYRRn3jWUQM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f875707"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+          },
+          {
+            "key": "6ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b766",
+            "word": "0000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+          },
+          {
+            "key": "bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1",
+            "word": "00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8"
+          },
+          {
+            "key": "bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d65103",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a20000000000000000000000000000000000000000000000000000000000000000012200000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f8757070a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000030a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000020a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb922660a440a206ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b76612200000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0a440a20bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1122000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c80a440a20bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d651031220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "broken link: this slot is not the owners entry of the address the entry before it holds",
+        "path": "slots[4].key",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 4
+          },
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots[4].key"
+      }
+    },
+    {
+      "name": "recorded_list_entered_past_the_sentinel",
+      "what": "Slot 3 replaced by a copy of slot 5.",
+      "origin": "spike test safe_tamper_cases_are_refused_naming_the_node_or_the_link",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAX8jTJpDMkdTDnZ06vL0WmJ+HVwc="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "b/q5bUAJzjjfaPTcBFg1aGF3cyEv/ES++f6uzilit2Y=",
+            "word": "AAAAAAAAAAAAAAAAPETN3bapAPorWF3SmeA9EvpCk7w="
+          },
+          {
+            "key": "vED79DlM0A94+ul2OwwscbIepELEL9rcW3IFNyQOusE=",
+            "word": "AAAAAAAAAAAAAAAAcJl5cMUYEtw6AQx9AbUODRfcecg="
+          },
+          {
+            "key": "b/q5bUAJzjjfaPTcBFg1aGF3cyEv/ES++f6uzilit2Y=",
+            "word": "AAAAAAAAAAAAAAAAPETN3bapAPorWF3SmeA9EvpCk7w="
+          },
+          {
+            "key": "vRn/UG2StFY5Fw5i8aEgc5IaQ1jDzNBdRYRRn3jWUQM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f875707"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "6ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b766",
+            "word": "0000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+          },
+          {
+            "key": "bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1",
+            "word": "00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8"
+          },
+          {
+            "key": "6ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b766",
+            "word": "0000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+          },
+          {
+            "key": "bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d65103",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a20000000000000000000000000000000000000000000000000000000000000000012200000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f8757070a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000030a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000020a440a206ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b76612200000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0a440a20bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1122000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c80a440a206ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b76612200000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0a440a20bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d651031220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "the owners list starts at the sentinel's entry",
+        "path": "slots[3].key",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 3
+          },
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots[3].key"
+      }
+    },
+    {
+      "name": "recorded_link_left_out",
+      "what": "Slot 5 removed.",
+      "origin": "spike test safe_tamper_cases_are_refused_naming_the_node_or_the_link",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAX8jTJpDMkdTDnZ06vL0WmJ+HVwc="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAA85/W5RqtiPb0zmq4gnJ5z/+5ImY="
+          },
+          {
+            "key": "vED79DlM0A94+ul2OwwscbIepELEL9rcW3IFNyQOusE=",
+            "word": "AAAAAAAAAAAAAAAAcJl5cMUYEtw6AQx9AbUODRfcecg="
+          },
+          {
+            "key": "vRn/UG2StFY5Fw5i8aEgc5IaQ1jDzNBdRYRRn3jWUQM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f875707"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+          },
+          {
+            "key": "bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1",
+            "word": "00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8"
+          },
+          {
+            "key": "bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d65103",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a20000000000000000000000000000000000000000000000000000000000000000012200000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f8757070a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000030a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000020a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb922660a440a20bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1122000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c80a440a20bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d651031220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "ownerCount is 3, so the owners list has 4 entries, and the offer carries 3",
+        "path": "slots",
+        "path_numbered": [
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots"
+      }
+    },
+    {
+      "name": "recorded_link_repeated_at_the_end",
+      "what": "A copy of slot 3 appended.",
+      "origin": "spike test safe_tamper_cases_are_refused_naming_the_node_or_the_link",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAX8jTJpDMkdTDnZ06vL0WmJ+HVwc="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAA85/W5RqtiPb0zmq4gnJ5z/+5ImY="
+          },
+          {
+            "key": "vED79DlM0A94+ul2OwwscbIepELEL9rcW3IFNyQOusE=",
+            "word": "AAAAAAAAAAAAAAAAcJl5cMUYEtw6AQx9AbUODRfcecg="
+          },
+          {
+            "key": "b/q5bUAJzjjfaPTcBFg1aGF3cyEv/ES++f6uzilit2Y=",
+            "word": "AAAAAAAAAAAAAAAAPETN3bapAPorWF3SmeA9EvpCk7w="
+          },
+          {
+            "key": "vRn/UG2StFY5Fw5i8aEgc5IaQ1jDzNBdRYRRn3jWUQM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAA85/W5RqtiPb0zmq4gnJ5z/+5ImY="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f875707"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+          },
+          {
+            "key": "bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1",
+            "word": "00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8"
+          },
+          {
+            "key": "6ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b766",
+            "word": "0000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+          },
+          {
+            "key": "bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d65103",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a20000000000000000000000000000000000000000000000000000000000000000012200000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f8757070a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000030a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000020a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb922660a440a20bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1122000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c80a440a206ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b76612200000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0a440a20bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d65103122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb9226612145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "ownerCount is 3, so the owners list has 4 entries, and the offer carries 5",
+        "path": "slots",
+        "path_numbered": [
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots"
+      }
+    },
+    {
+      "name": "recorded_owner_count_and_threshold_exchanged",
+      "what": "Slots 1 and 2 exchanged.",
+      "origin": "spike test safe_tamper_cases_are_refused_naming_the_node_or_the_link",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAX8jTJpDMkdTDnZ06vL0WmJ+HVwc="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAA85/W5RqtiPb0zmq4gnJ5z/+5ImY="
+          },
+          {
+            "key": "vED79DlM0A94+ul2OwwscbIepELEL9rcW3IFNyQOusE=",
+            "word": "AAAAAAAAAAAAAAAAcJl5cMUYEtw6AQx9AbUODRfcecg="
+          },
+          {
+            "key": "b/q5bUAJzjjfaPTcBFg1aGF3cyEv/ES++f6uzilit2Y=",
+            "word": "AAAAAAAAAAAAAAAAPETN3bapAPorWF3SmeA9EvpCk7w="
+          },
+          {
+            "key": "vRn/UG2StFY5Fw5i8aEgc5IaQ1jDzNBdRYRRn3jWUQM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f875707"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+          },
+          {
+            "key": "bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1",
+            "word": "00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8"
+          },
+          {
+            "key": "6ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b766",
+            "word": "0000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+          },
+          {
+            "key": "bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d65103",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a20000000000000000000000000000000000000000000000000000000000000000012200000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f8757070a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000030a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb922660a440a20bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1122000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c80a440a206ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b76612200000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0a440a20bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d651031220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "the safe_owners slot rule takes ownerCount, slot 3, second",
+        "path": "slots[1].key",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 1
+          },
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots[1].key"
+      }
+    },
+    {
+      "name": "recorded_singleton_slot_not_first",
+      "what": "Slots 0 and 1 exchanged.",
+      "origin": "spike test safe_tamper_cases_are_refused_naming_the_node_or_the_link",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAX8jTJpDMkdTDnZ06vL0WmJ+HVwc="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAA85/W5RqtiPb0zmq4gnJ5z/+5ImY="
+          },
+          {
+            "key": "vED79DlM0A94+ul2OwwscbIepELEL9rcW3IFNyQOusE=",
+            "word": "AAAAAAAAAAAAAAAAcJl5cMUYEtw6AQx9AbUODRfcecg="
+          },
+          {
+            "key": "b/q5bUAJzjjfaPTcBFg1aGF3cyEv/ES++f6uzilit2Y=",
+            "word": "AAAAAAAAAAAAAAAAPETN3bapAPorWF3SmeA9EvpCk7w="
+          },
+          {
+            "key": "vRn/UG2StFY5Fw5i8aEgc5IaQ1jDzNBdRYRRn3jWUQM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f875707"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+          },
+          {
+            "key": "bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1",
+            "word": "00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8"
+          },
+          {
+            "key": "6ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b766",
+            "word": "0000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+          },
+          {
+            "key": "bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d65103",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000030a440a20000000000000000000000000000000000000000000000000000000000000000012200000000000000000000000005fc8d32690cc91d4c39d9d3abcbd16989f8757070a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000020a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb922660a440a20bc40fbf4394cd00f78fae9763b0c2c71b21ea442c42fdadc5b720537240ebac1122000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c80a440a206ffab96d4009ce38df68f4dc04583568617773212ffc44bef9feaece2962b76612200000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0a440a20bd19ff506d92b45639170e62f1a12073921a4358c3ccd05d4584519f78d651031220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "the safe_owners slot rule takes the proxy's singleton, slot 0, first",
+        "path": "slots[0].key",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 0
+          },
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots[0].key"
+      }
+    },
+    {
+      "name": "synthetic_two_owners",
+      "what": "Sentinel to A to B to the sentinel; ownerCount 2, threshold 1.",
+      "origin": "spike test a_synthetic_safe_proves_its_owners_and_threshold",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "output": {
+        "owners": [
+          "oaGhoaGhoaGhoaGhoaGhoaGhoaE=",
+          "sLCwsLCwsLCwsLCwsLCwsLCwsLA="
+        ],
+        "threshold": "1"
+      },
+      "output_hex": {
+        "owners": [
+          "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+        ],
+        "threshold": 1
+      },
+      "output_wire_hex": "0a14a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a14b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b01001"
+    },
+    {
+      "name": "synthetic_one_owner",
+      "what": "One owner, threshold 1.",
+      "origin": "spike test a_synthetic_safe_proves_its_owners_and_threshold",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000010a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "output": {
+        "owners": [
+          "oaGhoaGhoaGhoaGhoaGhoaGhoaE="
+        ],
+        "threshold": "1"
+      },
+      "output_hex": {
+        "owners": [
+          "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        ],
+        "threshold": 1
+      },
+      "output_wire_hex": "0a14a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11001"
+    },
+    {
+      "name": "synthetic_one_entry_short",
+      "what": "The one-owner list under ownerCount 2.",
+      "origin": "spike test a_synthetic_safe_proves_its_owners_and_threshold",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "ownerCount is 2, so the owners list has 3 entries, and the offer carries 2",
+        "path": "slots",
+        "path_numbered": [
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots"
+      }
+    },
+    {
+      "name": "owner_count_above_64_bits",
+      "what": "ownerCount is 2^64 + 2.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000010000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000100000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "a count's word is above 2^64 - 1",
+        "path": "slots[1].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 1
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[1]"
+      }
+    },
+    {
+      "name": "threshold_above_64_bits",
+      "what": "threshold is 2^64 + 2.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAI="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000010000000000000002"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000100000000000000020a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "a count's word is above 2^64 - 1",
+        "path": "slots[2].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 2
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[2]"
+      }
+    },
+    {
+      "name": "threshold_top_bit_set",
+      "what": "threshold is 2^255 + 1.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "8000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122080000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "a count's word is above 2^64 - 1",
+        "path": "slots[2].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 2
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[2]"
+      }
+    },
+    {
+      "name": "owner_count_zero",
+      "what": "ownerCount is zero, with the sentinel's entry only.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000000a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "ownerCount is zero: the account is not a Safe that was set up",
+        "path": "slots[1].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 1
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[1]"
+      }
+    },
+    {
+      "name": "threshold_zero",
+      "what": "threshold is zero.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000000a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "threshold is zero: the account is not a Safe that was set up",
+        "path": "slots[2].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 2
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[2]"
+      }
+    },
+    {
+      "name": "threshold_above_owners",
+      "what": "threshold 3 with two owners.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000030a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "threshold is above ownerCount",
+        "path": "slots[2].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 2
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[2]"
+      }
+    },
+    {
+      "name": "no_storage_at_all",
+      "what": "Every word zero: an account with no storage.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000000000000000000000000000000000000000000000a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000000a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000000a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000000000000000000000000000000000000000000012145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "slot 0 is zero: the account is not a Safe proxy that was set up",
+        "path": "slots[0].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 0
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[0]"
+      }
+    },
+    {
+      "name": "singleton_not_declared",
+      "what": "Slot 0 holds an address the singletons list does not.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQkJCQkJCQkJCQkJCQkJCQkJCQkI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004242424242424242424242424242424242424242"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000042424242424242424242424242424242424242420a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "the proxy's singleton is not one this slot rule is declared for: the address in slot 0 is not in the rule's declaration",
+        "path": "slots[0].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 0
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[0]"
+      }
+    },
+    {
+      "name": "singleton_word_not_an_address",
+      "what": "Slot 0's word has a nonzero high byte.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AQAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0100000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122001000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "an address word's high 12 bytes are not zero",
+        "path": "slots[0].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 0
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[0]"
+      }
+    },
+    {
+      "name": "entry_word_not_an_address",
+      "what": "An entry's word has a nonzero byte above its address.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAABsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000001b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000001b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "an address word's high 12 bytes are not zero",
+        "path": "slots[4].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 4
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[4]"
+      }
+    },
+    {
+      "name": "entry_holds_zero",
+      "what": "An entry holds no address.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579122000000000000000000000000000000000000000000000000000000000000000000a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "broken link: the entry holds no address, so the owners list does not close",
+        "path": "slots[4].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 4
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[4]"
+      }
+    },
+    {
+      "name": "list_closes_early",
+      "what": "The sentinel one owner early.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579122000000000000000000000000000000000000000000000000000000000000000010a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "the owners list closes at the sentinel before ownerCount owners",
+        "path": "slots[4].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 4
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[4]"
+      }
+    },
+    {
+      "name": "list_does_not_close",
+      "what": "The last entry holds another owner.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAwMDAwMDAwMDAwMDAwMDAwMDAwMA="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "000000000000000000000000c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c012145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "the owners list does not close at the sentinel after ownerCount owners",
+        "path": "slots[5].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 5
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[5]"
+      }
+    },
+    {
+      "name": "broken_link",
+      "what": "A true entry of the mapping that the list does not lead to.",
+      "origin": "spike test words_that_are_not_a_safes_are_refused_at_the_slot",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249122000000000000000000000000000000000000000000000000000000000000000010a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b012145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "broken link: this slot is not the owners entry of the address the entry before it holds",
+        "path": "slots[4].key",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 4
+          },
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots[4].key"
+      }
+    },
+    {
+      "name": "no_slots",
+      "what": "An empty input.",
+      "origin": "not in a spike test; expected value from the spike's safe::read",
+      "input": {
+        "slots": [],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "12145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "the safe_owners slot rule takes the singleton, ownerCount, threshold and the owners list's entries",
+        "path": "slots",
+        "path_numbered": [
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots"
+      }
+    },
+    {
+      "name": "two_slots_only",
+      "what": "The singleton and ownerCount slots and nothing else.",
+      "origin": "not in a spike test; expected value from the spike's safe::read",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a2000000000000000000000000000000000000000000000000000000000000000031220000000000000000000000000000000000000000000000000000000000000000212145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "the safe_owners slot rule takes the singleton, ownerCount, threshold and the owners list's entries",
+        "path": "slots",
+        "path_numbered": [
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots"
+      }
+    },
+    {
+      "name": "owner_count_key_31_bytes",
+      "what": "Slot 1's key has 31 bytes.",
+      "origin": "not in a spike test; expected value from the spike's safe::read",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAw==",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "00000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a430a1f00000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "the safe_owners slot rule takes ownerCount, slot 3, second",
+        "path": "slots[1].key",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 1
+          },
+          {
+            "field_number": 1
+          }
+        ],
+        "path_in_spike": "slots[1].key"
+      }
+    },
+    {
+      "name": "no_singletons_declared",
+      "what": "A good Safe with an empty singletons list.",
+      "origin": "not in a spike test; expected value from the spike's safe::read",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": []
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": []
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c5124912200000000000000000000000000000000000000000000000000000000000000001",
+      "refusal": {
+        "reason": "the proxy's singleton is not one this slot rule is declared for: the address in slot 0 is not in the rule's declaration",
+        "path": "slots[0].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 0
+          },
+          {
+            "field_number": 2
+          }
+        ],
+        "path_in_spike": "slots[0]"
+      }
+    },
+    {
+      "name": "owner_count_word_31_bytes",
+      "what": "Slot 1's word has 31 bytes.",
+      "origin": "package only: the spike's function takes a word as a 32-byte array, so it cannot be given this input",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": "AAAAAAAAAAAAAAAAsLCwsLCwsLCwsLCwsLCwsLCwsLA="
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "00000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": "000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a430a200000000000000000000000000000000000000000000000000000000000000003121f000000000000000000000000000000000000000000000000000000000000000a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a440a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525791220000000000000000000000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "a proven word is 32 bytes",
+        "path": "slots[1].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 1
+          },
+          {
+            "field_number": 2
+          }
+        ]
+      }
+    },
+    {
+      "name": "entry_word_empty",
+      "what": "Slot 4's word is empty, as an absent slot written with no word would be.",
+      "origin": "package only: the spike's function takes a word as a 32-byte array, so it cannot be given this input",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          },
+          {
+            "key": "6Qt7zrbn31QY+3jY7lRul8g6CLvMwBoGRNWZzNKnwuA=",
+            "word": "AAAAAAAAAAAAAAAAoaGhoaGhoaGhoaGhoaGhoaGhoaE="
+          },
+          {
+            "key": "XYS7d8cGlJNr600Rj7NTCBQcMcMcdZV4/a4puTnVJXk=",
+            "word": ""
+          },
+          {
+            "key": "/5ulDA4DnnN8BPcxb1oz5I7oFPNXShcaB6KAgrbFEkk=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "0000000000000000000000000000000000000000000000000000000000000002"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          {
+            "key": "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0",
+            "word": "000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          {
+            "key": "5d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d52579",
+            "word": ""
+          },
+          {
+            "key": "ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c51249",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a200000000000000000000000000000000000000000000000000000000000000003122000000000000000000000000000000000000000000000000000000000000000020a440a200000000000000000000000000000000000000000000000000000000000000004122000000000000000000000000000000000000000000000000000000000000000010a440a20e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e01220000000000000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10a220a205d84bb77c70694936beb4d118fb35308141c31c31c759578fdae29b939d525790a440a20ff9ba50c0e039e737c04f7316f5a33e48ee814f3574a171a07a28082b6c512491220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "a proven word is 32 bytes",
+        "path": "slots[4].word",
+        "path_numbered": [
+          {
+            "field_number": 1,
+            "index": 4
+          },
+          {
+            "field_number": 2
+          }
+        ]
+      }
+    },
+    {
+      "name": "owner_count_max_no_entries",
+      "what": "ownerCount is 2^64 - 1 and the input carries no entries.",
+      "origin": "package only: the spike's function computes ownerCount + 1 in 64 bits, which overflows on this input (see README, Differences from the spike)",
+      "input": {
+        "slots": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "word": "AAAAAAAAAAAAAAAAQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//////////8="
+          },
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+            "word": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+          }
+        ],
+        "singletons": [
+          "X8jTJpDMkdTDnZ06vL0WmJ+HVwc=",
+          "QUFBQUFBQUFBQUFBQUFBQUFBQUE="
+        ]
+      },
+      "input_hex": {
+        "slots": [
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "word": "0000000000000000000000004141414141414141414141414141414141414141"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000003",
+            "word": "000000000000000000000000000000000000000000000000ffffffffffffffff"
+          },
+          {
+            "key": "0000000000000000000000000000000000000000000000000000000000000004",
+            "word": "0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        ],
+        "singletons": [
+          "5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+          "4141414141414141414141414141414141414141"
+        ]
+      },
+      "input_wire_hex": "0a440a200000000000000000000000000000000000000000000000000000000000000000122000000000000000000000000041414141414141414141414141414141414141410a440a2000000000000000000000000000000000000000000000000000000000000000031220000000000000000000000000000000000000000000000000ffffffffffffffff0a440a2000000000000000000000000000000000000000000000000000000000000000041220000000000000000000000000000000000000000000000000000000000000000112145fc8d32690cc91d4c39d9d3abcbd16989f87570712144141414141414141414141414141414141414141",
+      "refusal": {
+        "reason": "ownerCount is 18446744073709551615, so the owners list has 18446744073709551616 entries, and the offer carries 0",
+        "path": "slots",
+        "path_numbered": [
+          {
+            "field_number": 1
+          }
+        ]
+      }
+    }
+  ]
+}

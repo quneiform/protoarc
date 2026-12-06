@@ -262,6 +262,22 @@ impl CanonicalFieldPath {
     }
 }
 
+fn fmt_canonical_subscript(sub: &CanonicalSubscript, out: &mut impl fmt::Write) -> fmt::Result {
+    match sub {
+        CanonicalSubscript::Index(i) => write!(out, "[{i}]"),
+        CanonicalSubscript::MapKey(k) => match &k.0 {
+            MapKey::Bool(b) => write!(out, "[{b}]"),
+            MapKey::I32(v) => write!(out, "[{v}]"),
+            MapKey::I64(v) => write!(out, "[{v}]"),
+            MapKey::U32(v) => write!(out, "[{v}u]"),
+            MapKey::U64(v) => write!(out, "[{v}u]"),
+            MapKey::String(v) => write!(out, "[{v:?}]"),
+        },
+        CanonicalSubscript::Wildcard => out.write_str("[*]"),
+        CanonicalSubscript::Range(r) => write!(out, "[{r}]"),
+    }
+}
+
 /// The numbered text form: `Schema#3[2]`, `Schema#3[*]`, `Schema#3[2..5]`, `Schema#3[2..=4]`,
 /// `Schema#3[-10..]`, and map keys as `[true]`, `[-7]`, `[42u]`, `["k"]`. [`parse_field_path`]
 /// reads the same form back.
@@ -271,19 +287,7 @@ impl fmt::Display for CanonicalFieldPath {
         for s in &self.steps {
             write!(f, "#{}", s.field_number)?;
             if let Some(sub) = &s.subscript {
-                match sub {
-                    CanonicalSubscript::Index(i) => write!(f, "[{i}]")?,
-                    CanonicalSubscript::MapKey(k) => match &k.0 {
-                        MapKey::Bool(b) => write!(f, "[{b}]")?,
-                        MapKey::I32(v) => write!(f, "[{v}]")?,
-                        MapKey::I64(v) => write!(f, "[{v}]")?,
-                        MapKey::U32(v) => write!(f, "[{v}u]")?,
-                        MapKey::U64(v) => write!(f, "[{v}u]")?,
-                        MapKey::String(v) => write!(f, "[{v:?}]")?,
-                    },
-                    CanonicalSubscript::Wildcard => f.write_str("[*]")?,
-                    CanonicalSubscript::Range(r) => write!(f, "[{r}]")?,
-                }
+                fmt_canonical_subscript(sub, f)?;
             }
         }
         Ok(())
@@ -539,8 +543,8 @@ impl PathElement {
 ///
 /// A number in brackets is an index on a repeated field and a key on a map field with an
 /// integer key. Resolution then applies [`resolve_field_path`]'s checks, so a wildcard or
-/// range on a singular field is refused, and so is a range on a map. Field names are not
-/// parsed; a name-resolving form needs a descriptor pool lookup by name and is later work.
+/// range on a singular field is refused, and so is a range on a map. For dot-separated
+/// field-name paths (such as `slots[3].key`), use [`parse_named_field_path`].
 pub fn parse_field_path<'a>(
     pool: &'a DescriptorPool,
     text: &str,
@@ -609,6 +613,165 @@ pub fn parse_field_path<'a>(
             steps,
         },
     ))
+}
+
+/// Parse a dot-separated named field path (such as `"slots[3].key"`, `"shipping.city"`,
+/// `"owners[\"alice\"].weight"`, `"items[*].sku"`, or `""` for the root message) against
+/// `root` in `pool` and resolve it into a [`CanonicalFieldPath`].
+///
+/// Each segment matches protobuf field `name` first, falling back to `json_name`. Bracket
+/// subscripts use the exact same syntax as [`parse_field_path`] (indices, wildcards, ranges,
+/// and typed map keys) and pass through [`resolve_steps`] so named and numbered paths obey
+/// identical validation rules and produce identical canonical steps.
+pub fn parse_named_field_path(
+    pool: &DescriptorPool,
+    root: &MessageDescriptor,
+    text: &str,
+) -> Result<CanonicalFieldPath, PathError> {
+    let bad = |why: &str| PathError::InvalidArgument(format!("named path {text:?}: {why}"));
+    if text.is_empty() {
+        return Ok(CanonicalFieldPath {
+            schema_full_name: root.full_name().to_string(),
+            steps: Vec::new(),
+        });
+    }
+
+    let mut rest = text;
+    let mut cur = Some(root);
+    let mut elements = Vec::new();
+
+    loop {
+        let ident_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if ident_len == 0 {
+            return Err(bad("expected a field name"));
+        }
+        let ident = &rest[..ident_len];
+        rest = &rest[ident_len..];
+
+        let desc = cur
+            .take()
+            .ok_or_else(|| bad("a step follows a field that is not a message"))?;
+        let fd = desc
+            .field_by_name(ident)
+            .or_else(|| desc.fields().iter().find(|f| f.json_name() == ident))
+            .ok_or_else(|| {
+                PathError::InvalidArgument(format!(
+                    "named path {text:?}: message '{}' has no field '{ident}'",
+                    desc.full_name()
+                ))
+            })?;
+
+        let subscript = match rest.strip_prefix('[') {
+            None => None,
+            Some(after) => {
+                let close = closing_bracket(after).ok_or_else(|| bad("unclosed '['"))?;
+                let token = &after[..close];
+                rest = &after[close + 1..];
+                let key_kind = match fd.kind() {
+                    FieldKind::Map { key, .. } => Some(key),
+                    _ => None,
+                };
+                Some(parse_subscript(token, key_kind).map_err(|why| bad(&why))?)
+            }
+        };
+
+        cur = match (&subscript, fd.kind()) {
+            (
+                Some(_),
+                FieldKind::Map {
+                    value: SingularKind::Message(idx),
+                    ..
+                },
+            ) => Some(pool.message(idx)),
+            (Some(_), FieldKind::List(SingularKind::Message(idx)))
+            | (None, FieldKind::Singular(SingularKind::Message(idx))) => Some(pool.message(idx)),
+            _ => None,
+        };
+
+        elements.push(PathElement {
+            field_number: Some(i32::try_from(fd.number()).map_err(|_| {
+                PathError::Descriptor(format!("field number {} overflows i32", fd.number()))
+            })?),
+            subscript,
+            ..Default::default()
+        });
+
+        if rest.is_empty() {
+            break;
+        }
+        rest = rest
+            .strip_prefix('.')
+            .ok_or_else(|| bad("expected '.' or end of path"))?;
+        if rest.is_empty() {
+            return Err(bad("trailing '.'"));
+        }
+    }
+
+    let steps = resolve_steps(pool, root, &elements, true)?;
+    Ok(CanonicalFieldPath {
+        schema_full_name: root.full_name().to_string(),
+        steps,
+    })
+}
+
+/// Format a [`CanonicalFieldPath`] back into its canonical dot-separated named form
+/// (e.g. `"slots[3].key"`, `"owners[\"alice\"].weight"`, or `""` for an empty root path).
+///
+/// Exact inverse of [`parse_named_field_path`]: passing the returned string back to
+/// [`parse_named_field_path`] reproduces the identical [`CanonicalFieldPath`].
+pub fn format_named_field_path(
+    pool: &DescriptorPool,
+    root: &MessageDescriptor,
+    path: &CanonicalFieldPath,
+) -> Result<String, PathError> {
+    if !path.schema_full_name.is_empty() && path.schema_full_name != root.full_name() {
+        return Err(PathError::InvalidArgument(format!(
+            "path schema '{}' does not match descriptor '{}'",
+            path.schema_full_name,
+            root.full_name()
+        )));
+    }
+
+    let mut out = String::new();
+    let mut cur = Some(root);
+    for (idx, step) in path.steps.iter().enumerate() {
+        let desc = cur.take().ok_or_else(|| {
+            PathError::InvalidArgument(format!(
+                "step {idx} (field #{}) follows a field that is not a message",
+                step.field_number
+            ))
+        })?;
+        let fd = desc.field(step.field_number).ok_or_else(|| {
+            PathError::InvalidArgument(format!(
+                "message '{}' has no field #{}",
+                desc.full_name(),
+                step.field_number
+            ))
+        })?;
+        if idx > 0 {
+            out.push('.');
+        }
+        out.push_str(fd.name());
+        if let Some(sub) = &step.subscript {
+            let _ = fmt_canonical_subscript(sub, &mut out);
+        }
+        cur = match (&step.subscript, fd.kind()) {
+            (
+                Some(_),
+                FieldKind::Map {
+                    value: SingularKind::Message(midx),
+                    ..
+                },
+            ) => Some(pool.message(midx)),
+            (Some(_), FieldKind::List(SingularKind::Message(midx)))
+            | (None, FieldKind::Singular(SingularKind::Message(midx))) => Some(pool.message(midx)),
+            _ => None,
+        };
+    }
+    Ok(out)
 }
 
 /// Index of the `]` closing a subscript, skipping a quoted string key.

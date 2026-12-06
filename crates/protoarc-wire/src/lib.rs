@@ -29,7 +29,10 @@ pub use compiled_schema::{
     CompiledSchemaRegistry, CompiledValueKind, from_wire_compiled, from_wire_compiled_observed,
     to_wire_compiled,
 };
-pub use mask::{field_kinds, mask_from_proto};
+pub use mask::{
+    ProjectedBundle, field_kinds, mask_from_named_paths, mask_from_proto, project_arc_for_paths,
+    project_arc_for_paths_hydrating, project_root_for_paths,
+};
 
 pub use any::{
     AnyError, TYPE_URL_PREFIX, canonical_type_url, pack_dynamic_any, pack_message_any,
@@ -37,7 +40,8 @@ pub use any::{
 };
 pub use descriptor_path::{
     CanonicalFieldPath, CanonicalMapKey, CanonicalStep, CanonicalSubscript, OverlapKind,
-    PathElement, PathError, SchemaDigestIndex, SharedSchemaDigestMap, parse_field_path,
+    PathElement, PathError, SchemaDigestIndex, SharedSchemaDigestMap, format_named_field_path,
+    parse_field_path, parse_named_field_path,
 };
 pub use scheme::{
     CanonicalScheme, CosmosAdr027Scheme, EncodingScheme, ExactScheme, ImplementationScheme,

@@ -3,13 +3,17 @@
 //! `protoarc.Mask`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use buffa_descriptor::{
     DescriptorPool, FieldKind as DescFieldKind, MessageDescriptor, ScalarType, SingularKind,
 };
-use protoarc_tree::{FieldKind, FieldKindTable, Mask, MessageId, ScalarKind, ValueKind};
+use protoarc_tree::{
+    BlockStore, DecodeOptions, FieldKind, FieldKindTable, Mask, MessageId, ProtoArc, RedactionMode,
+    ScalarKind, Selection, StoreError, TreeHash, ValueKind,
+};
 
-use crate::descriptor_path::{PathElement, PathError};
+use crate::descriptor_path::{PathElement, PathError, parse_named_field_path};
 use crate::proto;
 
 /// The field kinds of `desc` and of every message type it reaches, with `desc` as the
@@ -126,4 +130,133 @@ pub fn mask_from_proto(mask: &proto::Mask) -> Result<Mask, PathError> {
             .collect::<Result<Vec<_>, PathError>>()
     };
     Ok(Mask::new(paths(&mask.select)?, paths(&mask.drop)?))
+}
+
+/// Build a structural [`Mask`] from dot-separated named field paths (such as `"slots[3].key"`,
+/// `"shipping.city"`, or `"owners[\"alice\"].weight"`) resolved against `desc` in `pool`.
+pub fn mask_from_named_paths(
+    pool: &DescriptorPool,
+    desc: &MessageDescriptor,
+    select: &[&str],
+    drop: &[&str],
+) -> Result<Mask, PathError> {
+    let parse_all = |list: &[&str]| {
+        list.iter()
+            .map(|p| parse_named_field_path(pool, desc, p)?.to_structural())
+            .collect::<Result<Vec<_>, PathError>>()
+    };
+    Ok(Mask::new(parse_all(select)?, parse_all(drop)?))
+}
+
+/// Host-side projection builder: project an in-memory [`ProtoArc`] down to `select_paths`
+/// (dot-separated field names matching e.g. `protoarc-build`'s `ProjectedViewSpec`), replacing
+/// untouched siblings with canonical stubs while preserving the v3 root hash.
+pub fn project_arc_for_paths(
+    pool: &DescriptorPool,
+    desc: &MessageDescriptor,
+    arc: &ProtoArc,
+    select_paths: &[&str],
+) -> Result<Selection, PathError> {
+    let kinds = field_kinds(pool, desc)?;
+    let mask = mask_from_named_paths(pool, desc, select_paths, &[])?;
+    arc.apply(&mask, &kinds)
+        .map_err(|e| PathError::InvalidArgument(format!("projection failed: {e}")))
+}
+
+/// Host-side projection builder over a store-backed [`ProtoArc`]: hydrates only `select_paths`
+/// from `store` and replaces untouched siblings with canonical stubs while preserving the v3
+/// root hash.
+pub fn project_arc_for_paths_hydrating(
+    pool: &DescriptorPool,
+    desc: &MessageDescriptor,
+    arc: &ProtoArc,
+    select_paths: &[&str],
+    store: &dyn BlockStore,
+) -> Result<Selection, PathError> {
+    let kinds = field_kinds(pool, desc)?;
+    let mask = mask_from_named_paths(pool, desc, select_paths, &[])?;
+    arc.apply_hydrating(&mask, &kinds, store, &DecodeOptions::untrusted())
+        .map_err(|e| PathError::InvalidArgument(format!("hydrating projection failed: {e}")))
+}
+
+/// Host-side projection builder starting from a cold `root` hash in `store`: loads only the
+/// root block and hydrates `select_paths` into a projected [`Selection`] ready for a generated
+/// `ProjectedView` (leaving ungranted sibling blocks unread in `store`).
+pub fn project_root_for_paths(
+    pool: &DescriptorPool,
+    desc: &MessageDescriptor,
+    root: TreeHash,
+    store: &dyn BlockStore,
+    mode: RedactionMode,
+    select_paths: &[&str],
+) -> Result<Selection, PathError> {
+    let cold = ProtoArc::from_cold(root, store, mode)
+        .map_err(|e| PathError::InvalidArgument(format!("cold root load failed: {e}")))?;
+    project_arc_for_paths_hydrating(pool, desc, &cold, select_paths, store)
+}
+
+/// Portable, self-contained block bundle for handing a host-projected [`ProtoArc`] across a
+/// guest or process boundary without leaking ungranted sibling blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectedBundle {
+    pub root: TreeHash,
+    pub mode: RedactionMode,
+    pub blocks: BTreeMap<TreeHash, Vec<u8>>,
+}
+
+impl ProjectedBundle {
+    /// Dehydrate a host-side [`Selection`] into a minimal [`ProjectedBundle`] containing only
+    /// the blocks reachable by its materialized paths.
+    pub fn from_selection(selection: &Selection) -> Result<Self, PathError> {
+        struct Collector(std::sync::Mutex<BTreeMap<TreeHash, Vec<u8>>>);
+        impl BlockStore for Collector {
+            fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+                let guard = self.0.lock().unwrap();
+                Ok(guard.get(hash).map(|b| Arc::from(b.as_slice())))
+            }
+            fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+                let mut guard = self.0.lock().unwrap();
+                guard.entry(hash).or_insert_with(|| bytes.to_vec());
+                Ok(())
+            }
+        }
+
+        let collector = Collector(std::sync::Mutex::new(BTreeMap::new()));
+        let arc = selection.arc();
+        let root = arc
+            .dehydrate(&collector)
+            .map_err(|e| PathError::InvalidArgument(format!("bundle dehydrate failed: {e}")))?;
+        let blocks = collector.0.into_inner().unwrap();
+        Ok(Self {
+            root,
+            mode: arc.mode(),
+            blocks,
+        })
+    }
+
+    /// Verify every block digest on load and hydrate `select_paths` into a hot projected
+    /// [`ProtoArc`] ready for `ProjectedView::from_proto_node(arc.root())`.
+    pub fn hydrate_for_paths(
+        &self,
+        pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+        select_paths: &[&str],
+    ) -> Result<ProtoArc, PathError> {
+        let selection =
+            project_root_for_paths(pool, desc, self.root, self, self.mode, select_paths)?;
+        Ok(selection.into_arc())
+    }
+}
+
+impl BlockStore for ProjectedBundle {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+        Ok(self.blocks.get(hash).map(|b| Arc::from(b.as_slice())))
+    }
+
+    fn put(&self, _hash: TreeHash, _bytes: Arc<[u8]>) -> Result<(), StoreError> {
+        Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::ReadOnlyFilesystem,
+            "ProjectedBundle is read-only",
+        )))
+    }
 }
