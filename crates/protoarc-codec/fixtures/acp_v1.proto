@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package acp.v1;
+
+message ToolEvent {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_PENDING = 1;
+    STATUS_RUNNING = 2;
+    STATUS_COMPLETED = 3;
+    STATUS_FAILED = 4;
+  }
+  string call_id = 1;
+  string name = 2;
+  string output = 3;
+  Status status = 4;
+}
+
+message SessionUpdate {
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    PHASE_PLANNING = 1;
+    PHASE_EXECUTING = 2;
+    PHASE_REVIEWING = 3;
+    PHASE_DONE = 4;
+  }
+  string agent = 1;
+  map<string, string> labels = 2;
+  Phase phase = 3;
+  string session_id = 4;
+  string summary = 5;
+  repeated ToolEvent tool_events = 6;
+  int64 turn_seq = 7;
+}

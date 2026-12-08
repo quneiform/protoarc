@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package mcp.v1;
+
+message ContentBlock {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_TEXT = 1;
+    KIND_IMAGE = 2;
+    KIND_RESOURCE = 3;
+  }
+  bytes blob = 1;
+  Kind kind = 2;
+  string mime_type = 3;
+  string text = 4;
+}
+
+message ToolResult {
+  string call_id = 1;
+  repeated ContentBlock content = 2;
+  int64 duration_ms = 3;
+  bool is_error = 4;
+  map<string, string> meta = 5;
+  string tool_name = 6;
+}

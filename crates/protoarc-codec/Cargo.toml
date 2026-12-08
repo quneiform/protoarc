@@ -1,0 +1,17 @@
+[package]
+name = "protoarc-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-serde streaming document codecs (JSON <-> ProtoArc typed & dynamic), SharedUtf8/FragmentCache, and JSON Schema -> DescriptorProto / .proto adapters"
+
+[dependencies]
+buffa-descriptor.workspace = true
+bytes.workspace = true
+protoarc-tree.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+protoarc-wire.workspace = true
