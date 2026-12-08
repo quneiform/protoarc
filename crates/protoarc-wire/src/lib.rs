@@ -27,7 +27,7 @@ pub use buffa_backend::{BuffaBackendError, BuffaTree, ProtoSchema};
 pub use compiled_schema::{
     CompiledField, CompiledFieldKind, CompiledMapKeyKind, CompiledMessage, CompiledSchema,
     CompiledSchemaRegistry, CompiledValueKind, from_wire_compiled, from_wire_compiled_observed,
-    to_wire_compiled,
+    to_wire_compiled, to_wire_compiled_declared,
 };
 pub use mask::{
     ProjectedBundle, field_kinds, mask_from_named_paths, mask_from_proto, project_arc_for_paths,
@@ -44,8 +44,8 @@ pub use descriptor_path::{
     parse_field_path, parse_named_field_path,
 };
 pub use scheme::{
-    CanonicalScheme, CosmosAdr027Scheme, EncodingScheme, ExactScheme, ImplementationScheme,
-    PackageSemVer, PackageVersionRange, SchemeError,
+    CanonicalScheme, CosmosAdr027Scheme, DeclaredScheme, EncodingScheme, ExactScheme,
+    ImplementationScheme, PackageSemVer, PackageVersionRange, SchemeError,
 };
 pub use wire::{
     WireError, from_wire, from_wire_raw, from_wire_with_scheme, root_from_wire,

@@ -204,6 +204,7 @@ pub struct CompiledField {
     pub number: u32,
     pub kind: CompiledFieldKind,
     pub explicit_presence: bool,
+    pub is_packed: bool,
     pub oneof_group: Option<u32>,
 }
 
@@ -442,6 +443,7 @@ fn compile_field(
         number: field.number(),
         kind,
         explicit_presence,
+        is_packed: field.is_packed(),
         oneof_group,
     })
 }
@@ -979,7 +981,20 @@ fn merge_compiled_bytes(
 /// collections return `Err(WireError::ColdNodeCannotEncode)`.
 pub fn to_wire_compiled(schema: &CompiledSchema, arc: &ProtoArc) -> Result<Vec<u8>, WireError> {
     let mut out = Vec::new();
-    encode_compiled_node(schema, 0, arc.root(), &mut out)?;
+    encode_compiled_node(schema, 0, arc.root(), false, &mut out)?;
+    Ok(out)
+}
+
+/// Encode a [`ProtoArc`] using a [`CompiledSchema`], keeping unknown fields appended in order and
+/// following each repeated field's declared packing (`cf.is_packed`).
+///
+/// Matches [`crate::scheme::DeclaredScheme::encode_node`] byte-for-byte.
+pub fn to_wire_compiled_declared(
+    schema: &CompiledSchema,
+    arc: &ProtoArc,
+) -> Result<Vec<u8>, WireError> {
+    let mut out = Vec::new();
+    encode_compiled_node(schema, 0, arc.root(), true, &mut out)?;
     Ok(out)
 }
 
@@ -987,6 +1002,7 @@ fn encode_compiled_node(
     schema: &CompiledSchema,
     msg_id: usize,
     node: &ProtoNode,
+    declared_packing: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
     let msg = &schema.messages[msg_id];
@@ -997,7 +1013,7 @@ fn encode_compiled_node(
                 msg.full_name
             )));
         };
-        encode_compiled_field(schema, msg, cf, value, out)?;
+        encode_compiled_field(schema, msg, cf, value, declared_packing, out)?;
     }
     encode_unknown_fields(node.unknown(), out);
     Ok(())
@@ -1008,6 +1024,7 @@ fn encode_compiled_field(
     msg: &CompiledMessage,
     cf: CompiledField,
     value: &FieldValue,
+    declared_packing: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
     if matches!(value, FieldValue::Stub(_)) {
@@ -1031,7 +1048,7 @@ fn encode_compiled_field(
             {
                 entry_buf.clear();
                 encode_compiled_map_key(key_kind, k, &mut entry_buf)?;
-                encode_compiled_singular(schema, 2, val_kind, v, &mut entry_buf)?;
+                encode_compiled_singular(schema, 2, val_kind, v, declared_packing, &mut entry_buf)?;
                 encode_tag(cf.number, WireType::LengthDelimited, out);
                 encode_varint(entry_buf.len() as u64, out);
                 out.extend_from_slice(&entry_buf);
@@ -1048,7 +1065,12 @@ fn encode_compiled_field(
                 if live_items.is_empty() {
                     return Ok(());
                 }
-                if elem_kind.is_packable() {
+                let should_pack = if declared_packing {
+                    cf.is_packed && elem_kind.is_packable()
+                } else {
+                    elem_kind.is_packable()
+                };
+                if should_pack {
                     let mut packed = Vec::new();
                     for item in live_items {
                         let FieldValue::Scalar(s) = item else {
@@ -1064,7 +1086,14 @@ fn encode_compiled_field(
                     out.extend_from_slice(&packed);
                 } else {
                     for item in live_items {
-                        encode_compiled_singular(schema, cf.number, elem_kind, item, out)?;
+                        encode_compiled_singular(
+                            schema,
+                            cf.number,
+                            elem_kind,
+                            item,
+                            declared_packing,
+                            out,
+                        )?;
                     }
                 }
                 Ok(())
@@ -1078,7 +1107,7 @@ fn encode_compiled_field(
             if !cf.explicit_presence && is_canonical_default_value(value) {
                 return Ok(());
             }
-            encode_compiled_singular(schema, cf.number, val_kind, value, out)
+            encode_compiled_singular(schema, cf.number, val_kind, value, declared_packing, out)
         }
     }
 }
@@ -1088,13 +1117,14 @@ fn encode_compiled_singular(
     field_number: u32,
     kind: CompiledValueKind,
     value: &FieldValue,
+    declared_packing: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
     if let CompiledValueKind::Message(sub_id) = kind {
         return match value {
             FieldValue::Message(NodeRef::Hot(child)) => {
                 let mut sub_buf = Vec::new();
-                encode_compiled_node(schema, sub_id, child, &mut sub_buf)?;
+                encode_compiled_node(schema, sub_id, child, declared_packing, &mut sub_buf)?;
                 encode_tag(field_number, WireType::LengthDelimited, out);
                 encode_varint(sub_buf.len() as u64, out);
                 out.extend_from_slice(&sub_buf);

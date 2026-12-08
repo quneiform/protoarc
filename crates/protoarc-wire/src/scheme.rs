@@ -4,6 +4,7 @@
 //! Each scheme implements [`EncodingScheme`] with a stable name and version:
 //! - [`ExactScheme`] (`protoarc.encoding.Exact` `1.0.0`)
 //! - [`CanonicalScheme`] (`protoarc.encoding.Canonical` `1.0.0`)
+//! - [`DeclaredScheme`] (`protoarc.encoding.Declared` `1.0.0`)
 //! - [`CosmosAdr027Scheme`] (`protoarc.encoding.CosmosAdr027` `1.0.0`)
 //! - [`ImplementationScheme`] (`protoarc.encoding.Implementation` `1.0.0`)
 //! - Callers may also implement [`EncodingScheme`] directly for custom schemes.
@@ -173,6 +174,76 @@ impl EncodingScheme for CanonicalScheme {
     ) -> Result<Vec<u8>, SchemeError> {
         let mut out = Vec::new();
         encode_proto_node(pool, desc, node, EncodeMode::Canonical, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// Deterministic normal-form scheme preserving unknown fields and each field's declared packing
+/// (`protoarc.encoding.Declared` `1.0.0`).
+///
+/// Matches typed protobuf encoding (`buffa` / `prost` with `preserve_unknown_fields(true)`):
+/// - Known fields in ascending field-number order, deterministic sorted map keys, canonical
+///   implicit-default omission (`+0.0` omitted, `-0.0` preserved), and single-oneof enforcement.
+/// - Repeated scalar fields follow `field.is_packed()` (packed for proto3 / Edition 2023 default
+///   / `[packed = true]`; unpacked for proto2 default / `[packed = false]` / Edition 2023
+///   `EXPANDED`).
+/// - Unknown fields are preserved and emitted after known fields in original wire order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeclaredScheme;
+
+impl EncodingScheme for DeclaredScheme {
+    fn name(&self) -> &str {
+        "protoarc.encoding.Declared"
+    }
+
+    fn version(&self) -> &str {
+        "1.0.0"
+    }
+
+    fn check(
+        &self,
+        pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+        bytes: &[u8],
+    ) -> Result<(), SchemeError> {
+        ExactScheme.check(pool, desc, bytes)?;
+        check_wire_no_implicit_defaults(pool, desc, bytes, 0)?;
+        let arc = from_wire(pool, desc, bytes, RedactionMode::None)
+            .map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
+        let mut reencoded = Vec::new();
+        encode_proto_node(pool, desc, arc.root(), EncodeMode::Declared, &mut reencoded)?;
+        if reencoded == bytes {
+            return Ok(());
+        }
+        let offset = bytes
+            .iter()
+            .zip(reencoded.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| bytes.len().min(reencoded.len()));
+        Err(SchemeError::NonCanonical {
+            offset,
+            rule: 1,
+            detail: "wire bytes differ from declared-packing unknown-preserving normal form".into(),
+        })
+    }
+
+    fn encode(
+        &self,
+        _pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+        msg: &DynamicMessage,
+    ) -> Result<Vec<u8>, SchemeError> {
+        encode_dynamic_deterministic(desc, msg, EncodeMode::Declared)
+    }
+
+    fn encode_node(
+        &self,
+        pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+        node: &ProtoNode,
+    ) -> Result<Vec<u8>, SchemeError> {
+        let mut out = Vec::new();
+        encode_proto_node(pool, desc, node, EncodeMode::Declared, &mut out)?;
         Ok(out)
     }
 }
@@ -533,6 +604,7 @@ impl EncodingScheme for ImplementationScheme {
 enum EncodeMode {
     Exact,
     Canonical,
+    Declared,
     CosmosAdr027,
     Buffa09,
 }
@@ -732,7 +804,9 @@ fn encode_dynamic_message(
     if mode == EncodeMode::Buffa09 {
         return encode_dynamic_buffa09(msg, out);
     }
-    if let Some(field_number) = msg.unknown_fields().iter().map(|u| u.number).min() {
+    if mode != EncodeMode::Declared
+        && let Some(field_number) = msg.unknown_fields().iter().map(|u| u.number).min()
+    {
         return Err(SchemeError::UnknownField { field_number });
     }
 
@@ -758,6 +832,12 @@ fn encode_dynamic_message(
         }
         encode_dynamic_field(fd, val, mode, out)?;
     }
+
+    if mode == EncodeMode::Declared {
+        for uf in msg.unknown_fields().iter() {
+            encode_buffa_unknown_field(uf, out)?;
+        }
+    }
     Ok(())
 }
 
@@ -771,11 +851,17 @@ fn reflect_is_default(val: &ReflectValue, mode: EncodeMode) -> bool {
         ReflectValue::EnumNumber(v) => *v == 0,
         ReflectValue::F32(v) => match mode {
             EncodeMode::CosmosAdr027 => *v == 0.0,
-            EncodeMode::Canonical | EncodeMode::Exact | EncodeMode::Buffa09 => v.to_bits() == 0,
+            EncodeMode::Canonical
+            | EncodeMode::Declared
+            | EncodeMode::Exact
+            | EncodeMode::Buffa09 => v.to_bits() == 0,
         },
         ReflectValue::F64(v) => match mode {
             EncodeMode::CosmosAdr027 => *v == 0.0,
-            EncodeMode::Canonical | EncodeMode::Exact | EncodeMode::Buffa09 => v.to_bits() == 0,
+            EncodeMode::Canonical
+            | EncodeMode::Declared
+            | EncodeMode::Exact
+            | EncodeMode::Buffa09 => v.to_bits() == 0,
         },
         ReflectValue::String(s) => s.is_empty(),
         ReflectValue::Bytes(b) => b.is_empty(),
@@ -835,7 +921,7 @@ fn encode_dynamic_list(
         return Ok(());
     }
     let packable = is_packable_singular(elem_kind);
-    let should_pack = if mode == EncodeMode::Buffa09 {
+    let should_pack = if matches!(mode, EncodeMode::Buffa09 | EncodeMode::Declared) {
         field.is_packed() && packable
     } else {
         packable
@@ -1001,7 +1087,7 @@ fn encode_proto_node(
         encode_proto_field(pool, field, value, mode, out)?;
     }
 
-    if mode == EncodeMode::Exact {
+    if matches!(mode, EncodeMode::Exact | EncodeMode::Declared) {
         encode_unknown_fields(node.unknown(), out);
     }
 
@@ -1113,7 +1199,7 @@ fn encode_proto_field(
                 return Ok(());
             }
             let packable = is_packable_singular(elem_kind);
-            let should_pack = if mode == EncodeMode::Buffa09 {
+            let should_pack = if matches!(mode, EncodeMode::Buffa09 | EncodeMode::Declared) {
                 field.is_packed() && packable
             } else {
                 packable
@@ -1146,9 +1232,10 @@ fn encode_proto_field(
                         FieldValue::Scalar(s) => is_cosmos_default_scalar(s),
                         other => is_canonical_default_value(other),
                     },
-                    EncodeMode::Canonical | EncodeMode::Exact | EncodeMode::Buffa09 => {
-                        is_canonical_default_value(value)
-                    }
+                    EncodeMode::Canonical
+                    | EncodeMode::Declared
+                    | EncodeMode::Exact
+                    | EncodeMode::Buffa09 => is_canonical_default_value(value),
                 };
                 if is_default {
                     return Ok(());

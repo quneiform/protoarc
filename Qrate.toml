@@ -1,6 +1,6 @@
 [module]
 name = "protoarc"
-version = "0.2.0"
+version = "0.3.0"
 description = "Manifold-native immutable copy-on-write protobuf trees"
 
 [requires]
