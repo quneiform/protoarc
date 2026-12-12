@@ -37,7 +37,19 @@ pub fn protoarc_to_json(
     desc: &MessageDescriptor,
 ) -> Result<Bytes, CodecError> {
     let mut out = BytesMut::with_capacity(256);
-    write_node_json(&mut out, arc.root(), pool, desc)?;
+    write_node_json(&mut out, arc.root(), pool, desc, false)?;
+    Ok(out.freeze())
+}
+
+/// Encode a projected [`ProtoArc`] to UTF-8 JSON [`Bytes`], omitting stubbed/cold fields
+/// (such as untouched siblings produced by `project_arc_for_paths`).
+pub fn protoarc_to_json_projected(
+    arc: &ProtoArc,
+    pool: &DescriptorPool,
+    desc: &MessageDescriptor,
+) -> Result<Bytes, CodecError> {
+    let mut out = BytesMut::with_capacity(256);
+    write_node_json(&mut out, arc.root(), pool, desc, true)?;
     Ok(out.freeze())
 }
 
@@ -235,7 +247,9 @@ fn parse_singular_value(
     };
 
     match sk {
-        SingularKind::Scalar(ScalarType::Bool) => Ok(FieldValue::Scalar(Scalar::Bool(s.parse_bool()?))),
+        SingularKind::Scalar(ScalarType::Bool) => {
+            Ok(FieldValue::Scalar(Scalar::Bool(s.parse_bool()?)))
+        }
         SingularKind::Scalar(ScalarType::Int32 | ScalarType::Sint32 | ScalarType::Sfixed32) => {
             let v = parse_i64_or_quoted(s, fname)?;
             let v32 = i32::try_from(v).map_err(|_| mismatch(format!("{v} out of i32 range")))?;
@@ -335,15 +349,30 @@ fn parse_u64_or_quoted(s: &mut JsonScanner<'_>, field: &str) -> Result<u64, Code
 // Outbound: ProtoNode -> JSON BytesMut
 // ---------------------------------------------------------------------------
 
+fn is_stub_or_cold(val: &FieldValue) -> bool {
+    matches!(
+        val,
+        FieldValue::Stub(_)
+            | FieldValue::ColdBytes(_)
+            | FieldValue::ColdString(_)
+            | FieldValue::ColdRepeated(_)
+            | FieldValue::Message(NodeRef::Cold(_))
+    )
+}
+
 fn write_node_json(
     out: &mut BytesMut,
     node: &ProtoNode,
     pool: &DescriptorPool,
     desc: &MessageDescriptor,
+    skip_stubs: bool,
 ) -> Result<(), CodecError> {
     out.put_u8(b'{');
     let mut first = true;
     for (&fnum, val) in node.fields() {
+        if skip_stubs && is_stub_or_cold(val) {
+            continue;
+        }
         let Some(fd) = desc.field(fnum) else {
             continue;
         };
@@ -356,7 +385,7 @@ fn write_node_json(
         let sk = match fd.kind() {
             FieldKind::Singular(sk) | FieldKind::List(sk) | FieldKind::Map { value: sk, .. } => sk,
         };
-        write_field_value_json(out, val, pool, fd.name(), sk)?;
+        write_field_value_json(out, val, pool, fd.name(), sk, skip_stubs)?;
     }
     out.put_u8(b'}');
     Ok(())
@@ -368,6 +397,7 @@ fn write_field_value_json(
     pool: &DescriptorPool,
     fname: &str,
     sk: SingularKind,
+    skip_stubs: bool,
 ) -> Result<(), CodecError> {
     match val {
         FieldValue::Scalar(sc) => write_scalar_json(out, *sc, pool, sk),
@@ -385,28 +415,38 @@ fn write_field_value_json(
                     "message field '{fname}' missing descriptor"
                 )));
             };
-            write_node_json(out, sub, pool, pool.message(midx))
+            write_node_json(out, sub, pool, pool.message(midx), skip_stubs)
         }
         FieldValue::Repeated(elems) => {
             out.put_u8(b'[');
-            for (i, el) in elems.iter().enumerate() {
-                if i > 0 {
+            let mut first = true;
+            for el in elems.iter() {
+                if skip_stubs && is_stub_or_cold(el) {
+                    continue;
+                }
+                if !first {
                     out.put_u8(b',');
                 }
-                write_field_value_json(out, el, pool, fname, sk)?;
+                first = false;
+                write_field_value_json(out, el, pool, fname, sk, skip_stubs)?;
             }
             out.put_u8(b']');
             Ok(())
         }
         FieldValue::Map(map) => {
             out.put_u8(b'{');
-            for (i, (mk, mv)) in map.iter().enumerate() {
-                if i > 0 {
+            let mut first = true;
+            for (mk, mv) in map.iter() {
+                if skip_stubs && is_stub_or_cold(mv) {
+                    continue;
+                }
+                if !first {
                     out.put_u8(b',');
                 }
+                first = false;
                 write_map_key_json(out, mk);
                 out.put_u8(b':');
-                write_field_value_json(out, mv, pool, fname, sk)?;
+                write_field_value_json(out, mv, pool, fname, sk, skip_stubs)?;
             }
             out.put_u8(b'}');
             Ok(())

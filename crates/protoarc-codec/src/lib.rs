@@ -18,8 +18,11 @@
 #![forbid(unsafe_code)]
 
 pub mod dynamic_json;
+pub mod git_diff;
+pub mod grep_result;
 pub mod json_scanner;
 pub mod json_schema;
+pub mod pytest_report;
 pub mod typed_json;
 
 use std::collections::BTreeMap;
@@ -34,10 +37,21 @@ use thiserror::Error;
 pub use dynamic_json::{
     dynamic_protoarc_to_json, dynamic_protoarc_to_json_cached, json_to_dynamic_protoarc,
 };
+pub use git_diff::{
+    GIT_DIFF_SCHEMA, git_diff_descriptor_pool, git_diff_from_repo, unified_diff_to_protoarc,
+};
+pub use grep_result::{
+    GREP_RESULT_SCHEMA, git_grep_from_repo, grep_output_to_protoarc, grep_result_descriptor_pool,
+};
 pub use json_schema::{
     file_descriptor_to_proto_text, json_schema_to_descriptor_pool, json_schema_to_file_descriptor,
 };
-pub use typed_json::{json_to_protoarc, protoarc_to_json, protoarc_to_json_cached};
+pub use pytest_report::{
+    PYTEST_REPORT_SCHEMA, pytest_output_to_protoarc, pytest_report_descriptor_pool,
+};
+pub use typed_json::{
+    json_to_protoarc, protoarc_to_json, protoarc_to_json_cached, protoarc_to_json_projected,
+};
 
 /// Default maximum JSON nesting depth.
 pub const DEFAULT_MAX_DEPTH: usize = 64;
