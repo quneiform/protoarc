@@ -71,4 +71,3 @@ impl From<AnyError> for CelError {
         }
     }
 }
-pub mod pipeline;
