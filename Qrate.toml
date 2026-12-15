@@ -1,6 +1,6 @@
 [module]
 name = "protoarc"
-version = "0.3.0"
+version = "0.3.1"
 description = "Manifold-native immutable copy-on-write protobuf trees"
 
 [requires]
@@ -232,6 +232,105 @@ bytes = { version = "1" }
 protoarc-rule = { unit = "protoarc-rule" }
 protoarc-tree = { unit = "protoarc-tree" }
 protoarc-wire = { unit = "protoarc-wire" }
+protoc-bin-vendored = { version = "3.3.0" }
+
+# Holds protoarc-build's projected views: build.rs generates them from fixture/order.rs, the
+# library compiles the PlainHash view no_std against protoarc-rule alone, and the tests hydrate
+# and hash the full view against protoarc-tree.
+[build.protoarc-build-conformance]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-build/conformance/build.rs", "crates/protoarc-build/conformance/fixture/**/*", "crates/protoarc-build/conformance/src/**/*", "crates/protoarc-build/conformance/tests/**/*"]
+requires = ["protoarc-build", "protoarc-rule", "protoarc-tree"]
+
+[build.protoarc-build-conformance.manifest]
+directory = "crates/protoarc-build/conformance"
+lib = { path = "src/lib.rs" }
+package = { build = "build.rs", description = "Holds protoarc-build's projected views: generated at build time, compiled no_std, hydrated and hashed against protoarc-tree", edition = "2024", license = "Apache-2.0", name = "protoarc-build-conformance", rust-version = "1.88" }
+
+[build.protoarc-build-conformance.manifest.dependencies]
+protoarc-rule = { default-features = false, features = ["alloc"], unit = "protoarc-rule" }
+
+[build.protoarc-build-conformance.manifest.dev-dependencies]
+buffa = { version = "0.9.2" }
+buffa-descriptor = { features = ["reflect"], version = "0.9.2" }
+protoarc-build = { unit = "protoarc-build" }
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-tree = { unit = "protoarc-tree" }
+
+[build.protoarc-build-conformance.manifest.build-dependencies]
+buffa = { version = "0.9.2" }
+buffa-descriptor = { features = ["reflect"], version = "0.9.2" }
+protoarc-build = { unit = "protoarc-build" }
+
+# `#[derive(Schema)]`: a protobuf schema, wire codec and typed field paths from a Rust type.
+[build.protoarc-derive]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-derive/src/**/*"]
+
+[build.protoarc-derive.manifest]
+directory = "crates/protoarc-derive"
+lib = { path = "src/lib.rs", proc-macro = true }
+package = { description = "#[derive(Schema)]: a protobuf schema, wire codec and typed field paths from a Rust type", edition = "2024", license = "Apache-2.0", name = "protoarc-derive", rust-version = "1.88" }
+
+[build.protoarc-derive.manifest.dependencies]
+proc-macro2 = { version = "1" }
+quote = { version = "1" }
+syn = { version = "2" }
+
+# The runtime the derive's code names; its documentation examples hold the compile-time
+# refusals (src/refusals.rs), so they run.
+[build.protoarc-schema]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-schema/src/**/*"]
+requires = ["protoarc-derive", "protoarc-rule", "protoarc-tree", "protoarc-wire"]
+
+[build.protoarc-schema.manifest]
+directory = "crates/protoarc-schema"
+lib = { doctest = true, path = "src/lib.rs" }
+package = { description = "Runtime for #[derive(Schema)]: descriptors, wire codec, typed field paths and schema identity", edition = "2024", license = "Apache-2.0", name = "protoarc-schema", rust-version = "1.88" }
+
+[build.protoarc-schema.manifest.dependencies]
+buffa = { version = "0.9.2" }
+buffa-descriptor = { features = ["reflect"], version = "0.9.2" }
+protoarc-derive = { unit = "protoarc-derive" }
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-tree = { unit = "protoarc-tree" }
+protoarc-wire = { unit = "protoarc-wire" }
+sha2 = { version = "0.11" }
+thiserror = { version = "2" }
+
+# Holds the derive equal to protoc and buffa over hand-written .proto fixtures: descriptors,
+# encoded bytes, decoding, the ProtoArc root, and paths.
+[build.protoarc-schema-conformance]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-schema/conformance/build.rs", "crates/protoarc-schema/conformance/proto/**/*", "crates/protoarc-schema/conformance/src/**/*", "crates/protoarc-schema/conformance/tests/**/*"]
+requires = ["protoarc-rule", "protoarc-schema", "protoarc-tree", "protoarc-wire"]
+
+[build.protoarc-schema-conformance.manifest]
+directory = "crates/protoarc-schema/conformance"
+lib = { path = "src/lib.rs" }
+package = { build = "build.rs", description = "Holds #[derive(Schema)] equal to protoc and buffa over hand-written .proto fixtures", edition = "2024", license = "Apache-2.0", name = "protoarc-schema-conformance", rust-version = "1.88" }
+
+[build.protoarc-schema-conformance.manifest.dependencies]
+buffa = { version = "0.9.2" }
+buffa-descriptor = { features = ["reflect"], version = "0.9.2" }
+
+[build.protoarc-schema-conformance.manifest.dev-dependencies]
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-schema = { unit = "protoarc-schema" }
+protoarc-tree = { unit = "protoarc-tree" }
+protoarc-wire = { unit = "protoarc-wire" }
+
+[build.protoarc-schema-conformance.manifest.build-dependencies]
+buffa-build = { version = "0.9.2" }
 protoc-bin-vendored = { version = "3.3.0" }
 
 # protoarc-tree with its mmap-sealed feature: the default build-unit suites run without it.

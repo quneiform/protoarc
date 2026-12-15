@@ -1,0 +1,16 @@
+edition = "2023";
+
+package example.shapes.v1;
+
+import "example/shapes/v1/inner.proto";
+import "example/shapes/v1/scalars.proto";
+
+option features.field_presence = IMPLICIT;
+
+// Messages inside messages, two levels down.
+message Outer {
+  uint64 id = 1;
+  // Always written, even when empty.
+  Inner inner = 2;
+  Scalars scalars = 3;
+}

@@ -89,7 +89,10 @@ fn beam_search_high_fork_churn_heap_and_cache_determinism() {
         s0, s1,
         "ShardedLru CacheStats must be 100% deterministic across identical beam runs"
     );
-    assert!(s0.evictions > 0, "expected bounded cache evictions under churn");
+    assert!(
+        s0.evictions > 0,
+        "expected bounded cache evictions under churn"
+    );
 
     let before_live = LIVE_BYTES.load(Ordering::SeqCst);
     let before_total = TOTAL_ALLOC_BYTES.load(Ordering::SeqCst);

@@ -240,14 +240,10 @@ enum MatFieldKind {
     Uint64,
     Float,
     Double,
-    Enum {
-        closed_values: Option<Vec<i32>>,
-    },
+    Enum { closed_values: Option<Vec<i32>> },
     String,
     Bytes,
-    NestedMessage {
-        struct_name: String,
-    },
+    NestedMessage { struct_name: String },
 }
 
 struct PlannedField {
@@ -339,14 +335,14 @@ fn build_plan(
                         detail: "message field must specify at least one nested materialized path (e.g. `shipping.city`)".into(),
                     });
                 }
-                let target = f
-                    .type_name
-                    .as_deref()
-                    .ok_or_else(|| BuildError::UnsupportedField {
-                        message: entry.full_name.clone(),
-                        field: proto_name.clone(),
-                        detail: "missing submessage type_name".into(),
-                    })?;
+                let target =
+                    f.type_name
+                        .as_deref()
+                        .ok_or_else(|| BuildError::UnsupportedField {
+                            message: entry.full_name.clone(),
+                            field: proto_name.clone(),
+                            detail: "missing submessage type_name".into(),
+                        })?;
                 let child_struct = format!("{struct_name}{}", to_pascal_case(&proto_name));
                 build_plan(
                     child_struct.clone(),
@@ -612,15 +608,7 @@ fn emit_extract_arm(
         }
         MatFieldKind::Enum { closed_values } => {
             if let Some(valid) = closed_values {
-                let pat = if valid.is_empty() {
-                    String::new()
-                } else {
-                    valid
-                        .iter()
-                        .map(|v| format!("{v}i32"))
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                };
+                let pat = closed_enum_pattern(valid);
                 if pat.is_empty() {
                     let _ = writeln!(
                         out,
@@ -708,7 +696,10 @@ pub(crate) fn generate_projected_views_from_fds(
     );
     let _ = writeln!(out, "// #![no_std] + #![forbid(unsafe_code)] compatible.");
     let _ = writeln!(out);
-    let _ = writeln!(out, "/// Opaque Merkle commitment for an untouched/pruned sibling field.");
+    let _ = writeln!(
+        out,
+        "/// Opaque Merkle commitment for an untouched/pruned sibling field."
+    );
     let _ = writeln!(out, "///");
     let _ = writeln!(
         out,
@@ -779,10 +770,7 @@ pub(crate) fn generate_projected_views_from_fds(
         let full = &st.full_name;
         let mode_expr = st.mode.rust_expr();
 
-        let _ = writeln!(
-            out,
-            "/// Typed non-stub projected view of `{full}`."
-        );
+        let _ = writeln!(out, "/// Typed non-stub projected view of `{full}`.");
         let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq)]");
         let _ = writeln!(out, "pub struct {name} {{");
         for f in &st.fields {
@@ -875,11 +863,10 @@ pub(crate) fn generate_projected_views_from_fds(
                 match &f.role {
                     PlannedRole::Materialized { presence, kind } => {
                         let var = format!("__mat_{num}");
-                        let _ = writeln!(
-                            out,
-                            "        let {var} = match __fields.get(&{num}u32) {{"
-                        );
-                        let _ = writeln!(out, "            ::core::option::Option::Some(__fv) => {{");
+                        let _ =
+                            writeln!(out, "        let {var} = match __fields.get(&{num}u32) {{");
+                        let _ =
+                            writeln!(out, "            ::core::option::Option::Some(__fv) => {{");
                         match presence {
                             PresenceMode::Explicit => {
                                 let _ = writeln!(out, "                let __extracted = {{");
@@ -913,10 +900,8 @@ pub(crate) fn generate_projected_views_from_fds(
                     }
                     PlannedRole::Sibling => {
                         let var = format!("__sib_{num}");
-                        let _ = writeln!(
-                            out,
-                            "        let {var} = match __fields.get(&{num}u32) {{"
-                        );
+                        let _ =
+                            writeln!(out, "        let {var} = match __fields.get(&{num}u32) {{");
                         let _ = writeln!(
                             out,
                             "            ::core::option::Option::None => ::core::option::Option::None,"
@@ -1081,4 +1066,51 @@ pub(crate) fn generate_projected_views_from_fds(
     }
 
     Ok(out)
+}
+
+/// The `matches!` pattern for a closed enum's declared values: each run of consecutive values
+/// is one inclusive range (`0i32..=2i32`), so the generated guard is the form clippy's
+/// `manual_range_patterns` asks for; isolated values are alternatives. Empty when no value is
+/// declared.
+fn closed_enum_pattern(valid: &[i32]) -> String {
+    let mut values = valid.to_vec();
+    values.sort_unstable();
+    values.dedup();
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < values.len() {
+        let start = values[i];
+        let mut end = start;
+        while i + 1 < values.len() && end.checked_add(1) == Some(values[i + 1]) {
+            i += 1;
+            end = values[i];
+        }
+        parts.push(if start == end {
+            format!("{start}i32")
+        } else {
+            format!("{start}i32..={end}i32")
+        });
+        i += 1;
+    }
+    parts.join(" | ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closed_enum_pattern;
+
+    #[test]
+    fn closed_enum_pattern_is_ranges_over_consecutive_values() {
+        assert_eq!(closed_enum_pattern(&[]), "");
+        assert_eq!(closed_enum_pattern(&[4]), "4i32");
+        assert_eq!(closed_enum_pattern(&[2, 0, 1]), "0i32..=2i32");
+        assert_eq!(
+            closed_enum_pattern(&[8, 0, 1, 2, 5, 7, 1, -3]),
+            "-3i32 | 0i32..=2i32 | 5i32 | 7i32..=8i32"
+        );
+        assert_eq!(
+            closed_enum_pattern(&[i32::MAX, i32::MAX - 1, i32::MIN]),
+            format!("{}i32 | {}i32..={}i32", i32::MIN, i32::MAX - 1, i32::MAX)
+        );
+    }
 }

@@ -16,7 +16,7 @@ use protoarc_tree::{
     FieldValue, MemStore, NodeRef, ProtoArc, ProtoNode, RedactionMode, Scalar, Sha256Alg,
 };
 use protoarc_wire::{
-    CanonicalFieldPath, ExactScheme, ProtoArcWireExt, ProjectedBundle, format_named_field_path,
+    CanonicalFieldPath, ExactScheme, ProjectedBundle, ProtoArcWireExt, format_named_field_path,
     parse_named_field_path, project_root_for_paths,
 };
 
@@ -50,7 +50,13 @@ fn policy_pool() -> Arc<DescriptorPool> {
     let policy_msg = DescriptorProto {
         name: Some("OwnerPolicy".into()),
         field: vec![
-            fdp("threshold", 1, Label::LABEL_OPTIONAL, Type::TYPE_UINT64, None),
+            fdp(
+                "threshold",
+                1,
+                Label::LABEL_OPTIONAL,
+                Type::TYPE_UINT64,
+                None,
+            ),
             fdp(
                 "slots",
                 2,
@@ -272,7 +278,11 @@ fn generic_dynamic_and_projected_rungs_agree_on_roots_decisions_and_refusal_path
                 .unwrap(),
             CelValue::Bool(true)
         );
-        assert_eq!(cel_ok, expected_refusal.is_none(), "CEL mismatch on {label}");
+        assert_eq!(
+            cel_ok,
+            expected_refusal.is_none(),
+            "CEL mismatch on {label}"
+        );
 
         // Rung 2 (Dynamic) over plain protobuf wire bytes.
         let wire = full.to_wire_with_scheme(&ExactScheme, &pool, desc).unwrap();

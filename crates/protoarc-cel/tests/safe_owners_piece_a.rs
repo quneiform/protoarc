@@ -35,7 +35,7 @@ use protoarc_tree::{
     FieldValue, MemStore, NodeRef, ProtoArc, ProtoNode, RedactionMode, Scalar, Sha256Alg,
 };
 use protoarc_wire::{
-    CanonicalFieldPath, CanonicalSubscript, ExactScheme, ProtoArcWireExt, ProjectedBundle,
+    CanonicalFieldPath, CanonicalSubscript, ExactScheme, ProjectedBundle, ProtoArcWireExt,
     format_named_field_path, parse_named_field_path, project_root_for_paths,
 };
 
@@ -219,8 +219,8 @@ impl<'a> JsonParser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .unwrap();
+                            let hex =
+                                std::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).unwrap();
                             self.pos += 4;
                             let code = u32::from_str_radix(hex, 16).unwrap();
                             out.push(char::from_u32(code).unwrap());
@@ -416,8 +416,7 @@ const WORD_LENGTH: &str = "a proven word is 32 bytes";
 const ADDRESS_HIGH_BYTES: &str = "an address word's high 12 bytes are not zero";
 const COUNT_HIGH_BYTES: &str = "a count's word is above 2^64 - 1";
 const TOO_FEW_SLOTS: &str = "the safe_owners slot rule takes the singleton, ownerCount, threshold and the owners list's entries";
-const NOT_SINGLETON: &str =
-    "the safe_owners slot rule takes the proxy's singleton, slot 0, first";
+const NOT_SINGLETON: &str = "the safe_owners slot rule takes the proxy's singleton, slot 0, first";
 const NO_SINGLETON: &str = "slot 0 is zero: the account is not a Safe proxy that was set up";
 const ANOTHER_SINGLETON: &str = "the proxy's singleton is not one this slot rule is declared for: the address in slot 0 is not in the rule's declaration";
 const NOT_OWNER_COUNT: &str = "the safe_owners slot rule takes ownerCount, slot 3, second";
@@ -466,9 +465,13 @@ fn refuse(named_path: String, reason: impl Into<String>) -> SafeRefusal {
     }
 }
 
-fn eval_safe_rule<'a>(slots: &[(&'a [u8], &'a [u8])], singletons: &[&'a [u8]]) -> Result<SafeOutput, SafeRefusal> {
+fn eval_safe_rule<'a>(
+    slots: &[(&'a [u8], &'a [u8])],
+    singletons: &[&'a [u8]],
+) -> Result<SafeOutput, SafeRefusal> {
     let word = |j: usize| -> Result<[u8; 32], SafeRefusal> {
-        <[u8; 32]>::try_from(slots[j].1).map_err(|_| refuse(format!("slots[{j}].word"), WORD_LENGTH))
+        <[u8; 32]>::try_from(slots[j].1)
+            .map_err(|_| refuse(format!("slots[{j}].word"), WORD_LENGTH))
     };
     let address = |j: usize| -> Result<[u8; 20], SafeRefusal> {
         let w = word(j)?;
@@ -534,7 +537,11 @@ fn eval_safe_rule<'a>(slots: &[(&'a [u8], &'a [u8])], singletons: &[&'a [u8]]) -
         if slots[j].0 != owners_entry(&holder) {
             return Err(refuse(
                 format!("slots[{j}].key"),
-                if i == 0 { NOT_THE_SENTINEL } else { BROKEN_LINK },
+                if i == 0 {
+                    NOT_THE_SENTINEL
+                } else {
+                    BROKEN_LINK
+                },
             ));
         }
         let next = address(j)?;
@@ -566,7 +573,8 @@ fn run_dynamic_rung(
     input_wire: &[u8],
 ) -> Result<Vec<u8>, (String, CanonicalFieldPath)> {
     let in_desc = pool.message(in_idx);
-    let dyn_in = DynamicMessage::decode(Arc::clone(pool), in_idx, input_wire).expect("decode dynamic");
+    let dyn_in =
+        DynamicMessage::decode(Arc::clone(pool), in_idx, input_wire).expect("decode dynamic");
 
     let mut slots_owned: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     if let ValueRef::List(list) = dyn_in.get(in_desc.field(1).unwrap()) {
@@ -722,7 +730,9 @@ fn piece_a_all_32_safe_owner_cases_match_across_rungs() {
     assert_eq!(cases.len(), 32, "expected all 32 Piece A cases");
 
     let pool = safe_owners_pool();
-    let in_idx = pool.message_index("example.safe.v1.SafeOwnersInput").unwrap();
+    let in_idx = pool
+        .message_index("example.safe.v1.SafeOwnersInput")
+        .unwrap();
     let out_idx = pool.message_index("example.safe.v1.SafeOwners").unwrap();
     let in_desc = pool.message(in_idx);
     let out_desc = pool.message(out_idx);
@@ -754,9 +764,8 @@ fn piece_a_all_32_safe_owner_cases_match_across_rungs() {
         let input_wire = hex_decode(obj["input_wire_hex"].as_str());
 
         // Decode into ProtoArc (PlainHash mode) for Generic, Typed/ProtoArc, and Host-Projected rungs.
-        let full_arc =
-            ProtoArc::from_wire(&pool, in_desc, &input_wire, RedactionMode::PlainHash)
-                .unwrap_or_else(|e| panic!("case {name}: from_wire failed: {e}"));
+        let full_arc = ProtoArc::from_wire(&pool, in_desc, &input_wire, RedactionMode::PlainHash)
+            .unwrap_or_else(|e| panic!("case {name}: from_wire failed: {e}"));
         let full_root = full_arc.root_hash(&alg).unwrap();
 
         // Rung 1 (Generic CEL) layout check.
@@ -803,7 +812,10 @@ fn piece_a_all_32_safe_owner_cases_match_across_rungs() {
         let proj_res = run_protoarc_rung(&pool, in_desc, out_desc, &guest_arc);
 
         // Assert Typed == Projected bit-for-bit (both output wire + TreeHash and refusal path).
-        assert_eq!(typed_res, proj_res, "case {name}: Typed vs Projected mismatch");
+        assert_eq!(
+            typed_res, proj_res,
+            "case {name}: Typed vs Projected mismatch"
+        );
 
         if let Some(exp_wire_hex) = obj.get("output_wire_hex") {
             let exp_wire = hex_decode(exp_wire_hex.as_str());
@@ -841,14 +853,23 @@ fn piece_a_all_32_safe_owner_cases_match_across_rungs() {
                 })
                 .collect();
 
-            let (dyn_reason, dyn_path) = dyn_res
-                .expect_err(&format!("case {name}: Dynamic unexpectedly accepted"));
-            let (typed_reason, typed_path) = typed_res
-                .expect_err(&format!("case {name}: Typed unexpectedly accepted"));
+            let (dyn_reason, dyn_path) =
+                dyn_res.expect_err(&format!("case {name}: Dynamic unexpectedly accepted"));
+            let (typed_reason, typed_path) =
+                typed_res.expect_err(&format!("case {name}: Typed unexpectedly accepted"));
 
-            assert_eq!(dyn_reason, exp_reason, "case {name}: Dynamic reason mismatch");
-            assert_eq!(typed_reason, exp_reason, "case {name}: Typed reason mismatch");
-            assert_eq!(dyn_path, typed_path, "case {name}: Dynamic vs Typed path mismatch");
+            assert_eq!(
+                dyn_reason, exp_reason,
+                "case {name}: Dynamic reason mismatch"
+            );
+            assert_eq!(
+                typed_reason, exp_reason,
+                "case {name}: Typed reason mismatch"
+            );
+            assert_eq!(
+                dyn_path, typed_path,
+                "case {name}: Dynamic vs Typed path mismatch"
+            );
             assert_eq!(
                 canonical_to_numbered_pairs(&dyn_path),
                 exp_numbered,
@@ -863,7 +884,10 @@ fn piece_a_all_32_safe_owner_cases_match_across_rungs() {
             // Where Generic applies (too few slots or wrong fixed key at slots 0..=2), assert it
             // catches the refusal too.
             if exp_reason == TOO_FEW_SLOTS
-                || matches!(exp_path_named, "slots[0].key" | "slots[1].key" | "slots[2].key")
+                || matches!(
+                    exp_path_named,
+                    "slots[0].key" | "slots[1].key" | "slots[2].key"
+                )
             {
                 assert!(
                     !generic_layout_ok,

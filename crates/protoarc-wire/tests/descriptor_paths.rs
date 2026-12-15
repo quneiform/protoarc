@@ -1161,7 +1161,9 @@ fn implicit_default_into_a_real_oneof_arm_selects_it_and_clears_the_sibling() {
         assert!(!m.has(doc.field(1).unwrap()));
         assert!(m.has(doc.field(2).unwrap()));
         assert_eq!(m.encode_to_vec(), vec![0x12, 0x00]);
-        CanonicalScheme.check(&pool, doc, &m.encode_to_vec()).unwrap();
+        CanonicalScheme
+            .check(&pool, doc, &m.encode_to_vec())
+            .unwrap();
 
         // 2. Empty doc then `b.val = 0`: selects `b = {}`.
         let mut e = new_msg(&pool, &doc_name);

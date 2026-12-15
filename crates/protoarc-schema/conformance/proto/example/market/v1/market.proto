@@ -1,0 +1,17 @@
+edition = "2023";
+
+package example.market.v1;
+
+import "example/market/v1/mast.proto";
+import "example/market/v1/pool.proto";
+import "example/market/v1/reference.proto";
+
+option features.field_presence = IMPLICIT;
+
+// What the market held at one block: integers only.
+message Market {
+  uint64 block = 1;
+  repeated Reference references = 2;
+  repeated Pool pools = 3;
+  repeated Mast masts = 4;
+}

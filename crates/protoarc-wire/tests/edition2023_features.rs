@@ -6,17 +6,13 @@
 use std::sync::Arc;
 
 use buffa::editions::FieldPresence as ResolvedFieldPresence;
-use buffa_descriptor::generated::descriptor::feature_set::{
-    FieldPresence, RepeatedFieldEncoding,
-};
+use buffa_descriptor::generated::descriptor::feature_set::{FieldPresence, RepeatedFieldEncoding};
 use buffa_descriptor::generated::descriptor::field_descriptor_proto::{Label, Type as FType};
 use buffa_descriptor::generated::descriptor::{
     DescriptorProto, Edition, FeatureSet, FieldDescriptorProto, FieldOptions, FileDescriptorProto,
     FileDescriptorSet, FileOptions,
 };
-use buffa_descriptor::{
-    DescriptorPool, DynamicMessage, ReflectMessageMut, Value as ReflectValue,
-};
+use buffa_descriptor::{DescriptorPool, DynamicMessage, ReflectMessageMut, Value as ReflectValue};
 use protoarc_wire::descriptor_path::field_supports_presence;
 use protoarc_wire::scheme::{
     EncodingScheme, ImplementationScheme, PackageSemVer, PackageVersionRange,
@@ -149,7 +145,9 @@ fn edition_2023_repeated_int32_defaults_packed_and_respects_expanded_override() 
 #[test]
 fn edition_2023_field_presence_resolves_file_implicit_and_field_explicit() {
     let pool = DescriptorPool::new(edition2023_fds()).expect("pool");
-    let desc = pool.message_by_name("ed2023.Sample").expect("ed2023.Sample");
+    let desc = pool
+        .message_by_name("ed2023.Sample")
+        .expect("ed2023.Sample");
 
     let implicit_fd = desc.field(3).expect("implicit_scalar");
     let explicit_fd = desc.field(4).expect("explicit_scalar");

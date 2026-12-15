@@ -213,7 +213,8 @@ fn protoarc_cel_parity_extensions_and_cache() {
     let buffa_val = CelValue::Message(Box::new(BuffaMessageValue::new(dyn_msg)));
     let buffa_empty = CelValue::Message(Box::new(BuffaMessageValue::new(empty_dyn)));
     let arc_msg = ProtoArcMessageValue::new(arc.clone(), Arc::clone(&pool), od_idx);
-    let arc_empty = ProtoArcMessageValue::new(empty_arc, Arc::clone(&pool), od_idx).into_cel_value();
+    let arc_empty =
+        ProtoArcMessageValue::new(empty_arc, Arc::clone(&pool), od_idx).into_cel_value();
     assert_eq!(
         prog.eval(&[("o", buffa_val), ("e", buffa_empty)]).unwrap(),
         CelValue::Bool(true)
@@ -347,7 +348,8 @@ fn protoarc_cel_handles_plain_hash_stubs_and_cold_repeated_collections() {
         .into_arc();
 
     let order_ty = cel_core::proto_message_to_cel_type("acme.Order");
-    let ph_val = ProtoArcMessageValue::new(ph_arc.clone(), Arc::clone(&pool), od_idx).into_cel_value();
+    let ph_val =
+        ProtoArcMessageValue::new(ph_arc.clone(), Arc::clone(&pool), od_idx).into_cel_value();
 
     let has_count =
         CelProgram::compile_source("has(o.count)", &[("o", order_ty.clone())], &pool).unwrap();
@@ -446,11 +448,7 @@ fn protoarc_cel_strict_stubs_and_fallible_tree_hash() {
         FieldValue::ColdRepeated(ColdCollection::single(TreeHash::sha256([9u8; 32]), 3)),
     );
     let strict_val = ProtoArcMessageValue::from_node(
-        Arc::new(ProtoNode::new(
-            RedactionMode::PlainHash,
-            fields,
-            Vec::new(),
-        )),
+        Arc::new(ProtoNode::new(RedactionMode::PlainHash, fields, Vec::new())),
         Arc::clone(&pool),
         od_idx,
     )

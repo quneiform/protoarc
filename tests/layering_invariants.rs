@@ -11,7 +11,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const EXCLUDED_DIRS: &[&str] = &[".git", ".test", "target", "node_modules", "dist", "gen", ".beads"];
+const EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    ".test",
+    "target",
+    "node_modules",
+    "dist",
+    "gen",
+    ".beads",
+];
 const FORBIDDEN_CRATE_PREFIXES: &[&str] = &["qune-", "qune_", "qm-", "qm_", "qn-", "qn_"];
 const FORBIDDEN_QRATE_PREFIXES: &[&str] = &["qune", "qm", "q.", "qn."];
 
@@ -36,7 +44,9 @@ fn walk_manifests(dir: &Path, filename: &str, out: &mut Vec<PathBuf>) {
 
 fn check_cargo_manifest(repo_root: &Path, manifest_path: &Path, violations: &mut Vec<String>) {
     let text = fs::read_to_string(manifest_path).unwrap_or_default();
-    let rel = manifest_path.strip_prefix(repo_root).unwrap_or(manifest_path);
+    let rel = manifest_path
+        .strip_prefix(repo_root)
+        .unwrap_or(manifest_path);
     let mut in_dep_section = false;
     for (idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -112,7 +122,9 @@ fn check_cargo_manifest(repo_root: &Path, manifest_path: &Path, violations: &mut
 
 fn check_qrate_manifest(repo_root: &Path, manifest_path: &Path, violations: &mut Vec<String>) {
     let text = fs::read_to_string(manifest_path).unwrap_or_default();
-    let rel = manifest_path.strip_prefix(repo_root).unwrap_or(manifest_path);
+    let rel = manifest_path
+        .strip_prefix(repo_root)
+        .unwrap_or(manifest_path);
     let mut providers = Vec::new();
     let mut in_build = false;
     for raw_line in text.lines() {
@@ -156,7 +168,7 @@ fn check_qrate_manifest(repo_root: &Path, manifest_path: &Path, violations: &mut
 }
 
 fn extract_quoted_field(s: &str, field: &str) -> Option<String> {
-    let needle = format!("{field}");
+    let needle = field.to_string();
     let mut rest = s;
     while let Some(pos) = rest.find(&needle) {
         let before_ok = pos == 0

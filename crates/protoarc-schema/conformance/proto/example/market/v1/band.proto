@@ -1,0 +1,11 @@
+edition = "2023";
+
+package example.market.v1;
+
+option features.field_presence = IMPLICIT;
+
+// The band a MAST's price is held within, in basis points of its NAV.
+message Band {
+  int64 lower_bps = 1;
+  int64 upper_bps = 2;
+}

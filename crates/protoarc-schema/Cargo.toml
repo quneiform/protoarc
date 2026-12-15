@@ -1,0 +1,21 @@
+[package]
+name = "protoarc-schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Runtime for #[derive(Schema)]: descriptors, wire codec, typed field paths and schema identity"
+
+[lib]
+doctest = true
+
+[dependencies]
+buffa.workspace = true
+buffa-descriptor.workspace = true
+protoarc-derive = { path = "../protoarc-derive" }
+protoarc-rule.workspace = true
+protoarc-tree.workspace = true
+protoarc-wire.workspace = true
+sha2 = "0.11"
+thiserror.workspace = true

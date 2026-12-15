@@ -1,0 +1,12 @@
+edition = "2023";
+
+package example.market.v1;
+
+option features.field_presence = IMPLICIT;
+
+// A reference price for an asset, from outside the pools.
+message Reference {
+  string asset = 1;
+  // Parts per billion of the quote unit.
+  uint64 price_ppb = 2;
+}

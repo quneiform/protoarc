@@ -1,0 +1,19 @@
+edition = "2023";
+
+package example.shapes.v1;
+
+option features.field_presence = IMPLICIT;
+
+// Every supported scalar, with implicit presence.
+// Fields 6 and 7 are declared out of tag order: encoding is in tag order regardless.
+message Scalars {
+  // An unsigned 32-bit count.
+  uint32 count = 1;
+  uint64 total = 2;
+  // May be negative: a negative int32 takes 10 bytes on the wire.
+  int32 offset = 3;
+  int64 balance = 4;
+  bool active = 5;
+  bytes payload = 7;
+  string label = 6;
+}

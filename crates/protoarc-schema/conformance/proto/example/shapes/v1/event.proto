@@ -1,0 +1,29 @@
+edition = "2023";
+
+package example.shapes.v1;
+
+import "example/shapes/v1/inner.proto";
+
+option features.field_presence = IMPLICIT;
+
+// A Rust enum with data variants: one oneof, one nested message per variant.
+message Event {
+  // Tokens moved from one side to the other.
+  message Swap {
+    uint64 amount_in = 1;
+    uint64 amount_out = 2;
+  }
+  message Mint {
+    // Who received it.
+    Inner to = 1;
+    repeated uint64 amounts = 2;
+  }
+  // No data: an empty message.
+  message Halt {
+  }
+  oneof kind {
+    Swap swap = 1;
+    Mint mint = 2;
+    Halt halt = 3;
+  }
+}

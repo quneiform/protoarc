@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use buffa::Message as _;
+use buffa_descriptor::DescriptorPool;
 use buffa_descriptor::generated::descriptor::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
     field_descriptor_proto,
 };
-use buffa_descriptor::DescriptorPool;
 use protoarc::{
     ArcError, EditOp, FieldDiff, FieldEdit, FieldKind, FieldKindTable, FieldPath, FieldValue,
     HashAlgorithm, MapKey, NodeRef, PathStep, ProofValue, ProtoArc, ProtoArcWireExt, ProtoNode,

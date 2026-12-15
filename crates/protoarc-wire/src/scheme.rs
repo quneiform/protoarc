@@ -646,7 +646,12 @@ fn check_wire_no_implicit_defaults(
                         let epayload = read_wire_payload(ewt, &mut entry_cursor)
                             .map_err(|e| SchemeError::MalformedWire(e.to_string()))?;
                         if enum_num == 2 && ewt == WireType::LengthDelimited {
-                            check_wire_no_implicit_defaults(pool, sub_desc, epayload, record_offset)?;
+                            check_wire_no_implicit_defaults(
+                                pool,
+                                sub_desc,
+                                epayload,
+                                record_offset,
+                            )?;
                         }
                     }
                 }
@@ -730,7 +735,10 @@ fn encode_dynamic_deterministic(
     Ok(out)
 }
 
-fn encode_buffa_unknown_field(uf: &BuffaUnknownField, out: &mut Vec<u8>) -> Result<(), SchemeError> {
+fn encode_buffa_unknown_field(
+    uf: &BuffaUnknownField,
+    out: &mut Vec<u8>,
+) -> Result<(), SchemeError> {
     match &uf.data {
         UnknownFieldData::Varint(v) => {
             encode_tag(uf.number, WireType::Varint, out);
@@ -1265,9 +1273,11 @@ fn encode_proto_singular(
         }
         (SingularKind::Message(_), FieldValue::Message(NodeRef::Cold(_)))
         | (SingularKind::Scalar(ScalarType::Bytes), FieldValue::ColdBytes(_))
-        | (SingularKind::Scalar(ScalarType::String), FieldValue::ColdString(_)) => Err(
-            SchemeError::Unsupported("cannot encode cold node or cold bytes without hydration".into()),
-        ),
+        | (SingularKind::Scalar(ScalarType::String), FieldValue::ColdString(_)) => {
+            Err(SchemeError::Unsupported(
+                "cannot encode cold node or cold bytes without hydration".into(),
+            ))
+        }
         (SingularKind::Scalar(ScalarType::String), FieldValue::String(s)) => {
             encode_tag(field_number, WireType::LengthDelimited, out);
             encode_varint(s.len() as u64, out);
@@ -1330,9 +1340,7 @@ fn write_scalar_payload(
         (SingularKind::Scalar(ScalarType::Int32), Scalar::Int32(v)) => {
             encode_varint(v as i64 as u64, out)
         }
-        (SingularKind::Scalar(ScalarType::Int64), Scalar::Int64(v)) => {
-            encode_varint(v as u64, out)
-        }
+        (SingularKind::Scalar(ScalarType::Int64), Scalar::Int64(v)) => encode_varint(v as u64, out),
         (SingularKind::Scalar(ScalarType::Uint32), Scalar::Uint32(v)) => {
             encode_varint(u64::from(v), out)
         }

@@ -15,9 +15,7 @@ use protoarc_tree::{
 };
 use protoarc_wire::BuffaTree;
 
-use common::{
-    TypedSnapshot, buffa_snapshot_schema, prost_snapshot_descriptor, sample_snapshot,
-};
+use common::{TypedSnapshot, buffa_snapshot_schema, prost_snapshot_descriptor, sample_snapshot};
 
 // ── Allocation tracking global allocator ─────────────────────────────────────
 

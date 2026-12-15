@@ -34,20 +34,12 @@ pub fn field_kinds(
         for field in message.fields() {
             let number = field.number();
             let kind = match field.kind() {
-                DescFieldKind::Map { value, .. } => FieldKind::Map(value_kind(
-                    pool,
-                    &mut table,
-                    &mut ids,
-                    &mut pending,
-                    value,
-                )),
-                DescFieldKind::List(elem) => FieldKind::List(value_kind(
-                    pool,
-                    &mut table,
-                    &mut ids,
-                    &mut pending,
-                    elem,
-                )),
+                DescFieldKind::Map { value, .. } => {
+                    FieldKind::Map(value_kind(pool, &mut table, &mut ids, &mut pending, value))
+                }
+                DescFieldKind::List(elem) => {
+                    FieldKind::List(value_kind(pool, &mut table, &mut ids, &mut pending, elem))
+                }
                 DescFieldKind::Singular(sk) => {
                     let value = value_kind(pool, &mut table, &mut ids, &mut pending, sk);
                     match field

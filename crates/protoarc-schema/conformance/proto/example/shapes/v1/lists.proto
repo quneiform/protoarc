@@ -1,0 +1,19 @@
+edition = "2023";
+
+package example.shapes.v1;
+
+import "example/shapes/v1/color.proto";
+import "example/shapes/v1/inner.proto";
+
+option features.field_presence = IMPLICIT;
+
+// Repeated fields: numbers, bools and enums packed.
+message Lists {
+  repeated uint32 counts = 1;
+  repeated int64 balances = 2;
+  repeated bool flags = 3;
+  repeated string labels = 4;
+  repeated bytes payloads = 5;
+  repeated Inner inners = 6;
+  repeated Color colors = 7;
+}

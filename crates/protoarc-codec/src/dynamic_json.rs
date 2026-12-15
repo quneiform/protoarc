@@ -55,7 +55,10 @@ pub fn dynamic_protoarc_to_json_cached(
     cache.get_or_encode(hash, CodecId::Json, || dynamic_protoarc_to_json(arc))
 }
 
-fn parse_dynamic_value(s: &mut JsonScanner<'_>, mode: RedactionMode) -> Result<ProtoNode, CodecError> {
+fn parse_dynamic_value(
+    s: &mut JsonScanner<'_>,
+    mode: RedactionMode,
+) -> Result<ProtoNode, CodecError> {
     let mut fields = BTreeMap::new();
     match s.peek() {
         Some(b'n') => {
@@ -174,7 +177,11 @@ fn write_dynamic_value(out: &mut BytesMut, node: &ProtoNode) -> Result<(), Codec
                 }
                 match el {
                     FieldValue::Message(NodeRef::Hot(child)) => write_dynamic_value(out, child)?,
-                    _ => return Err(CodecError::Unsupported("non-hot dynamic list element".into())),
+                    _ => {
+                        return Err(CodecError::Unsupported(
+                            "non-hot dynamic list element".into(),
+                        ));
+                    }
                 }
             }
         }
@@ -190,7 +197,11 @@ fn write_dynamic_value(out: &mut BytesMut, node: &ProtoNode) -> Result<(), Codec
                 }
                 match mk {
                     MapKey::String(k) => write_json_str(out, k),
-                    _ => return Err(CodecError::Unsupported("non-string dynamic struct key".into())),
+                    _ => {
+                        return Err(CodecError::Unsupported(
+                            "non-string dynamic struct key".into(),
+                        ));
+                    }
                 }
                 out.put_u8(b':');
                 match mv {

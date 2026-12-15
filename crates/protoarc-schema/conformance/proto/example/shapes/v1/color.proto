@@ -1,0 +1,15 @@
+edition = "2023";
+
+package example.shapes.v1;
+
+option features.field_presence = IMPLICIT;
+
+// A proto enum from a Rust enum of unit variants.
+enum Color {
+  // Unset.
+  COLOR_UNSPECIFIED = 0;
+  COLOR_RED = 1;
+  // Blue, numbered out of order.
+  COLOR_BLUE = 5;
+  COLOR_DEEP_GREEN = 2;
+}

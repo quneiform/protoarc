@@ -541,7 +541,10 @@ fn vectors_v1_through_v6_canonical_and_exact() {
     ExactScheme.check(&pool, posit_desc, &v1).unwrap();
     CanonicalScheme.check(&pool, posit_desc, &v1).unwrap();
     let msg_v1 = DynamicMessage::decode(Arc::clone(&pool), posit_idx, v1.as_slice()).unwrap();
-    assert_eq!(CanonicalScheme.encode(&pool, posit_desc, &msg_v1).unwrap(), v1);
+    assert_eq!(
+        CanonicalScheme.encode(&pool, posit_desc, &msg_v1).unwrap(),
+        v1
+    );
 
     // V2: reordered fields -> Exact passes, Canonical rejects (rule 1), re-encoding produces V1.
     ExactScheme.check(&pool, posit_desc, &v2).unwrap();
@@ -551,7 +554,10 @@ fn vectors_v1_through_v6_canonical_and_exact() {
         "expected rule 1 for V2, got {err_v2:?}"
     );
     let msg_v2 = DynamicMessage::decode(Arc::clone(&pool), posit_idx, v2.as_slice()).unwrap();
-    assert_eq!(CanonicalScheme.encode(&pool, posit_desc, &msg_v2).unwrap(), v1);
+    assert_eq!(
+        CanonicalScheme.encode(&pool, posit_desc, &msg_v2).unwrap(),
+        v1
+    );
 
     // V3: padded varint `90 00` -> Exact passes, Canonical rejects (rule 2), re-encoding produces V1.
     ExactScheme.check(&pool, posit_desc, &v3).unwrap();
@@ -561,19 +567,28 @@ fn vectors_v1_through_v6_canonical_and_exact() {
         "expected rule 2 for V3, got {err_v3:?}"
     );
     let msg_v3 = DynamicMessage::decode(Arc::clone(&pool), posit_idx, v3.as_slice()).unwrap();
-    assert_eq!(CanonicalScheme.encode(&pool, posit_desc, &msg_v3).unwrap(), v1);
+    assert_eq!(
+        CanonicalScheme.encode(&pool, posit_desc, &msg_v3).unwrap(),
+        v1
+    );
 
     // V4: map order -> canonical passes, reversed keys rejected (rule 5), re-encoding produces V4 canonical.
     ExactScheme.check(&pool, checked_desc, &v4_canon).unwrap();
-    CanonicalScheme.check(&pool, checked_desc, &v4_canon).unwrap();
+    CanonicalScheme
+        .check(&pool, checked_desc, &v4_canon)
+        .unwrap();
     let msg_v4_c =
         DynamicMessage::decode(Arc::clone(&pool), checked_idx, v4_canon.as_slice()).unwrap();
     assert_eq!(
-        CanonicalScheme.encode(&pool, checked_desc, &msg_v4_c).unwrap(),
+        CanonicalScheme
+            .encode(&pool, checked_desc, &msg_v4_c)
+            .unwrap(),
         v4_canon
     );
 
-    ExactScheme.check(&pool, checked_desc, &v4_noncanon).unwrap();
+    ExactScheme
+        .check(&pool, checked_desc, &v4_noncanon)
+        .unwrap();
     let err_v4 = CanonicalScheme
         .check(&pool, checked_desc, &v4_noncanon)
         .unwrap_err();
@@ -584,7 +599,9 @@ fn vectors_v1_through_v6_canonical_and_exact() {
     let msg_v4_nc =
         DynamicMessage::decode(Arc::clone(&pool), checked_idx, v4_noncanon.as_slice()).unwrap();
     assert_eq!(
-        CanonicalScheme.encode(&pool, checked_desc, &msg_v4_nc).unwrap(),
+        CanonicalScheme
+            .encode(&pool, checked_desc, &msg_v4_nc)
+            .unwrap(),
         v4_canon
     );
 
@@ -603,7 +620,10 @@ fn vectors_v1_through_v6_canonical_and_exact() {
         "expected rule 1 for V6, got {err_v6:?}"
     );
     let msg_v6 = DynamicMessage::decode(Arc::clone(&pool), posit_idx, v6.as_slice()).unwrap();
-    assert_eq!(CanonicalScheme.encode(&pool, posit_desc, &msg_v6).unwrap(), v1);
+    assert_eq!(
+        CanonicalScheme.encode(&pool, posit_desc, &msg_v6).unwrap(),
+        v1
+    );
 
     // ProtoArc::from_wire_with_scheme integration on V1 vs V2/V5.
     let arc_v1 = ProtoArc::from_wire_with_scheme(
@@ -836,7 +856,9 @@ fn canonical_rule_4_explicit_vs_implicit_presence_and_empty_submessage() {
     ));
 
     // Proto3 `optional int32 opt_int = 9` has explicit presence: `48 00` IS canonical.
-    CanonicalScheme.check(&pool, p3_desc, &[0x48, 0x00]).unwrap();
+    CanonicalScheme
+        .check(&pool, p3_desc, &[0x48, 0x00])
+        .unwrap();
     let mut p3_opt = DynamicMessage::new(Arc::clone(&pool), p3_idx);
     set_by_name(&mut p3_opt, "opt_int", Value::I32(0));
     assert_eq!(
@@ -845,7 +867,9 @@ fn canonical_rule_4_explicit_vs_implicit_presence_and_empty_submessage() {
     );
 
     // Edition 2023 scalar `major = 0` has explicit presence: `08 00` IS canonical.
-    CanonicalScheme.check(&pool, ed_desc, &[0x08, 0x00]).unwrap();
+    CanonicalScheme
+        .check(&pool, ed_desc, &[0x08, 0x00])
+        .unwrap();
     let mut ed_zero = DynamicMessage::new(Arc::clone(&pool), ed_idx);
     set_by_name(&mut ed_zero, "major", Value::I32(0));
     assert_eq!(
@@ -854,7 +878,9 @@ fn canonical_rule_4_explicit_vs_implicit_presence_and_empty_submessage() {
     );
 
     // Empty set sub-message `sub = {}` (field 6) is written as tag + 0 length (`32 00`).
-    CanonicalScheme.check(&pool, p3_desc, &[0x32, 0x00]).unwrap();
+    CanonicalScheme
+        .check(&pool, p3_desc, &[0x32, 0x00])
+        .unwrap();
     let mut with_empty_sub = DynamicMessage::new(Arc::clone(&pool), p3_idx);
     set_by_name(
         &mut with_empty_sub,
@@ -958,7 +984,11 @@ fn canonical_rule_6_oneof_rule_7_utf8_rule_8_opaque_bytes() {
         "type_url",
         Value::String("type.googleapis.com/qune.core.Posit".into()),
     );
-    set_by_name(&mut any_msg, "value", Value::Bytes(non_canonical_inner.clone()));
+    set_by_name(
+        &mut any_msg,
+        "value",
+        Value::Bytes(non_canonical_inner.clone()),
+    );
 
     let mut outer = DynamicMessage::new(Arc::clone(&pool), idx);
     set_by_name(&mut outer, "any_val", Value::Message(any_msg));
@@ -1013,7 +1043,10 @@ fn cosmos_adr027_scheme_rules_and_rejects_maps() {
 
     let adr_bytes = CosmosAdr027Scheme.encode(&pool, desc, &msg).unwrap();
     CosmosAdr027Scheme.check(&pool, desc, &adr_bytes).unwrap();
-    assert_eq!(adr_bytes, CanonicalScheme.encode(&pool, desc, &msg).unwrap());
+    assert_eq!(
+        adr_bytes,
+        CanonicalScheme.encode(&pool, desc, &msg).unwrap()
+    );
 
     // Implicit default `a = 0` on wire is rejected.
     assert!(matches!(

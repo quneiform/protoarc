@@ -1,0 +1,16 @@
+edition = "2023";
+
+package example.market.v1;
+
+import "example/market/v1/band.proto";
+
+option features.field_presence = IMPLICIT;
+
+// One MAST at a block.
+message Mast {
+  string symbol = 1;
+  uint64 nav_ppb = 2;
+  // Price less NAV, in basis points of NAV; negative below.
+  int64 deviation_bps = 3;
+  Band band = 4;
+}

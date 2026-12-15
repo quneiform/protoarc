@@ -150,8 +150,7 @@ fn bench_case(pool: &Arc<DescriptorPool>, shape: BenchShape, size: &str) {
         let mut ok = 0usize;
         for d in &diffs {
             let forked = arc_base.fork(d).unwrap();
-            let v =
-                ProtoArcMessageValue::new(forked, Arc::clone(pool), msg_idx).into_cel_value();
+            let v = ProtoArcMessageValue::new(forked, Arc::clone(pool), msg_idx).into_cel_value();
             if prog.eval(&[("state", v)]).unwrap() == CelValue::Bool(true) {
                 ok += 1;
             }
@@ -170,8 +169,7 @@ fn bench_case(pool: &Arc<DescriptorPool>, shape: BenchShape, size: &str) {
         for d in &diffs {
             let forked = arc_base.fork(d).unwrap();
             let h = forked.tree_hash();
-            let v =
-                ProtoArcMessageValue::new(forked, Arc::clone(pool), msg_idx).into_cel_value();
+            let v = ProtoArcMessageValue::new(forked, Arc::clone(pool), msg_idx).into_cel_value();
             if prog.eval_cached(h, 1, &[("state", v)], &cache).unwrap() == CelValue::Bool(true) {
                 ok += 1;
             }

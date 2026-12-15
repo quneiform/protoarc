@@ -572,9 +572,7 @@ pub fn parse_field_path<'a>(
         let desc = cur
             .take()
             .ok_or_else(|| bad("a step follows a field that is not a message"))?;
-        let fd = u32::try_from(field_number)
-            .ok()
-            .and_then(|n| desc.field(n));
+        let fd = u32::try_from(field_number).ok().and_then(|n| desc.field(n));
         let subscript = match rest.strip_prefix('[') {
             None => None,
             Some(after) => {
@@ -591,11 +589,17 @@ pub fn parse_field_path<'a>(
         // Descend for the next step; resolution below reports a bad step precisely.
         if let Some(fd) = fd {
             cur = match (&subscript, fd.kind()) {
-                (Some(_), FieldKind::Map { value: SingularKind::Message(idx), .. }) => {
+                (
+                    Some(_),
+                    FieldKind::Map {
+                        value: SingularKind::Message(idx),
+                        ..
+                    },
+                ) => Some(pool.message(idx)),
+                (Some(_), FieldKind::List(SingularKind::Message(idx)))
+                | (None, FieldKind::Singular(SingularKind::Message(idx))) => {
                     Some(pool.message(idx))
                 }
-                (Some(_), FieldKind::List(SingularKind::Message(idx)))
-                | (None, FieldKind::Singular(SingularKind::Message(idx))) => Some(pool.message(idx)),
                 _ => None,
             };
         }
@@ -793,7 +797,10 @@ fn closing_bracket(s: &str) -> Option<usize> {
 }
 
 /// One subscript token. `key_kind` is the map key kind when the field is a map.
-fn parse_subscript(token: &str, key_kind: Option<ScalarType>) -> Result<StructuralSubscript, String> {
+fn parse_subscript(
+    token: &str,
+    key_kind: Option<ScalarType>,
+) -> Result<StructuralSubscript, String> {
     if token == "*" {
         return Ok(StructuralSubscript::Wildcard);
     }
@@ -1535,12 +1542,12 @@ fn map_key_matches_scalar(key: &MapKey, scalar: ScalarType) -> bool {
 
 fn value_matches_field(pool: &DescriptorPool, val: &BuffaValue, fd: &FieldDescriptor) -> bool {
     match (val, fd.kind()) {
-        (BuffaValue::List(items), FieldKind::List(elem)) => {
-            items.iter().all(|item| value_matches_singular(pool, item, elem))
-        }
-        (BuffaValue::Map(entries), FieldKind::Map { key, value }) => entries.iter().all(|(k, v)| {
-            map_key_matches_scalar(k, key) && value_matches_singular(pool, v, value)
-        }),
+        (BuffaValue::List(items), FieldKind::List(elem)) => items
+            .iter()
+            .all(|item| value_matches_singular(pool, item, elem)),
+        (BuffaValue::Map(entries), FieldKind::Map { key, value }) => entries
+            .iter()
+            .all(|(k, v)| map_key_matches_scalar(k, key) && value_matches_singular(pool, v, value)),
         (v, FieldKind::Singular(sk)) => value_matches_singular(pool, v, sk),
         _ => false,
     }
@@ -1591,7 +1598,8 @@ pub fn read_at_path(
                     Err(inexact(step.field_number, s))
                 }
                 None => {
-                    let is_container = matches!(fd.kind(), FieldKind::List(_) | FieldKind::Map { .. });
+                    let is_container =
+                        matches!(fd.kind(), FieldKind::List(_) | FieldKind::Map { .. });
                     if (field_supports_presence(fd) || is_container)
                         && !dynamic_has_field(cur_msg, fd)
                     {
@@ -1708,7 +1716,12 @@ pub fn read_for_expr(
                 (Some(CanonicalSubscript::Index(_)), _) => {
                     Err(PathError::InvalidArgument("expected repeated list".into()))
                 }
-                (Some(CanonicalSubscript::MapKey(k)), FieldKind::Map { value: val_kind, .. }) => {
+                (
+                    Some(CanonicalSubscript::MapKey(k)),
+                    FieldKind::Map {
+                        value: val_kind, ..
+                    },
+                ) => {
                     let cur_val = match cur_msg.field_by_number(fd.number()) {
                         Some(BuffaValue::Map(m)) => m.get(k.as_buffa()).cloned(),
                         _ => None,
@@ -1872,9 +1885,7 @@ fn ensure_field_slot(
         let fd = pool
             .message(msg.message_index())
             .field(field_number)
-            .ok_or_else(|| {
-                PathError::InvalidArgument(format!("unknown field #{field_number}"))
-            })?;
+            .ok_or_else(|| PathError::InvalidArgument(format!("unknown field #{field_number}")))?;
         let init = match fd.kind() {
             FieldKind::Singular(SingularKind::Message(sub_idx)) => {
                 BuffaValue::Message(DynamicMessage::new(Arc::clone(&pool), sub_idx))

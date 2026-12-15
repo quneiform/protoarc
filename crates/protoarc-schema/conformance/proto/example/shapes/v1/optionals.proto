@@ -1,0 +1,20 @@
+edition = "2023";
+
+package example.shapes.v1;
+
+import "example/shapes/v1/color.proto";
+import "example/shapes/v1/inner.proto";
+
+option features.field_presence = IMPLICIT;
+
+// Explicit presence: Option<T>.
+message Optionals {
+  uint32 count = 1 [features.field_presence = EXPLICIT];
+  int64 balance = 2 [features.field_presence = EXPLICIT];
+  bool active = 3 [features.field_presence = EXPLICIT];
+  string label = 4 [features.field_presence = EXPLICIT];
+  bytes payload = 5 [features.field_presence = EXPLICIT];
+  Color color = 6 [features.field_presence = EXPLICIT];
+  // An Option of a message is the message field's own presence: no feature.
+  Inner inner = 7;
+}

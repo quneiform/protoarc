@@ -439,15 +439,29 @@ fn one_pass_root_from_wire_matches_from_wire_across_all_edge_cases() {
 
     let decoded_big = from_wire(&pool, desc, &big_wire, RedactionMode::None).unwrap();
     let expected_roots = decoded_big.roots(&[&sha, &alt]).unwrap();
-    let one_pass_roots =
-        roots_from_wire(&pool, desc, &big_wire, &[&sha, &alt], &cfg, RedactionMode::None).unwrap();
+    let one_pass_roots = roots_from_wire(
+        &pool,
+        desc,
+        &big_wire,
+        &[&sha, &alt],
+        &cfg,
+        RedactionMode::None,
+    )
+    .unwrap();
     assert_eq!(one_pass_roots[0], expected_roots[&AlgorithmId::SHA256]);
     assert_eq!(one_pass_roots[1], expected_roots[&alt.algorithm_id()]);
 
     // Custom ChunkTreeConfig parity (small inline threshold 8)
     let small_cfg = ChunkTreeConfig::new(8, 4, 2).unwrap();
-    let r_small =
-        root_from_wire_with(&pool, desc, &big_wire, &sha, &small_cfg, RedactionMode::None).unwrap();
+    let r_small = root_from_wire_with(
+        &pool,
+        desc,
+        &big_wire,
+        &sha,
+        &small_cfg,
+        RedactionMode::None,
+    )
+    .unwrap();
     assert_ne!(r_small, one_pass_roots[0]);
 
     // root_from_wire_with_scheme matches CanonicalScheme check
@@ -801,7 +815,9 @@ fn bug7_implementation_scheme_rejects_implicit_defaults_and_matches_roundtrip() 
     )
     .unwrap();
     assert_eq!(
-        arc_nz.to_wire_with_scheme(&buffa_scheme, &pool, desc).unwrap(),
+        arc_nz
+            .to_wire_with_scheme(&buffa_scheme, &pool, desc)
+            .unwrap(),
         neg_zero_wire
     );
 
@@ -820,7 +836,9 @@ fn bug7_implementation_scheme_rejects_implicit_defaults_and_matches_roundtrip() 
         ProtoArc::from_wire_with_scheme(&buffa_scheme, &pool, desc, &encoded, RedactionMode::None)
             .unwrap();
     assert_eq!(
-        arc_enc.to_wire_with_scheme(&buffa_scheme, &pool, desc).unwrap(),
+        arc_enc
+            .to_wire_with_scheme(&buffa_scheme, &pool, desc)
+            .unwrap(),
         encoded
     );
 
@@ -1071,9 +1089,15 @@ fn from_wire_protonode_nodeview_matches_root_from_wire_with_custom_chunk_config(
     set_by_name(&mut msg_257, "text", Value::String(text_257));
     let wire_257 = msg_257.encode_to_vec();
 
-    let expected_257 =
-        root_from_wire_with(&pool, root_desc, &wire_257, &sha, &small_cfg, RedactionMode::None)
-            .unwrap();
+    let expected_257 = root_from_wire_with(
+        &pool,
+        root_desc,
+        &wire_257,
+        &sha,
+        &small_cfg,
+        RedactionMode::None,
+    )
+    .unwrap();
     let arc_257 = from_wire(&pool, root_desc, &wire_257, RedactionMode::None).unwrap();
 
     let h_before = hash_node_dyn(
@@ -1112,9 +1136,15 @@ fn from_wire_protonode_nodeview_matches_root_from_wire_with_custom_chunk_config(
     set_by_name(&mut msg_300, "text", Value::String(text_300.clone()));
     let wire_300 = msg_300.encode_to_vec();
 
-    let expected_300 =
-        root_from_wire_with(&pool, root_desc, &wire_300, &sha, &large_cfg, RedactionMode::None)
-            .unwrap();
+    let expected_300 = root_from_wire_with(
+        &pool,
+        root_desc,
+        &wire_300,
+        &sha,
+        &large_cfg,
+        RedactionMode::None,
+    )
+    .unwrap();
     let arc_300 = from_wire(&pool, root_desc, &wire_300, RedactionMode::None).unwrap();
     let _ = arc_300.tree_hash();
 
@@ -1286,8 +1316,16 @@ fn list_collections_from_exact_bytes_with_interleaved_unpacked_elements() {
     ] {
         // The canonical encoding: packed `varints`, then `items`, then `tick`.
         let mut canonical = DynamicMessage::new(Arc::clone(&pool), lists_idx);
-        set_by_name(&mut canonical, "varints", Value::List(list_values(&pool, 1, n)));
-        set_by_name(&mut canonical, "items", Value::List(list_values(&pool, 6, n)));
+        set_by_name(
+            &mut canonical,
+            "varints",
+            Value::List(list_values(&pool, 1, n)),
+        );
+        set_by_name(
+            &mut canonical,
+            "items",
+            Value::List(list_values(&pool, 6, n)),
+        );
         set_by_name(&mut canonical, "tick", Value::U32(9));
         let canonical_root =
             from_wire(&pool, desc, &canonical.encode_to_vec(), RedactionMode::None)

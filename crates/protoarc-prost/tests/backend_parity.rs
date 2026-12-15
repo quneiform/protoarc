@@ -13,9 +13,7 @@ use protoarc_tree::{
 };
 use protoarc_wire::BuffaTree;
 
-use common::{
-    TypedSnapshot, buffa_snapshot_schema, prost_snapshot_descriptor, sample_snapshot,
-};
+use common::{TypedSnapshot, buffa_snapshot_schema, prost_snapshot_descriptor, sample_snapshot};
 
 fn path_height() -> FieldPath {
     FieldPath::new(vec![PathStep::field(1), PathStep::field(2)])
@@ -352,8 +350,7 @@ mod lists {
             buffa_descriptor::DescriptorPool::new(BuffaFds::decode_from_slice(&fds).unwrap())
                 .unwrap(),
         );
-        let buffa_schema =
-            ProtoSchema::by_name(Arc::clone(&buffa_pool), "lists.Lists").unwrap();
+        let buffa_schema = ProtoSchema::by_name(Arc::clone(&buffa_pool), "lists.Lists").unwrap();
         let buffa_desc = buffa_schema.descriptor();
         let item_idx = buffa_pool.message_index("lists.Item").unwrap();
         let item_desc = buffa_pool.message(item_idx);
@@ -367,36 +364,34 @@ mod lists {
             let tree_desc = TreeDesc::sha256(mode, provisional_chunk_config());
             for n in [COLLECTION_THRESHOLD, COLLECTION_THRESHOLD + 1, 10_000] {
                 for name in LISTS {
-                    let values: Vec<buffa_descriptor::Value> =
-                        (0..n)
-                            .map(|i| match name {
-                                "varints" => buffa_descriptor::Value::I64(i as i64 * 7919 + 1),
-                                "fixeds" => buffa_descriptor::Value::U64(i as u64 * 31 + 1),
-                                "names" => buffa_descriptor::Value::String(format!("line {i}")),
-                                "blobs" => buffa_descriptor::Value::Bytes(
-                                    (i as u32 + 1).to_le_bytes().to_vec(),
-                                ),
-                                "big_blobs" => buffa_descriptor::Value::Bytes(vec![
-                                    (i % 251) as u8 + 1;
-                                    300
-                                ]),
-                                _ => {
-                                    let mut item = buffa_descriptor::DynamicMessage::new(
-                                        Arc::clone(&buffa_pool),
-                                        item_idx,
-                                    );
-                                    item.set(
-                                        item_desc.field_by_name("id").unwrap(),
-                                        buffa_descriptor::Value::U64(i as u64 + 1),
-                                    );
-                                    item.set(
-                                        item_desc.field_by_name("name").unwrap(),
-                                        buffa_descriptor::Value::String(format!("item-{i}")),
-                                    );
-                                    buffa_descriptor::Value::Message(item)
-                                }
-                            })
-                            .collect();
+                    let values: Vec<buffa_descriptor::Value> = (0..n)
+                        .map(|i| match name {
+                            "varints" => buffa_descriptor::Value::I64(i as i64 * 7919 + 1),
+                            "fixeds" => buffa_descriptor::Value::U64(i as u64 * 31 + 1),
+                            "names" => buffa_descriptor::Value::String(format!("line {i}")),
+                            "blobs" => buffa_descriptor::Value::Bytes(
+                                (i as u32 + 1).to_le_bytes().to_vec(),
+                            ),
+                            "big_blobs" => {
+                                buffa_descriptor::Value::Bytes(vec![(i % 251) as u8 + 1; 300])
+                            }
+                            _ => {
+                                let mut item = buffa_descriptor::DynamicMessage::new(
+                                    Arc::clone(&buffa_pool),
+                                    item_idx,
+                                );
+                                item.set(
+                                    item_desc.field_by_name("id").unwrap(),
+                                    buffa_descriptor::Value::U64(i as u64 + 1),
+                                );
+                                item.set(
+                                    item_desc.field_by_name("name").unwrap(),
+                                    buffa_descriptor::Value::String(format!("item-{i}")),
+                                );
+                                buffa_descriptor::Value::Message(item)
+                            }
+                        })
+                        .collect();
                     let mut msg = buffa_descriptor::DynamicMessage::new(
                         Arc::clone(&buffa_pool),
                         buffa_schema.message_index(),

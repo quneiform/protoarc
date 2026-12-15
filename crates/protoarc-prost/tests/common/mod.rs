@@ -735,9 +735,8 @@ pub fn build_snapshot_fds_bytes() -> Vec<u8> {
 pub fn buffa_snapshot_schema() -> protoarc_wire::ProtoSchema {
     let fds_bytes = build_snapshot_fds_bytes();
     let fds = BuffaFds::decode_from_slice(&fds_bytes).expect("decode buffa FDS");
-    let pool = Arc::new(
-        buffa_descriptor::DescriptorPool::new(fds).expect("build buffa DescriptorPool"),
-    );
+    let pool =
+        Arc::new(buffa_descriptor::DescriptorPool::new(fds).expect("build buffa DescriptorPool"));
     protoarc_wire::ProtoSchema::by_name(pool, "bench.v1.Snapshot")
         .expect("bench.v1.Snapshot in buffa pool")
 }

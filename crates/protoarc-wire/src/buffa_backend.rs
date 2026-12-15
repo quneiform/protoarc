@@ -183,11 +183,8 @@ impl WireCodec<(ProtoSchema, TreeDesc)> for BuffaTree {
     type Error = BuffaBackendError;
 
     fn decode_wire(schema: &(ProtoSchema, TreeDesc), bytes: &[u8]) -> Result<Self, Self::Error> {
-        let msg = DynamicMessage::decode(
-            Arc::clone(schema.0.pool()),
-            schema.0.message_index(),
-            bytes,
-        )?;
+        let msg =
+            DynamicMessage::decode(Arc::clone(schema.0.pool()), schema.0.message_index(), bytes)?;
         Ok(Self {
             msg,
             tree: schema.1,
@@ -586,12 +583,12 @@ fn field_value_to_buffa_singular(
             let desc = pool.message(sub_idx);
             let mut dm = DynamicMessage::new(Arc::clone(pool), sub_idx);
             for (&fnum, fv) in child.fields() {
-                let fd = desc.field(fnum).ok_or_else(|| {
-                    BuffaBackendError::UnknownField {
+                let fd = desc
+                    .field(fnum)
+                    .ok_or_else(|| BuffaBackendError::UnknownField {
                         message: desc.full_name().to_owned(),
                         field_number: fnum,
-                    }
-                })?;
+                    })?;
                 let bv = field_value_to_buffa_field(pool, fv, fd)?;
                 dm.try_set(fd, bv)?;
             }
@@ -692,12 +689,12 @@ fn apply_steps_buffa(
     let (head, tail) = steps.split_first().ok_or(BuffaBackendError::EmptyPath)?;
     let pool = Arc::clone(msg.pool());
     let desc = pool.message(msg.message_index());
-    let fd = desc.field(head.field_number).ok_or_else(|| {
-        BuffaBackendError::UnknownField {
+    let fd = desc
+        .field(head.field_number)
+        .ok_or_else(|| BuffaBackendError::UnknownField {
             message: desc.full_name().to_owned(),
             field_number: head.field_number,
-        }
-    })?;
+        })?;
 
     if tail.is_empty() {
         match &head.subscript {
@@ -737,12 +734,8 @@ fn apply_steps_buffa(
                 }
                 match op {
                     EditOp::Set(fv) => {
-                        items[*idx] = field_value_to_buffa_singular(
-                            &pool,
-                            fv,
-                            elem_kind,
-                            head.field_number,
-                        )?;
+                        items[*idx] =
+                            field_value_to_buffa_singular(&pool, fv, elem_kind, head.field_number)?;
                     }
                     EditOp::Remove => {
                         items.remove(*idx);
@@ -853,8 +846,7 @@ fn apply_steps_buffa(
                 });
             };
             let bk = map_key_for_kind(k, key_kind, head.field_number)?;
-            let BuffaValue::Map(entries) =
-                ensure_container_or_message_mut(msg, head.field_number)?
+            let BuffaValue::Map(entries) = ensure_container_or_message_mut(msg, head.field_number)?
             else {
                 return Err(BuffaBackendError::NotAMap {
                     field_number: head.field_number,

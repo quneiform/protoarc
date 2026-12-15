@@ -1,0 +1,24 @@
+[package]
+name = "protoarc-schema-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Holds #[derive(Schema)] equal to protoc and buffa over hand-written .proto fixtures"
+publish = false
+build = "build.rs"
+
+[dependencies]
+buffa.workspace = true
+buffa-descriptor.workspace = true
+
+[dev-dependencies]
+protoarc-rule.workspace = true
+protoarc-schema = { path = ".." }
+protoarc-tree.workspace = true
+protoarc-wire.workspace = true
+
+[build-dependencies]
+buffa-build = "0.9.2"
+protoc-bin-vendored = "3.3.0"

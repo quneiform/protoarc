@@ -1,0 +1,16 @@
+[package]
+name = "protoarc-derive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "#[derive(Schema)]: a protobuf schema, wire codec and typed field paths from a Rust type"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = "2"

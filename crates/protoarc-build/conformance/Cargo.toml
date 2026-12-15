@@ -1,0 +1,25 @@
+[package]
+name = "protoarc-build-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Holds protoarc-build's projected views: generated at build time, compiled no_std, hydrated and hashed against protoarc-tree"
+publish = false
+build = "build.rs"
+
+[dependencies]
+protoarc-rule = { path = "../../protoarc-rule", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+buffa.workspace = true
+buffa-descriptor.workspace = true
+protoarc-build = { path = ".." }
+protoarc-rule.workspace = true
+protoarc-tree.workspace = true
+
+[build-dependencies]
+buffa.workspace = true
+buffa-descriptor.workspace = true
+protoarc-build = { path = ".." }

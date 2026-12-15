@@ -1,0 +1,15 @@
+edition = "2023";
+
+package example.market.v1;
+
+option features.field_presence = IMPLICIT;
+
+// One pool at a block.
+message Pool {
+  bytes address = 1;
+  string base = 2;
+  string quote = 3;
+  uint64 price_ppb = 4;
+  // Quote units the pool holds within its band.
+  uint64 depth = 5;
+}

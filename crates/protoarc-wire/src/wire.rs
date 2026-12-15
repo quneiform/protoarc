@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use buffa::encoding::encode_varint;
 use buffa::editions::FieldPresence;
+use buffa::encoding::encode_varint;
 use buffa_descriptor::{
     DescriptorPool, FieldDescriptor, FieldKind, MessageDescriptor, MessageIndex, ScalarType,
     SingularKind,
@@ -470,7 +470,16 @@ fn hash_wire_slices<'a>(
     depth: usize,
 ) -> Result<Vec<TreeHash>, WireError> {
     let slice_pairs: Vec<(&'a [u8], usize)> = slices.iter().map(|&s| (s, base_offset)).collect();
-    hash_wire_slice_pairs(pool, desc, &slice_pairs, mode, algs, chunk_cfg, redaction, depth)
+    hash_wire_slice_pairs(
+        pool,
+        desc,
+        &slice_pairs,
+        mode,
+        algs,
+        chunk_cfg,
+        redaction,
+        depth,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -967,7 +976,8 @@ fn scan_wire_slices<'a>(
                         }
                         _ => {
                             let val_offset = base_offset + (bytes.len() - cursor.len());
-                            let s = scan_scalar(elem_kind, wire_type, &mut cursor, val_offset, strict)?;
+                            let s =
+                                scan_scalar(elem_kind, wire_type, &mut cursor, val_offset, strict)?;
                             let entry = fields
                                 .entry(field_number)
                                 .or_insert_with(|| ScannedField::RepeatedScalar(Vec::new()));
@@ -2049,8 +2059,14 @@ fn decode_singular_value(
                     Ok(FieldValue::Bytes(Bytes::copy_from_slice(payload)))
                 }
                 SingularKind::Message(sub_idx) => {
-                    let child =
-                        decode_message(pool, pool.message(sub_idx), payload, payload_offset, mode, depth)?;
+                    let child = decode_message(
+                        pool,
+                        pool.message(sub_idx),
+                        payload,
+                        payload_offset,
+                        mode,
+                        depth,
+                    )?;
                     Ok(FieldValue::Message(NodeRef::hot(child)))
                 }
                 other => Err(WireError::Malformed(format!(
@@ -2284,11 +2300,25 @@ fn decode_map_entry(
                     read_length_delimited(&mut cursor, payload, payload_offset, strict)?;
                 match &mut val_msg {
                     Some(existing) => {
-                        merge_message_bytes(pool, existing, sub_payload, sub_offset, mode, depth + 1)?;
+                        merge_message_bytes(
+                            pool,
+                            existing,
+                            sub_payload,
+                            sub_offset,
+                            mode,
+                            depth + 1,
+                        )?;
                     }
                     None => {
                         let mut sub = MessageAcc::new(pool.message(sub_idx));
-                        merge_message_bytes(pool, &mut sub, sub_payload, sub_offset, mode, depth + 1)?;
+                        merge_message_bytes(
+                            pool,
+                            &mut sub,
+                            sub_payload,
+                            sub_offset,
+                            mode,
+                            depth + 1,
+                        )?;
                         val_msg = Some(sub);
                     }
                 }

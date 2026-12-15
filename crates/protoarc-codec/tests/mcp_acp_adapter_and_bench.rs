@@ -105,7 +105,8 @@ fn mcp_json_schema_emits_proto_and_roundtrips_typed_protoarc() {
       "meta": { "host": "local", "trace": "abc-123" }
     }"#;
 
-    let arc = json_to_protoarc(&pool, desc, payload, RedactionMode::None).expect("JSON -> ProtoArc");
+    let arc =
+        json_to_protoarc(&pool, desc, payload, RedactionMode::None).expect("JSON -> ProtoArc");
     let json_out = protoarc_to_json(&arc, &pool, desc).expect("ProtoArc -> JSON");
 
     // Re-ingest the emitted JSON and confirm identical TreeHash!
@@ -157,7 +158,8 @@ fn acp_json_schema_emits_proto_and_roundtrips_typed_protoarc() {
       "labels": { "lane": "ux", "priority": "p0" }
     }"#;
 
-    let arc = json_to_protoarc(&pool, desc, payload, RedactionMode::None).expect("JSON -> ProtoArc");
+    let arc =
+        json_to_protoarc(&pool, desc, payload, RedactionMode::None).expect("JSON -> ProtoArc");
     let json_out = protoarc_to_json(&arc, &pool, desc).expect("ProtoArc -> JSON");
     let arc2 = json_to_protoarc(&pool, desc, &json_out, RedactionMode::None)
         .expect("re-parse emitted JSON");

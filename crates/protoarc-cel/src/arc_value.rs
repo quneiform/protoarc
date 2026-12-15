@@ -448,7 +448,10 @@ fn field_value_to_cel(
             Ok(CelValue::List(Arc::from(elems)))
         }
         FieldValue::Map(map) => {
-            let FieldKind::Map { value: val_kind, .. } = fd.kind() else {
+            let FieldKind::Map {
+                value: val_kind, ..
+            } = fd.kind()
+            else {
                 return Err(CelError::Descriptor(format!(
                     "map field '{}' missing map kind",
                     fd.name()

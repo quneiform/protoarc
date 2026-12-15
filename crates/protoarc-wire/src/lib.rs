@@ -126,7 +126,12 @@ impl WireCodec<ProtoSchema> for ProtoArc {
     type Error = WireError;
 
     fn decode_wire(schema: &ProtoSchema, bytes: &[u8]) -> Result<Self, Self::Error> {
-        from_wire(schema.pool(), schema.descriptor(), bytes, RedactionMode::None)
+        from_wire(
+            schema.pool(),
+            schema.descriptor(),
+            bytes,
+            RedactionMode::None,
+        )
     }
 
     fn encode_wire(&self, schema: &ProtoSchema) -> Result<Vec<u8>, Self::Error> {

@@ -181,7 +181,11 @@ fn sample_wire_bytes(pool: &Arc<DescriptorPool>) -> (ProtoSchema, Vec<u8>) {
             BuffaValue::U64(50_000 + (i as u64) * 1_000),
         );
         set_by_name(&mut acct, "nonce", BuffaValue::U64(i as u64));
-        set_by_name(&mut acct, "label", BuffaValue::String(format!("Account {i:04}")));
+        set_by_name(
+            &mut acct,
+            "label",
+            BuffaValue::String(format!("Account {i:04}")),
+        );
         accounts.push((
             BuffaMapKey::String(format!("acct_{i:04}")),
             BuffaValue::Message(acct),
@@ -528,7 +532,13 @@ fn plain_hash_roots_agree_across_backends_under_sha256_and_blake3() {
             roots[&AlgorithmId::BLAKE3],
             "{what}"
         );
-        let none = from_wire(schema.pool(), schema.descriptor(), wire, RedactionMode::None).unwrap();
+        let none = from_wire(
+            schema.pool(),
+            schema.descriptor(),
+            wire,
+            RedactionMode::None,
+        )
+        .unwrap();
         assert_ne!(none.tree_hash(), roots[&AlgorithmId::SHA256], "{what}");
     };
 

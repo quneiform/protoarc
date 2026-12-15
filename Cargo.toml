@@ -9,9 +9,13 @@ members = [
     "crates/protoarc-wire",
     "crates/protoarc-codec",
     "crates/protoarc-build",
+    "crates/protoarc-build/conformance",
     "crates/protoarc-bench",
     "crates/protoarc-cel",
     "crates/protoarc-prost",
+    "crates/protoarc-derive",
+    "crates/protoarc-schema",
+    "crates/protoarc-schema/conformance",
     "crates/protoarc-sim",
 ]
 default-members = [
@@ -23,13 +27,17 @@ default-members = [
     "crates/protoarc-wire",
     "crates/protoarc-codec",
     "crates/protoarc-build",
+    "crates/protoarc-build/conformance",
     "crates/protoarc-bench",
     "crates/protoarc-cel",
     "crates/protoarc-prost",
+    "crates/protoarc-derive",
+    "crates/protoarc-schema",
+    "crates/protoarc-schema/conformance",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"

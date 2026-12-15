@@ -230,18 +230,18 @@ impl BuffaProtoRegistry {
                 Some(BuffaValue::F64(v)) => *v,
                 _ => 0.0,
             }),
-            "google.protobuf.StringValue" => CelValue::String(Arc::from(
-                match msg.field_by_number(1) {
+            "google.protobuf.StringValue" => {
+                CelValue::String(Arc::from(match msg.field_by_number(1) {
                     Some(BuffaValue::String(s)) => s.as_str(),
                     _ => "",
-                },
-            )),
-            "google.protobuf.BytesValue" => CelValue::Bytes(Arc::from(
-                match msg.field_by_number(1) {
+                }))
+            }
+            "google.protobuf.BytesValue" => {
+                CelValue::Bytes(Arc::from(match msg.field_by_number(1) {
                     Some(BuffaValue::Bytes(b)) => b.as_slice(),
                     _ => &[],
-                },
-            )),
+                }))
+            }
             "google.protobuf.Any" => {
                 let md = msg.message_descriptor();
                 let f1 = md.field(1).ok_or_else(|| {
@@ -539,9 +539,7 @@ impl ProtoRegistry for BuffaProtoRegistry {
         if optional && !present {
             return CelValue::optional_none();
         }
-        if !present
-            && let FieldKind::Singular(SingularKind::Message(sub_idx)) = fd.kind()
-        {
+        if !present && let FieldKind::Singular(SingularKind::Message(sub_idx)) = fd.kind() {
             let full = bm.msg.pool().message(sub_idx).full_name();
             if full == "google.protobuf.Timestamp"
                 || full == "google.protobuf.Duration"
@@ -696,7 +694,10 @@ fn buffa_value_with_field_kind_to_cel(
             Ok(CelValue::List(Arc::from(elems)))
         }
         BuffaValue::Map(map) => {
-            let FieldKind::Map { value: val_kind, .. } = kind else {
+            let FieldKind::Map {
+                value: val_kind, ..
+            } = kind
+            else {
                 return Err(CelError::Descriptor(format!(
                     "expected map field kind, got {kind:?}"
                 )));
@@ -1186,18 +1187,14 @@ fn cel_singular_to_buffa(
             CelValue::Int(i),
             SingularKind::Scalar(ScalarType::Int64 | ScalarType::Sint64 | ScalarType::Sfixed64),
         ) => Ok(BuffaValue::I64(*i)),
-        (
-            CelValue::UInt(u),
-            SingularKind::Scalar(ScalarType::Uint32 | ScalarType::Fixed32),
-        ) => {
+        (CelValue::UInt(u), SingularKind::Scalar(ScalarType::Uint32 | ScalarType::Fixed32)) => {
             let n = u32::try_from(*u)
                 .map_err(|_| CelError::InvalidArgument(format!("u32 overflow: {u}")))?;
             Ok(BuffaValue::U32(n))
         }
-        (
-            CelValue::UInt(u),
-            SingularKind::Scalar(ScalarType::Uint64 | ScalarType::Fixed64),
-        ) => Ok(BuffaValue::U64(*u)),
+        (CelValue::UInt(u), SingularKind::Scalar(ScalarType::Uint64 | ScalarType::Fixed64)) => {
+            Ok(BuffaValue::U64(*u))
+        }
         (CelValue::Double(d), SingularKind::Scalar(ScalarType::Float)) => {
             Ok(BuffaValue::F32(*d as f32))
         }

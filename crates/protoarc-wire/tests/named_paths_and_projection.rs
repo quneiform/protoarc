@@ -32,7 +32,12 @@ fn fdp(
     }
 }
 
-fn map_entry(name: &str, key_ty: Type, val_ty: Type, val_type_name: Option<&str>) -> DescriptorProto {
+fn map_entry(
+    name: &str,
+    key_ty: Type,
+    val_ty: Type,
+    val_type_name: Option<&str>,
+) -> DescriptorProto {
     DescriptorProto {
         name: Some(name.into()),
         field: vec![
@@ -70,7 +75,13 @@ fn vault_pool() -> DescriptorPool {
         name: Some("Meta".into()),
         field: vec![
             fdp("label", 1, Label::LABEL_OPTIONAL, Type::TYPE_STRING, None),
-            fdp("secret_audit", 2, Label::LABEL_OPTIONAL, Type::TYPE_STRING, None),
+            fdp(
+                "secret_audit",
+                2,
+                Label::LABEL_OPTIONAL,
+                Type::TYPE_STRING,
+                None,
+            ),
         ],
         ..Default::default()
     };
@@ -78,7 +89,13 @@ fn vault_pool() -> DescriptorPool {
     let vault_msg = DescriptorProto {
         name: Some("Vault".into()),
         field: vec![
-            fdp("threshold", 1, Label::LABEL_OPTIONAL, Type::TYPE_UINT64, None),
+            fdp(
+                "threshold",
+                1,
+                Label::LABEL_OPTIONAL,
+                Type::TYPE_UINT64,
+                None,
+            ),
             fdp(
                 "meta",
                 2,

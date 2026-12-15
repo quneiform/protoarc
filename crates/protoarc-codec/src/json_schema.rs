@@ -9,12 +9,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use buffa_descriptor::DescriptorPool;
 use buffa_descriptor::generated::descriptor::field_descriptor_proto::{Label, Type as FType};
 use buffa_descriptor::generated::descriptor::{
     DescriptorProto, EnumDescriptorProto, EnumValueDescriptorProto, FieldDescriptorProto,
     FileDescriptorProto, FileDescriptorSet, MessageOptions,
 };
-use buffa_descriptor::DescriptorPool;
 
 use crate::json_scanner::JsonScanner;
 use crate::{CodecError, DEFAULT_MAX_DEPTH};

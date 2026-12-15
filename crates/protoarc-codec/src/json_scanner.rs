@@ -169,8 +169,8 @@ impl<'a> JsonScanner<'a> {
                             if !(0xDC00..=0xDFFF).contains(&low) {
                                 return Err(self.err("invalid low surrogate"));
                             }
-                            let cp = 0x10000
-                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let cp =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                             let ch = char::from_u32(cp)
                                 .ok_or_else(|| self.err("invalid unicode scalar value"))?;
                             out.push(ch);

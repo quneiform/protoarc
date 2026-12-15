@@ -354,9 +354,8 @@ pub fn build_snapshot_fds_bytes() -> Vec<u8> {
 
 pub fn buffa_descriptor(full_name: &str) -> protoarc::ProtoSchema {
     let fds = BuffaFds::decode_from_slice(&build_snapshot_fds_bytes()).expect("decode buffa FDS");
-    let pool = Arc::new(
-        buffa_descriptor::DescriptorPool::new(fds).expect("build buffa DescriptorPool"),
-    );
+    let pool =
+        Arc::new(buffa_descriptor::DescriptorPool::new(fds).expect("build buffa DescriptorPool"));
     protoarc::ProtoSchema::by_name(pool, full_name)
         .unwrap_or_else(|| panic!("{full_name} in buffa pool"))
 }

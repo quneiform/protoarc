@@ -5,12 +5,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use buffa_descriptor::DescriptorPool;
 use buffa_descriptor::generated::descriptor::field_descriptor_proto::{Label, Type as FType};
 use buffa_descriptor::generated::descriptor::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet, MessageOptions,
     OneofDescriptorProto,
 };
-use buffa_descriptor::DescriptorPool;
 use protoarc_rule::{FieldPath, IndexRange, MapKey, PathStep, Subscript};
 use protoarc_tree::{
     FieldKind, FieldKindTable, FieldValue, Mask, NodeRef, ProtoArc, ProtoNode, RedactionMode,

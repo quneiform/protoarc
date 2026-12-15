@@ -1,0 +1,13 @@
+edition = "2023";
+
+package example.shapes.v1;
+
+import "example/shapes/v1/color.proto";
+
+option features.field_presence = IMPLICIT;
+
+// A nested message.
+message Inner {
+  string name = 1;
+  Color color = 2;
+}
