@@ -236,6 +236,10 @@ pub(crate) fn proof_value_from_field(
             }
             Ok(ProofValue::Map(out))
         }
+        FieldValue::MerkleMap(mm) => Ok(ProofValue::Stub {
+            kind: FieldKindTag::MapCollection,
+            digest: mm.promoted_root_hash(alg)?,
+        }),
     }
 }
 
@@ -368,6 +372,10 @@ fn proven_target_value(
             }
             Ok(ProofValue::Map(out))
         }
+        FieldValue::MerkleMap(mm) => Ok(ProofValue::Stub {
+            kind: FieldKindTag::MapCollection,
+            digest: mm.promoted_root_hash(alg)?,
+        }),
     }
 }
 

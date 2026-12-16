@@ -916,12 +916,21 @@ where
 
 // ── Keyed Map Inclusion / Absence / Update Verifiers (Provisional) ─────────
 
-/// Deterministic radix digest of a `MapKey` for provisional `MerkleMap` lookup/proofs.
+/// Deterministic radix digest of a `MapKey` for `MerkleMap` lookup/proofs.
+///
+/// Under `MapScheme::Radix16V1`, routing is fixed to SHA-256 via [`keyed_map_radix_sha256`]
+/// so one physical trie topology serves every commitment algorithm (SHA-256, BLAKE3, etc.).
 pub fn keyed_map_radix<H: RuleHasher>(key: &MapKey) -> H::Digest {
     let mut sink = HasherSink::<H>::new();
     sink.0.update(TAG_MAP_KEY);
     let _ = write_map_key(key.as_ref(), &mut sink);
     sink.finalize()
+}
+
+/// Fixed SHA-256 routing digest of a `MapKey` for `MapScheme::Radix16V1` (independent of
+/// the commitment hasher `H`).
+pub fn keyed_map_radix_sha256(key: &MapKey) -> [u8; 32] {
+    keyed_map_radix::<Sha256Hasher>(key)
 }
 
 #[inline]
@@ -973,7 +982,10 @@ pub fn verify_keyed_map_inclusion(
     verify_keyed_map_inclusion_with::<Sha256Hasher>(root_bytes, &converted, cfg)
 }
 
-/// Verify a provisional `MerkleMap` inclusion proof under any [`RuleHasher`].
+/// Verify a provisional `MerkleMap` inclusion proof under commitment hasher `H` (routing with `H`).
+///
+/// For `PARC3` v2 promoted maps (`MapScheme::Radix16V1`), use [`verify_radix16_v1_inclusion_with`],
+/// which fixes routing to SHA-256 and binds the dedicated `protoarc:v3:map:radix16:v1` domain.
 pub fn verify_keyed_map_inclusion_with<H: RuleHasher>(
     root: H::Digest,
     proof: &KeyedMapInclusionProof<H::Digest>,
@@ -982,18 +994,48 @@ pub fn verify_keyed_map_inclusion_with<H: RuleHasher>(
 where
     H::Digest: AsRef<[u8]> + Copy,
 {
+    verify_keyed_map_inclusion_inner::<H, H>(root, proof, cfg, false)
+}
+
+/// Verify a `PARC3` v2 (`MapScheme::Radix16V1`) map inclusion proof under any commitment
+/// hasher `H`, with routing fixed to SHA-256 and root domain `protoarc:v3:map:radix16:v1`.
+pub fn verify_radix16_v1_inclusion_with<H: RuleHasher>(
+    root: H::Digest,
+    proof: &KeyedMapInclusionProof<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> bool
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    verify_keyed_map_inclusion_inner::<H, Sha256Hasher>(root, proof, cfg, true)
+}
+
+fn verify_keyed_map_inclusion_inner<H: RuleHasher, R: RuleHasher>(
+    root: H::Digest,
+    proof: &KeyedMapInclusionProof<H::Digest>,
+    cfg: &ChunkTreeConfig,
+    radix16_v1_domain: bool,
+) -> bool
+where
+    H::Digest: AsRef<[u8]> + Copy,
+    R::Digest: AsRef<[u8]>,
+{
     if proof.len == 0 || proof.sibling_entries.contains_key(&proof.key) {
         return false;
     }
-    let Ok(expected_root) = hash_collection_root_with::<H>(proof.len, Some(proof.inner_root))
-    else {
+    let expected_root_res = if radix16_v1_domain {
+        crate::chunk::hash_map_radix16_root_with::<H>(proof.len, Some(proof.inner_root))
+    } else {
+        hash_collection_root_with::<H>(proof.len, Some(proof.inner_root))
+    };
+    let Ok(expected_root) = expected_root_res else {
         return false;
     };
     if expected_root != root {
         return false;
     }
 
-    let rk = keyed_map_radix::<H>(&proof.key);
+    let rk = keyed_map_radix::<R>(&proof.key);
     if !validate_km_steps(rk.as_ref(), &proof.steps) {
         return false;
     }
@@ -1085,7 +1127,7 @@ pub fn verify_keyed_map_absence(
     verify_keyed_map_absence_with::<Sha256Hasher>(root_bytes, &converted, cfg)
 }
 
-/// Verify a provisional `MerkleMap` absence proof under any [`RuleHasher`].
+/// Verify a provisional `MerkleMap` absence proof under any [`RuleHasher`] (routing with `H`).
 pub fn verify_keyed_map_absence_with<H: RuleHasher>(
     root: H::Digest,
     proof: &KeyedMapAbsenceProof<H::Digest>,
@@ -1094,10 +1136,41 @@ pub fn verify_keyed_map_absence_with<H: RuleHasher>(
 where
     H::Digest: AsRef<[u8]> + Copy,
 {
-    match proof {
-        KeyedMapAbsenceProof::Empty => {
-            hash_collection_root_with::<H>(0, None).is_ok_and(|h| h == root)
+    verify_keyed_map_absence_inner::<H, H>(root, proof, cfg, false)
+}
+
+/// Verify a `PARC3` v2 (`MapScheme::Radix16V1`) map absence proof under any commitment
+/// hasher `H`, with routing fixed to SHA-256 and root domain `protoarc:v3:map:radix16:v1`.
+pub fn verify_radix16_v1_absence_with<H: RuleHasher>(
+    root: H::Digest,
+    proof: &KeyedMapAbsenceProof<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> bool
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    verify_keyed_map_absence_inner::<H, Sha256Hasher>(root, proof, cfg, true)
+}
+
+fn verify_keyed_map_absence_inner<H: RuleHasher, R: RuleHasher>(
+    root: H::Digest,
+    proof: &KeyedMapAbsenceProof<H::Digest>,
+    cfg: &ChunkTreeConfig,
+    radix16_v1_domain: bool,
+) -> bool
+where
+    H::Digest: AsRef<[u8]> + Copy,
+    R::Digest: AsRef<[u8]>,
+{
+    let hash_root = |len: usize, inner: Option<H::Digest>| -> Result<H::Digest, RuleError> {
+        if radix16_v1_domain {
+            crate::chunk::hash_map_radix16_root_with::<H>(len, inner)
+        } else {
+            hash_collection_root_with::<H>(len, inner)
         }
+    };
+    match proof {
+        KeyedMapAbsenceProof::Empty => hash_root(0, None).is_ok_and(|h| h == root),
         KeyedMapAbsenceProof::EmptySlot {
             key,
             steps,
@@ -1107,13 +1180,13 @@ where
             if *len == 0 || steps.is_empty() {
                 return false;
             }
-            let Ok(expected_root) = hash_collection_root_with::<H>(*len, Some(*inner_root)) else {
+            let Ok(expected_root) = hash_root(*len, Some(*inner_root)) else {
                 return false;
             };
             if expected_root != root {
                 return false;
             }
-            let rk = keyed_map_radix::<H>(key);
+            let rk = keyed_map_radix::<R>(key);
             if !validate_km_steps(rk.as_ref(), steps) {
                 return false;
             }
@@ -1147,18 +1220,18 @@ where
             if *len == 0 || leaf_entries.is_empty() || leaf_entries.contains_key(key) {
                 return false;
             }
-            let Ok(expected_root) = hash_collection_root_with::<H>(*len, Some(*inner_root)) else {
+            let Ok(expected_root) = hash_root(*len, Some(*inner_root)) else {
                 return false;
             };
             if expected_root != root {
                 return false;
             }
-            let rk = keyed_map_radix::<H>(key);
+            let rk = keyed_map_radix::<R>(key);
             if !validate_km_steps(rk.as_ref(), steps) {
                 return false;
             }
             for k in leaf_entries.keys() {
-                let other_rk = keyed_map_radix::<H>(k);
+                let other_rk = keyed_map_radix::<R>(k);
                 for (depth, step) in steps.iter().enumerate() {
                     if nibble_at(other_rk.as_ref(), depth) != Some(step.nibble) {
                         return false;

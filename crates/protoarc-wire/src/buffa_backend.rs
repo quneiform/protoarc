@@ -617,10 +617,18 @@ fn field_value_to_buffa_field(
             key: key_kind,
             value: val_kind,
         } => {
-            let FieldValue::Map(entries) = val else {
-                return Err(BuffaBackendError::NotAMap {
-                    field_number: fd.number(),
-                });
+            let owned_entries;
+            let entries: &std::collections::BTreeMap<MapKey, FieldValue> = match val {
+                FieldValue::Map(entries) => entries.as_ref(),
+                FieldValue::MerkleMap(mm) => {
+                    owned_entries = mm.collect_entries();
+                    &owned_entries
+                }
+                _ => {
+                    return Err(BuffaBackendError::NotAMap {
+                        field_number: fd.number(),
+                    });
+                }
             };
             let mut out = Vec::with_capacity(entries.len());
             for (k, v) in entries.iter() {

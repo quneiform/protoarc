@@ -1583,6 +1583,7 @@ pub(crate) fn is_canonical_default_value(v: &FieldValue) -> bool {
         FieldValue::String(s) => s.is_empty(),
         FieldValue::Repeated(items) => items.is_empty(),
         FieldValue::Map(entries) => entries.is_empty(),
+        FieldValue::MerkleMap(mm) => mm.is_empty(),
         FieldValue::Message(_) | FieldValue::ColdBytes(_) | FieldValue::ColdString(_) => false,
         _ => false,
     }

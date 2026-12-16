@@ -20,6 +20,69 @@ use crate::view::SliceSink;
 pub const PROFILE_MAGIC: &[u8; 5] = b"PARC3";
 /// Encoding version written after [`PROFILE_MAGIC`] (v1 in commitment format v3).
 pub const PROFILE_VERSION: u8 = 1;
+/// Encoding version for `PARC3` v2, extending the canonical profile tail with an explicit
+/// [`MapScheme`] (`u8 scheme_tag | scheme_params`).
+pub const PROFILE_VERSION_V2: u8 = 2;
+/// Default entry threshold above which `PARC3` v2 promotes a `map<K, V>` field from inline
+/// (`0x0F`) to a 16-way radix `MerkleMap` (`0x12`).
+pub const MAP_COLLECTION_THRESHOLD: u32 = 16;
+/// Wire tag identifying [`MapScheme::Radix16V1`] in `PARC3` v2 and `PATD` v3 tails.
+pub const MAP_SCHEME_TAG_RADIX16_V1: u8 = 1;
+/// Literal domain-separation tag hashed before the full canonical `PARC3` encoding by
+/// [`ProtoArcProfile::full_profile_digest`].
+pub const TAG_PROFILE_FULL: &[u8] = b"protoarc:v3:profile:full";
+
+/// Explicit map commitment scheme carried by a [`ProtoArcProfile`] (`PARC3` v1/v2) and
+/// single-algorithm `TreeDesc` (`PATD` v2/v3).
+///
+/// - [`MapScheme::Inline`] (`PARC3` v1 / `PATD` v2): all maps are encoded inline (`0x0F`)
+///   inside their parent `ProtoNode` body.
+/// - [`MapScheme::Radix16V1`] (`PARC3` v2 / `PATD` v3): maps with `len > threshold` MUST be
+///   promoted to a 16-way radix `MerkleMap` (`0x12`) with fixed SHA-256 key routing,
+///   canonical single-leaf collapse, depth-64 multi-leaf fallback, and domain-separated root
+///   tag `protoarc:v3:map:radix16:v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MapScheme {
+    /// `PARC3` v1 / `PATD` v2: all maps encoded inline (`0x0F`).
+    Inline,
+    /// `PARC3` v2 / `PATD` v3: maps with `len > threshold` promoted to 16-way radix `MerkleMap` (`0x12`).
+    Radix16V1 { threshold: u32 },
+}
+
+/// Encode the [`MapScheme`] extension tail (`u8 scheme_tag | varint threshold`) used by
+/// `PARC3` v2 and `PATD` v3. Returns an error if called with [`MapScheme::Inline`], which
+/// MUST use `PARC3` v1 / `PATD` v2 for canonical uniqueness.
+pub fn encode_map_scheme_tail_into(
+    map_scheme: MapScheme,
+    sink: &mut impl crate::view::ByteSink,
+) -> Result<(), RuleError> {
+    match map_scheme {
+        MapScheme::Inline => Err(RuleError::InvalidProfile(
+            "MapScheme::Inline must use version 1/2 encoding",
+        )),
+        MapScheme::Radix16V1 { threshold } => {
+            sink.write(&[MAP_SCHEME_TAG_RADIX16_V1])?;
+            write_varint_u64(u64::from(threshold), sink)
+        }
+    }
+}
+
+/// Decode the [`MapScheme`] extension tail (`u8 scheme_tag | varint threshold`) used by
+/// `PARC3` v2 and `PATD` v3, advancing `input` past the tail.
+pub fn decode_map_scheme_tail_prefix(input: &mut &[u8]) -> Result<MapScheme, RuleError> {
+    let (&tag, rest) = input.split_first().ok_or(RuleError::UnexpectedEof)?;
+    let mut cur = rest;
+    match tag {
+        MAP_SCHEME_TAG_RADIX16_V1 => {
+            let threshold_usize = read_varint_usize(&mut cur)?;
+            let threshold = u32::try_from(threshold_usize)
+                .map_err(|_| RuleError::InvalidProfile("map threshold overflows u32"))?;
+            *input = cur;
+            Ok(MapScheme::Radix16V1 { threshold })
+        }
+        _ => Err(RuleError::InvalidProfile("unknown map scheme tag")),
+    }
+}
 /// Maximum number of algorithms carried by one [`ProtoArcProfile`].
 pub const MAX_PROFILE_ALGORITHMS: usize = 8;
 /// Literal domain-separation tag hashed before `alg_len || alg_ids` by
@@ -32,9 +95,10 @@ pub const PROFILE_TAIL_MAX_LEN: usize = 1
     + 3 * 10
     + varint_len_u64(COLLECTION_THRESHOLD as u64)
     + varint_len_u64(COLLECTION_CHUNK_SIZE as u64);
-/// Longest canonical byte encoding [`ProtoArcProfile::encode_into`] can produce.
+/// Longest canonical byte encoding [`ProtoArcProfile::encode_into`] can produce
+/// (including optional `PARC3` v2 `map_threshold` + `map_arity` varints).
 pub const PROFILE_MAX_LEN: usize =
-    PROFILE_MAGIC.len() + 1 + 1 + MAX_PROFILE_ALGORITHMS + PROFILE_TAIL_MAX_LEN;
+    PROFILE_MAGIC.len() + 1 + 1 + MAX_PROFILE_ALGORITHMS + PROFILE_TAIL_MAX_LEN + 20;
 
 /// Encode the shared canonical profile/descriptor tail (`mode | ibt | chunk_size | arity | 16 | 16`)
 /// used by both `PARC3` ([`ProtoArcProfile`]) and `PATD` v2 (`TreeDesc`).
@@ -105,6 +169,7 @@ pub struct ProtoArcProfile {
     alg_len: u8,
     mode: RedactionMode,
     chunk_config: ChunkTreeConfig,
+    map_scheme: MapScheme,
 }
 
 impl ProtoArcProfile {
@@ -139,7 +204,45 @@ impl ProtoArcProfile {
             alg_len: algorithms.len() as u8,
             mode,
             chunk_config,
+            map_scheme: MapScheme::Inline,
         })
+    }
+
+    /// Return a copy of this profile with the given [`MapScheme`].
+    ///
+    /// [`MapScheme::Inline`] encodes as `PARC3` v1; [`MapScheme::Radix16V1`] encodes as
+    /// `PARC3` v2 with `(scheme_tag, threshold)` appended to the canonical tail.
+    pub fn with_map_scheme(mut self, map_scheme: MapScheme) -> Self {
+        self.map_scheme = map_scheme;
+        self
+    }
+
+    /// Construct a `PARC3` v2 single-algorithm SHA-256 profile with `MapScheme::Radix16V1`
+    /// promotion at [`MAP_COLLECTION_THRESHOLD`] (16 entries).
+    pub fn v2_radix_maps_sha256(
+        mode: RedactionMode,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<Self, RuleError> {
+        Ok(
+            Self::sha256(mode, chunk_config)?.with_map_scheme(MapScheme::Radix16V1 {
+                threshold: MAP_COLLECTION_THRESHOLD,
+            }),
+        )
+    }
+
+    /// Profile wire version (`1` for [`MapScheme::Inline`], `2` for [`MapScheme::Radix16V1`]).
+    #[inline]
+    pub const fn version(&self) -> u8 {
+        match self.map_scheme {
+            MapScheme::Inline => PROFILE_VERSION,
+            MapScheme::Radix16V1 { .. } => PROFILE_VERSION_V2,
+        }
+    }
+
+    /// Map commitment scheme fixed for trees under this profile.
+    #[inline]
+    pub const fn map_scheme(&self) -> MapScheme {
+        self.map_scheme
     }
 
     /// Construct a single-algorithm SHA-256 profile.
@@ -210,16 +313,42 @@ impl ProtoArcProfile {
         alg.hash_parts(&[TAG_PROFILE_ALGS, &len_byte, &raw[..n]])
     }
 
+    /// Digest committing to the **complete** canonical `PARC3` profile bytes
+    /// (`TAG_PROFILE_FULL || encode()`), pinning algorithms, redaction mode, chunk config,
+    /// and [`MapScheme`] while retaining bare-root invariance.
+    pub fn full_profile_digest<H: RuleHasher<Digest = [u8; 32]>>(&self) -> TreeHash {
+        let mut buf = [0u8; PROFILE_MAX_LEN];
+        let len = self
+            .encode_into(&mut buf)
+            .expect("PROFILE_MAX_LEN fits any valid ProtoArcProfile");
+        let mut h = H::new();
+        h.update(TAG_PROFILE_FULL);
+        h.update(&buf[..len]);
+        TreeHash::with_algorithm_id(H::ALGORITHM_ID, h.finalize())
+    }
+
+    /// Digest committing to the complete canonical `PARC3` profile bytes using a [`HasherAlg`].
+    pub fn full_profile_digest_with(&self, alg: &dyn HasherAlg) -> TreeHash {
+        let mut buf = [0u8; PROFILE_MAX_LEN];
+        let len = self
+            .encode_into(&mut buf)
+            .expect("PROFILE_MAX_LEN fits any valid ProtoArcProfile");
+        alg.hash_parts(&[TAG_PROFILE_FULL, &buf[..len]])
+    }
+
     /// Encode canonical profile bytes into `out`, returning the number of bytes written.
     pub fn encode_into(&self, out: &mut [u8]) -> Result<usize, RuleError> {
         let mut sink = SliceSink::new(out);
         use crate::view::ByteSink as _;
         sink.write(PROFILE_MAGIC)?;
-        sink.write(&[PROFILE_VERSION, self.alg_len])?;
+        sink.write(&[self.version(), self.alg_len])?;
         for alg in self.algorithms() {
             sink.write(&[alg.as_u8()])?;
         }
         encode_profile_tail_into(self.mode, self.chunk_config, &mut sink)?;
+        if self.map_scheme != MapScheme::Inline {
+            encode_map_scheme_tail_into(self.map_scheme, &mut sink)?;
+        }
         Ok(sink.written().len())
     }
 
@@ -250,7 +379,7 @@ impl ProtoArcProfile {
                 .ok_or(RuleError::InvalidProfile("magic"))?
         };
         let (&version, rest) = rest.split_first().ok_or(RuleError::UnexpectedEof)?;
-        if version != PROFILE_VERSION {
+        if version != PROFILE_VERSION && version != PROFILE_VERSION_V2 {
             return Err(RuleError::InvalidProfile("unsupported version"));
         }
         let (&count_byte, cur) = rest.split_first().ok_or(RuleError::UnexpectedEof)?;
@@ -275,12 +404,18 @@ impl ProtoArcProfile {
             *dst = alg;
         }
         let (mode, chunk_config) = decode_profile_tail_prefix(&mut tail)?;
+        let map_scheme = if version == PROFILE_VERSION_V2 {
+            decode_map_scheme_tail_prefix(&mut tail)?
+        } else {
+            MapScheme::Inline
+        };
         Ok((
             Self {
                 algorithms,
                 alg_len: count_byte,
                 mode,
                 chunk_config,
+                map_scheme,
             },
             tail,
         ))
@@ -397,7 +532,7 @@ mod tests {
 
         // Bad version.
         let mut bad_ver = valid.clone();
-        bad_ver[M] = 2;
+        bad_ver[M] = 3;
         assert_eq!(
             ProtoArcProfile::decode(&bad_ver),
             Err(RuleError::InvalidProfile("unsupported version"))
@@ -528,5 +663,42 @@ mod tests {
         let mut expected = Sha256Hasher::new();
         expected.update(b"protoarc:v3:profile:algs\x02\x01\x02");
         assert_eq!(d1, TreeHash::sha256(expected.finalize()));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn v2_radix_maps_roundtrip_and_v1_coexistence() {
+        let v1 = ProtoArcProfile::sha256(RedactionMode::None, test_cfg()).unwrap();
+        assert_eq!(v1.version(), PROFILE_VERSION);
+        assert_eq!(v1.map_scheme(), MapScheme::Inline);
+        let v1_bytes = v1.encode();
+        assert_eq!(v1_bytes[PROFILE_MAGIC.len()], PROFILE_VERSION);
+        assert_eq!(ProtoArcProfile::decode(&v1_bytes).unwrap(), v1);
+
+        let v2 = ProtoArcProfile::v2_radix_maps_sha256(RedactionMode::None, test_cfg()).unwrap();
+        assert_eq!(v2.version(), PROFILE_VERSION_V2);
+        assert_eq!(
+            v2.map_scheme(),
+            MapScheme::Radix16V1 {
+                threshold: MAP_COLLECTION_THRESHOLD,
+            }
+        );
+        let v2_bytes = v2.encode();
+        assert_eq!(v2_bytes[PROFILE_MAGIC.len()], PROFILE_VERSION_V2);
+        assert_eq!(ProtoArcProfile::decode(&v2_bytes).unwrap(), v2);
+        assert_ne!(v1_bytes, v2_bytes);
+        // Algorithm set digest is unchanged across v1 and v2, while full_profile_digest distinguishes them.
+        assert_eq!(
+            v1.algorithm_set_digest::<Sha256Hasher>(),
+            v2.algorithm_set_digest::<Sha256Hasher>()
+        );
+        assert_ne!(
+            v1.full_profile_digest::<Sha256Hasher>(),
+            v2.full_profile_digest::<Sha256Hasher>()
+        );
+        assert_eq!(
+            v2.full_profile_digest::<Sha256Hasher>(),
+            v2.full_profile_digest_with(&Sha256Alg::new())
+        );
     }
 }

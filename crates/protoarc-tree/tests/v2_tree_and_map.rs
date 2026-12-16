@@ -1505,3 +1505,20 @@ fn protonode_nodeview_ignores_cached_leaf_digests_under_custom_chunk_config() {
         Some(&DecodedValue::StringInline(text_300))
     );
 }
+
+#[test]
+fn keyed_map_caches_alternate_digests_across_repeated_reads() {
+    let alt = CountingAlg::new();
+    let map = MerkleMap::from_entries(
+        (0..64).map(|i| (MapKey::Uint(i), FieldValue::Scalar(Scalar::Uint64(i)))),
+    )
+    .unwrap();
+    let sha = map.tree_hash();
+    let root = map.root_hash(&alt).unwrap();
+    let before = alt.calls.load(Ordering::Relaxed);
+    assert!(before > 1);
+    assert_eq!(root, map.root_hash(&alt).unwrap());
+    // Only the length-bound outer collection root may be recomputed.
+    assert!(alt.calls.load(Ordering::Relaxed) - before <= 1);
+    assert_eq!(map.tree_hash(), sha);
+}

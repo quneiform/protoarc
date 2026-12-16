@@ -67,7 +67,7 @@ pub const PROTOARC_ALGORITHM_SHA256: u8 = 1;
 pub const PROTOARC_REDACTION_NONE: u8 = 0;
 /// Redaction mode `PLAIN_HASH` in a descriptor (core/E5.1.1).
 pub const PROTOARC_REDACTION_PLAIN_HASH: u8 = 1;
-pub const PROTOARC_DESC_MAX_LEN: usize = 40;
+pub const PROTOARC_DESC_MAX_LEN: usize = 56;
 const _: () = assert!(TREE_DESC_MAX_LEN <= PROTOARC_DESC_MAX_LEN);
 /// Format v3's list collection threshold and scalar chunk size, as `protoarc_c.h` names them.
 pub const PROTOARC_LIST_THRESHOLD: u64 = 16;
@@ -496,6 +496,7 @@ pub unsafe extern "C" fn protoarc_desc_encode(
             algorithm,
             mode,
             chunk_config,
+            map_scheme: protoarc_tree::MapScheme::Inline,
         }
         .encode();
         // SAFETY: `out` holds at least PROTOARC_DESC_MAX_LEN >= bytes.len() writable bytes.

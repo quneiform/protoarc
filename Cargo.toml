@@ -18,6 +18,7 @@ members = [
     "crates/protoarc-schema/conformance",
     "crates/protoarc-sim",
 ]
+exclude = ["bench/reproduction"]
 default-members = [
     ".",
     "crates/protoarc-c",

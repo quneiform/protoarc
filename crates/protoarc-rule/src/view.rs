@@ -100,6 +100,16 @@ pub trait FieldVisitor<D> {
         kind: FieldKindTag,
         digest: D,
     ) -> Result<(), Self::Error>;
+    /// A map field promoted above the inline threshold under `PARC3` v2 (`MapProfile::Radix16`),
+    /// committed as `FieldKindTag::MapCollection (0x12) || varint(len) || map_root[32]`.
+    fn visit_map_collection(
+        &mut self,
+        _field_number: u32,
+        _len: usize,
+        _digest: D,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 /// Read-only view over a repeated field's elements.

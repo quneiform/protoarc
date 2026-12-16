@@ -15,8 +15,8 @@ use protoarc_rule::{
     AlgorithmId, BlockKind, ByteSink as _, ChunkTreeConfig, CollectionShape, HasherAlg, LeafKind,
     PROFILE_TAIL_MAX_LEN, ProtoArcProfile, RedactionMode, RuleError, Sha256Alg, SliceSink,
     TreeHash, decode_hidden_chunk_body, decode_list_chunk_body, decode_list_node_body,
-    decode_list_root_body, decode_profile_tail, encode_profile_tail_into, hash_list_chunk_body,
-    hidden_chunk_key, varint,
+    decode_list_root_body, encode_profile_tail_into, hash_list_chunk_body, hidden_chunk_key,
+    varint,
 };
 use thiserror::Error;
 
@@ -75,10 +75,13 @@ pub enum ViewError {
 /// Leading magic of an encoded [`TreeDesc`].
 pub const TREE_DESC_MAGIC: &[u8; 4] = b"PATD";
 /// Encoding version written after [`TREE_DESC_MAGIC`]: version 2 describes a commitment
-/// format v3 tree and records the list collection threshold and chunk size.
+/// format v3 tree with inline maps (`PARC3` v1).
 pub const TREE_DESC_VERSION: u8 = 2;
-/// Longest encoding [`TreeDesc::encode`] produces.
-pub const TREE_DESC_MAX_LEN: usize = 4 + 1 + 1 + PROFILE_TAIL_MAX_LEN;
+/// Encoding version for `PATD` v3, extending `PATD` v2 with a [`protoarc_rule::MapScheme`]
+/// tail (`PARC3` v2).
+pub const TREE_DESC_VERSION_V3: u8 = 3;
+/// Longest encoding [`TreeDesc::encode`] produces (including optional `PATD` v3 map scheme tail).
+pub const TREE_DESC_MAX_LEN: usize = 4 + 1 + 1 + PROFILE_TAIL_MAX_LEN + 11;
 
 /// The hash algorithm, redaction mode and chunk configuration a dehydrated tree was built
 /// with.
@@ -101,15 +104,31 @@ pub struct TreeDesc {
     pub algorithm: AlgorithmId,
     pub mode: RedactionMode,
     pub chunk_config: ChunkTreeConfig,
+    pub map_scheme: protoarc_rule::MapScheme,
 }
 
 impl TreeDesc {
-    /// A SHA-256 descriptor for a tree of redaction `mode` built with `chunk_config`.
+    /// A SHA-256 descriptor for a tree of redaction `mode` built with `chunk_config` (`PATD` v2).
     pub const fn sha256(mode: RedactionMode, chunk_config: ChunkTreeConfig) -> Self {
         Self {
             algorithm: AlgorithmId::SHA256,
             mode,
             chunk_config,
+            map_scheme: protoarc_rule::MapScheme::Inline,
+        }
+    }
+
+    /// Return a copy of this descriptor with the given [`protoarc_rule::MapScheme`].
+    pub const fn with_map_scheme(mut self, map_scheme: protoarc_rule::MapScheme) -> Self {
+        self.map_scheme = map_scheme;
+        self
+    }
+
+    /// Wire version (`2` for [`protoarc_rule::MapScheme::Inline`], `3` for `Radix16V1`).
+    pub const fn version(&self) -> u8 {
+        match self.map_scheme {
+            protoarc_rule::MapScheme::Inline => TREE_DESC_VERSION,
+            protoarc_rule::MapScheme::Radix16V1 { .. } => TREE_DESC_VERSION_V3,
         }
     }
 
@@ -119,14 +138,19 @@ impl TreeDesc {
         let mut sink = SliceSink::new(&mut buf);
         sink.write(TREE_DESC_MAGIC)
             .expect("TREE_DESC_MAX_LEN fits magic");
-        sink.write(&[TREE_DESC_VERSION, self.algorithm.as_u8()])
+        sink.write(&[self.version(), self.algorithm.as_u8()])
             .expect("TREE_DESC_MAX_LEN fits header");
         encode_profile_tail_into(self.mode, self.chunk_config, &mut sink)
             .expect("TREE_DESC_MAX_LEN fits any valid or invalid ChunkTreeConfig tail");
+        if self.map_scheme != protoarc_rule::MapScheme::Inline {
+            protoarc_rule::encode_map_scheme_tail_into(self.map_scheme, &mut sink)
+                .expect("TREE_DESC_MAX_LEN fits MapScheme tail");
+        }
         sink.written().to_vec()
     }
 
-    /// Decode canonical descriptor bytes, refusing trailing bytes and invalid configurations.
+    /// Decode canonical descriptor bytes (`PATD` v2 or v3), refusing trailing bytes and invalid
+    /// configurations.
     pub fn decode(bytes: &[u8]) -> Result<Self, ViewError> {
         let rest = bytes
             .strip_prefix(TREE_DESC_MAGIC.as_slice())
@@ -137,15 +161,18 @@ impl TreeDesc {
                 "version 1 describes a commitment format v2 tree; this reader reads format v3",
             ));
         }
-        if version != TREE_DESC_VERSION {
+        if version != TREE_DESC_VERSION && version != TREE_DESC_VERSION_V3 {
             return Err(ViewError::BadDesc("version"));
         }
         let (&alg, rest) = rest.split_first().ok_or(ViewError::BadDesc("truncated"))?;
         let algorithm = AlgorithmId::from_u8(alg).map_err(|_| ViewError::BadDesc("algorithm"))?;
-        let (mode, chunk_config) = decode_profile_tail(rest).map_err(|e| match e {
+        let map_err = |e: RuleError| match e {
             RuleError::UnexpectedEof => ViewError::BadDesc("truncated"),
             RuleError::InvalidProfile("unknown redaction mode") => {
                 ViewError::BadDesc("redaction mode")
+            }
+            RuleError::InvalidProfile("unknown map scheme tag") => {
+                ViewError::BadDesc("unknown map scheme")
             }
             RuleError::InvalidProfile(_) => {
                 ViewError::BadDesc("list collection threshold or chunk size is not format v3's")
@@ -156,11 +183,23 @@ impl TreeDesc {
             RuleError::TrailingBytes => ViewError::BadDesc("trailing bytes"),
             RuleError::InvalidChunkConfig => ViewError::BadDesc("chunk configuration"),
             _ => ViewError::BadDesc("profile parameters"),
-        })?;
+        };
+        let mut cur = rest;
+        let (mode, chunk_config) =
+            protoarc_rule::decode_profile_tail_prefix(&mut cur).map_err(map_err)?;
+        let map_scheme = if version == TREE_DESC_VERSION_V3 {
+            protoarc_rule::decode_map_scheme_tail_prefix(&mut cur).map_err(map_err)?
+        } else {
+            protoarc_rule::MapScheme::Inline
+        };
+        if !cur.is_empty() {
+            return Err(ViewError::BadDesc("trailing bytes"));
+        }
         Ok(Self {
             algorithm,
             mode,
             chunk_config,
+            map_scheme,
         })
     }
 
@@ -176,6 +215,7 @@ impl TreeDesc {
             algorithm,
             mode: profile.mode(),
             chunk_config: profile.chunk_config(),
+            map_scheme: profile.map_scheme(),
         })
     }
 
@@ -185,6 +225,7 @@ impl TreeDesc {
     /// `chunk_config`) is collapsed into `ViewError::BadDesc("profile parameters")`.
     pub fn to_profile(self) -> Result<ProtoArcProfile, ViewError> {
         ProtoArcProfile::new(&[self.algorithm], self.mode, self.chunk_config)
+            .map(|p| p.with_map_scheme(self.map_scheme))
             .map_err(|_| ViewError::BadDesc("profile parameters"))
     }
 }

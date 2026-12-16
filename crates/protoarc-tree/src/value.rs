@@ -24,6 +24,9 @@ pub enum FieldValue {
     Message(NodeRef),
     Repeated(Arc<[FieldValue]>),
     Map(Arc<BTreeMap<MapKey, FieldValue>>),
+    /// A map promoted to a 16-way radix `MerkleMap` under `PARC3` v2 (`MapScheme::Radix16V1`,
+    /// tag `0x12`), enabling `O(log_16 N)` structural sharing and incremental hashing on large maps.
+    MerkleMap(Arc<crate::merkle_collection::MerkleMap>),
     /// A list above the inline threshold, stored as a list collection and not yet hydrated:
     /// its collection root and length (format v3). Reading an element hydrates it.
     ColdRepeated(ColdCollection),

@@ -395,6 +395,15 @@ fn encode_value(out: &mut Vec<u8>, value: &FieldValue) -> Result<(), DiffCodecEr
                 encode_value(out, v)?;
             }
         }
+        FieldValue::MerkleMap(mm) => {
+            let entries = mm.collect_entries();
+            out.push(V_MAP);
+            put_varint(out, entries.len() as u64);
+            for (k, v) in &entries {
+                encode_map_key(out, k)?;
+                encode_value(out, v)?;
+            }
+        }
         FieldValue::Stub(stub) => {
             out.push(V_STUB);
             match stub.kind() {

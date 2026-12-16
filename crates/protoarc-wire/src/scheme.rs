@@ -1174,11 +1174,19 @@ fn encode_proto_field(
                     "Cosmos ADR-027 rejects map fields".into(),
                 ));
             }
-            let FieldValue::Map(entries) = value else {
-                return Err(SchemeError::MalformedWire(format!(
-                    "expected map value for field {}",
-                    field.number()
-                )));
+            let owned_entries;
+            let entries: &BTreeMap<MapKey, FieldValue> = match value {
+                FieldValue::Map(entries) => entries.as_ref(),
+                FieldValue::MerkleMap(mm) => {
+                    owned_entries = mm.collect_entries();
+                    &owned_entries
+                }
+                _ => {
+                    return Err(SchemeError::MalformedWire(format!(
+                        "expected map value for field {}",
+                        field.number()
+                    )));
+                }
             };
             if entries.is_empty() {
                 return Ok(());

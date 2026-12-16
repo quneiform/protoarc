@@ -1,0 +1,85 @@
+syntax = "proto3";
+
+package protoarc.paper.v2;
+
+// Longitudinal FHIR-shaped clinical record designed to evaluate:
+//   RQ1: Structural sharing crossover vs. Prost, Buffa, Root-COW, Materialized Views
+//   RQ2: Selective hydration under partial visibility (1%..100%)
+//   RQ3: Invalidation amplification under confidential mutations across K visibility classes
+message PatientRecord {
+  PatientDemographics demographics = 1;
+  BillingAccount billing = 2;
+  ConfidentialNotes confidential = 3;
+  uint64 version = 4;
+  string tenant_id = 5;
+  repeated Encounter encounters = 6;
+  repeated ClinicalObservation observations = 7;
+  map<string, ClinicalSection> sections = 8;
+}
+
+message PatientDemographics {
+  string patient_id = 1;
+  string mrn = 2;
+  string given_name = 3;
+  string family_name = 4;
+  string birth_date = 5;
+  string gender = 6;
+  string clinic_id = 7;
+}
+
+message BillingAccount {
+  string payer_id = 1;
+  string plan_code = 2;
+  int64 balance_cents = 3;
+  int64 copay_cents = 4;
+  string billing_notes = 5;
+}
+
+message ConfidentialNotes {
+  string behavioral_health_note = 1;
+  string substance_use_note = 2;
+  bool vip_restricted = 3;
+  uint64 confidential_revision = 4;
+  string audit_tag = 5;
+}
+
+message Encounter {
+  string encounter_id = 1;
+  uint64 timestamp_epoch = 2;
+  string department = 3;
+  string provider_id = 4;
+  string summary = 5;
+  bytes clinical_blob = 6;
+}
+
+message ClinicalObservation {
+  string code = 1;
+  double value = 2;
+  string unit = 3;
+  string panel = 4;
+  uint64 observed_at = 5;
+}
+
+message ClinicalSection {
+  string section_id = 1;
+  string role_class = 2;
+  uint64 revision = 3;
+  string narrative = 4;
+  bytes attachment = 5;
+}
+
+// RPC messages for the ConnectRPC RecordService evaluation (Section 6.4).
+message RecordReadRequest {
+  string record_id = 1;
+  string role_class = 2;
+  uint64 version = 3;
+  bytes client_etag = 4;
+}
+
+message RecordReadResponse {
+  uint64 version = 1;
+  bytes view_tree_hash = 2;
+  bool not_modified = 3;
+  bytes disclosed_wire = 4;
+  uint64 bytes_fetched = 5;
+}

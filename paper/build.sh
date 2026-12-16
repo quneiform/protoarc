@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="/Library/TeX/texbin:/opt/homebrew/bin:$PATH"
 cd "$(dirname "$0")"
 
 pandoc protoarc.md \
@@ -14,4 +15,8 @@ pdflatex -interaction=nonstopmode -halt-on-error protoarc.tex >/dev/null
 rm -f protoarc.aux protoarc.log protoarc.out protoarc.toc
 
 echo "Built $(pwd)/protoarc.pdf"
-pdfinfo protoarc.pdf | grep -E '^(Pages|Page size):'
+if command -v pdfinfo >/dev/null 2>&1; then
+  pdfinfo protoarc.pdf | grep -E '^(Pages|Page size):'
+else
+  mdls -name kMDItemNumberOfPages protoarc.pdf 2>/dev/null || true
+fi

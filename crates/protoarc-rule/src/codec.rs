@@ -601,6 +601,7 @@ pub fn decode_list_chunk_body(
             max_depth,
             true,
             Some(COLLECTION_THRESHOLD),
+            crate::profile::MapScheme::Inline,
             mode,
         )?;
         if matches!(
@@ -992,6 +993,19 @@ impl<D: DigestBytes> FieldVisitor<D> for BodyFieldEncoder<'_, '_, D> {
             return Err(RuleError::CountMismatch);
         }
         Ok(())
+    }
+
+    fn visit_map_collection(
+        &mut self,
+        field_number: u32,
+        len: usize,
+        digest: D,
+    ) -> Result<(), RuleError> {
+        self.check_field_number(field_number)?;
+        validate_digest(digest, self.cbs.expected_alg)?;
+        self.sink.write(&[FieldKindTag::MapCollection as u8])?;
+        write_varint_u64(len as u64, &mut SinkRef(self.sink))?;
+        self.sink.write(digest.as_digest_bytes())
     }
 
     fn visit_stub(
@@ -1695,7 +1709,7 @@ fn ph_value_digest_with<D: AsRef<[u8]>>(
         FieldKindTag::BytesTree | FieldKindTag::StringTree | FieldKindTag::Message => {
             return Ok((kind, read_arr32(input)?));
         }
-        FieldKindTag::Collection => {
+        FieldKindTag::Collection | FieldKindTag::MapCollection => {
             if element {
                 return Err(RuleError::NestedCollection);
             }
@@ -2097,6 +2111,12 @@ pub enum DecodedValue {
         len: usize,
         digest: [u8; 32],
     },
+    /// A map promoted to a 16-way radix MerkleMap (`PARC3` profile v2, `0x12`),
+    /// committed by its entry count and 32-byte MerkleMap root digest.
+    MapCollection {
+        len: usize,
+        digest: [u8; 32],
+    },
     /// A hidden value in a mode `PLAIN_HASH` block (`0x11 || k || digest`): the kind it
     /// hides and its value digest (core/E5.1.1).
     Stub {
@@ -2137,7 +2157,39 @@ pub fn decode_node_body(
     input: &[u8],
     max_depth: Option<usize>,
 ) -> Result<DecodedNode, RuleError> {
-    decode_node_body_bounded(kind, mode, input, max_depth, Some(COLLECTION_THRESHOLD))
+    decode_node_body_bounded(
+        kind,
+        mode,
+        input,
+        max_depth,
+        Some(COLLECTION_THRESHOLD),
+        crate::profile::MapScheme::Inline,
+    )
+}
+
+/// Decode a compact format v3 `body` slice enforcing the canonical map promotion rule of
+/// `map_scheme`:
+/// - Under [`crate::profile::MapScheme::Inline`] (`PARC3` v1): `FieldKindTag::MapCollection`
+///   (`0x12`) is refused.
+/// - Under [`crate::profile::MapScheme::Radix16V1`] (`PARC3` v2): an inline map (`0x0F`) with
+///   `count > threshold` is refused, and a promoted `MapCollection` (`0x12`) with
+///   `len <= threshold` is refused.
+#[cfg(feature = "alloc")]
+pub fn decode_node_body_for_profile(
+    kind: NodeKind,
+    mode: RedactionMode,
+    input: &[u8],
+    max_depth: Option<usize>,
+    map_scheme: crate::profile::MapScheme,
+) -> Result<DecodedNode, RuleError> {
+    decode_node_body_bounded(
+        kind,
+        mode,
+        input,
+        max_depth,
+        Some(COLLECTION_THRESHOLD),
+        map_scheme,
+    )
 }
 
 /// Decode a node body without format v3's bound on inline lists: an inline list (`0x0E`) of
@@ -2152,10 +2204,18 @@ pub fn decode_node_body_lists_unbounded(
     input: &[u8],
     max_depth: Option<usize>,
 ) -> Result<DecodedNode, RuleError> {
-    decode_node_body_bounded(kind, RedactionMode::None, input, max_depth, None)
+    decode_node_body_bounded(
+        kind,
+        RedactionMode::None,
+        input,
+        max_depth,
+        None,
+        crate::profile::MapScheme::Inline,
+    )
 }
 
-/// Decode a node body, refusing an inline list longer than `inline_list_max` when it is set.
+/// Decode a node body, refusing an inline list longer than `inline_list_max` when it is set
+/// and enforcing canonical map promotion according to `map_scheme`.
 #[cfg(feature = "alloc")]
 fn decode_node_body_bounded(
     kind: NodeKind,
@@ -2163,6 +2223,7 @@ fn decode_node_body_bounded(
     mut input: &[u8],
     max_depth: Option<usize>,
     inline_list_max: Option<usize>,
+    map_scheme: crate::profile::MapScheme,
 ) -> Result<DecodedNode, RuleError> {
     let field_count = read_varint_usize(&mut input)?;
     if field_count > input.len() {
@@ -2186,7 +2247,15 @@ fn decode_node_body_bounded(
             });
         }
         prev_field = Some(field_number);
-        let val = decode_value(&mut input, 0, max_depth, false, inline_list_max, mode)?;
+        let val = decode_value(
+            &mut input,
+            0,
+            max_depth,
+            false,
+            inline_list_max,
+            map_scheme,
+            mode,
+        )?;
         fields.insert(field_number, val);
     }
 
@@ -2230,6 +2299,7 @@ fn decode_value(
     max_depth: Option<usize>,
     in_collection: bool,
     inline_list_max: Option<usize>,
+    map_scheme: crate::profile::MapScheme,
     mode: RedactionMode,
 ) -> Result<DecodedValue, RuleError> {
     if let Some(limit) = max_depth
@@ -2295,6 +2365,7 @@ fn decode_value(
                     max_depth,
                     true,
                     inline_list_max,
+                    map_scheme,
                     mode,
                 )?);
             }
@@ -2305,6 +2376,11 @@ fn decode_value(
                 return Err(RuleError::NestedCollection);
             }
             let count = read_varint_usize(input)?;
+            if let crate::profile::MapScheme::Radix16V1 { threshold } = map_scheme
+                && count > threshold as usize
+            {
+                return Err(RuleError::InvalidCollectionShape);
+            }
             if count > input.len() {
                 return Err(RuleError::LengthOverflow);
             }
@@ -2321,7 +2397,15 @@ fn decode_value(
                     }
                 }
                 prev_key = Some(k.clone());
-                let v = decode_value(input, depth + 1, max_depth, true, inline_list_max, mode)?;
+                let v = decode_value(
+                    input,
+                    depth + 1,
+                    max_depth,
+                    true,
+                    inline_list_max,
+                    map_scheme,
+                    mode,
+                )?;
                 entries.insert(k, v);
             }
             Ok(DecodedValue::Map(entries))
@@ -2335,6 +2419,24 @@ fn decode_value(
                 return Err(RuleError::InvalidCollectionShape);
             }
             Ok(DecodedValue::Collection {
+                len,
+                digest: read_arr32(input)?,
+            })
+        }
+        FieldKindTag::MapCollection => {
+            if in_collection {
+                return Err(RuleError::NestedCollection);
+            }
+            let len = read_varint_usize(input)?;
+            match map_scheme {
+                crate::profile::MapScheme::Inline => return Err(RuleError::InvalidCollectionShape),
+                crate::profile::MapScheme::Radix16V1 { threshold } => {
+                    if len <= threshold as usize {
+                        return Err(RuleError::InvalidCollectionShape);
+                    }
+                }
+            }
+            Ok(DecodedValue::MapCollection {
                 len,
                 digest: read_arr32(input)?,
             })

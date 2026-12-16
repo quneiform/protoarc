@@ -15,6 +15,7 @@
 
 pub mod arc_value;
 pub mod bridge;
+pub mod watch;
 
 /// Generated `cel.expr` messages.
 pub mod proto {
@@ -36,6 +37,7 @@ pub use bridge::{
     decode_value_at_path, duration_to_dynamic, eval_checked_expr, eval_checked_expr_detailed,
     proto_value_to_buffa, timestamp_to_dynamic,
 };
+pub use watch::{CelWatchEvent, CelWatchSet};
 
 use protoarc_wire::{AnyError, PathError};
 use thiserror::Error;

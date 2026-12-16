@@ -467,6 +467,11 @@ fn dehydrate_value(
                 dehydrate_value(v, cfg, alg, store)?;
             }
         }
+        FieldValue::MerkleMap(mm) => {
+            for v in mm.collect_entries().values() {
+                dehydrate_value(v, cfg, alg, store)?;
+            }
+        }
         // A stub has nothing to store: what it hides is not in the arc.
         FieldValue::Scalar(_)
         | FieldValue::Bytes(_)

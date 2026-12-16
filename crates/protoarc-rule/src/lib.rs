@@ -24,11 +24,11 @@ pub mod view;
 
 pub use chunk::{
     ChunkTreeConfig, TAG_BUCKET, TAG_BYTES_CHUNK_LEAF, TAG_BYTES_CHUNK_NODE, TAG_BYTES_ROOT,
-    TAG_COLLECTION, TAG_MESSAGE, TAG_PH_BUCKET, TAG_PH_MAP_ENTRY, TAG_PH_MESSAGE, TAG_PH_VALUE,
-    TAG_STRING_CHUNK_LEAF, TAG_STRING_CHUNK_NODE, TAG_STRING_ROOT, TAG_UNKNOWN_SECTION,
-    hash_bytes_chunk_tree_dyn, hash_bytes_leaf, hash_bytes_value, hash_chunk_tree,
-    hash_collection_root, hash_collection_root_with, hash_string_chunk_tree_dyn, hash_string_leaf,
-    hash_string_value,
+    TAG_COLLECTION, TAG_MAP_RADIX16_V1, TAG_MESSAGE, TAG_PH_BUCKET, TAG_PH_MAP_ENTRY,
+    TAG_PH_MESSAGE, TAG_PH_VALUE, TAG_STRING_CHUNK_LEAF, TAG_STRING_CHUNK_NODE, TAG_STRING_ROOT,
+    TAG_UNKNOWN_SECTION, hash_bytes_chunk_tree_dyn, hash_bytes_leaf, hash_bytes_value,
+    hash_chunk_tree, hash_collection_root, hash_collection_root_with, hash_map_radix16_root_dyn,
+    hash_map_radix16_root_with, hash_string_chunk_tree_dyn, hash_string_leaf, hash_string_value,
 };
 pub use codec::{
     DEFAULT_MAX_DECODE_DEPTH, hash_node, verify_stored_block, verify_stored_block_sha256,
@@ -38,11 +38,11 @@ pub use codec::{
 pub use codec::{
     DecodedNode, DecodedValue, EntryDigests, MapEntryDigests, collection_levels_dyn,
     decode_hidden_chunk_body, decode_list_chunk_body, decode_list_node_body, decode_list_root_body,
-    decode_node_block, decode_node_body, decode_node_body_lists_unbounded,
-    encode_hidden_chunk_block, encode_list_chunk_dyn, encode_list_node_block,
-    encode_list_root_block, encode_node_block, encode_node_block_with, hash_list_chunk_body,
-    hash_node_block_body, hash_node_dyn, hidden_chunk_key, plain_hash_chunk_digests,
-    plain_hash_entry_digests,
+    decode_node_block, decode_node_body, decode_node_body_for_profile,
+    decode_node_body_lists_unbounded, encode_hidden_chunk_block, encode_list_chunk_dyn,
+    encode_list_node_block, encode_list_root_block, encode_node_block, encode_node_block_with,
+    hash_list_chunk_body, hash_node_block_body, hash_node_dyn, hidden_chunk_key,
+    plain_hash_chunk_digests, plain_hash_entry_digests,
 };
 #[cfg(feature = "alloc")]
 pub use collection::CollectionLevels;
@@ -57,8 +57,10 @@ pub use hasher::{
     Sha256Hasher,
 };
 pub use profile::{
-    MAX_PROFILE_ALGORITHMS, PROFILE_MAGIC, PROFILE_MAX_LEN, PROFILE_TAIL_MAX_LEN, PROFILE_VERSION,
-    ProtoArcProfile, TAG_PROFILE_ALGS, decode_profile_tail, decode_profile_tail_prefix,
+    MAP_COLLECTION_THRESHOLD, MAP_SCHEME_TAG_RADIX16_V1, MAX_PROFILE_ALGORITHMS, MapScheme,
+    PROFILE_MAGIC, PROFILE_MAX_LEN, PROFILE_TAIL_MAX_LEN, PROFILE_VERSION, PROFILE_VERSION_V2,
+    ProtoArcProfile, TAG_PROFILE_ALGS, TAG_PROFILE_FULL, decode_map_scheme_tail_prefix,
+    decode_profile_tail, decode_profile_tail_prefix, encode_map_scheme_tail_into,
     encode_profile_tail_into,
 };
 #[cfg(feature = "alloc")]
@@ -67,11 +69,13 @@ pub use proof::{
     KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
     KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue, UpdateWitness,
     WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp, keyed_map_radix,
-    verify_and_update_batch, verify_and_update_batch_sha256, verify_and_update_keyed_map,
-    verify_and_update_keyed_map_sha256, verify_and_update_root, verify_and_update_root_sha256,
-    verify_collection_proof, verify_collection_proof_with, verify_keyed_map_absence,
-    verify_keyed_map_absence_with, verify_keyed_map_inclusion, verify_keyed_map_inclusion_with,
-    verify_map_field_absence, verify_map_field_absence_with, verify_proof, verify_proof_with,
+    keyed_map_radix_sha256, verify_and_update_batch, verify_and_update_batch_sha256,
+    verify_and_update_keyed_map, verify_and_update_keyed_map_sha256, verify_and_update_root,
+    verify_and_update_root_sha256, verify_collection_proof, verify_collection_proof_with,
+    verify_keyed_map_absence, verify_keyed_map_absence_with, verify_keyed_map_inclusion,
+    verify_keyed_map_inclusion_with, verify_map_field_absence, verify_map_field_absence_with,
+    verify_proof, verify_proof_with, verify_radix16_v1_absence_with,
+    verify_radix16_v1_inclusion_with,
 };
 pub use types::{
     AlgorithmId, BlockKind, FieldKindTag, HashAlgorithm, IndexRange, MapKeyRef, MapKeyTag,

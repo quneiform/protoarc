@@ -1,0 +1,14 @@
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+\textbf{Scenario (64 ops)} & \textbf{$K$} & \textbf{Ver-Keyed $\mu$s} & \textbf{Dep-Idx $\mu$s} & \textbf{TreeHash $\mu$s} & \textbf{Idx+TH $\mu$s} & \textbf{Dep Inv.} & \textbf{TH Inv.} \\
+\midrule
+Confidential edit & 16 & 16.9 & 1.1 & 67.4 & 7.5 & 64 & 64 \\
+Confidential edit & 64 & 67.6 & 1.1 & 249.0 & 7.2 & 64 & 64 \\
+Idempotent re-ingest & 16 & 16.4 & 16.6 & 78.5 & 78.6 & 1,024 & 512 \\
+Idempotent re-ingest & 64 & 65.8 & 67.5 & 315.8 & 311.5 & 4,096 & 2,048 \\
+Single-role authz & 16 & 16.2 & 1.1 & 66.8 & 6.5 & 64 & 60 \\
+Single-role authz & 64 & 64.0 & 1.1 & 261.4 & 6.7 & 64 & 60 \\
+Public edit (all $K$) & 16 & 16.9 & 17.2 & 99.9 & 95.6 & 1,024 & 1,024 \\
+Public edit (all $K$) & 64 & 65.9 & 67.3 & 379.6 & 381.0 & 4,096 & 4,096 \\
+\bottomrule
+\end{tabular}

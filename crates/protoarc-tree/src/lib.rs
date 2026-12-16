@@ -26,12 +26,13 @@ pub mod store;
 pub mod traits;
 pub mod typed_cow;
 pub mod value;
+pub mod watch;
 
 pub use bytes::Bytes;
 pub use cache::{CacheStats, CachedBlockStore, NodeCache};
 pub use chunk_view::{
-    ChunkReader, ColdView, ReaderStore, TREE_DESC_MAX_LEN, TreeDesc, ViewBytes, ViewError,
-    borrow_contiguous,
+    ChunkReader, ColdView, ReaderStore, TREE_DESC_MAX_LEN, TREE_DESC_VERSION, TREE_DESC_VERSION_V3,
+    TreeDesc, ViewBytes, ViewError, borrow_contiguous,
 };
 pub use diff::{EditOp, FieldDiff, FieldEdit};
 pub use diff_codec::{DiffCodecError, FIELD_DIFF_MAGIC, FIELD_DIFF_VERSION};
@@ -63,8 +64,10 @@ pub use proof::{
 };
 pub use protoarc_rule::{
     BlockKind, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, CollectionLevels, CollectionShape,
-    FieldKindTag, LeafKind, MAX_PROFILE_ALGORITHMS, PROFILE_MAGIC, PROFILE_MAX_LEN,
-    PROFILE_VERSION, ProtoArcProfile, RedactionMode, TAG_PROFILE_ALGS,
+    FieldKindTag, LeafKind, MAP_COLLECTION_THRESHOLD, MAX_PROFILE_ALGORITHMS, MapScheme,
+    PROFILE_MAGIC, PROFILE_MAX_LEN, PROFILE_VERSION, PROFILE_VERSION_V2, ProtoArcProfile,
+    RedactionMode, TAG_MAP_RADIX16_V1, TAG_PROFILE_ALGS, TAG_PROFILE_FULL,
+    verify_radix16_v1_absence_with, verify_radix16_v1_inclusion_with,
 };
 pub use remote::StoreBackedTree;
 pub use select::{FieldKind, FieldKindTable, Mask, MessageId, ScalarKind, Selection, ValueKind};
@@ -80,6 +83,7 @@ pub use typed_cow::{CachedNode, TypedNodeRef};
 pub use value::{
     ColdCollection, FieldValue, MapKey, MapKeyRef, Scalar, Stub, StubKind, UnknownField, WireType,
 };
+pub use watch::{WatchId, WatchSet};
 
 #[cfg(feature = "mmap-sealed")]
 pub mod sealed;

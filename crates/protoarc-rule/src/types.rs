@@ -507,6 +507,9 @@ pub enum FieldKindTag {
     /// preimage, never under mode `NONE`, and never for a kind whose payload is already a
     /// digest (`BytesTree`, `StringTree`, `Message`), which is written as that kind.
     Stub = 0x11,
+    /// A map field above the inline threshold under `PARC3` v2 (`MapProfile::Radix16`),
+    /// committed as a compact 16-way radix `MerkleMap`: `varint(len) || map_root[32]`.
+    MapCollection = 0x12,
 }
 
 impl FieldKindTag {
@@ -529,6 +532,7 @@ impl FieldKindTag {
             0x0F => Ok(Self::Map),
             0x10 => Ok(Self::Collection),
             0x11 => Ok(Self::Stub),
+            0x12 => Ok(Self::MapCollection),
             _ => Err(RuleError::InvalidFieldKindTag(v)),
         }
     }

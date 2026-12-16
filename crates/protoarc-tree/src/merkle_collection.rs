@@ -253,93 +253,402 @@ fn merkle_4ary_height(total_leaves: usize) -> usize {
 
 // ── Encapsulated Persistent Keyed Map (`MerkleMap`) ─────────────────────────
 //
-// NOTE: Per `quneiform/protoarc#3`, the keyed map structure remains explicitly open / unsettled.
-// All internal nodes are private (`MapTree`) and built from `NodeKind::Bucket` `ProtoNode`s so
-// untouched branches share `Arc<ProtoNode>` pointers across `insert`/`remove`/`fork_batch` and
-// roots remain deterministic regardless of insertion/deletion history.
+// Compact, commitment-preserving 16-way radix trie (`u16` bitmap + `Box<[Arc<MapTree>]>`):
+// - Precomputes the 32-byte SHA-256 routing digest ONCE per key (`routing_digest`).
+// - Stores single-entry leaves inline (`SingleLeaf`) with zero `BTreeMap` allocation.
+// - Eliminates duplicate `ProtoNode` allocations per node by hashing directly via a
+//   zero-allocation `NodeView<TreeHash>` matching `NodeKind::Bucket`, `RedactionMode::None`
+//   bit-for-bit, with per-algorithm hash caching.
+// - `fork_batch` sorts edits once by `(routing_digest, key)` and recurses over contiguous
+//   nibble slices with zero intermediate `BTreeMap` allocations.
 
-#[derive(Debug, Clone)]
-enum MapTree {
-    Leaf {
-        node: Arc<ProtoNode>,
-        entries: BTreeMap<MapKey, FieldValue>,
-    },
-    Internal {
-        node: Arc<ProtoNode>,
-        children: BTreeMap<u8, Arc<MapTree>>,
-        count: usize,
-    },
+use protoarc_rule::{
+    FieldVisitor, MapEntryVisitor, MapView, NodeView, UnknownVisitor, hash_node_dyn,
+};
+use std::sync::{OnceLock, RwLock};
+
+#[inline]
+fn routing_digest(key: &MapKey) -> [u8; 32] {
+    keyed_map_radix::<protoarc_rule::Sha256Hasher>(key)
 }
 
-impl MapTree {
-    fn proto_node(&self) -> &Arc<ProtoNode> {
-        match self {
-            Self::Leaf { node, .. } | Self::Internal { node, .. } => node,
+#[inline]
+fn nibble_at(digest: &[u8; 32], depth: usize) -> u8 {
+    let b = digest[depth >> 1];
+    if (depth & 1) == 0 { b >> 4 } else { b & 0x0f }
+}
+
+/// Compact bitmap-indexed child table (`u16` bitmap + dense `Box<[Arc<MapTree>]>`).
+#[derive(Debug, Clone)]
+struct CompactChildren {
+    bitmap: u16,
+    slots: Box<[Arc<MapTree>]>,
+}
+
+impl CompactChildren {
+    #[inline]
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    fn get(&self, nib: u8) -> Option<&Arc<MapTree>> {
+        let bit = 1u16 << nib;
+        if (self.bitmap & bit) == 0 {
+            None
+        } else {
+            let idx = (self.bitmap & (bit - 1)).count_ones() as usize;
+            Some(&self.slots[idx])
         }
     }
 
+    fn iter(&self) -> impl Iterator<Item = (u8, &Arc<MapTree>)> {
+        let mut bm = self.bitmap;
+        let slots = &self.slots;
+        let mut idx = 0usize;
+        std::iter::from_fn(move || {
+            if bm == 0 {
+                return None;
+            }
+            let nib = bm.trailing_zeros() as u8;
+            bm &= bm - 1;
+            let child = &slots[idx];
+            idx += 1;
+            Some((nib, child))
+        })
+    }
+
+    fn with_set(&self, nib: u8, child: Arc<MapTree>) -> Self {
+        let bit = 1u16 << nib;
+        let idx = (self.bitmap & (bit - 1)).count_ones() as usize;
+        if (self.bitmap & bit) != 0 {
+            let mut next: Vec<Arc<MapTree>> = self.slots.to_vec();
+            next[idx] = child;
+            Self {
+                bitmap: self.bitmap,
+                slots: next.into_boxed_slice(),
+            }
+        } else {
+            let mut next = Vec::with_capacity(self.slots.len() + 1);
+            next.extend_from_slice(&self.slots[..idx]);
+            next.push(child);
+            next.extend_from_slice(&self.slots[idx..]);
+            Self {
+                bitmap: self.bitmap | bit,
+                slots: next.into_boxed_slice(),
+            }
+        }
+    }
+
+    fn with_removed(&self, nib: u8) -> Self {
+        let bit = 1u16 << nib;
+        if (self.bitmap & bit) == 0 {
+            return self.clone();
+        }
+        let idx = (self.bitmap & (bit - 1)).count_ones() as usize;
+        let mut next = Vec::with_capacity(self.slots.len() - 1);
+        next.extend_from_slice(&self.slots[..idx]);
+        next.extend_from_slice(&self.slots[idx + 1..]);
+        Self {
+            bitmap: self.bitmap & !bit,
+            slots: next.into_boxed_slice(),
+        }
+    }
+}
+
+// Most maps use only SHA-256. Allocate other digest tables on first use.
+// Never hold a cache guard while resolving children or calling a user hasher.
+#[derive(Debug, Default)]
+struct MapHashes {
+    sha: OnceLock<TreeHash>,
+    others: OnceLock<Box<RwLock<BTreeMap<AlgorithmId, TreeHash>>>>,
+}
+impl MapHashes {
+    fn get(&self, id: AlgorithmId) -> Option<TreeHash> {
+        if id == AlgorithmId::SHA256 {
+            self.sha.get().copied()
+        } else {
+            self.others.get()?.read().unwrap().get(&id).copied()
+        }
+    }
+    fn put(&self, id: AlgorithmId, h: TreeHash) {
+        if id == AlgorithmId::SHA256 {
+            let _ = self.sha.set(h);
+        } else {
+            self.others
+                .get_or_init(Default::default)
+                .write()
+                .unwrap()
+                .insert(id, h);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum MapTree {
+    SingleLeaf {
+        digest: [u8; 32],
+        key: MapKey,
+        value: FieldValue,
+        cache: MapHashes,
+    },
+    MultiLeaf {
+        entries: BTreeMap<MapKey, FieldValue>,
+        cache: MapHashes,
+    },
+    Internal {
+        children: CompactChildren,
+        count: usize,
+        cache: MapHashes,
+    },
+}
+
+/// Zero-allocation `NodeView<TreeHash>` for a `MapTree::Internal` bucket node,
+/// producing the exact canonical `NodeKind::Bucket`, `RedactionMode::None` commitment.
+struct InternalBucketView<'a> {
+    bitmap: u16,
+    hashes: &'a [TreeHash],
+}
+
+impl NodeView<TreeHash> for InternalBucketView<'_> {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Bucket
+    }
+    fn field_count(&self) -> usize {
+        self.hashes.len()
+    }
+    fn visit_fields<V: FieldVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        let mut bm = self.bitmap;
+        let mut idx = 0usize;
+        while bm != 0 {
+            let nib = bm.trailing_zeros();
+            bm &= bm - 1;
+            visitor.visit_message_digest(nib + 2, self.hashes[idx])?;
+            idx += 1;
+        }
+        Ok(())
+    }
+    fn unknown_count(&self) -> usize {
+        0
+    }
+    fn visit_unknown<V: UnknownVisitor>(&self, _visitor: &mut V) -> Result<(), V::Error> {
+        Ok(())
+    }
+}
+
+/// Zero-allocation `MapView<TreeHash>` for a single-entry leaf bucket (field 1).
+struct SingleEntryMapView<'a> {
+    key: &'a MapKey,
+    value: &'a FieldValue,
+    alg: &'a dyn HasherAlg,
+    child_hash: Option<TreeHash>,
+}
+
+impl MapView<TreeHash> for SingleEntryMapView<'_> {
+    fn len(&self) -> usize {
+        1
+    }
+    fn visit_entries<V: MapEntryVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        visitor.begin_entry(self.key.as_ref())?;
+        if let Some(h) = self.child_hash {
+            return visitor.visit_message_digest(h);
+        }
+        crate::node::visit_tree_value(self.value, self.alg, None, visitor)
+    }
+}
+
+struct SingleLeafBucketView<'a> {
+    key: &'a MapKey,
+    value: &'a FieldValue,
+    alg: &'a dyn HasherAlg,
+    child_hash: Option<TreeHash>,
+}
+
+impl NodeView<TreeHash> for SingleLeafBucketView<'_> {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Bucket
+    }
+    fn field_count(&self) -> usize {
+        1
+    }
+    fn visit_fields<V: FieldVisitor<TreeHash>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        visitor.visit_map(
+            1,
+            &SingleEntryMapView {
+                key: self.key,
+                value: self.value,
+                alg: self.alg,
+                child_hash: self.child_hash,
+            },
+        )
+    }
+    fn unknown_count(&self) -> usize {
+        0
+    }
+    fn visit_unknown<V: UnknownVisitor>(&self, _visitor: &mut V) -> Result<(), V::Error> {
+        Ok(())
+    }
+}
+
+impl MapTree {
+    #[inline]
     fn count(&self) -> usize {
         match self {
-            Self::Leaf { entries, .. } => entries.len(),
+            Self::SingleLeaf { .. } => 1,
+            Self::MultiLeaf { entries, .. } => entries.len(),
             Self::Internal { count, .. } => *count,
         }
     }
 
-    fn from_entries(
-        entries: BTreeMap<MapKey, FieldValue>,
-        depth: usize,
+    fn hash_for(
+        &self,
+        alg: &dyn HasherAlg,
         chunk_config: ChunkTreeConfig,
-    ) -> Option<Arc<Self>> {
-        if entries.is_empty() {
-            return None;
+    ) -> Result<TreeHash, ArcError> {
+        let id = alg.algorithm_id();
+        let cache = match self {
+            Self::SingleLeaf { cache, .. }
+            | Self::MultiLeaf { cache, .. }
+            | Self::Internal { cache, .. } => cache,
+        };
+        if let Some(h) = cache.get(id) {
+            return Ok(h);
         }
-        if entries.len() == 1 || depth >= 64 {
-            let mut fields = BTreeMap::new();
-            fields.insert(1u32, FieldValue::map(entries.clone()));
-            let node = Arc::new(
-                ProtoNode::with_chunk_config(
+        let h = self.hash_uncached(alg, chunk_config)?;
+        cache.put(id, h);
+        Ok(h)
+    }
+
+    fn hash_uncached(
+        &self,
+        alg: &dyn HasherAlg,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<TreeHash, ArcError> {
+        match self {
+            Self::SingleLeaf { key, value, .. } => {
+                let child_hash = match value {
+                    FieldValue::Message(nref) => Some(nref.hash_for(alg)?),
+                    FieldValue::ColdBytes(c) | FieldValue::ColdString(c) => {
+                        if c.get(alg.algorithm_id()).is_none() {
+                            return Err(ArcError::MissingAlgorithmHash {
+                                algorithm: alg.algorithm_id(),
+                            });
+                        }
+                        None
+                    }
+                    FieldValue::Stub(s) => {
+                        if s.get(alg.algorithm_id()).is_none() {
+                            return Err(ArcError::MissingAlgorithmHash {
+                                algorithm: alg.algorithm_id(),
+                            });
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                let h = hash_node_dyn(
+                    alg,
+                    &chunk_config,
+                    RedactionMode::None,
+                    &SingleLeafBucketView {
+                        key,
+                        value,
+                        alg,
+                        child_hash,
+                    },
+                )?;
+
+                Ok(h)
+            }
+            Self::MultiLeaf { entries, .. } => {
+                let mut fields = BTreeMap::new();
+                fields.insert(1u32, FieldValue::map(entries.clone()));
+                let node = ProtoNode::with_chunk_config(
                     NodeKind::Bucket,
                     RedactionMode::None,
                     fields,
                     Vec::new(),
                     chunk_config,
-                )
-                .expect("valid chunk config"),
-            );
-            return Some(Arc::new(Self::Leaf { node, entries }));
-        }
-        let mut buckets: BTreeMap<u8, BTreeMap<MapKey, FieldValue>> = BTreeMap::new();
-        for (k, v) in entries {
-            let nib = key_nibble(&k, depth);
-            buckets.entry(nib).or_default().insert(k, v);
-        }
-        let mut children = BTreeMap::new();
-        let mut fields = BTreeMap::new();
-        let mut count = 0usize;
-        for (nib, sub) in buckets {
-            if let Some(child) = Self::from_entries(sub, depth + 1, chunk_config) {
-                count += child.count();
-                fields.insert(
-                    u32::from(nib) + 2,
-                    FieldValue::Message(NodeRef::Hot(Arc::clone(child.proto_node()))),
-                );
-                children.insert(nib, child);
+                )?;
+                let h = node.hash_for(alg)?;
+
+                Ok(h)
+            }
+            Self::Internal { children, .. } => {
+                let mut hashes = [TreeHash::ZERO; 16];
+                let n = children.slots.len();
+                for (hash, child) in hashes.iter_mut().zip(&children.slots) {
+                    *hash = child.hash_for(alg, chunk_config)?;
+                }
+                let h = hash_node_dyn(
+                    alg,
+                    &chunk_config,
+                    RedactionMode::None,
+                    &InternalBucketView {
+                        bitmap: children.bitmap,
+                        hashes: &hashes[..n],
+                    },
+                )?;
+
+                Ok(h)
             }
         }
-        let node = Arc::new(
-            ProtoNode::with_chunk_config(
-                NodeKind::Bucket,
-                RedactionMode::None,
-                fields,
-                Vec::new(),
-                chunk_config,
-            )
-            .expect("valid chunk config"),
-        );
+    }
+
+    fn from_sorted_entries(
+        entries: &mut [([u8; 32], MapKey, FieldValue)],
+        depth: usize,
+    ) -> Option<Arc<Self>> {
+        if entries.is_empty() {
+            return None;
+        }
+        if entries.len() == 1 {
+            let (digest, key, value) = (entries[0].0, entries[0].1.clone(), entries[0].2.clone());
+            return Some(Arc::new(Self::SingleLeaf {
+                digest,
+                key,
+                value,
+                cache: MapHashes::default(),
+            }));
+        }
+        if depth >= 64 {
+            let mut map = BTreeMap::new();
+            for (_, k, v) in entries.iter() {
+                map.insert(k.clone(), v.clone());
+            }
+            return Some(Arc::new(Self::MultiLeaf {
+                entries: map,
+                cache: MapHashes::default(),
+            }));
+        }
+        // `entries` is sorted by routing digest, so entries sharing a nibble at `depth` are contiguous!
+        let mut bitmap = 0u16;
+        let mut slots = Vec::with_capacity(4);
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < entries.len() {
+            let nib = nibble_at(&entries[i].0, depth);
+            let mut j = i + 1;
+            while j < entries.len() && nibble_at(&entries[j].0, depth) == nib {
+                j += 1;
+            }
+            if let Some(child) = Self::from_sorted_entries(&mut entries[i..j], depth + 1) {
+                count += child.count();
+                bitmap |= 1u16 << nib;
+                slots.push(child);
+            }
+            i = j;
+        }
+        if slots.is_empty() {
+            return None;
+        }
         Some(Arc::new(Self::Internal {
-            node,
-            children,
+            children: CompactChildren {
+                bitmap,
+                slots: slots.into_boxed_slice(),
+            },
             count,
+            cache: MapHashes::default(),
         }))
     }
 }
@@ -348,16 +657,6 @@ impl MapTree {
 /// keeps its entries in field 1).
 fn check_map_value(value: &FieldValue) -> Result<(), ArcError> {
     check_value_mode(RedactionMode::None, 1, value)
-}
-
-fn key_nibble(key: &MapKey, depth: usize) -> u8 {
-    let digest = keyed_map_radix::<protoarc_rule::Sha256Hasher>(key);
-    let b = digest[depth / 2];
-    if depth.is_multiple_of(2) {
-        b >> 4
-    } else {
-        b & 0x0f
-    }
 }
 
 /// Persistent, structurally shared keyed Merkle map with private internal topology.
@@ -399,11 +698,66 @@ impl MerkleMap {
     pub fn from_entries(
         entries: impl IntoIterator<Item = (MapKey, FieldValue)>,
     ) -> Result<Self, ArcError> {
+        Self::from_entries_with_chunk_config(entries, provisional_chunk_config())
+    }
+
+    /// Construct a `MerkleMap` with an explicit [`ChunkTreeConfig`].
+    pub fn from_entries_with_chunk_config(
+        entries: impl IntoIterator<Item = (MapKey, FieldValue)>,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<Self, ArcError> {
         let map: BTreeMap<MapKey, FieldValue> = entries.into_iter().collect();
         map.values().try_for_each(check_map_value)?;
-        let chunk_config = provisional_chunk_config();
-        let root = MapTree::from_entries(map, 0, chunk_config);
+        let mut sorted: Vec<([u8; 32], MapKey, FieldValue)> = map
+            .into_iter()
+            .map(|(k, v)| (routing_digest(&k), k, v))
+            .collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let root = MapTree::from_sorted_entries(&mut sorted, 0);
         Ok(Self { root, chunk_config })
+    }
+
+    /// Collect all entries in canonical ascending [`MapKey`] order.
+    pub fn collect_entries(&self) -> BTreeMap<MapKey, FieldValue> {
+        let mut out = BTreeMap::new();
+        if let Some(ref root) = self.root {
+            collect_tree_entries(root, &mut out);
+        }
+        out
+    }
+
+    /// Compute the `PARC3` v2 (`MapScheme::Radix16V1`) promoted map root digest under `alg`,
+    /// binding `protoarc:v3:map:radix16:v1 || varint(len) || inner_root`.
+    pub fn promoted_root_hash(&self, alg: &dyn HasherAlg) -> Result<TreeHash, ArcError> {
+        let inner = match &self.root {
+            None => None,
+            Some(r) => Some(r.hash_for(alg, self.chunk_config)?),
+        };
+        Ok(protoarc_rule::hash_map_radix16_root_dyn(
+            alg,
+            self.len(),
+            inner,
+        )?)
+    }
+
+    /// Construct a `PARC3` v2 (`MapScheme::Radix16V1`) inclusion proof for `key` under **any**
+    /// commitment algorithm `alg` (routing is fixed to SHA-256).
+    pub fn prove_radix16_v1_inclusion(
+        &self,
+        key: &MapKey,
+        alg: &dyn HasherAlg,
+    ) -> Result<KeyedMapInclusionProof<TreeHash>, ArcError> {
+        self.prove_inclusion_any_alg(key, alg)
+    }
+
+    /// Construct a `PARC3` v2 (`MapScheme::Radix16V1`) absence proof for `key` under **any**
+    /// commitment algorithm `alg` (routing is fixed to SHA-256).
+    pub fn prove_radix16_v1_absence(
+        &self,
+        key: &MapKey,
+        alg: &dyn HasherAlg,
+    ) -> Result<KeyedMapAbsenceProof<TreeHash>, ArcError> {
+        self.prove_absence_any_alg(key, alg)
     }
 
     /// Number of entries in this map.
@@ -415,16 +769,20 @@ impl MerkleMap {
         self.len() == 0
     }
 
-    /// Look up `key` in `O(log N)` steps.
+    /// Look up `key` in `O(log N)` steps (precomputing routing digest once).
     pub fn get(&self, key: &MapKey) -> Option<&FieldValue> {
         let mut cur = self.root.as_ref()?;
+        let digest = routing_digest(key);
         let mut depth = 0usize;
         loop {
             match cur.as_ref() {
-                MapTree::Leaf { entries, .. } => return entries.get(key),
+                MapTree::SingleLeaf { key: k, value, .. } => {
+                    return if k == key { Some(value) } else { None };
+                }
+                MapTree::MultiLeaf { entries, .. } => return entries.get(key),
                 MapTree::Internal { children, .. } => {
-                    let nib = key_nibble(key, depth);
-                    cur = children.get(&nib)?;
+                    let nib = nibble_at(&digest, depth);
+                    cur = children.get(nib)?;
                     depth += 1;
                 }
             }
@@ -441,7 +799,7 @@ impl MerkleMap {
     pub fn root_hash(&self, alg: &dyn HasherAlg) -> Result<TreeHash, ArcError> {
         let inner = match &self.root {
             None => None,
-            Some(r) => Some(r.proto_node().hash_for(alg)?),
+            Some(r) => Some(r.hash_for(alg, self.chunk_config)?),
         };
         Ok(alg.hash_collection_root(self.len(), inner)?)
     }
@@ -451,7 +809,8 @@ impl MerkleMap {
     /// [`MerkleMap::from_entries`].
     pub fn insert(&self, key: MapKey, value: FieldValue) -> Result<Self, ArcError> {
         check_map_value(&value)?;
-        let root = insert_tree(self.root.as_deref(), key, value, 0, self.chunk_config);
+        let digest = routing_digest(&key);
+        let root = insert_tree(self.root.as_ref(), digest, key, value, 0);
         Ok(Self {
             root: Some(root),
             chunk_config: self.chunk_config,
@@ -463,27 +822,56 @@ impl MerkleMap {
         let Some(ref root) = self.root else {
             return self.clone();
         };
-        let next = remove_tree(root, key, 0, self.chunk_config);
+        let digest = routing_digest(key);
+        let next = remove_tree(root, &digest, key, 0);
         Self {
             root: next,
             chunk_config: self.chunk_config,
         }
     }
 
-    /// Apply a batch of `(key, Option<FieldValue>)` edits in a single pass, rebuilding each
-    /// touched internal node once.
+    /// Apply a batch of `(key, Option<FieldValue>)` edits in a single pass, precomputing each
+    /// key's routing digest once and partitioning sorted slices in-place with zero intermediate
+    /// `BTreeMap` allocations.
     pub fn fork_batch(&self, edits: &[(MapKey, Option<FieldValue>)]) -> Result<Self, ArcError> {
         if edits.is_empty() {
             return Ok(self.clone());
         }
-        let mut grouped: BTreeMap<MapKey, Option<FieldValue>> = BTreeMap::new();
-        for (k, v) in edits {
-            if let Some(v) = v {
-                check_map_value(v)?;
-            }
-            grouped.insert(k.clone(), v.clone());
+        // Fast path for single-edit batch: avoids sorting/Vec overhead completely.
+        if edits.len() == 1 {
+            let (k, v) = &edits[0];
+            return match v {
+                Some(val) => self.insert(k.clone(), val.clone()),
+                None => Ok(self.remove(k)),
+            };
         }
-        let next = batch_tree(self.root.as_deref(), grouped, 0, self.chunk_config);
+        let mut prepared: Vec<([u8; 32], MapKey, Option<FieldValue>, usize)> =
+            Vec::with_capacity(edits.len());
+        for (seq, (k, v)) in edits.iter().enumerate() {
+            if let Some(val) = v {
+                check_map_value(val)?;
+            }
+            prepared.push((routing_digest(k), k.clone(), v.clone(), seq));
+        }
+        // Sort by (digest, key, seq) so identical keys are adjacent and last write wins.
+        prepared.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        let mut deduped: Vec<([u8; 32], MapKey, Option<FieldValue>)> =
+            Vec::with_capacity(prepared.len());
+        for (d, k, v, _) in prepared {
+            if let Some(last) = deduped.last_mut()
+                && last.0 == d
+                && last.1 == k
+            {
+                last.2 = v;
+            } else {
+                deduped.push((d, k, v));
+            }
+        }
+        let next = batch_tree(self.root.as_ref(), &deduped, 0);
         Ok(Self {
             root: next,
             chunk_config: self.chunk_config,
@@ -500,7 +888,8 @@ impl MerkleMap {
     }
 
     /// Construct a provisional inclusion proof for `key` under `alg`.
-    /// Note: currently supports `Sha256Alg` (since internal radix nibbles derive from SHA-256).
+    /// Note: standalone `MerkleMap` proofs support `Sha256Alg`; for multi-algorithm `PARC3` v2
+    /// proofs (SHA-256 routing + arbitrary commitment `alg`), use [`Self::prove_radix16_v1_inclusion`].
     pub fn prove_inclusion(
         &self,
         key: &MapKey,
@@ -511,16 +900,40 @@ impl MerkleMap {
                 algorithm: alg.algorithm_id(),
             });
         }
+        self.prove_inclusion_any_alg(key, alg)
+    }
+
+    fn prove_inclusion_any_alg(
+        &self,
+        key: &MapKey,
+        alg: &dyn HasherAlg,
+    ) -> Result<KeyedMapInclusionProof<TreeHash>, ArcError> {
         let Some(ref root) = self.root else {
             return Err(ArcError::MissingMapKey { key: key.clone() });
         };
-        let inner_root = root.proto_node().hash_for(alg)?;
+        let inner_root = root.hash_for(alg, self.chunk_config)?;
+        let digest = routing_digest(key);
         let mut cur = root.as_ref();
         let mut depth = 0usize;
         let mut steps = Vec::new();
         loop {
             match cur {
-                MapTree::Leaf { entries, .. } => {
+                MapTree::SingleLeaf {
+                    key: ek, value: ev, ..
+                } => {
+                    if ek != key {
+                        return Err(ArcError::MissingMapKey { key: key.clone() });
+                    }
+                    return Ok(KeyedMapInclusionProof {
+                        key: key.clone(),
+                        value: proof_value_from_field(ev, None, &self.chunk_config, alg)?,
+                        sibling_entries: BTreeMap::new(),
+                        steps,
+                        len: self.len(),
+                        inner_root,
+                    });
+                }
+                MapTree::MultiLeaf { entries, .. } => {
                     let Some(val) = entries.get(key) else {
                         return Err(ArcError::MissingMapKey { key: key.clone() });
                     };
@@ -543,11 +956,12 @@ impl MerkleMap {
                     });
                 }
                 MapTree::Internal { children, .. } => {
-                    let nib = key_nibble(key, depth);
-                    let Some(next) = children.get(&nib) else {
+                    let nib = nibble_at(&digest, depth);
+                    let Some(next) = children.get(nib) else {
                         return Err(ArcError::MissingMapKey { key: key.clone() });
                     };
-                    let sibling_slots = collect_sibling_slots(children, nib, alg)?;
+                    let sibling_slots =
+                        collect_sibling_slots(children, nib, alg, self.chunk_config)?;
                     steps.push(KeyedMapStep {
                         nibble: nib,
                         sibling_slots,
@@ -570,16 +984,46 @@ impl MerkleMap {
                 algorithm: alg.algorithm_id(),
             });
         }
+        self.prove_absence_any_alg(key, alg)
+    }
+
+    fn prove_absence_any_alg(
+        &self,
+        key: &MapKey,
+        alg: &dyn HasherAlg,
+    ) -> Result<KeyedMapAbsenceProof<TreeHash>, ArcError> {
         let Some(ref root) = self.root else {
             return Ok(KeyedMapAbsenceProof::Empty);
         };
-        let inner_root = root.proto_node().hash_for(alg)?;
+        let inner_root = root.hash_for(alg, self.chunk_config)?;
+        let digest = routing_digest(key);
         let mut cur = root.as_ref();
         let mut depth = 0usize;
         let mut steps = Vec::new();
         loop {
             match cur {
-                MapTree::Leaf { entries, .. } => {
+                MapTree::SingleLeaf {
+                    key: ek, value: ev, ..
+                } => {
+                    if ek == key {
+                        return Err(ArcError::DecodeBlock(format!(
+                            "cannot prove absence of present key {key:?}"
+                        )));
+                    }
+                    let mut leaf_entries = BTreeMap::new();
+                    leaf_entries.insert(
+                        ek.clone(),
+                        proof_value_from_field(ev, None, &self.chunk_config, alg)?,
+                    );
+                    return Ok(KeyedMapAbsenceProof::LeafMismatch {
+                        key: key.clone(),
+                        leaf_entries,
+                        steps,
+                        len: self.len(),
+                        inner_root,
+                    });
+                }
+                MapTree::MultiLeaf { entries, .. } => {
                     if entries.contains_key(key) {
                         return Err(ArcError::DecodeBlock(format!(
                             "cannot prove absence of present key {key:?}"
@@ -601,13 +1045,14 @@ impl MerkleMap {
                     });
                 }
                 MapTree::Internal { children, .. } => {
-                    let nib = key_nibble(key, depth);
-                    let sibling_slots = collect_sibling_slots(children, nib, alg)?;
+                    let nib = nibble_at(&digest, depth);
+                    let sibling_slots =
+                        collect_sibling_slots(children, nib, alg, self.chunk_config)?;
                     steps.push(KeyedMapStep {
                         nibble: nib,
                         sibling_slots,
                     });
-                    match children.get(&nib) {
+                    match children.get(nib) {
                         Some(next) => {
                             cur = next.as_ref();
                             depth += 1;
@@ -654,14 +1099,48 @@ impl MerkleMap {
                 sibling_proof: None,
             });
         };
-        let old_inner = root.proto_node().hash_for(alg)?;
+        let old_inner = root.hash_for(alg, self.chunk_config)?;
+        let digest = routing_digest(key);
         let mut cur = root.as_ref();
         let mut depth = 0usize;
         let mut steps = Vec::new();
-        let mut last_internal: Option<(&BTreeMap<u8, Arc<MapTree>>, u8)> = None;
+        let mut last_internal: Option<(&CompactChildren, u8)> = None;
         loop {
             match cur {
-                MapTree::Leaf { entries, .. } => {
+                MapTree::SingleLeaf {
+                    key: ek, value: ev, ..
+                } => {
+                    let (old_pv, sibling_entries) = if ek == key {
+                        (
+                            Some(proof_value_from_field(ev, None, &self.chunk_config, alg)?),
+                            BTreeMap::new(),
+                        )
+                    } else {
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            ek.clone(),
+                            proof_value_from_field(ev, None, &self.chunk_config, alg)?,
+                        );
+                        (None, m)
+                    };
+                    let sibling_proof = maybe_build_sibling_proof(
+                        new_value.is_none() && old_pv.is_some() && sibling_entries.is_empty(),
+                        last_internal,
+                        self.chunk_config,
+                        alg,
+                    )?;
+                    return Ok(KeyedMapUpdateWitness {
+                        key: key.clone(),
+                        old_value: old_pv,
+                        new_value: new_pv,
+                        sibling_entries,
+                        steps,
+                        old_len: self.len(),
+                        old_inner_root: Some(old_inner),
+                        sibling_proof,
+                    });
+                }
+                MapTree::MultiLeaf { entries, .. } => {
                     let old_pv = match entries.get(key) {
                         Some(v) => Some(proof_value_from_field(v, None, &self.chunk_config, alg)?),
                         None => None,
@@ -675,47 +1154,12 @@ impl MerkleMap {
                             );
                         }
                     }
-                    let mut sibling_proof = None;
-                    if new_value.is_none()
-                        && old_pv.is_some()
-                        && sibling_entries.is_empty()
-                        && let Some((children, last_nib)) = last_internal
-                        && children.len() == 2
-                        && let Some((_, sib_tree)) = children.iter().find(|&(&n, _)| n != last_nib)
-                    {
-                        sibling_proof = Some(match sib_tree.as_ref() {
-                            MapTree::Leaf {
-                                entries: sib_entries,
-                                ..
-                            } => {
-                                let mut sib_map = BTreeMap::new();
-                                for (sk, sv) in sib_entries {
-                                    sib_map.insert(
-                                        sk.clone(),
-                                        proof_value_from_field(sv, None, &self.chunk_config, alg)?,
-                                    );
-                                }
-                                if sib_map.len() == 1 {
-                                    KeyedMapSiblingProof::SingleLeaf(sib_map)
-                                } else {
-                                    KeyedMapSiblingProof::MultiLeaf(sib_map)
-                                }
-                            }
-                            MapTree::Internal {
-                                children: sib_children,
-                                ..
-                            } => {
-                                let mut slots = BTreeMap::new();
-                                for (&nib, child) in sib_children {
-                                    slots.insert(
-                                        u32::from(nib) + 2,
-                                        child.proto_node().hash_for(alg)?,
-                                    );
-                                }
-                                KeyedMapSiblingProof::InternalSlots(slots)
-                            }
-                        });
-                    }
+                    let sibling_proof = maybe_build_sibling_proof(
+                        new_value.is_none() && old_pv.is_some() && sibling_entries.is_empty(),
+                        last_internal,
+                        self.chunk_config,
+                        alg,
+                    )?;
                     return Ok(KeyedMapUpdateWitness {
                         key: key.clone(),
                         old_value: old_pv,
@@ -728,14 +1172,15 @@ impl MerkleMap {
                     });
                 }
                 MapTree::Internal { children, .. } => {
-                    let nib = key_nibble(key, depth);
-                    let sibling_slots = collect_sibling_slots(children, nib, alg)?;
+                    let nib = nibble_at(&digest, depth);
+                    let sibling_slots =
+                        collect_sibling_slots(children, nib, alg, self.chunk_config)?;
                     steps.push(KeyedMapStep {
                         nibble: nib,
                         sibling_slots,
                     });
                     last_internal = Some((children, nib));
-                    match children.get(&nib) {
+                    match children.get(nib) {
                         Some(next) => {
                             cur = next.as_ref();
                             depth += 1;
@@ -759,72 +1204,133 @@ impl MerkleMap {
     }
 }
 
+fn maybe_build_sibling_proof(
+    needs_collapse: bool,
+    last_internal: Option<(&CompactChildren, u8)>,
+    chunk_config: ChunkTreeConfig,
+    alg: &dyn HasherAlg,
+) -> Result<Option<KeyedMapSiblingProof<TreeHash>>, ArcError> {
+    if !needs_collapse {
+        return Ok(None);
+    }
+    let Some((children, last_nib)) = last_internal else {
+        return Ok(None);
+    };
+    if children.len() != 2 {
+        return Ok(None);
+    }
+    let Some((_, sib_tree)) = children.iter().find(|&(n, _)| n != last_nib) else {
+        return Ok(None);
+    };
+    Ok(Some(match sib_tree.as_ref() {
+        MapTree::SingleLeaf { key, value, .. } => {
+            let mut sib_map = BTreeMap::new();
+            sib_map.insert(
+                key.clone(),
+                proof_value_from_field(value, None, &chunk_config, alg)?,
+            );
+            KeyedMapSiblingProof::SingleLeaf(sib_map)
+        }
+        MapTree::MultiLeaf {
+            entries: sib_entries,
+            ..
+        } => {
+            let mut sib_map = BTreeMap::new();
+            for (sk, sv) in sib_entries {
+                sib_map.insert(
+                    sk.clone(),
+                    proof_value_from_field(sv, None, &chunk_config, alg)?,
+                );
+            }
+            if sib_map.len() == 1 {
+                KeyedMapSiblingProof::SingleLeaf(sib_map)
+            } else {
+                KeyedMapSiblingProof::MultiLeaf(sib_map)
+            }
+        }
+        MapTree::Internal {
+            children: sib_children,
+            ..
+        } => {
+            let mut slots = BTreeMap::new();
+            for (nib, child) in sib_children.iter() {
+                slots.insert(u32::from(nib) + 2, child.hash_for(alg, chunk_config)?);
+            }
+            KeyedMapSiblingProof::InternalSlots(slots)
+        }
+    }))
+}
+
 fn collect_sibling_slots(
-    children: &BTreeMap<u8, Arc<MapTree>>,
+    children: &CompactChildren,
     skip_nib: u8,
     alg: &dyn HasherAlg,
+    chunk_config: ChunkTreeConfig,
 ) -> Result<BTreeMap<u32, ProofValue<TreeHash>>, ArcError> {
     let mut slots = BTreeMap::new();
-    for (&nib, child) in children {
+    for (nib, child) in children.iter() {
         if nib != skip_nib {
             slots.insert(
                 u32::from(nib) + 2,
-                ProofValue::MessageDigest(child.proto_node().hash_for(alg)?),
+                ProofValue::MessageDigest(child.hash_for(alg, chunk_config)?),
             );
         }
     }
     Ok(slots)
 }
 
-fn build_internal_from_children(
-    children: BTreeMap<u8, Arc<MapTree>>,
-    chunk_config: ChunkTreeConfig,
-) -> Option<Arc<MapTree>> {
-    if children.is_empty() {
-        return None;
-    }
-    let count: usize = children.values().map(|c| c.count()).sum();
-    if count <= 1 {
-        // Collapse single-entry subtree back to canonical Leaf.
-        let mut all = BTreeMap::new();
-        for c in children.values() {
-            collect_all_entries(c, &mut all);
-        }
-        return MapTree::from_entries(all, 0, chunk_config);
-    }
-    let mut fields = BTreeMap::new();
-    for (&nib, child) in &children {
-        fields.insert(
-            u32::from(nib) + 2,
-            FieldValue::Message(NodeRef::Hot(Arc::clone(child.proto_node()))),
-        );
-    }
-    let node = Arc::new(
-        ProtoNode::with_chunk_config(
-            NodeKind::Bucket,
-            RedactionMode::None,
-            fields,
-            Vec::new(),
-            chunk_config,
-        )
-        .expect("valid chunk config"),
-    );
-    Some(Arc::new(MapTree::Internal {
-        node,
-        children,
-        count,
-    }))
-}
-
-fn collect_all_entries(tree: &MapTree, out: &mut BTreeMap<MapKey, FieldValue>) {
+fn collect_tree_entries(tree: &MapTree, out: &mut BTreeMap<MapKey, FieldValue>) {
     match tree {
-        MapTree::Leaf { entries, .. } => {
+        MapTree::SingleLeaf { key, value, .. } => {
+            out.insert(key.clone(), value.clone());
+        }
+        MapTree::MultiLeaf { entries, .. } => {
             for (k, v) in entries {
                 out.insert(k.clone(), v.clone());
             }
         }
         MapTree::Internal { children, .. } => {
-            for c in children.values() {
+            for child in &children.slots {
+                collect_tree_entries(child, out);
+            }
+        }
+    }
+}
+
+fn build_internal_from_children(children: CompactChildren) -> Option<Arc<MapTree>> {
+    if children.len() == 0 {
+        return None;
+    }
+    let count: usize = children.slots.iter().map(|c| c.count()).sum();
+    if count == 1 {
+        // Collapse single-entry subtree back to canonical SingleLeaf (reusing existing Arc!).
+        let only = children.slots.into_vec().into_iter().next().unwrap();
+        if matches!(only.as_ref(), MapTree::SingleLeaf { .. }) {
+            return Some(only);
+        }
+        let mut all = Vec::with_capacity(1);
+        collect_all_entries(&only, &mut all);
+        return MapTree::from_sorted_entries(&mut all, 0);
+    }
+    Some(Arc::new(MapTree::Internal {
+        children,
+        count,
+        cache: MapHashes::default(),
+    }))
+}
+
+fn collect_all_entries(tree: &MapTree, out: &mut Vec<([u8; 32], MapKey, FieldValue)>) {
+    match tree {
+        MapTree::SingleLeaf {
+            digest, key, value, ..
+        } => out.push((*digest, key.clone(), value.clone())),
+        MapTree::MultiLeaf { entries, .. } => {
+            for (k, v) in entries {
+                out.push((routing_digest(k), k.clone(), v.clone()));
+            }
+        }
+        MapTree::Internal { children, .. } => {
+            for c in children.slots.iter() {
                 collect_all_entries(c, out);
             }
         }
@@ -832,129 +1338,224 @@ fn collect_all_entries(tree: &MapTree, out: &mut BTreeMap<MapKey, FieldValue>) {
 }
 
 fn insert_tree(
-    cur: Option<&MapTree>,
+    cur: Option<&Arc<MapTree>>,
+    digest: [u8; 32],
     key: MapKey,
     value: FieldValue,
     depth: usize,
-    chunk_config: ChunkTreeConfig,
 ) -> Arc<MapTree> {
-    match cur {
-        None => {
-            let mut entries = BTreeMap::new();
-            entries.insert(key, value);
-            MapTree::from_entries(entries, depth, chunk_config).expect("non-empty")
+    match cur.map(Arc::as_ref) {
+        None => Arc::new(MapTree::SingleLeaf {
+            digest,
+            key,
+            value,
+            cache: MapHashes::default(),
+        }),
+        Some(MapTree::SingleLeaf {
+            digest: d0,
+            key: k0,
+            value: v0,
+            ..
+        }) => {
+            if k0 == &key {
+                return Arc::new(MapTree::SingleLeaf {
+                    digest,
+                    key,
+                    value,
+                    cache: MapHashes::default(),
+                });
+            }
+            let mut two = vec![(*d0, k0.clone(), v0.clone()), (digest, key, value)];
+            two.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            MapTree::from_sorted_entries(&mut two, depth).expect("non-empty")
         }
-        Some(MapTree::Leaf { entries, .. }) => {
+        Some(MapTree::MultiLeaf { entries, .. }) => {
             let mut next = entries.clone();
             next.insert(key, value);
-            MapTree::from_entries(next, depth, chunk_config).expect("non-empty")
+            Arc::new(MapTree::MultiLeaf {
+                entries: next,
+                cache: MapHashes::default(),
+            })
         }
         Some(MapTree::Internal { children, .. }) => {
-            let nib = key_nibble(&key, depth);
-            let mut next_children = children.clone();
-            let updated_child = insert_tree(
-                children.get(&nib).map(Arc::as_ref),
-                key,
-                value,
-                depth + 1,
-                chunk_config,
-            );
-            next_children.insert(nib, updated_child);
-            build_internal_from_children(next_children, chunk_config).expect("non-empty")
+            let nib = nibble_at(&digest, depth);
+            let updated_child = insert_tree(children.get(nib), digest, key, value, depth + 1);
+            let next_children = children.with_set(nib, updated_child);
+            build_internal_from_children(next_children).expect("non-empty")
         }
     }
 }
 
 fn remove_tree(
-    cur: &MapTree,
+    cur: &Arc<MapTree>,
+    digest: &[u8; 32],
     key: &MapKey,
     depth: usize,
-    chunk_config: ChunkTreeConfig,
 ) -> Option<Arc<MapTree>> {
-    match cur {
-        MapTree::Leaf { entries, .. } => {
+    match cur.as_ref() {
+        MapTree::SingleLeaf { key: k0, .. } => {
+            if k0 == key {
+                None
+            } else {
+                Some(Arc::clone(cur))
+            }
+        }
+        MapTree::MultiLeaf { entries, .. } => {
             if !entries.contains_key(key) {
-                return Some(Arc::new(cur.clone()));
+                return Some(Arc::clone(cur));
             }
             let mut next = entries.clone();
             next.remove(key);
-            MapTree::from_entries(next, depth, chunk_config)
+            if next.is_empty() {
+                None
+            } else if next.len() == 1 {
+                let (k, v) = next.into_iter().next().unwrap();
+                Some(Arc::new(MapTree::SingleLeaf {
+                    digest: routing_digest(&k),
+                    key: k,
+                    value: v,
+                    cache: MapHashes::default(),
+                }))
+            } else {
+                Some(Arc::new(MapTree::MultiLeaf {
+                    entries: next,
+                    cache: MapHashes::default(),
+                }))
+            }
         }
         MapTree::Internal { children, .. } => {
-            let nib = key_nibble(key, depth);
-            let Some(child) = children.get(&nib) else {
-                return Some(Arc::new(cur.clone()));
+            let nib = nibble_at(digest, depth);
+            let Some(child) = children.get(nib) else {
+                return Some(Arc::clone(cur));
             };
-            let mut next_children = children.clone();
-            match remove_tree(child, key, depth + 1, chunk_config) {
-                Some(updated) => {
-                    next_children.insert(nib, updated);
-                }
-                None => {
-                    next_children.remove(&nib);
-                }
-            }
-            build_internal_from_children(next_children, chunk_config)
+            let next_children = match remove_tree(child, digest, key, depth + 1) {
+                Some(updated) => children.with_set(nib, updated),
+                None => children.with_removed(nib),
+            };
+            build_internal_from_children(next_children)
         }
     }
 }
 
+/// Apply a pre-sorted, deduplicated slice of `([u8; 32], MapKey, Option<FieldValue>)` edits
+/// with zero intermediate `BTreeMap` allocations!
 fn batch_tree(
-    cur: Option<&MapTree>,
-    edits: BTreeMap<MapKey, Option<FieldValue>>,
+    cur: Option<&Arc<MapTree>>,
+    edits: &[([u8; 32], MapKey, Option<FieldValue>)],
     depth: usize,
-    chunk_config: ChunkTreeConfig,
 ) -> Option<Arc<MapTree>> {
     if edits.is_empty() {
-        return cur.map(|c| Arc::new(c.clone()));
+        return cur.cloned();
     }
-    match cur {
+    match cur.map(Arc::as_ref) {
         None => {
-            let mut entries = BTreeMap::new();
-            for (k, v) in edits {
+            let mut entries: Vec<([u8; 32], MapKey, FieldValue)> = edits
+                .iter()
+                .filter_map(|(d, k, v)| v.as_ref().map(|val| (*d, k.clone(), val.clone())))
+                .collect();
+            MapTree::from_sorted_entries(&mut entries, depth)
+        }
+        Some(MapTree::SingleLeaf {
+            digest: d0,
+            key: k0,
+            value: v0,
+            ..
+        }) => {
+            let mut entries: Vec<([u8; 32], MapKey, FieldValue)> =
+                Vec::with_capacity(edits.len() + 1);
+            let mut kept_old = true;
+            for (d, k, v) in edits {
+                if k == k0 {
+                    kept_old = false;
+                }
                 if let Some(val) = v {
-                    entries.insert(k, val);
+                    entries.push((*d, k.clone(), val.clone()));
                 }
             }
-            MapTree::from_entries(entries, depth, chunk_config)
+            if kept_old {
+                entries.push((*d0, k0.clone(), v0.clone()));
+            }
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            MapTree::from_sorted_entries(&mut entries, depth)
         }
-        Some(MapTree::Leaf { entries, .. }) => {
+        Some(MapTree::MultiLeaf { entries, .. }) => {
             let mut next = entries.clone();
-            for (k, v) in edits {
+            for (_, k, v) in edits {
                 match v {
                     Some(val) => {
-                        next.insert(k, val);
+                        next.insert(k.clone(), val.clone());
                     }
                     None => {
-                        next.remove(&k);
+                        next.remove(k);
                     }
                 }
             }
-            MapTree::from_entries(next, depth, chunk_config)
+            if next.is_empty() {
+                None
+            } else if next.len() == 1 {
+                let (k, v) = next.into_iter().next().unwrap();
+                Some(Arc::new(MapTree::SingleLeaf {
+                    digest: routing_digest(&k),
+                    key: k,
+                    value: v,
+                    cache: MapHashes::default(),
+                }))
+            } else {
+                Some(Arc::new(MapTree::MultiLeaf {
+                    entries: next,
+                    cache: MapHashes::default(),
+                }))
+            }
         }
         Some(MapTree::Internal { children, .. }) => {
-            let mut by_nib: BTreeMap<u8, BTreeMap<MapKey, Option<FieldValue>>> = BTreeMap::new();
-            for (k, v) in edits {
-                let nib = key_nibble(&k, depth);
-                by_nib.entry(nib).or_default().insert(k, v);
-            }
-            let mut next_children = children.clone();
-            for (nib, sub_edits) in by_nib {
-                match batch_tree(
-                    children.get(&nib).map(Arc::as_ref),
-                    sub_edits,
-                    depth + 1,
-                    chunk_config,
-                ) {
-                    Some(updated) => {
-                        next_children.insert(nib, updated);
+            // Merge existing `CompactChildren` with contiguous nibble runs in `edits` in one pass!
+            let mut next_bitmap = 0u16;
+            let mut next_slots: Vec<Arc<MapTree>> = Vec::with_capacity(children.len() + 4);
+            let mut e_idx = 0usize;
+            let mut c_bm = children.bitmap;
+            let mut c_idx = 0usize;
+
+            while c_bm != 0 || e_idx < edits.len() {
+                let c_nib = if c_bm != 0 {
+                    c_bm.trailing_zeros() as u8
+                } else {
+                    16
+                };
+                let e_nib = if e_idx < edits.len() {
+                    nibble_at(&edits[e_idx].0, depth)
+                } else {
+                    16
+                };
+                if c_nib < e_nib {
+                    next_bitmap |= 1u16 << c_nib;
+                    next_slots.push(Arc::clone(&children.slots[c_idx]));
+                    c_bm &= c_bm - 1;
+                    c_idx += 1;
+                } else {
+                    let nib = e_nib;
+                    let mut e_end = e_idx + 1;
+                    while e_end < edits.len() && nibble_at(&edits[e_end].0, depth) == nib {
+                        e_end += 1;
                     }
-                    None => {
-                        next_children.remove(&nib);
+                    let existing = if c_nib == nib {
+                        let ch = &children.slots[c_idx];
+                        c_bm &= c_bm - 1;
+                        c_idx += 1;
+                        Some(ch)
+                    } else {
+                        None
+                    };
+                    if let Some(updated) = batch_tree(existing, &edits[e_idx..e_end], depth + 1) {
+                        next_bitmap |= 1u16 << nib;
+                        next_slots.push(updated);
                     }
+                    e_idx = e_end;
                 }
             }
-            build_internal_from_children(next_children, chunk_config)
+            build_internal_from_children(CompactChildren {
+                bitmap: next_bitmap,
+                slots: next_slots.into_boxed_slice(),
+            })
         }
     }
 }

@@ -53,6 +53,7 @@ impl<'a> ValueView<'a> {
             FieldValue::Repeated(items) => Self::Repeated(items.len()),
             FieldValue::ColdRepeated(cold) => Self::Repeated(cold.len()),
             FieldValue::Map(entries) => Self::Map(entries.len()),
+            FieldValue::MerkleMap(mm) => Self::Map(mm.len()),
             FieldValue::Stub(stub) => Self::Stub {
                 kind: stub.kind(),
                 digest: stub.digest().primary(),

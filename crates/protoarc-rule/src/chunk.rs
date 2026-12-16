@@ -12,6 +12,8 @@ pub const TAG_BUCKET: &[u8] = b"protoarc:v3:bucket";
 /// Length-committed root of the bucket-node structures (`MerkleCollection`, `MerkleMap`);
 /// list fields use [`crate::collection::TAG_LIST_ROOT`].
 pub const TAG_COLLECTION: &[u8] = b"protoarc:v3:collection";
+/// Dedicated domain-separation tag for promoted 16-way radix maps (`PARC3` v2, `MapScheme::Radix16V1`).
+pub const TAG_MAP_RADIX16_V1: &[u8] = b"protoarc:v3:map:radix16:v1";
 pub const TAG_BYTES_ROOT: &[u8] = b"protoarc:v3:bytes";
 pub const TAG_BYTES_CHUNK_LEAF: &[u8] = b"protoarc:v3:bytes:leaf";
 pub const TAG_BYTES_CHUNK_NODE: &[u8] = b"protoarc:v3:bytes:node";
@@ -177,6 +179,52 @@ pub fn hash_collection_root(
     let inner = root_hash.map(|h| *h.as_bytes());
     let digest = hash_collection_root_with::<Sha256Hasher>(len, inner)?;
     Ok(TreeHash::sha256(digest))
+}
+
+/// Compute the domain-separated root digest of a promoted `MapScheme::Radix16V1` map
+/// (`protoarc:v3:map:radix16:v1 || varint(len) || inner_root`) under `H`.
+pub fn hash_map_radix16_root_with<H: RuleHasher>(
+    len: usize,
+    inner_root: Option<H::Digest>,
+) -> Result<H::Digest, RuleError> {
+    let mut len_buf = [0u8; 10];
+    let len_len = encode_varint_stack(len as u64, &mut len_buf);
+    let mut h = H::new();
+    h.update(TAG_MAP_RADIX16_V1);
+    h.update(&len_buf[..len_len]);
+    match (len, inner_root) {
+        (0, None) => Ok(h.finalize()),
+        (n, Some(root)) if n > 0 => {
+            if let Some(th) = (&root as &dyn core::any::Any).downcast_ref::<TreeHash>()
+                && th.algorithm_id() != H::ALGORITHM_ID
+            {
+                return Err(RuleError::InvalidAlgorithmId(th.algorithm_id().as_u8()));
+            }
+            h.update(root.as_ref());
+            Ok(h.finalize())
+        }
+        _ => Err(RuleError::InvalidCollectionRoot),
+    }
+}
+
+/// Compute the dynamic [`TreeHash`] of a promoted `MapScheme::Radix16V1` map under `alg`.
+pub fn hash_map_radix16_root_dyn(
+    alg: &dyn HasherAlg,
+    len: usize,
+    inner_root: Option<TreeHash>,
+) -> Result<TreeHash, RuleError> {
+    let mut len_buf = [0u8; 10];
+    let len_len = encode_varint_stack(len as u64, &mut len_buf);
+    match (len, inner_root) {
+        (0, None) => Ok(alg.hash_parts(&[TAG_MAP_RADIX16_V1, &len_buf[..len_len]])),
+        (n, Some(root)) if n > 0 => {
+            if root.algorithm_id() != alg.algorithm_id() {
+                return Err(RuleError::InvalidAlgorithmId(root.algorithm_id().as_u8()));
+            }
+            Ok(alg.hash_parts(&[TAG_MAP_RADIX16_V1, &len_buf[..len_len], root.as_bytes()]))
+        }
+        _ => Err(RuleError::InvalidCollectionRoot),
+    }
 }
 
 #[inline]

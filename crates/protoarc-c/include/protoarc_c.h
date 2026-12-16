@@ -205,7 +205,7 @@ typedef struct ProtoarcValue {
 /* Stored blocks do not record the chunk configuration or hash algorithm a tree was built
    with, so a view and a fork are told by a descriptor: canonical bytes of at most
    PROTOARC_DESC_MAX_LEN. A host passes the descriptor along with the root hash. */
-#define PROTOARC_DESC_MAX_LEN 40u
+#define PROTOARC_DESC_MAX_LEN 56u
 #define PROTOARC_ALGORITHM_SHA256 1u
 
 /* The redaction mode a tree was created with, fixed for its life (core/E5.1.1). Node blocks

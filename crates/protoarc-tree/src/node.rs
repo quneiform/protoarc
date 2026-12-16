@@ -420,6 +420,8 @@ pub struct ProtoNode {
     /// The redaction mode, fixed for the arc this node belongs to (core/E5.1.1).
     mode: RedactionMode,
     chunk_config: ChunkTreeConfig,
+    /// Map commitment scheme (`PARC3` v1 `Inline` by default; `PARC3` v2 `Radix16V1`).
+    map_scheme: protoarc_rule::MapScheme,
     fields: BTreeMap<u32, FieldValue>,
     unknown: Vec<UnknownField>,
     cache: NodeHashCache,
@@ -454,8 +456,38 @@ impl ProtoNode {
             kind,
             mode,
             chunk_config,
+            map_scheme: protoarc_rule::MapScheme::Inline,
             fields,
             unknown,
+            cache: NodeHashCache::default(),
+        })
+    }
+
+    /// Map commitment scheme active for this node (`MapScheme::Inline` under `PARC3` v1).
+    #[inline]
+    pub const fn map_scheme(&self) -> protoarc_rule::MapScheme {
+        self.map_scheme
+    }
+
+    /// Recursively rewrite this node and its hot descendants to obey `map_scheme`, promoting
+    /// maps with `len > threshold` into `FieldValue::MerkleMap` under `MapScheme::Radix16V1`
+    /// and demoting maps with `len <= threshold` (or all maps under `MapScheme::Inline`) to
+    /// inline `FieldValue::Map`.
+    pub fn with_map_scheme(&self, map_scheme: protoarc_rule::MapScheme) -> Result<Self, ArcError> {
+        let mut fields = BTreeMap::new();
+        for (&fnum, val) in &self.fields {
+            fields.insert(
+                fnum,
+                rewrite_value_for_map_scheme(val, map_scheme, self.chunk_config)?,
+            );
+        }
+        Ok(Self {
+            kind: self.kind,
+            mode: self.mode,
+            chunk_config: self.chunk_config,
+            map_scheme,
+            fields,
+            unknown: self.unknown.clone(),
             cache: NodeHashCache::default(),
         })
     }
@@ -475,6 +507,7 @@ impl ProtoNode {
             kind,
             mode,
             chunk_config: provisional_chunk_config(),
+            map_scheme: protoarc_rule::MapScheme::Inline,
             fields,
             unknown,
             cache: NodeHashCache::default(),
@@ -547,6 +580,7 @@ impl ProtoNode {
             kind,
             mode,
             chunk_config,
+            map_scheme: prev.map_scheme,
             fields,
             unknown,
             cache: NodeHashCache {
@@ -587,6 +621,7 @@ impl ProtoNode {
             kind,
             mode,
             chunk_config,
+            map_scheme: protoarc_rule::MapScheme::Inline,
             fields,
             unknown,
             cache,
@@ -731,6 +766,11 @@ impl ProtoNode {
                     for v in entries.values() {
                         self.resolve_element(v, alg, &mut parts.child_hashes)?;
                     }
+                }
+                FieldValue::MerkleMap(mm) => {
+                    parts
+                        .lists
+                        .insert(field_number, mm.promoted_root_hash(alg)?);
                 }
             }
         }
@@ -1220,6 +1260,12 @@ impl NodeView<TreeHash> for ProtoNode {
                         },
                     )?;
                 }
+                FieldValue::MerkleMap(mm) => {
+                    let digest = mm
+                        .promoted_root_hash(&sha)
+                        .map_err(|_| RuleError::InvalidAlgorithmId(AlgorithmId::SHA256.as_u8()))?;
+                    visitor.visit_map_collection(field_number, mm.len(), digest)?;
+                }
                 FieldValue::Stub(stub) => visit_field_stub(visitor, field_number, stub, &sha)?,
             }
         }
@@ -1324,6 +1370,14 @@ impl NodeView<TreeHash> for ProtoNodeView<'_> {
                             child_hashes: Some(self.child_hashes),
                         },
                     )?;
+                }
+                FieldValue::MerkleMap(mm) => {
+                    let digest = self
+                        .lists
+                        .get(&field_number)
+                        .copied()
+                        .ok_or(RuleError::InvalidAlgorithmId(0))?;
+                    visitor.visit_map_collection(field_number, mm.len(), digest)?;
                 }
                 FieldValue::Stub(stub) => {
                     visit_field_stub(visitor, field_number, stub, self.alg)?;
@@ -1432,7 +1486,7 @@ impl MapView<TreeHash> for ProtoMapView<'_> {
     }
 }
 
-fn visit_tree_value<V: ValueVisitor<TreeHash>>(
+pub(crate) fn visit_tree_value<V: ValueVisitor<TreeHash>>(
     val: &FieldValue,
     alg: &dyn HasherAlg,
     child_hashes: Option<&BTreeMap<usize, TreeHash>>,
@@ -1475,9 +1529,10 @@ fn visit_tree_value<V: ValueVisitor<TreeHash>>(
             }
             StubKind::Chunk => Err(RuleError::InvalidChunkStub.into()),
         },
-        FieldValue::Repeated(_) | FieldValue::Map(_) | FieldValue::ColdRepeated(_) => {
-            Err(RuleError::NestedCollection.into())
-        }
+        FieldValue::Repeated(_)
+        | FieldValue::Map(_)
+        | FieldValue::MerkleMap(_)
+        | FieldValue::ColdRepeated(_) => Err(RuleError::NestedCollection.into()),
     }
 }
 
@@ -1597,6 +1652,20 @@ impl ProtoArc {
         let out = self.get(path)?;
         observer.on_get(path, out.is_some());
         Ok(out)
+    }
+
+    /// Map commitment scheme active for this tree (`MapScheme::Inline` under `PARC3` v1).
+    #[inline]
+    pub fn map_scheme(&self) -> protoarc_rule::MapScheme {
+        self.root.map_scheme()
+    }
+
+    /// Rewrite this tree to obey `map_scheme`, promoting maps with `len > threshold` into
+    /// 16-way radix `MerkleMap`s (`PARC3` v2) or demoting all maps back to inline (`PARC3` v1).
+    pub fn with_map_scheme(&self, map_scheme: protoarc_rule::MapScheme) -> Result<Self, ArcError> {
+        Ok(Self {
+            root: Arc::new(self.root.with_map_scheme(map_scheme)?),
+        })
     }
 
     /// Copy-on-write fork: applies all edits in `diff` as a single batch, rebuilding each touched
@@ -2199,6 +2268,10 @@ fn get_in_node<'a>(
                 Some(v) => v,
                 None => return Ok(None),
             },
+            FieldValue::MerkleMap(mm) => match mm.get(k) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
             FieldValue::Stub(_) => {
                 return Err(ArcError::HiddenValue {
                     field_number: head.field_number,
@@ -2238,6 +2311,7 @@ struct NodeDraft {
     kind: NodeKind,
     mode: RedactionMode,
     chunk_config: ChunkTreeConfig,
+    map_scheme: protoarc_rule::MapScheme,
     fields: BTreeMap<u32, ValueDraft>,
     unknown: Vec<UnknownField>,
     dirty: bool,
@@ -2248,25 +2322,62 @@ enum ValueDraft {
     Message(Box<NodeDraft>),
     Repeated(Vec<ValueDraft>),
     Map(BTreeMap<MapKey, ValueDraft>),
+    MerkleMap {
+        base: Arc<crate::merkle_collection::MerkleMap>,
+        overlay: BTreeMap<MapKey, Option<ValueDraft>>,
+    },
 }
 
 impl ValueDraft {
-    fn into_field_value(self) -> FieldValue {
+    fn into_field_value(
+        self,
+        map_scheme: protoarc_rule::MapScheme,
+        chunk_config: ChunkTreeConfig,
+    ) -> FieldValue {
         match self {
             Self::Ready(v) => v,
             Self::Message(draft) => FieldValue::Message(NodeRef::Hot(draft.finalize())),
             Self::Repeated(items) => FieldValue::repeated(
                 items
                     .into_iter()
-                    .map(ValueDraft::into_field_value)
+                    .map(|item| item.into_field_value(map_scheme, chunk_config))
                     .collect(),
             ),
-            Self::Map(entries) => FieldValue::map(
-                entries
+            Self::Map(entries) => {
+                let collected: BTreeMap<MapKey, FieldValue> = entries
                     .into_iter()
-                    .map(|(k, v)| (k, v.into_field_value()))
-                    .collect(),
-            ),
+                    .map(|(k, v)| (k, v.into_field_value(map_scheme, chunk_config)))
+                    .collect();
+                if let protoarc_rule::MapScheme::Radix16V1 { threshold } = map_scheme
+                    && collected.len() > threshold as usize
+                    && let Ok(mm) =
+                        crate::merkle_collection::MerkleMap::from_entries_with_chunk_config(
+                            collected.clone(),
+                            chunk_config,
+                        )
+                {
+                    return FieldValue::MerkleMap(Arc::new(mm));
+                }
+                FieldValue::map(collected)
+            }
+            Self::MerkleMap { base, overlay } => {
+                let edits: Vec<(MapKey, Option<FieldValue>)> = overlay
+                    .into_iter()
+                    .map(|(k, v)| (k, v.map(|vd| vd.into_field_value(map_scheme, chunk_config))))
+                    .collect();
+                let next = base
+                    .fork_batch(&edits)
+                    .expect("validated map values in NodeDraft");
+                match map_scheme {
+                    protoarc_rule::MapScheme::Inline => FieldValue::map(next.collect_entries()),
+                    protoarc_rule::MapScheme::Radix16V1 { threshold }
+                        if next.len() <= threshold as usize =>
+                    {
+                        FieldValue::map(next.collect_entries())
+                    }
+                    _ => FieldValue::MerkleMap(Arc::new(next)),
+                }
+            }
         }
     }
 
@@ -2375,10 +2486,74 @@ pub(crate) fn check_stub_mode(
     }
 }
 
+fn rewrite_value_for_map_scheme(
+    val: &FieldValue,
+    map_scheme: protoarc_rule::MapScheme,
+    chunk_config: ChunkTreeConfig,
+) -> Result<FieldValue, ArcError> {
+    match val {
+        FieldValue::Message(NodeRef::Hot(child)) => Ok(FieldValue::Message(NodeRef::Hot(
+            Arc::new(child.with_map_scheme(map_scheme)?),
+        ))),
+        FieldValue::Repeated(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(rewrite_value_for_map_scheme(
+                    item,
+                    map_scheme,
+                    chunk_config,
+                )?);
+            }
+            Ok(FieldValue::repeated(out))
+        }
+        FieldValue::Map(entries) => {
+            let mut rewritten = BTreeMap::new();
+            for (k, v) in entries.iter() {
+                rewritten.insert(
+                    k.clone(),
+                    rewrite_value_for_map_scheme(v, map_scheme, chunk_config)?,
+                );
+            }
+            if let protoarc_rule::MapScheme::Radix16V1 { threshold } = map_scheme
+                && rewritten.len() > threshold as usize
+            {
+                let mm = crate::merkle_collection::MerkleMap::from_entries_with_chunk_config(
+                    rewritten,
+                    chunk_config,
+                )?;
+                return Ok(FieldValue::MerkleMap(Arc::new(mm)));
+            }
+            Ok(FieldValue::map(rewritten))
+        }
+        FieldValue::MerkleMap(mm) => {
+            let entries = mm.collect_entries();
+            let mut rewritten = BTreeMap::new();
+            for (k, v) in entries {
+                rewritten.insert(
+                    k,
+                    rewrite_value_for_map_scheme(&v, map_scheme, chunk_config)?,
+                );
+            }
+            if let protoarc_rule::MapScheme::Radix16V1 { threshold } = map_scheme
+                && rewritten.len() > threshold as usize
+            {
+                let next = crate::merkle_collection::MerkleMap::from_entries_with_chunk_config(
+                    rewritten,
+                    chunk_config,
+                )?;
+                return Ok(FieldValue::MerkleMap(Arc::new(next)));
+            }
+            Ok(FieldValue::map(rewritten))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
 fn is_empty_collection(v: &FieldValue) -> bool {
     match v {
         FieldValue::Repeated(items) => items.is_empty(),
         FieldValue::Map(entries) => entries.is_empty(),
+        FieldValue::MerkleMap(mm) => mm.is_empty(),
         _ => false,
     }
 }
@@ -2393,24 +2568,31 @@ impl NodeDraft {
         let kind = node.kind;
         let mode = node.mode;
         let chunk_config = node.chunk_config;
+        let map_scheme = node.map_scheme;
         let unknown = node.unknown.clone();
         Self {
             original: Some(node),
             kind,
             mode,
             chunk_config,
+            map_scheme,
             fields,
             unknown,
             dirty: false,
         }
     }
 
-    fn empty_message(mode: RedactionMode, chunk_config: ChunkTreeConfig) -> Self {
+    fn empty_message(
+        mode: RedactionMode,
+        chunk_config: ChunkTreeConfig,
+        map_scheme: protoarc_rule::MapScheme,
+    ) -> Self {
         Self {
             original: None,
             kind: NodeKind::Message,
             mode,
             chunk_config,
+            map_scheme,
             fields: BTreeMap::new(),
             unknown: Vec::new(),
             dirty: false,
@@ -2475,21 +2657,50 @@ impl NodeDraft {
                         let Some(entry) = self.fields.get_mut(&head.field_number) else {
                             return Ok(());
                         };
-                        let map = entry.as_map_mut(head.field_number)?;
-                        if map.remove(k).is_some() {
-                            if map.is_empty() {
-                                self.fields.remove(&head.field_number);
+                        if let ValueDraft::Ready(FieldValue::MerkleMap(mm)) = entry {
+                            *entry = ValueDraft::MerkleMap {
+                                base: Arc::clone(mm),
+                                overlay: BTreeMap::new(),
+                            };
+                        }
+                        if let ValueDraft::MerkleMap { base, overlay } = entry {
+                            let existed = match overlay.get(k) {
+                                Some(Some(_)) => true,
+                                Some(None) => false,
+                                None => base.get(k).is_some(),
+                            };
+                            if existed {
+                                overlay.insert(k.clone(), None);
+                                self.dirty = true;
                             }
-                            self.dirty = true;
+                        } else {
+                            let map = entry.as_map_mut(head.field_number)?;
+                            if map.remove(k).is_some() {
+                                if map.is_empty() {
+                                    self.fields.remove(&head.field_number);
+                                }
+                                self.dirty = true;
+                            }
                         }
                     } else if let EditOp::Set(v) = op {
                         let entry = self
                             .fields
                             .entry(head.field_number)
                             .or_insert_with(|| ValueDraft::Map(BTreeMap::new()));
-                        let map = entry.as_map_mut(head.field_number)?;
-                        map.insert(k.clone(), ValueDraft::Ready(v.clone()));
-                        self.dirty = true;
+                        if let ValueDraft::Ready(FieldValue::MerkleMap(mm)) = entry {
+                            *entry = ValueDraft::MerkleMap {
+                                base: Arc::clone(mm),
+                                overlay: BTreeMap::new(),
+                            };
+                        }
+                        if let ValueDraft::MerkleMap { overlay, .. } = entry {
+                            overlay.insert(k.clone(), Some(ValueDraft::Ready(v.clone())));
+                            self.dirty = true;
+                        } else {
+                            let map = entry.as_map_mut(head.field_number)?;
+                            map.insert(k.clone(), ValueDraft::Ready(v.clone()));
+                            self.dirty = true;
+                        }
                     }
                 }
                 Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
@@ -2506,7 +2717,8 @@ impl NodeDraft {
                     if matches!(op, EditOp::Remove) {
                         return Ok(());
                     }
-                    let mut child = NodeDraft::empty_message(self.mode, self.chunk_config);
+                    let mut child =
+                        NodeDraft::empty_message(self.mode, self.chunk_config, self.map_scheme);
                     child.apply(tail, op)?;
                     if child.dirty {
                         vacant.insert(ValueDraft::Message(Box::new(child)));
@@ -2547,17 +2759,47 @@ impl NodeDraft {
                         field_number: head.field_number,
                     });
                 };
-                let map = entry.as_map_mut(head.field_number)?;
-                let Some(item) = map.get_mut(k) else {
-                    if matches!(op, EditOp::Remove) {
-                        return Ok(());
+                if let ValueDraft::Ready(FieldValue::MerkleMap(mm)) = entry {
+                    *entry = ValueDraft::MerkleMap {
+                        base: Arc::clone(mm),
+                        overlay: BTreeMap::new(),
+                    };
+                }
+                if let ValueDraft::MerkleMap { base, overlay } = entry {
+                    if !overlay.contains_key(k) {
+                        if let Some(existing) = base.get(k) {
+                            overlay.insert(k.clone(), Some(ValueDraft::Ready(existing.clone())));
+                        } else {
+                            if matches!(op, EditOp::Remove) {
+                                return Ok(());
+                            }
+                            return Err(ArcError::MissingMapKey { key: k.clone() });
+                        }
                     }
-                    return Err(ArcError::MissingMapKey { key: k.clone() });
-                };
-                let child = item.as_message_mut(head.field_number)?;
-                child.apply(tail, op)?;
-                if child.dirty {
-                    self.dirty = true;
+                    let Some(Some(item)) = overlay.get_mut(k) else {
+                        if matches!(op, EditOp::Remove) {
+                            return Ok(());
+                        }
+                        return Err(ArcError::MissingMapKey { key: k.clone() });
+                    };
+                    let child = item.as_message_mut(head.field_number)?;
+                    child.apply(tail, op)?;
+                    if child.dirty {
+                        self.dirty = true;
+                    }
+                } else {
+                    let map = entry.as_map_mut(head.field_number)?;
+                    let Some(item) = map.get_mut(k) else {
+                        if matches!(op, EditOp::Remove) {
+                            return Ok(());
+                        }
+                        return Err(ArcError::MissingMapKey { key: k.clone() });
+                    };
+                    let child = item.as_message_mut(head.field_number)?;
+                    child.apply(tail, op)?;
+                    if child.dirty {
+                        self.dirty = true;
+                    }
                 }
             }
             Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
@@ -2573,10 +2815,20 @@ impl NodeDraft {
         {
             return orig;
         }
+        let map_scheme = self.map_scheme;
+        let chunk_config = self.chunk_config;
         let fields: BTreeMap<u32, FieldValue> = self
             .fields
             .into_iter()
-            .map(|(k, v)| (k, v.into_field_value()))
+            .filter_map(|(k, v)| {
+                let was_merkle_map = matches!(v, ValueDraft::MerkleMap { .. });
+                let fv = v.into_field_value(map_scheme, chunk_config);
+                if was_merkle_map && is_empty_collection(&fv) {
+                    None
+                } else {
+                    Some((k, fv))
+                }
+            })
             .collect();
         let node = match self.original {
             Some(orig) => ProtoNode::new_reusing_cache(
@@ -2590,6 +2842,7 @@ impl NodeDraft {
                 kind: self.kind,
                 mode: self.mode,
                 chunk_config: self.chunk_config,
+                map_scheme: self.map_scheme,
                 fields,
                 unknown: self.unknown,
                 cache: NodeHashCache::default(),

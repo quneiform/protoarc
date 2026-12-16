@@ -1035,11 +1035,19 @@ fn encode_compiled_field(
             key: key_kind,
             value: val_kind,
         } => {
-            let FieldValue::Map(entries) = value else {
-                return Err(WireError::Malformed(format!(
-                    "expected map value for field {} in {}",
-                    cf.number, msg.full_name
-                )));
+            let owned_entries;
+            let entries: &BTreeMap<MapKey, FieldValue> = match value {
+                FieldValue::Map(entries) => entries.as_ref(),
+                FieldValue::MerkleMap(mm) => {
+                    owned_entries = mm.collect_entries();
+                    &owned_entries
+                }
+                _ => {
+                    return Err(WireError::Malformed(format!(
+                        "expected map value for field {} in {}",
+                        cf.number, msg.full_name
+                    )));
+                }
             };
             let mut entry_buf = Vec::new();
             for (k, v) in entries

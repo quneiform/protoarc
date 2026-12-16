@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package protoarc.chain.v2;
+
+// Versioned blockchain state for evaluating:
+//   - Live `block_edit -> subscriber_updated` fan-out across K key/slot subscribers
+//   - Verifiable `FieldProof` delivery against block state root TreeHash
+//   - Memory-efficient `SlotCursor` historical replay across V retained blocks
+message ChainState {
+  uint64 block_height = 1;
+  bytes parent_hash = 2;
+  uint64 timestamp_epoch = 3;
+  map<string, AccountState> accounts = 4;
+}
+
+message AccountState {
+  string address = 1;
+  uint64 nonce = 2;
+  uint64 balance_gwei = 3;
+  bytes code_hash = 4;
+  map<string, bytes> storage_slots = 5;
+}
+
+// ConnectRPC push/delivery message for subscribed key/slot updates.
+message SlotUpdateRequest {
+  uint64 block_height = 1;
+  bytes state_root_hash = 2;
+  string account_address = 3;
+  string slot_key = 4;
+  bytes new_value = 5;
+  bytes proof_bytes = 6;
+}
+
+message SlotUpdateAck {
+  uint64 block_height = 1;
+  bool verified = 2;
+}
