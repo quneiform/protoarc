@@ -1,5 +1,5 @@
-//! Structural layering invariant: `protoarc` sits at the bottom of the Qune dependency DAG
-//! (`protoarc` <- `qune` <- `std` <- `qm` <- `evals/qune-eval`).
+//! Structural layering invariant: `protoarc` sits at the bottom of the dependency DAG
+//! and must remain a standalone library with zero upward coupling.
 //!
 //! No `Cargo.toml` or `Qrate.toml` anywhere inside `protoarc` may:
 //!   1. Depend on any upper-layer crate (`qune*`, `qm*`, `qn-*`),

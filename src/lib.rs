@@ -1,4 +1,4 @@
-//! `protoarc` — Manifold-native immutable copy-on-write protobuf trees.
+//! `protoarc` — Verifiable, structurally shared, copy-on-write Protocol Buffer trees.
 //!
 //! Facade crate re-exporting [`protoarc_rule`], [`protoarc_tree`], and [`protoarc_wire`].
 

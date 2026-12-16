@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use protoarc_rule::{HasherAlg, RuleHasherAlg, Sha256Alg};
 use protoarc_tree::{BlockStore, MmapSealedStore, StoreError, TreeHash};
 
-const OUT: &str = "/private/tmp/claude-501/-Users-brianr-src-qm-priv/d5c40ddf-2d1e-434b-ad1a-17b8948f1843/scratchpad/v2-fixture";
+const OUT: &str = "/tmp/protoarc-v2-fixture";
 
 struct Both<'a> {
     sealed: &'a MmapSealedStore,
