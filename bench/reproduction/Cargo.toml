@@ -4,7 +4,7 @@
 name = "protoarc-reproduction"
 version = "0.3.1"
 edition = "2024"
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 publish = false
 description = "Standalone, zero-external-harness micro-reproduction suite for the ProtoArc v0.3 paper"
 

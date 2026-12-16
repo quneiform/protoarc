@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/protoarc-logo.jpg" alt="protoarc — Verifiable Structural Sharing for Versioned Protocol Buffers" width="460" />
+  <img src="docs/assets/protoarc-logo-pure-arc.jpg" alt="protoarc — Verifiable Structural Sharing for Versioned Protocol Buffers" width="280" />
 </p>
 
 <h1 align="center">protoarc</h1>
@@ -14,7 +14,7 @@
   <a href="SPEC.md">Architecture Spec</a> &middot;
   <a href="bench/reproduction/README.md">Reproduce Paper Numbers</a> &middot;
   <a href="LIGERSTYLE.md">LigerStyle</a> &middot;
-  <a href="LICENSE">Apache-2.0</a>
+  <a href="LICENSE">MIT / Apache-2.0</a>
 </p>
 
 ---
@@ -203,4 +203,9 @@ cargo bench -p protoarc-bench --bench cel
 
 ## License
 
-Licensed under the Apache License, Version 2.0 — see [`LICENSE`](LICENSE).
+Dual-licensed under either of:
+
+- Apache License, Version 2.0 ([`LICENSE`](LICENSE))
+- MIT License ([`LICENSE-MIT`](LICENSE-MIT))
+
+at your option.

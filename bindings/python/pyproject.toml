@@ -7,7 +7,7 @@ name = "protoarc"
 version = "0.3.0"
 description = "Standalone zero-copy Python ctypes/cffi binding for protoarc-c (ABI v2)"
 requires-python = ">=3.11"
-license = { text = "Apache-2.0" }
+license = { text = "MIT OR Apache-2.0" }
 dependencies = ["cffi>=1.15"]
 
 [tool.setuptools.packages.find]
