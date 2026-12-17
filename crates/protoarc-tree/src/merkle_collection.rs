@@ -595,6 +595,187 @@ impl MapTree {
         }
     }
 
+    fn dehydrate_into<S: crate::store::BlockStore + ?Sized>(
+        &self,
+        alg: &dyn HasherAlg,
+        chunk_config: ChunkTreeConfig,
+        batch: &mut crate::store::DehydrateBatch<'_, S>,
+    ) -> Result<TreeHash, ArcError> {
+        let hash = self.hash_for(alg, chunk_config)?;
+        if batch.contains(&hash)? {
+            return Ok(hash);
+        }
+        let block = match self {
+            Self::SingleLeaf { key, value, .. } => {
+                crate::store::dehydrate_value_into(value, &chunk_config, alg, batch)?;
+                let child_hash = match value {
+                    FieldValue::Message(nref) => Some(nref.hash_for(alg)?),
+                    _ => None,
+                };
+                protoarc_rule::encode_node_block_with(
+                    alg,
+                    &SingleLeafBucketView {
+                        key,
+                        value,
+                        alg,
+                        child_hash,
+                    },
+                    &chunk_config,
+                    RedactionMode::None,
+                )?
+            }
+            Self::MultiLeaf { entries, .. } => {
+                for v in entries.values() {
+                    crate::store::dehydrate_value_into(v, &chunk_config, alg, batch)?;
+                }
+                let mut fields = BTreeMap::new();
+                fields.insert(1u32, FieldValue::map(entries.clone()));
+                let node = ProtoNode::with_chunk_config(
+                    NodeKind::Bucket,
+                    RedactionMode::None,
+                    fields,
+                    Vec::new(),
+                    chunk_config,
+                )?;
+                crate::store::encode_node_block_with(alg, &node)?
+            }
+            Self::Internal { children, .. } => {
+                let mut hashes = [TreeHash::ZERO; 16];
+                let n = children.slots.len();
+                for (h_slot, child) in hashes.iter_mut().zip(&children.slots) {
+                    *h_slot = child.dehydrate_into(alg, chunk_config, batch)?;
+                }
+                protoarc_rule::encode_node_block_with(
+                    alg,
+                    &InternalBucketView {
+                        bitmap: children.bitmap,
+                        hashes: &hashes[..n],
+                    },
+                    &chunk_config,
+                    RedactionMode::None,
+                )?
+            }
+        };
+        batch.push(hash, block)?;
+        Ok(hash)
+    }
+
+    fn load_from_store(
+        hash: TreeHash,
+        alg: &dyn HasherAlg,
+        store: &(impl crate::store::BlockStore + ?Sized),
+        opts: &crate::store::DecodeOptions,
+        depth: usize,
+    ) -> Result<Arc<Self>, ArcError> {
+        if depth > 64 {
+            return Err(ArcError::DecodeBlock(
+                "radix-16 map depth exceeds 64 nibbles".into(),
+            ));
+        }
+        let bytes = store
+            .get(&hash)
+            .map_err(|e| ArcError::Store(e.to_string()))?
+            .ok_or(ArcError::MissingBlock(hash))?;
+        if opts.verify_hash {
+            match protoarc_rule::verify_stored_block(hash, &bytes, alg, RedactionMode::None) {
+                Ok(NodeKind::Bucket) => {}
+                Ok(other) => {
+                    return Err(ArcError::DecodeBlock(format!(
+                        "expected Bucket block in radix-16 map, found {other:?}"
+                    )));
+                }
+                Err(protoarc_rule::RuleError::BlockDigestMismatch) => {
+                    let actual = protoarc_rule::hash_node_block_body(
+                        alg,
+                        NodeKind::Bucket,
+                        RedactionMode::None,
+                        &bytes[4..],
+                    )
+                    .map_err(crate::store::decode_error)?;
+                    return Err(ArcError::CorruptBlock {
+                        expected: hash,
+                        actual,
+                    });
+                }
+                Err(e) => return Err(crate::store::decode_error(e)),
+            }
+        }
+        let decoded = protoarc_rule::decode_node_block(&bytes, opts.max_depth)
+            .map_err(crate::store::decode_error)?;
+        if decoded.kind != NodeKind::Bucket || decoded.mode != RedactionMode::None {
+            return Err(ArcError::DecodeBlock(
+                "radix-16 map node must be a NONE Bucket block".into(),
+            ));
+        }
+        let alg_id = alg.algorithm_id();
+        let cache = MapHashes::default();
+        cache.put(alg_id, hash);
+
+        if decoded.fields.len() == 1
+            && let Some((1, protoarc_rule::DecodedValue::Map(entries))) =
+                decoded.fields.into_iter().next()
+        {
+            if entries.is_empty() {
+                return Err(ArcError::DecodeBlock("empty radix-16 map leaf".into()));
+            }
+            if entries.len() == 1 {
+                let (k, v) = entries.into_iter().next().unwrap();
+                let fv = crate::store::field_value_from_decoded(v, alg_id);
+                let digest = routing_digest(&k);
+                return Ok(Arc::new(Self::SingleLeaf {
+                    digest,
+                    key: k,
+                    value: fv,
+                    cache,
+                }));
+            }
+            let map: BTreeMap<MapKey, FieldValue> = entries
+                .into_iter()
+                .map(|(k, v)| (k, crate::store::field_value_from_decoded(v, alg_id)))
+                .collect();
+            return Ok(Arc::new(Self::MultiLeaf {
+                entries: map,
+                cache,
+            }));
+        }
+
+        // Re-decode cleanly to iterate internal slots (2..=17 -> nibble 0..=15).
+        let decoded = protoarc_rule::decode_node_block(&bytes, opts.max_depth)
+            .map_err(crate::store::decode_error)?;
+        let mut bitmap = 0u16;
+        let mut slots = Vec::with_capacity(decoded.fields.len());
+        let mut count = 0usize;
+        for (fnum, val) in decoded.fields {
+            if !(2..=17).contains(&fnum) {
+                return Err(ArcError::DecodeBlock(format!(
+                    "invalid radix-16 internal slot field {fnum}"
+                )));
+            }
+            let nib = (fnum - 2) as u8;
+            let protoarc_rule::DecodedValue::Message(child_arr) = val else {
+                return Err(ArcError::DecodeBlock(
+                    "radix-16 internal slot must be a message digest".into(),
+                ));
+            };
+            let child_hash = TreeHash::with_algorithm_id(alg_id, child_arr);
+            let child = Self::load_from_store(child_hash, alg, store, opts, depth + 1)?;
+            bitmap |= 1u16 << nib;
+            count += child.count();
+            slots.push(child);
+        }
+        if slots.is_empty() {
+            return Err(ArcError::DecodeBlock("empty radix-16 internal node".into()));
+        }
+        Ok(Arc::new(Self::Internal {
+            children: CompactChildren {
+                bitmap,
+                slots: slots.into_boxed_slice(),
+            },
+            count,
+            cache,
+        }))
+    }
+
     fn from_sorted_entries(
         entries: &mut [([u8; 32], MapKey, FieldValue)],
         depth: usize,
@@ -738,6 +919,78 @@ impl MerkleMap {
             self.len(),
             inner,
         )?)
+    }
+
+    /// Persist this `PARC3` v2 promoted map's `PA3X` root, `PA3B` radix-16 branch/leaf buckets,
+    /// and any reachable `Hot` entry values into `batch`, short-circuiting untouched subtrees.
+    pub(crate) fn dehydrate_into<S: crate::store::BlockStore + ?Sized>(
+        &self,
+        alg: &dyn HasherAlg,
+        batch: &mut crate::store::DehydrateBatch<'_, S>,
+    ) -> Result<TreeHash, ArcError> {
+        let root_hash = self.promoted_root_hash(alg)?;
+        if batch.contains(&root_hash)? {
+            return Ok(root_hash);
+        }
+        if let Some(ref root) = self.root {
+            let inner_hash = root.dehydrate_into(alg, self.chunk_config, batch)?;
+            let block = protoarc_rule::encode_map_root_block(self.len(), &inner_hash);
+            batch.push(root_hash, block)?;
+        }
+        Ok(root_hash)
+    }
+
+    /// Hydrate a `PARC3` v2 promoted map from `store` starting at its `PA3X` root block `target`.
+    /// Every `PA3X` and `PA3B` block is digest-verified when `opts.verify_hash` is true; entry
+    /// message/blob values remain `Cold` until read.
+    pub(crate) fn hydrate_from_store(
+        target: TreeHash,
+        expected_len: usize,
+        alg: &dyn HasherAlg,
+        store: &(impl crate::store::BlockStore + ?Sized),
+        opts: &crate::store::DecodeOptions,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<Self, ArcError> {
+        let alg_id = alg.algorithm_id();
+        if target.algorithm_id() != alg_id {
+            return Err(ArcError::DecodeBlock(format!(
+                "map collection algorithm mismatch: expected {alg_id:?}, found {:?}",
+                target.algorithm_id()
+            )));
+        }
+        let root_bytes = store
+            .get(&target)
+            .map_err(|e| ArcError::Store(e.to_string()))?
+            .ok_or(ArcError::MissingBlock(target))?;
+        let body = crate::store::expect_block(&root_bytes, protoarc_rule::BlockKind::MapRoot)?;
+        let (len, inner_arr) =
+            protoarc_rule::decode_map_root_body(body).map_err(crate::store::decode_error)?;
+        let inner_hash = TreeHash::with_algorithm_id(alg_id, inner_arr);
+        if opts.verify_hash {
+            let actual = protoarc_rule::hash_map_radix16_root_dyn(alg, len, Some(inner_hash))?;
+            if actual != target {
+                return Err(ArcError::CorruptBlock {
+                    expected: target,
+                    actual,
+                });
+            }
+        }
+        if len != expected_len {
+            return Err(ArcError::DecodeBlock(format!(
+                "map collection {target} holds {len} entries; its parent says {expected_len}"
+            )));
+        }
+        let root = MapTree::load_from_store(inner_hash, alg, store, opts, 0)?;
+        if root.count() != len {
+            return Err(ArcError::DecodeBlock(format!(
+                "map collection {target} tree count {} does not match root len {len}",
+                root.count()
+            )));
+        }
+        Ok(Self {
+            root: Some(root),
+            chunk_config,
+        })
     }
 
     /// Construct a `PARC3` v2 (`MapScheme::Radix16V1`) inclusion proof for `key` under **any**

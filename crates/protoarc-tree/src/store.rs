@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -6,12 +6,13 @@ use bytes::Bytes;
 
 use protoarc_rule::{
     AlgorithmId, BlockKind, ByteSink, COLLECTION_THRESHOLD, ChunkTreeConfig, CollectionLevels,
-    CollectionShape, DecodedNode, DecodedValue, HasherAlg, LeafKind, NodeKind, RedactionMode,
-    RuleError, Sha256Alg, TreeHash, VecSink, decode_hidden_chunk_body, decode_list_chunk_body,
-    decode_list_node_body, decode_list_root_body, decode_node_block as rule_decode_node_block,
-    encode_hidden_chunk_block, encode_list_chunk_dyn, encode_list_node_block,
-    encode_list_root_block, hash_list_chunk_body, hash_node_block_body, hidden_chunk_key, varint,
-    verify_stored_block,
+    CollectionShape, DecodedNode, DecodedValue, HasherAlg, LeafKind, MapScheme, NodeKind,
+    RedactionMode, RuleError, Sha256Alg, TreeHash, VecSink, decode_hidden_chunk_body,
+    decode_list_chunk_body, decode_list_node_body, decode_list_root_body,
+    decode_node_block as rule_decode_node_block,
+    decode_node_block_for_profile as rule_decode_node_block_for_profile, encode_hidden_chunk_block,
+    encode_list_chunk_dyn, encode_list_node_block, encode_list_root_block, hash_list_chunk_body,
+    hash_node_block_body, hidden_chunk_key, varint, verify_stored_block,
 };
 
 use crate::digest::provisional_chunk_config;
@@ -374,6 +375,9 @@ pub struct DecodeOptions {
     pub max_depth: Option<usize>,
     /// Verify the stored block body directly against the requested hash before decoding.
     pub verify_hash: bool,
+    /// Map commitment profile enforced when decoding node blocks (`MapScheme::Inline` = `PARC3` v1,
+    /// `MapScheme::Radix16V1` = `PARC3` v2).
+    pub map_scheme: MapScheme,
 }
 
 impl Default for DecodeOptions {
@@ -383,19 +387,21 @@ impl Default for DecodeOptions {
 }
 
 impl DecodeOptions {
-    /// Safe defaults for untrusted inputs (`max_depth = Some(64)`, `verify_hash = true`).
+    /// Safe defaults for untrusted inputs (`max_depth = Some(64)`, `verify_hash = true`, `PARC3` v1).
     pub const fn untrusted() -> Self {
         Self {
             max_depth: Some(DEFAULT_MAX_DECODE_DEPTH),
             verify_hash: true,
+            map_scheme: MapScheme::Inline,
         }
     }
 
-    /// Fast path for trusted local stores (`max_depth = Some(64)`, `verify_hash = false`).
+    /// Fast path for trusted local stores (`max_depth = Some(64)`, `verify_hash = false`, `PARC3` v1).
     pub const fn trusted() -> Self {
         Self {
             max_depth: Some(DEFAULT_MAX_DECODE_DEPTH),
             verify_hash: false,
+            map_scheme: MapScheme::Inline,
         }
     }
 
@@ -404,20 +410,79 @@ impl DecodeOptions {
         self.max_depth = max_depth;
         self
     }
+
+    /// Override the map commitment profile (`MapScheme::Inline` or `MapScheme::Radix16V1`).
+    pub const fn with_map_scheme(mut self, map_scheme: MapScheme) -> Self {
+        self.map_scheme = map_scheme;
+        self
+    }
+}
+
+/// Collects newly dehydrated blocks across a tree walk and flushes them in a single
+/// [`BlockStore::put_many`] call, deduplicating in-flight hashes.
+pub(crate) struct DehydrateBatch<'a, S: BlockStore + ?Sized> {
+    store: &'a S,
+    queued: HashSet<TreeHash>,
+    blocks: Vec<(TreeHash, Arc<[u8]>)>,
+}
+
+impl<'a, S: BlockStore + ?Sized> DehydrateBatch<'a, S> {
+    pub(crate) fn new(store: &'a S) -> Self {
+        Self {
+            store,
+            queued: HashSet::new(),
+            blocks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn contains(&self, hash: &TreeHash) -> Result<bool, ArcError> {
+        if self.queued.contains(hash) {
+            return Ok(true);
+        }
+        self.store
+            .contains(hash)
+            .map_err(|e| ArcError::Store(e.to_string()))
+    }
+
+    pub(crate) fn push(&mut self, hash: TreeHash, block: Vec<u8>) -> Result<(), ArcError> {
+        if self.contains(&hash)? {
+            return Ok(());
+        }
+        self.queued.insert(hash);
+        self.blocks.push((hash, Arc::from(block)));
+        Ok(())
+    }
+
+    pub(crate) fn flush(self) -> Result<(), ArcError> {
+        if self.blocks.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .put_many(&self.blocks)
+            .map_err(|e| ArcError::Store(e.to_string()))
+    }
 }
 
 /// Persist `node`, all reachable `Hot` descendants, and any large chunked `Bytes`/`String`
-/// trees into `store` under `alg`.
+/// trees into `store` under `alg` in a single [`BlockStore::put_many`] batch.
 pub(crate) fn dehydrate_node_with(
     node: &ProtoNode,
     alg: &dyn HasherAlg,
     store: &(impl BlockStore + ?Sized),
 ) -> Result<TreeHash, ArcError> {
+    let mut batch = DehydrateBatch::new(store);
+    let hash = dehydrate_node_into(node, alg, &mut batch)?;
+    batch.flush()?;
+    Ok(hash)
+}
+
+pub(crate) fn dehydrate_node_into<S: BlockStore + ?Sized>(
+    node: &ProtoNode,
+    alg: &dyn HasherAlg,
+    batch: &mut DehydrateBatch<'_, S>,
+) -> Result<TreeHash, ArcError> {
     let hash = node.hash_for(alg)?;
-    if store
-        .contains(&hash)
-        .map_err(|e| ArcError::Store(e.to_string()))?
-    {
+    if batch.contains(&hash)? {
         return Ok(hash);
     }
 
@@ -429,48 +494,44 @@ pub(crate) fn dehydrate_node_with(
             let levels = node
                 .list_levels(alg, field_number)?
                 .expect("a hot list above the threshold has list levels");
-            dehydrate_list(node, items, &levels, alg, store)?;
+            dehydrate_list_into(node, items, &levels, alg, batch)?;
         }
-        dehydrate_value(value, cfg, alg, store)?;
+        dehydrate_value_into(value, cfg, alg, batch)?;
     }
 
     let bytes = encode_node_block_with(alg, node)?;
-    store
-        .put(hash, Arc::from(bytes))
-        .map_err(|e| ArcError::Store(e.to_string()))?;
+    batch.push(hash, bytes)?;
     Ok(hash)
 }
 
-fn dehydrate_value(
+pub(crate) fn dehydrate_value_into<S: BlockStore + ?Sized>(
     value: &FieldValue,
     cfg: &ChunkTreeConfig,
     alg: &dyn HasherAlg,
-    store: &(impl BlockStore + ?Sized),
+    batch: &mut DehydrateBatch<'_, S>,
 ) -> Result<(), ArcError> {
     match value {
         FieldValue::Message(NodeRef::Hot(child)) => {
-            dehydrate_node_with(child, alg, store)?;
+            dehydrate_node_into(child, alg, batch)?;
         }
         FieldValue::Bytes(b) if b.len() > cfg.inline_bytes_threshold => {
-            dehydrate_chunk_tree(b, false, cfg, alg, store)?;
+            dehydrate_chunk_tree_into(b, false, cfg, alg, batch)?;
         }
         FieldValue::String(s) if s.len() > cfg.inline_bytes_threshold => {
-            dehydrate_chunk_tree(s.as_bytes(), true, cfg, alg, store)?;
+            dehydrate_chunk_tree_into(s.as_bytes(), true, cfg, alg, batch)?;
         }
         FieldValue::Repeated(items) => {
             for item in items.iter() {
-                dehydrate_value(item, cfg, alg, store)?;
+                dehydrate_value_into(item, cfg, alg, batch)?;
             }
         }
         FieldValue::Map(entries) => {
             for v in entries.values() {
-                dehydrate_value(v, cfg, alg, store)?;
+                dehydrate_value_into(v, cfg, alg, batch)?;
             }
         }
         FieldValue::MerkleMap(mm) => {
-            for v in mm.collect_entries().values() {
-                dehydrate_value(v, cfg, alg, store)?;
-            }
+            mm.dehydrate_into(alg, batch)?;
         }
         // A stub has nothing to store: what it hides is not in the arc.
         FieldValue::Scalar(_)
@@ -485,68 +546,46 @@ fn dehydrate_value(
     Ok(())
 }
 
-fn put_block(
-    hash: TreeHash,
-    block: Vec<u8>,
-    store: &(impl BlockStore + ?Sized),
-) -> Result<(), ArcError> {
-    if store
-        .contains(&hash)
-        .map_err(|e| ArcError::Store(e.to_string()))?
-    {
-        return Ok(());
-    }
-    store
-        .put(hash, Arc::from(block))
-        .map_err(|e| ArcError::Store(e.to_string()))
-}
-
 /// Persist a hot list collection's root, node and chunk leaf blocks (message leaves are
 /// node blocks, written by the caller's walk over the elements). A hidden chunk (a chunk
 /// stub) has no block: the node above it holds its digest, and the store holds only a hidden
 /// chunk marker (`PH3H || digest`, under `H(TAG_PH_HIDDEN_CHUNK || digest)`), so a reader
 /// can tell the hidden chunk from a lost block (SPEC §4.4).
-fn dehydrate_list(
+fn dehydrate_list_into<S: BlockStore + ?Sized>(
     node: &ProtoNode,
     items: &[FieldValue],
     levels: &CollectionLevels,
     alg: &dyn HasherAlg,
-    store: &(impl BlockStore + ?Sized),
+    batch: &mut DehydrateBatch<'_, S>,
 ) -> Result<(), ArcError> {
     let shape = levels.shape();
     let cfg = node.chunk_config();
-    put_block(
+    batch.push(
         levels.root(),
         encode_list_root_block(shape.mode, shape.kind, shape.len, &levels.inner_root()),
-        store,
     )?;
     for (lvl, level) in levels.levels().iter().enumerate().skip(1) {
         for (i, &node_hash) in level.iter().enumerate() {
             let below = &levels.levels()[lvl - 1];
             let start = i * protoarc_rule::COLLECTION_ARITY;
             let end = (start + protoarc_rule::COLLECTION_ARITY).min(below.len());
-            put_block(
+            batch.push(
                 node_hash,
                 encode_list_node_block(shape.mode, &below[start..end]),
-                store,
             )?;
         }
     }
     if shape.kind == LeafKind::Values {
         for (leaf, &leaf_hash) in levels.leaves().iter().enumerate() {
-            if store
-                .contains(&leaf_hash)
-                .map_err(|e| ArcError::Store(e.to_string()))?
-            {
+            if batch.contains(&leaf_hash)? {
                 continue;
             }
             let (start, count) = shape.leaf_elements(leaf);
             let chunk = &items[start..start + count];
             if whole_chunk_stub(chunk)?.is_some() {
-                put_block(
+                batch.push(
                     hidden_chunk_key(alg, &leaf_hash),
                     encode_hidden_chunk_block(&leaf_hash),
-                    store,
                 )?;
                 continue;
             }
@@ -563,29 +602,29 @@ fn dehydrate_list(
                     actual: digest,
                 });
             }
-            put_block(leaf_hash, block, store)?;
+            batch.push(leaf_hash, block)?;
         }
     }
     Ok(())
 }
 
-fn dehydrate_chunk_tree(
+fn dehydrate_chunk_tree_into<S: BlockStore + ?Sized>(
     bytes: &[u8],
     is_string: bool,
     cfg: &ChunkTreeConfig,
     alg: &dyn HasherAlg,
-    store: &(impl BlockStore + ?Sized),
+    batch: &mut DehydrateBatch<'_, S>,
 ) -> Result<TreeHash, ArcError> {
     cfg.validate()?;
     let mut level = Vec::new();
     if bytes.is_empty() {
         let leaf_h = alg.hash_chunk_leaf(is_string, &[]);
-        put_chunk_leaf(leaf_h, &[], store)?;
+        put_chunk_leaf(leaf_h, &[], batch)?;
         level.push(leaf_h);
     } else {
         for chunk in bytes.chunks(cfg.chunk_size) {
             let leaf_h = alg.hash_chunk_leaf(is_string, chunk);
-            put_chunk_leaf(leaf_h, chunk, store)?;
+            put_chunk_leaf(leaf_h, chunk, batch)?;
             level.push(leaf_h);
         }
     }
@@ -594,7 +633,7 @@ fn dehydrate_chunk_tree(
         let mut next = Vec::with_capacity(level.len().div_ceil(cfg.arity));
         for group in level.chunks(cfg.arity) {
             let node_h = alg.hash_chunk_node(is_string, group);
-            put_chunk_node(node_h, group, store)?;
+            put_chunk_node(node_h, group, batch)?;
             next.push(node_h);
         }
         level = next;
@@ -602,39 +641,31 @@ fn dehydrate_chunk_tree(
 
     let inner_root = level[0];
     let root_h = alg.hash_chunk_root(is_string, bytes.len(), inner_root);
-    put_chunk_root(root_h, bytes.len(), inner_root, store)?;
+    put_chunk_root(root_h, bytes.len(), inner_root, batch)?;
     Ok(root_h)
 }
 
-fn put_chunk_leaf(
+fn put_chunk_leaf<S: BlockStore + ?Sized>(
     hash: TreeHash,
     chunk: &[u8],
-    store: &(impl BlockStore + ?Sized),
+    batch: &mut DehydrateBatch<'_, S>,
 ) -> Result<(), ArcError> {
-    if store
-        .contains(&hash)
-        .map_err(|e| ArcError::Store(e.to_string()))?
-    {
+    if batch.contains(&hash)? {
         return Ok(());
     }
     let mut sink = VecSink(Vec::with_capacity(4 + 10 + chunk.len()));
     sink.write(CHUNK_LEAF_MAGIC)?;
     varint::write_varint_u64(chunk.len() as u64, &mut sink)?;
     sink.write(chunk)?;
-    store
-        .put(hash, Arc::from(sink.0))
-        .map_err(|e| ArcError::Store(e.to_string()))
+    batch.push(hash, sink.0)
 }
 
-fn put_chunk_node(
+fn put_chunk_node<S: BlockStore + ?Sized>(
     hash: TreeHash,
     children: &[TreeHash],
-    store: &(impl BlockStore + ?Sized),
+    batch: &mut DehydrateBatch<'_, S>,
 ) -> Result<(), ArcError> {
-    if store
-        .contains(&hash)
-        .map_err(|e| ArcError::Store(e.to_string()))?
-    {
+    if batch.contains(&hash)? {
         return Ok(());
     }
     let mut sink = VecSink(Vec::with_capacity(4 + 10 + children.len() * 32));
@@ -643,30 +674,23 @@ fn put_chunk_node(
     for c in children {
         sink.write(c.as_bytes())?;
     }
-    store
-        .put(hash, Arc::from(sink.0))
-        .map_err(|e| ArcError::Store(e.to_string()))
+    batch.push(hash, sink.0)
 }
 
-fn put_chunk_root(
+fn put_chunk_root<S: BlockStore + ?Sized>(
     hash: TreeHash,
     total_len: usize,
     inner_root: TreeHash,
-    store: &(impl BlockStore + ?Sized),
+    batch: &mut DehydrateBatch<'_, S>,
 ) -> Result<(), ArcError> {
-    if store
-        .contains(&hash)
-        .map_err(|e| ArcError::Store(e.to_string()))?
-    {
+    if batch.contains(&hash)? {
         return Ok(());
     }
     let mut sink = VecSink(Vec::with_capacity(4 + 10 + 32));
     sink.write(CHUNK_ROOT_MAGIC)?;
     varint::write_varint_u64(total_len as u64, &mut sink)?;
     sink.write(inner_root.as_bytes())?;
-    store
-        .put(hash, Arc::from(sink.0))
-        .map_err(|e| ArcError::Store(e.to_string()))
+    batch.push(hash, sink.0)
 }
 
 /// Load a single `ProtoNode` from `store` under `alg` using [`provisional_chunk_config`].
@@ -740,8 +764,12 @@ pub(crate) fn load_node_and_len_with_alg_and_config(
     }
 
     let len = bytes.len();
-    let decoded = rule_decode_node_block(&bytes, opts.max_depth).map_err(decode_error)?;
-    Ok((node_from_decoded(decoded, hash, chunk_config), len))
+    let decoded = rule_decode_node_block_for_profile(&bytes, opts.max_depth, opts.map_scheme)
+        .map_err(decode_error)?;
+    Ok((
+        node_from_decoded_with_store(decoded, hash, chunk_config, alg, store, opts)?,
+        len,
+    ))
 }
 
 pub(crate) fn load_node_with_alg_and_config(
@@ -1129,11 +1157,14 @@ pub fn decode_node_block_with_config(
     )
 }
 
-fn node_from_decoded(
+fn node_from_decoded_with_store(
     decoded: DecodedNode,
     verified_hash: TreeHash,
     chunk_config: ChunkTreeConfig,
-) -> ProtoNode {
+    alg: &dyn HasherAlg,
+    store: &(impl BlockStore + ?Sized),
+    opts: &DecodeOptions,
+) -> Result<ProtoNode, ArcError> {
     let alg_id = verified_hash.algorithm_id();
     let mut leaf_digests = BTreeMap::new();
     let mut fields = BTreeMap::new();
@@ -1144,22 +1175,38 @@ fn node_from_decoded(
             }
             _ => {}
         }
-        fields.insert(k, field_value_from_decoded(v, alg_id));
+        let fv = match v {
+            DecodedValue::MapCollection { len, digest } => {
+                let target = TreeHash::with_algorithm_id(alg_id, digest);
+                let mm = crate::merkle_collection::MerkleMap::hydrate_from_store(
+                    target,
+                    len,
+                    alg,
+                    store,
+                    opts,
+                    chunk_config,
+                )?;
+                FieldValue::MerkleMap(Arc::new(mm))
+            }
+            other => field_value_from_decoded(other, alg_id),
+        };
+        fields.insert(k, fv);
     }
     let leaves_opt = if leaf_digests.is_empty() {
         None
     } else {
         Some(Arc::new(leaf_digests))
     };
-    ProtoNode::from_parts_unchecked(
+    Ok(ProtoNode::from_parts_unchecked(
         decoded.kind,
         decoded.mode,
         chunk_config,
+        opts.map_scheme,
         verified_hash,
         fields,
         decoded.unknown,
         leaves_opt,
-    )
+    ))
 }
 
 pub(crate) fn field_value_from_decoded(v: DecodedValue, alg_id: AlgorithmId) -> FieldValue {

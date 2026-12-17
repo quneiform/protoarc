@@ -495,6 +495,31 @@ pub fn encode_list_chunk_dyn(
     })
 }
 
+/// The stored block of a `PARC3` v2 promoted radix-16 map root (`MapScheme::Radix16V1`):
+/// `PA3X || varint(len) || inner_root[32]`.
+#[cfg(feature = "alloc")]
+pub fn encode_map_root_block(len: usize, inner_root: &TreeHash) -> Vec<u8> {
+    let mut sink = VecSink(Vec::with_capacity(4 + 10 + 32));
+    sink.0.extend_from_slice(BlockKind::MapRoot.magic());
+    let _ = write_varint_u64(len as u64, &mut sink);
+    sink.0.extend_from_slice(inner_root.as_bytes());
+    sink.0
+}
+
+/// Parse the body (after `PA3X`) of a `PARC3` v2 promoted radix-16 map root block.
+#[cfg(feature = "alloc")]
+pub fn decode_map_root_body(mut body: &[u8]) -> Result<(usize, [u8; 32]), RuleError> {
+    let len = read_varint_usize(&mut body)?;
+    if len == 0 {
+        return Err(RuleError::InvalidCollectionShape);
+    }
+    let inner = read_arr32(&mut body)?;
+    if !body.is_empty() {
+        return Err(RuleError::TrailingBytes);
+    }
+    Ok((len, inner))
+}
+
 /// The stored block of a list collection root under `mode`:
 /// `PA3C` / `PH3C || leaf_kind || varint(len) || inner`.
 #[cfg(feature = "alloc")]
@@ -2145,6 +2170,21 @@ pub fn decode_node_block(input: &[u8], max_depth: Option<usize>) -> Result<Decod
     }
     let (kind, mode) = NodeKind::from_node_block_magic_with_mode(&input[..4])?;
     decode_node_body(kind, mode, &input[4..], max_depth)
+}
+
+/// Decode a node block (`magic || body`) enforcing the canonical map promotion rule of
+/// `map_scheme` (`MapScheme::Inline` for `PARC3` v1, `MapScheme::Radix16V1` for `PARC3` v2).
+#[cfg(feature = "alloc")]
+pub fn decode_node_block_for_profile(
+    input: &[u8],
+    max_depth: Option<usize>,
+    map_scheme: crate::profile::MapScheme,
+) -> Result<DecodedNode, RuleError> {
+    if input.len() < 4 {
+        return Err(RuleError::UnexpectedEof);
+    }
+    let (kind, mode) = NodeKind::from_node_block_magic_with_mode(&input[..4])?;
+    decode_node_body_for_profile(kind, mode, &input[4..], max_depth, map_scheme)
 }
 
 /// Decode a compact format v3 `body` slice for a known [`NodeKind`] and redaction mode. An

@@ -38,9 +38,10 @@ pub use codec::{
 pub use codec::{
     DecodedNode, DecodedValue, EntryDigests, MapEntryDigests, collection_levels_dyn,
     decode_hidden_chunk_body, decode_list_chunk_body, decode_list_node_body, decode_list_root_body,
-    decode_node_block, decode_node_body, decode_node_body_for_profile,
-    decode_node_body_lists_unbounded, encode_hidden_chunk_block, encode_list_chunk_dyn,
-    encode_list_node_block, encode_list_root_block, encode_node_block, encode_node_block_with,
+    decode_map_root_body, decode_node_block, decode_node_block_for_profile, decode_node_body,
+    decode_node_body_for_profile, decode_node_body_lists_unbounded, encode_hidden_chunk_block,
+    encode_list_chunk_dyn, encode_list_node_block, encode_list_root_block, encode_map_root_block,
+    encode_node_block, encode_node_block_with,
     hash_list_chunk_body, hash_node_block_body, hash_node_dyn, hidden_chunk_key,
     plain_hash_chunk_digests, plain_hash_entry_digests,
 };

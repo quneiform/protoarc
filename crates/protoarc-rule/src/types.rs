@@ -259,6 +259,9 @@ pub enum BlockKind {
     /// `H(TAG_PH_HIDDEN_CHUNK || chunk_digest)` in place of a hidden chunk's block. It is a
     /// store entry, not part of any digest.
     PlainHashHiddenChunk,
+    /// A `PARC3` v2 promoted radix-16 map root (`MapScheme::Radix16V1`):
+    /// `PA3X || varint(len) || inner_root[32]`.
+    MapRoot,
 }
 
 /// The five stored-block magics of format v2, each refused by a v3 reader.
@@ -282,6 +285,7 @@ impl BlockKind {
             Self::PlainHashCollectionNode => b"PH3N",
             Self::PlainHashCollectionChunk => b"PH3S",
             Self::PlainHashHiddenChunk => b"PH3H",
+            Self::MapRoot => b"PA3X",
         }
     }
 
@@ -293,7 +297,8 @@ impl BlockKind {
             | Self::Bucket
             | Self::CollectionRoot
             | Self::CollectionNode
-            | Self::CollectionChunk => Some(RedactionMode::None),
+            | Self::CollectionChunk
+            | Self::MapRoot => Some(RedactionMode::None),
             Self::PlainHashMessage
             | Self::PlainHashBucket
             | Self::PlainHashCollectionRoot
@@ -332,7 +337,7 @@ impl BlockKind {
     /// [`RuleError::UnsupportedFormatVersion`] naming version 2; anything else unknown with
     /// [`RuleError::InvalidMagic`].
     pub fn from_magic(magic: &[u8]) -> Result<Self, RuleError> {
-        const KINDS: [BlockKind; 14] = [
+        const KINDS: [BlockKind; 15] = [
             BlockKind::Message,
             BlockKind::Bucket,
             BlockKind::CollectionRoot,
@@ -347,6 +352,7 @@ impl BlockKind {
             BlockKind::PlainHashCollectionNode,
             BlockKind::PlainHashCollectionChunk,
             BlockKind::PlainHashHiddenChunk,
+            BlockKind::MapRoot,
         ];
         if let Some(kind) = KINDS.iter().find(|k| k.magic().as_slice() == magic) {
             return Ok(*kind);

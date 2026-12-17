@@ -331,3 +331,131 @@ fn radix16_v1_separates_sha256_routing_from_blake3_commitments_and_proofs() {
     ));
     let _ = FieldKindTag::MapCollection;
 }
+
+#[test]
+fn parc3_v2_cold_dehydrate_hydrate_and_batched_delta_sharing() {
+    use protoarc_tree::{BlockStore, DecodeOptions, MemStore, NodeRef, StoreError, TreeHash};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BatchMeterStore {
+        inner: MemStore,
+        put_calls: AtomicUsize,
+        put_many_calls: AtomicUsize,
+        blocks_written: AtomicUsize,
+    }
+    impl BatchMeterStore {
+        fn new() -> Self {
+            Self {
+                inner: MemStore::new(),
+                put_calls: AtomicUsize::new(0),
+                put_many_calls: AtomicUsize::new(0),
+                blocks_written: AtomicUsize::new(0),
+            }
+        }
+    }
+    impl BlockStore for BatchMeterStore {
+        fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+            self.inner.get(hash)
+        }
+        fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+            self.put_calls.fetch_add(1, Ordering::Relaxed);
+            self.blocks_written.fetch_add(1, Ordering::Relaxed);
+            self.inner.put(hash, bytes)
+        }
+        fn put_many(&self, blocks: &[(TreeHash, Arc<[u8]>)]) -> Result<(), StoreError> {
+            self.put_many_calls.fetch_add(1, Ordering::Relaxed);
+            self.blocks_written
+                .fetch_add(blocks.len(), Ordering::Relaxed);
+            self.inner.put_many(blocks)
+        }
+    }
+
+    let scheme = MapScheme::Radix16V1 {
+        threshold: MAP_COLLECTION_THRESHOLD,
+    };
+
+    // Build a 64-entry map of nested messages.
+    let mut entries = BTreeMap::new();
+    for i in 0..64u64 {
+        let child = ProtoNode::new(
+            RedactionMode::None,
+            BTreeMap::from([(1u32, FieldValue::Scalar(Scalar::Uint64(1000 + i)))]),
+            vec![],
+        );
+        entries.insert(
+            MapKey::Uint(i),
+            FieldValue::Message(NodeRef::Hot(Arc::new(child))),
+        );
+    }
+    let arc = ProtoArc::from_node(Arc::new(ProtoNode::new(
+        RedactionMode::None,
+        BTreeMap::from([(1u32, FieldValue::map(entries))]),
+        vec![],
+    )))
+    .with_map_scheme(scheme)
+    .unwrap();
+    assert!(matches!(
+        arc.root().get_field(1),
+        Some(FieldValue::MerkleMap(_))
+    ));
+
+    let store = BatchMeterStore::new();
+    let root = arc.dehydrate(&store).expect("dehydrate v2");
+    assert_eq!(root, arc.tree_hash());
+    assert_eq!(
+        store.put_calls.load(Ordering::Relaxed),
+        0,
+        "dehydrate must flush through put_many, not single-block put"
+    );
+    assert_eq!(
+        store.put_many_calls.load(Ordering::Relaxed),
+        1,
+        "dehydrate must flush in one put_many batch"
+    );
+    let seed_blocks = store.blocks_written.load(Ordering::Relaxed);
+    assert!(seed_blocks > 64, "expected >64 seed blocks, got {seed_blocks}");
+
+    // Default v1 reader must reject 0x12 MapCollection blocks.
+    assert!(ProtoArc::from_cold_with(
+        root,
+        &store,
+        &DecodeOptions::untrusted(),
+        RedactionMode::None
+    )
+    .is_err());
+
+    // v2 reader loads cleanly, verifies every PA3X/PA3B hash, and matches root hash.
+    let v2_opts = DecodeOptions::untrusted().with_map_scheme(scheme);
+    let loaded = ProtoArc::from_cold_with(root, &store, &v2_opts, RedactionMode::None)
+        .expect("from_cold v2");
+    assert_eq!(loaded.tree_hash(), root);
+    let FieldValue::MerkleMap(mm) = loaded.root().get_field(1).unwrap() else {
+        panic!("expected MerkleMap after v2 cold load");
+    };
+    assert_eq!(mm.len(), 64);
+
+    // Mutate 1 of 64 entries and dehydrate again: only O(log_16 N) blocks written!
+    let updated_child = ProtoNode::new(
+        RedactionMode::None,
+        BTreeMap::from([(1u32, FieldValue::Scalar(Scalar::Uint64(999_999)))]),
+        vec![],
+    );
+    let arc2 = arc
+        .fork(&FieldDiff::new(vec![FieldEdit {
+            path: map_path(1, 17),
+            op: EditOp::Set(FieldValue::Message(NodeRef::Hot(Arc::new(updated_child)))),
+        }]))
+        .unwrap();
+    let before = store.blocks_written.load(Ordering::Relaxed);
+    let root2 = arc2.dehydrate(&store).expect("dehydrate v2 delta");
+    let delta_blocks = store.blocks_written.load(Ordering::Relaxed) - before;
+    assert!(
+        delta_blocks <= 8,
+        "1-of-64 edit should write <= 8 blocks (O(log_16 N)), wrote {delta_blocks}"
+    );
+    assert_eq!(store.put_many_calls.load(Ordering::Relaxed), 2);
+
+    let loaded2 = ProtoArc::from_cold_with(root2, &store, &v2_opts, RedactionMode::None)
+        .expect("from_cold v2 delta");
+    assert_eq!(loaded2.tree_hash(), root2);
+}
