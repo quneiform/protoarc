@@ -572,28 +572,39 @@ or custom COW structs win.
 \vspace{6pt}
 \begin{center}
 \begin{tikzpicture}[
-  node distance=3.4mm and 4.2mm,
-  dirty/.style={draw=red!75!black, fill=red!8, rounded corners=2pt, font=\scriptsize, inner sep=2.4pt, align=center, semithick},
-  shared/.style={draw=teal!65!black, fill=teal!7, rounded corners=2pt, font=\scriptsize, inner sep=2.4pt, align=center},
-  arr/.style={-{Stealth[length=3.6pt]}, semithick}
+  dirty/.style={draw=red!75!black, fill=red!10, rounded corners=2pt, font=\scriptsize, inner sep=2.2pt, align=center, semithick},
+  shared/.style={draw=teal!65!black, fill=teal!9, rounded corners=2pt, font=\scriptsize, inner sep=2.2pt, align=center},
+  slotr/.style={draw=red!75!black, fill=red!35, minimum width=3.1mm, minimum height=3.0mm, inner sep=0pt},
+  slotg/.style={draw=teal!65!black, fill=teal!22, minimum width=3.1mm, minimum height=3.0mm, inner sep=0pt},
+  arr/.style={-{Stealth[length=3.4pt]}, semithick}
 ]
-  % Left Panel: PARC3 v1
-  \node[dirty] (v1root) {\textbf{Root Node} (copied + rehashed)\\\texttt{block\_height=1000}\\\texttt{0x0F map[256]}: \textbf{all 256 entries}\\\textbf{cloned \& rehashed ($\approx$20 KiB)}};
-  \node[dirty, below left=5.2mm and -3mm of v1root] (v1a1) {\texttt{Acc[0x0001]}\\(copied + rehashed)};
-  \node[shared, below right=5.2mm and -3mm of v1root] (v1rest) {\texttt{Acc[0x0002..0x0100]}\\(255 subtrees shared)};
-  \draw[arr, red!75!black] (v1root) -- (v1a1);
-  \draw[arr, teal!65!black] (v1root) -- (v1rest);
-  \node[above=2.0mm of v1root, font=\footnotesize\bfseries] {(a) \texttt{PARC3} v1 (\texttt{Inline}, \texttt{0x0F}) --- $O(N)$ rehash};
+  % ===== Left Panel: PARC3 v1 =====
+  \node[font=\footnotesize\bfseries] (v1t) at (0, 1.52) {(a) \texttt{PARC3} v1 (\texttt{Inline}) --- \textcolor{red!75!black}{20\,KiB hashed (43.8\,$\mu$s)}};
+  \node[dirty, minimum width=72mm, minimum height=14.5mm] (v1root) at (0, 0.50) {};
+  \node[font=\scriptsize, anchor=north] at (0, 1.18) {\textbf{Root Node} (\texttt{block\_height=1000}, inline \texttt{map[256]})};
+  \foreach \i in {0,...,15} {
+    \node[slotr] at (-2.78 + \i*0.37, 0.56) {};
+  }
+  \node[font=\tiny\bfseries, text=red!80!black] at (0, 0.10) {ALL 256 inline (key, 32\,B digest) entries cloned \& rehashed};
+  \node[dirty] (v1a1) at (-2.1, -0.92) {\texttt{Acc[0x0001]}\\(rehashed)};
+  \node[shared] (v1rest) at (1.55, -0.92) {\texttt{Acc[0x0002..0x0100]}\\(255 subtrees shared by \texttt{Arc})};
+  \draw[arr, red!75!black] (-2.1, -0.23) -- (v1a1.north);
+  \draw[arr, teal!65!black] (1.55, -0.23) -- (v1rest.north);
 
-  % Right Panel: PARC3 v2
-  \node[dirty, right=28mm of v1root] (v2root) {\textbf{Root Node} (copied + rehashed)\\\texttt{block\_height=1000}\\\texttt{0x12 MapCollection(256, root)} (34\,B)};
-  \node[dirty, below=4.8mm of v2root] (v2b0) {\textbf{Radix Bucket L0} (16-way)\\1 slot updated, 15 shared};
-  \node[dirty, below left=4.8mm and 2mm of v2b0] (v2b1) {\textbf{Bucket L1 $\to$ Leaf}\\\texttt{0x0001} $\to$ \texttt{Acc[0x0001]}};
-  \node[shared, below right=4.8mm and 2mm of v2b0] (v2s) {\textbf{15/16 Sibling Buckets}\\shared by \texttt{Arc} (0 copy, 0 hash)};
-  \draw[arr, red!75!black] (v2root) -- (v2b0);
-  \draw[arr, red!75!black] (v2b0) -- (v2b1);
-  \draw[arr, teal!65!black] (v2b0) -- (v2s);
-  \node[above=2.0mm of v2root, font=\footnotesize\bfseries] {(b) \texttt{PARC3} v2 (\texttt{Radix16V1}, \texttt{0x12}) --- $O(\log_{16} N)$};
+  % ===== Right Panel: PARC3 v2 =====
+  \node[font=\footnotesize\bfseries] (v2t) at (8.75, 1.52) {(b) \texttt{PARC3} v2 (\texttt{Radix16}) --- \textcolor{teal!70!black}{1.2\,KiB (4.2\,$\mu$s, 10.4$\times$)}};
+  \node[dirty, minimum width=52mm] (v2root) at (8.75, 0.90) {\textbf{Root} (34\,B \texttt{0x12 MapCollection} stub)};
+  % 16-way radix bar: 1 red slot, 15 green shared slots
+  \node[slotr] (s0) at (5.97, -0.04) {};
+  \foreach \i in {1,...,15} {
+    \node[slotg] (s\i) at (5.97 + \i*0.37, -0.04) {};
+  }
+  \draw[arr, red!75!black] (v2root.south) -- (8.75, 0.48) -- (5.97, 0.48) -- (s0.north);
+  \node[font=\tiny, anchor=west] at (6.22, 0.25) {\textbf{Radix L0 (16 slots):} \textcolor{red!75!black}{1 updated}, \textcolor{teal!70!black}{15 shared (0 hash)}};
+  \node[dirty] (v2leaf) at (6.70, -0.92) {\textbf{L1 $\to$ \texttt{Acc[0x0001]}}\\only 1 path rehashed};
+  \node[shared] (v2sh) at (10.45, -0.92) {\textbf{15/16 Sibling Subtrees}\\untouched (0 copy, 0 hash)};
+  \draw[arr, red!75!black] (s0.south) -- (v2leaf.north west);
+  \draw[arr, teal!65!black] (s8.south) -- (v2sh.north);
 \end{tikzpicture}
 \par\vspace{3pt}
 \begin{minipage}{0.96\textwidth}
