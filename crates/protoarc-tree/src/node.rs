@@ -594,6 +594,7 @@ impl ProtoNode {
     }
 
     /// Construct a `ProtoNode` with a caller-supplied verified/trusted `node_hash`, skipping hashing.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts_unchecked(
         kind: NodeKind,
         mode: RedactionMode,

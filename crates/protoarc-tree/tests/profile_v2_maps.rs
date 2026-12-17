@@ -413,16 +413,21 @@ fn parc3_v2_cold_dehydrate_hydrate_and_batched_delta_sharing() {
         "dehydrate must flush in one put_many batch"
     );
     let seed_blocks = store.blocks_written.load(Ordering::Relaxed);
-    assert!(seed_blocks > 64, "expected >64 seed blocks, got {seed_blocks}");
+    assert!(
+        seed_blocks > 64,
+        "expected >64 seed blocks, got {seed_blocks}"
+    );
 
     // Default v1 reader must reject 0x12 MapCollection blocks.
-    assert!(ProtoArc::from_cold_with(
-        root,
-        &store,
-        &DecodeOptions::untrusted(),
-        RedactionMode::None
-    )
-    .is_err());
+    assert!(
+        ProtoArc::from_cold_with(
+            root,
+            &store,
+            &DecodeOptions::untrusted(),
+            RedactionMode::None
+        )
+        .is_err()
+    );
 
     // v2 reader loads cleanly, verifies every PA3X/PA3B hash, and matches root hash.
     let v2_opts = DecodeOptions::untrusted().with_map_scheme(scheme);
