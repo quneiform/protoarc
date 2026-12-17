@@ -92,6 +92,7 @@ for arm, label, col, mk, ls, lw in [
 
 ax.set_xscale("log", base=2)
 ax.set_yscale("log")
+ax.set_ylim(2e-4, 900)
 ax.set_xticks(vs)
 ax.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
 ax.set_xlabel("Retained Versions $V$ (256 KB Record)")
@@ -99,13 +100,13 @@ ax.set_ylabel("Retained Heap (MiB, log)")
 ax.annotate(
     "117$\\times$ less heap\n(67.3 MiB $\\to$ 591 KiB)",
     xy=(256, stat("exp1b_versioned", "256KB_V256", "protoarc_deferred")["live_mib"]),
-    xytext=(24, 1.45),
+    xytext=(19, 0.42),
     fontsize=6.9,
     fontweight="bold",
     color=C_CYN,
     arrowprops=dict(arrowstyle="->", color=C_CYN, lw=1.0),
 )
-ax.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=6.6)
+ax.legend(loc="upper left", frameon=True, framealpha=0.95, fontsize=6.4, borderpad=0.35, labelspacing=0.28)
 fig.tight_layout(pad=0.35)
 fig.savefig(FIG_DIR / "fig1_versions.pdf", bbox_inches="tight")
 plt.close(fig)
