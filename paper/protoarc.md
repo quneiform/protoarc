@@ -1,16 +1,13 @@
 ---
 title: "\\textbf{ProtoArc: Verifiable Structural Sharing for Versioned Protocol Buffers}"
-author:
-  - "Brian Retford (Quneiform / Studio81)"
-  - "Gemini (Google DeepMind — Neon/Carbon), ChatGPT (OpenAI — Astra)"
-date: "v0.3 Technical Paper (Commitment Format v3) — December 2026"
+date: "\\small December 2026"
 documentclass: article
 classoption:
   - twocolumn
   - 10pt
 geometry:
-  - margin=0.58in
-  - columnsep=0.23in
+  - margin=0.60in
+  - columnsep=0.22in
 header-includes:
   - \usepackage[T1]{fontenc}
   - \usepackage{lmodern}
@@ -18,487 +15,316 @@ header-includes:
   - \usepackage{booktabs}
   - \usepackage{graphicx}
   - \usepackage{amsmath,amssymb}
+  - \usepackage{xcolor}
+  - \usepackage[font=small,labelfont=bf,skip=2.5pt]{caption}
   - \usepackage{tikz}
   - \usetikzlibrary{positioning,arrows.meta,calc}
+  - \AtBeginDocument{\author{Brian Retford\\{\normalsize Quneiform / Studio81}\\[3pt]{\footnotesize\textcolor{black!50}{Gemini (Google DeepMind)\enspace\textbullet\enspace ChatGPT (OpenAI)}}}}
   - \makeatletter
-  - \renewcommand\section{\@startsection{section}{1}{\z@}{-1.35ex \@plus -0.35ex \@minus -0.2ex}{0.5ex \@plus 0.15ex}{\normalfont\normalsize\bfseries}}
-  - \renewcommand\subsection{\@startsection{subsection}{2}{\z@}{-1.0ex \@plus -0.25ex \@minus -0.15ex}{0.35ex \@plus 0.1ex}{\normalfont\small\bfseries}}
+  - \renewcommand\section{\@startsection{section}{1}{\z@}{-1.45ex \@plus -0.3ex \@minus -0.15ex}{0.45ex \@plus 0.1ex}{\normalfont\normalsize\bfseries}}
+  - \renewcommand\subsection{\@startsection{subsection}{2}{\z@}{-1.05ex \@plus -0.2ex \@minus -0.1ex}{0.3ex \@plus 0.1ex}{\normalfont\small\bfseries}}
   - \makeatother
-  - \setcounter{topnumber}{3}
-  - \setcounter{dbltopnumber}{2}
+  - \setcounter{topnumber}{2}
+  - \setcounter{dbltopnumber}{1}
   - \renewcommand{\topfraction}{0.88}
   - \renewcommand{\dbltopfraction}{0.88}
   - \renewcommand{\textfraction}{0.10}
   - \renewcommand{\floatpagefraction}{0.80}
-  - \renewcommand{\dblfloatpagefraction}{0.80}
-  - \setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
-  - \setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
-  - \setlength{\abovecaptionskip}{4pt}
-  - \setlength{\belowcaptionskip}{0pt}
-  - \setlength{\parskip}{1.35pt}
-  - \setlength{\parindent}{0.9em}
+  - \setlength{\textfloatsep}{6pt plus 1.5pt minus 1.5pt}
+  - \setlength{\dbltextfloatsep}{6pt plus 1.5pt minus 1.5pt}
+  - \setlength{\intextsep}{6pt plus 1.5pt minus 1.5pt}
+  - \setlength{\parskip}{0.6pt}
+  - \setlength{\parindent}{0.85em}
   - \sloppy
 abstract: |
-  When a small part of a large Protocol Buffer changes, how much of the message must a system copy, hash and retrieve? ProtoArc represents messages as immutable field trees. Versions share unchanged subtrees, and a store can replace a resident subtree with its digest without changing the root. We evaluate this design across retained versions, selective reads, caches and speculative branches. For 64 to 256 versions of a 256 KB record with nested edits, structural sharing reduced retained heap by a factor of 119 to 120 relative to deep copies. The advantage narrowed as edits grew denser. For a single 180-byte message, eager tree construction took 2.48 $\mu$s, compared with 0.60 $\mu$s for Prost and 0.16 $\mu$s for a borrowed Buffa view. In a paired experiment, we changed the physical layout of the authenticated map while preserving its commitment. Across 64 branches with eight edits each, the compact layout reduced incremental heap by 86.7\% and median time to construct and hash a branch by 40.3\%. These results identify when retaining structure pays for its initial cost and how much of that cost depends on the in-memory layout.
+  Conventional wisdom assumes that breaking a Protocol Buffer into an immutable, content-addressed Merkle field tree is far too expensive for hot runtime paths. We show the opposite: verifiable structural sharing is dramatically cheaper than expected---and once structured state is retained, forked, or selectively read, it beats unauthenticated flat codecs and directly improves existing systems. Across five-process alternating-order evaluations, lazy zero-copy views match raw \texttt{buffa} on one-shot reads (0.17 $\mu$s on 180 B, 6.58 $\mu$s on 256 KB), while retaining 256 versions of a 256 KB record cuts live heap by 115$\times$ (66.3 MiB to 591 KiB) and fork latency by 12$\times$ (1.03 $\mu$s vs.\ 12.3 $\mu$s)---with even eager SHA-256 commits (8.75 $\mu$s) outperforming unauthenticated cloning. Composing ProtoArc with AWS Cedar cuts speculative authorization latency by 1.46$\times$ and allocation churn by 5.8$\times$; composing it beneath Commonware QMDB cuts block commit latency by 4.5$\times$, retained heap by 73$\times$, and written bytes by 20.4$\times$ as record size grows. We also characterize the exact boundaries where flat codecs still win: uniform random edits exceeding 12--20\% of a record and wide reads over already-resident memory.
 ---
 
-# 1. Introduction: Why Structured Data Breaks Under Versioning and Partial Visibility
+\suppressfloats[t]
+
+# 1. Introduction
+
+Protocol Buffer libraries such as `prost` [1] and zero-copy view decoders such as `buffa` [2] optimize stateless wire serialization: decode one message, inspect or mutate it, and discard it. Modern stateful services---autonomous agent runtimes, speculative execution engines, policy-enforcing gateways, and authenticated databases---invert that access pattern. They retain multiple versions or speculative branches of large structured records and expose differently authorized slices to downstream consumers.
+
+Under flat codecs, retaining $V$ versions or serving partial views scales with **total message size $O(|M|)$** rather than **change or disclosure size $O(|\Delta|)$**. Engineers routinely avoid persistent Merkle trees on hot paths out of fear that pointer chasing, reference counting, and cryptographic hashing will dwarf flat-struct performance.
+
+We present `protoarc` (commitment format v3), a synchronous Rust library that represents a Protocol Buffer message as a lazy wire buffer that promotes on first write into an immutable, content-addressed field tree. Our central finding is that **verifiable structural sharing is far cheaper than expected and directly improves existing systems**:
+
+- **Zero read-only penalty:** `LazyProtoArc` keeps incoming messages as raw wire bytes and serves zero-copy `buffa` views (0.17 $\mu$s on 180 B, 6.58 $\mu$s on 256 KB, 0 KiB heap), promoting to a tree only when a write occurs.
+- **Faster than unauthenticated cloning:** Retaining 256 versions of a 256 KB record takes 1.03 $\mu$s per version and 591 KiB heap deferred (**12$\times$ faster, 115$\times$ smaller** than `prost`/`buffa`), and even eager SHA-256 (8.75 $\mu$s) beats unauthenticated `.clone()` (12.3 $\mu$s).
+- **Improves real downstream systems:** Replacing deep clones with `ProtoArc::fork` speeds up indexed AWS Cedar authorization by **1.46$\times$** while cutting allocation churn **5.8$\times$**; composing `ProtoArc` beneath Commonware QMDB keeps block commits flat at 173--183 $\mu$s as record size grows 6$\times$ (**4.5$\times$ faster, 73$\times$ less heap, 20.4$\times$ fewer bytes written**).
+- **Clear, measured boundaries:** Under uniform random edits across a 64-section record, deferred `ProtoArc` crosses flat cloning past the $\sqrt{N}=8$ birthday-paradox threshold (12--20% density), and reading $>10\%$ of a record already resident in RAM remains faster via a zero-copy `buffa` view.
 
 \begin{figure}[t]
 \centering
 \begin{tikzpicture}[
-  node distance=4.0mm and 6.5mm,
-  box/.style={draw, rounded corners=2pt, font=\scriptsize\ttfamily, inner sep=2.2pt, align=center},
-  hot/.style={-{Stealth[length=4pt]}, thick},
-  cold/.style={-{Stealth[length=4pt]}, dashed, thick}
+  node distance=3.6mm and 5.2mm,
+  box/.style={draw=black!75, rounded corners=2pt, font=\scriptsize, inner sep=2.3pt, align=center},
+  shared/.style={draw=teal!70!black, fill=teal!6, rounded corners=2pt, font=\scriptsize, inner sep=2.3pt, align=center},
+  hot/.style={-{Stealth[length=3.8pt]}, semithick},
+  cold/.style={-{Stealth[length=3.8pt]}, dashed, semithick}
 ]
-  \node[box] (r1) {Branch $A$\\root $h_A$ (\texttt{PA3M})};
-  \node[box, right=6.5mm of r1] (r2) {Branch $B$\\root $h_B$ (\texttt{PA3M})};
-  \node[box, below left=6.5mm and -5.0mm of r1] (w1) {Subtree $\alpha$\\(prior state)};
-  \node[box, below=6.8mm of $(r1)!0.5!(r2)$] (geo) {Shared Subtrees\\(\texttt{Arc}, $h_S$)};
-  \node[box, below right=6.5mm and -5.0mm of r2] (w2) {Subtree $\beta$\\(mutated path)};
+  \node[box] (r1) {\textbf{Branch $A$}\\root $h_A$};
+  \node[box, right=9.5mm of r1] (r2) {\textbf{Branch $B$}\\root $h_B$};
+  \node[box, below left=6mm and -4mm of r1] (w1) {Subtree $\alpha$\\(prior path)};
+  \node[shared, below=6.2mm of $(r1)!0.5!(r2)$] (sh) {\textbf{Shared Subtrees}\\(\texttt{Arc}, digest $h_S$)};
+  \node[box, below right=6mm and -4mm of r2] (w2) {Subtree $\beta$\\(mutated path)};
   \draw[hot] (r1) -- (w1);
-  \draw[hot] (r1) -- node[left, font=\tiny] {\texttt{Hot}} (geo);
-  \draw[cold] (r2) -- node[right, font=\tiny] {\texttt{Cold($h_S$)}} (geo);
+  \draw[hot] (r1) -- node[left, font=\tiny] {Hot} (sh);
+  \draw[cold] (r2) -- node[right, font=\tiny] {Cold($h_S$)} (sh);
   \draw[hot] (r2) -- (w2);
 \end{tikzpicture}
-\caption{Divergent branches $A$ and $B$ share unchanged subtrees by \texttt{Arc}. Dehydrating \texttt{Hot(Arc)} into \texttt{Cold($h_S$)} preserves ancestor v3 digests bit-for-bit.}
+\caption{Divergent branches share unchanged subtrees by \texttt{Arc}. Dehydrating a resident subtree to its digest \texttt{Cold($h_S$)} leaves ancestor v3 commitments bit-for-bit invariant.}
 \label{fig:cow}
 \end{figure}
 
 \begin{figure}[b]
 \centering
-\includegraphics[width=\columnwidth]{figures/fig1_crossover.pdf}
-\caption{\textbf{Headline Crossover (Section 4):} Retained versions and edit patterns (median $\pm$ IQR). Structural sharing cuts retained heap by 119--120$\times$ on sparse nested edits while narrowing as edits grow dense.}
-\label{fig:rq1}
+\includegraphics[width=\columnwidth]{figures/fig1_versions.pdf}
+\caption{Retained heap across $V=1\text{--}256$ versions of a 256\,KB record (5-process medians). Structural sharing cuts retained memory by 115$\times$ deferred and 61$\times$ with eager SHA-256.}
+\label{fig:hero}
 \end{figure}
 
-Many computational systems discard intermediate states, resolve competing representations early, and materialize complete records before determining what a consumer requires. Applications involving autonomous agents, collaborative state, speculative execution, and selectively disclosed records invert those tradeoffs: existing Rust Protocol Buffer runtimes such as `prost` [1] and zero-copy view decoders such as `buffa` [2] optimize stateless wire throughput, leaving multi-version retention, partial cold hydration, and projection-level cache identity to application wrappers.
+# 2. How ProtoArc Works
 
-> **Central Proposition:** *Can a single authenticated representation efficiently support versioning, selective retrieval, and visibility-scoped reuse of structured data---and under what workload conditions do simpler conventional baselines remain superior?*
+`protoarc` separates three concerns that monolithic codecs conflate: a message's *logical Protobuf value* (canonical wire bytes interoperable with `prost` and `buffa`), its *commitment profile* (`PARC3`, fixing how values hash to digests), and its *physical memory layout* (which can evolve without changing any root).
 
-We present `protoarc` (commitment format v3), a standalone synchronous Rust library that models a Protocol Buffer message as an immutable, content-addressed field tree (`ProtoArc`). Unchanged subtrees are shared in memory via `Arc<ProtoNode>` (`NodeRef::Hot`) and persisted as content-addressed blocks (`NodeRef::Cold(TreeHash)`) without changing any ancestor digest (Figure \ref{fig:cow}).
+**Lazy wire ingest and promote-on-write.** A `LazyProtoArc` wraps raw wire bytes (`Bytes`, $O(1)$ clone) without allocating a tree. Read-only callers borrow a zero-copy `buffa::MessageView` directly from the retained buffer, and tree-free `root_hash_sha256` computes canonical v3 digests in one streaming pass over wire bytes. On the first write, `fork_compiled` promotes the buffer into an immutable `ProtoArc` field tree; every subsequent fork shares untouched subtrees in $O(1)$ via `Arc` (Listing 1).
 
-**Evaluated Workloads.** To test where structural sharing helps and where simpler baselines remain superior, we evaluate `protoarc` across five representative workloads---longitudinal clinical records (4--256 KB Synthea/HL7 FHIR [3]), production cache traffic (1M ops from Twitter Cluster 52 [12] + loopback Memcached/ConnectRPC), stateful authorization (`cedar-policy 4.15.0` [4] with 67-role RBAC), blockchain state streaming (`ChainState` pub/sub, cursors, and `WatchSet`s), and authenticated storage (Commonware QMDB `2026.11.0` + compact `MerkleMap`)---plus a representation experiment evolving the commitment profile (`PARC3` v1 $\to$ v2) over existing workloads (Section 3, Appendix A).
+\begin{figure}[t]
+\centering
+\fbox{\parbox{0.96\columnwidth}{\scriptsize\ttfamily
+\textbf{// 1. Zero-copy read path (0\,B heap; matches raw buffa)}\\
+let mut msg = LazyProtoArc::from\_wire\_bytes(wire);\\
+\{\\
+\ \ let v = msg.decode\_view::<PatientRecordView>()?.unwrap();\\
+\ \ if v.version == expected \{ return Ok(()); \}\\
+\}\\[1.5pt]
+\textbf{// 2. Promote on first write; fork 64 speculative branches}\\
+let mut best = None;\\
+for diff in candidates \{\\
+\ \ let branch = msg.fork\_compiled(\&schema, \&diff)?;\\
+\ \ if score(\&branch) > best\_score \{ best = Some(branch); \}\\
+\}\\[1.5pt]
+\textbf{// 3. Pay SHA-256 only once, for the winning branch}\\
+let root = best.unwrap().as\_arc().unwrap().root\_hash(\&sha)?;
+}}
+\vspace{2pt}
+\noindent{\small\textbf{Listing 1:} Real \texttt{protoarc} crossover lifecycle: read-only paths stay on zero-copy \texttt{buffa} views; mutations promote once and share subtrees; hashing defers until commitment.}
+\end{figure}
 
-**Paper Roadmap.** Section 2 explains how `protoarc` represents structure, identity, and disclosure (byte-level grammar and 7 executable spec vectors live in Appendix C). Section 3 introduces the workloads, independent variables, and baselines (full oracle and provenance details live in Appendix B). Sections 4--7 report our empirical findings across versioning, selective retrieval, downstream caching/policy/streaming, and commitment-preserving layout evolution; Sections 8--9 examine security boundaries and when to adopt `protoarc`.
+**Immutable field trees and Hot/Cold invariance.** Each `ProtoNode` holds fields sorted by Protobuf field number, preserves unknown wire tags, distinguishes explicit presence from omission [5], and caches computed `TreeHash` digests lazily in an algorithm-indexed `OnceLock`. Repeated fields exceeding 16 elements automatically promote to a 4-ary Merkle list (leaf width 16), bounding updates to $O(\log_4 N)$. Child references are either resident (`Hot(Arc)`) or content-addressed digests (`Cold(TreeHash)`) backed by a `BlockStore`. Because every child enters its parent's canonical hash body solely via its `(alg_id, 32B digest)` pair, dehydrating `Hot` to `Cold` leaves every ancestor digest bit-for-bit identical (Figure \ref{fig:cow}).
 
-# 2. How ProtoArc Works: Structure, Identity, and Disclosure
+**Two redaction modes.** Selective disclosure faces a direct trade-off: `RedactionMode::None` omits unselected fields so mutations to hidden paths leave a consumer's projected view digest unchanged (enabling visibility-scoped caching), whereas `RedactionMode::PlainHash` replaces omitted fields with value-digest stubs so the redacted tree preserves the exact unredacted root for third-party verification.
 
-## 2.1 Sharing Unchanged Structure Across Versions
+# 3. Core Costs & Random-Edit Crossovers
 
-A `ProtoArc` wraps an `Arc<ProtoNode>` root with an immutable `RedactionMode` fixed at construction. Each `ProtoNode` stores a `BTreeMap<u32, FieldValue>` sorted by protobuf field number, a `Vec<UnknownField>` preserving unrecognized wire tags in arrival order, and a lazy algorithm-indexed `OnceLock` cache of computed `TreeHash`es. Child sub-messages are referenced via `NodeRef`:
-
-- **`NodeRef::Hot(Arc<ProtoNode>)`**: resident in-memory subtree supporting $O(1)$ `Arc` cloning and pointer-equality (`Arc::ptr_eq`) fast paths.
-- **`NodeRef::Cold(ColdRef)`**: one or more algorithm-tagged 32-byte `TreeHash` commitments addressing serialized v3 blocks in a `BlockStore`, hydrated on demand along selected paths.
-
-**Residency and Commitment vs. Knowledge and Authority.** `NodeRef::Hot` and `NodeRef::Cold` describe *physical residency*, while `TreeHash` and `PlainHash` `Stub`s establish *cryptographic commitment*. Neither establishes what a participant knows or is authorized to observe; policy evaluation, disclosure authority, and accounting remain orthogonal runtime concerns (e.g., Cedar [4], OpenFGA [11], or Qune) built atop `protoarc`.
-
-**Explicit Presence, Chunked Lists & `fork(diff)`.** Following Protobuf Edition 2023 [7], `ProtoNode` distinguishes explicit presence (`FieldEdit::set`) from omission (`FieldEdit::remove`), addressing fields, list elements, and map entries via typed `FieldPath`s. To prevent $O(N)$ copying on large lists, format v3 automatically promotes repeated fields exceeding `COLLECTION_THRESHOLD = 16` elements into a **4-ary Merkle list collection** (leaf chunk width 16), bounding point updates and appends to $O(\log_4 N)$; large `bytes`/`string` values split similarly into balanced chunk trees. `ProtoArc::fork(diff)` applies batched edits in a single bottom-up pass, rebuilding each touched ancestor once while sharing all untouched `Arc<ProtoNode>`, chunk, and leaf allocations in $O(1)$.
-
-## 2.2 Proving What Changed Without Exposing What Didn't
-
-**Unified v3 Commitments & `Hot`/`Cold` Invariance.** Commitment format v3 unifies in-memory hashing and persisted block serialization: every message node $N$ hashes a single canonical minimal-LEB128 body $\mathrm{body}(N)$ under a pluggable `HasherAlg` (`SHA-256` or `BLAKE3`), and every child sub-message, chunked byte/string tree, or 4-ary list collection enters $\mathrm{body}(N)$ exclusively through its `(alg_id, 32-byte digest)` pair (exact wire grammar and seven executable specification vectors are detailed in Appendix C). Dehydrating `NodeRef::Hot(Arc<ProtoNode>)` into `NodeRef::Cold(ColdRef)` therefore leaves every ancestor `TreeHash` bit-for-bit invariant.
-
-**Two Redaction Modes & Verifier Attribution.** Authenticated selective disclosure faces a fundamental tension: should a redacted view preserve an *unchanged view digest across hidden edits* (maximizing cache reuse), or preserve the *original unredacted root digest* (enabling direct third-party verification)? Format v3 makes this trade-off explicit via two node-immutable modes:
-
-1. **`RedactionMode::None` (`PA3M` --- Projected `Selection` Roots):** `ProtoArc::select_hydrating` walks only selected `FieldPath` prefixes, leaving unselected `Cold` blocks unhydrated and omitting unselected fields from the returned `Selection` tree. Any mutation confined to omitted paths leaves $h_A = \mathrm{TreeHash}(V(F, A))$ unchanged, enabling $O(1)$ visibility-equivalence caching and physical omission of withheld bytes. Because $h_A \neq h_F$, linking $h_A$ to canonical root $h_F$ requires an authority attestation (e.g., a signed projection receipt), and global-root `FieldProof` witnesses under `None` expose inline sibling scalars in traversed ancestors.
-2. **`RedactionMode::PlainHash` (`PH3M` --- Canonical-Root-Preserving `Stub`s):** Each field value and collection element is pre-wrapped in a value digest; during `select`, omitted fields and unhydrated chunks are replaced in place by `Stub` entries carrying their digest. The redacted tree retains the exact canonical root ($h_{\text{redacted}} = h_F$) and hides inline sibling scalars in `FieldProof` witnesses. The trade-off is that $h_F$ changes whenever any stubbed field mutates (forfeiting hidden-edit cache invariance), hashing costs rise by 1.34--1.78$\times$ (Section 4), and unsalted `Stub` digests over low-entropy scalars require salted commitments (`SaltedHash`) to resist offline guessing.
-
-## 2.3 Separating Logical Value, Commitment Profile, and Physical Layout
-
-`protoarc` separates three concerns that monolithic codecs conflate: a message's *logical Protobuf value* (canonical wire bytes interoperable with `prost` [1] and `buffa` [2]), its *commitment profile* (`PARC3` / `PATD`, which fixes the rules mapping a value to its `TreeHash`), and its *physical memory and storage layout* (which can evolve without changing commitments, as Section 7.2 demonstrates).
-
-Built atop `buffa` and `buffa-descriptor` (`0.9.2`) [2], `CompiledSchema` provides single-pass wire decoding and canonical wire emission (`CanonicalScheme`, `ExactScheme`, `CosmosAdr027Scheme`, `DeclaredScheme`), while `root_from_wire` computes format-v3 SHA-256 commitments directly from wire bytes without materializing a tree. `ShardedBlockStore<S>` and `StoreBackedTree` layer bounded caching over persisted v3 blocks; under `feature = "mmap"`, large immutable leaves pack into 8-byte-aligned `SlabPin` mappings compatible with zero-copy `buffa::MessageView<'a>`. Cold decoding enforces `max_depth = 64` and canonical ordering, with `DecodeOptions::untrusted()` verifying every block digest on load and `DecodeOptions::trusted()` skipping re-hashing inside trusted memory boundaries.
-
-# 3. Workloads & Evaluation
-
-## 3.1 Representative Workloads
-
-Rather than relying on synthetic microbenchmarks alone, we evaluate `protoarc` across five real-world systems workloads---each isolating a distinct operational question---plus a sixth representation experiment that holds application workloads fixed while evolving the commitment profile (Table \ref{tab:workloads}).
+**Methodology.** All results come from our clean-room, alternating-order benchmark suite (`bench/protoarc-eval`), compiled in release mode (`rustc 1.100.0`) on an Apple M4 Max (ARMv8 SHA2). Each measurement executes an untimed warmup round followed by 16 alternating-order rounds across **5 independent OS processes** (6 rounds for QMDB); we report the median of process medians and plot `[min..max]` ranges. Before timing, every experiment asserts strict cross-backend canonical Protobuf wire and v3 SHA-256/BLAKE3 root parity. Heap deltas are recorded by a thin `GlobalAlloc` meter counting exact requested bytes.
 
 \begin{table}[t]
 \centering
-\caption{Evaluated workloads and the systems questions each isolates. The sixth entry is a representation experiment run over existing workloads (Appendix A).}
-\label{tab:workloads}
-\scriptsize
-\setlength{\tabcolsep}{3.5pt}
-\begin{tabular}{@{}p{0.34\columnwidth}p{0.62\columnwidth}@{}}
-\toprule
-\textbf{Workload} & \textbf{Systems question} \\
-\midrule
-Longitudinal clinical records (FHIR [3]) & How expensive is retaining a patient's evolving history across sparse and dense edits? \\
-Production cache traffic (Twitter C52 [12]) & How much previously computed work remains reusable across visibility classes and TTLs? \\
-Stateful authorization (AWS Cedar [4]) & How cheaply can we speculatively evaluate and reject proposed state transitions? \\
-Blockchain state streaming (`ChainState`) & How efficiently can consumers follow independent subsets of evolving state and replay history? \\
-Authenticated storage (QMDB) & How does structured persistence compose with conventional authenticated KV storage? \\
-\midrule
-Commitment profile evolution (\texttt{PARC3} v1$\to$v2) & \emph{Representation experiment:} Can we improve map performance while preserving wire semantics? \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-## 3.2 Evaluation Dimensions
-
-Whether an immutable field tree outperforms a conventional codec depends on six independent variables that engineers can recognize in their own systems:
-
-1. **Record size and structural complexity:** from 180 B flat messages to 256 KB deeply nested records with 64--100 keyed sections and $\ge 20$ list elements.
-2. **Retained versions and speculative branches:** single-shot reads ($V=1$) versus $V \in \{4, 16, 64, 256\}$ retained historical snapshots or 64 concurrent speculative candidates.
-3. **Mutation density and locality:** single-scalar edits, 3-field nested edits, correlated list+map edits, and dense batch rewrites touching 1\%--90\% of a record.
-4. **Disclosure fraction and locality:** selective cold reads disclosing 1\%--100\% of a record across contiguous versus scattered section selections.
-5. **Consumers and visibility classes:** $K \in \{1, 4, 16, 64\}$ distinct view masks, 256 streaming subscribers, and 1,024 predicate watchers.
-6. **Authentication and verification requirements:** deferred (lazy) roots, eager SHA-256 / BLAKE3, `PlainHash` stubs, and untrusted versus trusted cold block verification.
-
-## 3.3 Baselines and Measurement
-
-We compare `protoarc` against strong, idiomatic Rust baselines matched to each workload: **`prost` (`0.14`)** [1] (owned decode/clone/encode), **`buffa` (`0.9.2`)** [2] (zero-copy borrowed `MessageView` and owned clone), **Root-COW** (`Arc<Message>` with `Arc::make_mut`), **static field-dependency indexing** (path-based invalidation without hashing), **`cedar-policy` (`4.15.0`)** [4] with both full and minimal `Entities` hydration plus policy indexing, and **Commonware QMDB (`2026.11.0`)** (`fixed::Db` and `variable::Db`).
-
-Across all arms, we measure five principal quantities: per-operation **latency** ($\mu$s), incremental **retained live heap** (KiB/MiB via a custom `#[global_allocator]`), cumulative **allocation churn**, **bytes fetched** per byte disclosed (read amplification), and **redundant downstream work** (cache invalidations, L2 misses, origin bandwidth, and broadcast bytes).
-
-All main-study experiments run on an Apple M4 Max (ARMv8 SHA2, `rustc 1.100.0 --release`) under `--require-clean-git` (741 trials, 732 passing **41,110 deduplicated semantic-oracle assertions**, 9 non-cryptographic timing controls marked `not_applicable`, 0 failures), reporting across-repetition **medians** and **interquartile ranges (IQR)**; Section 7.2 uses a paired single-binary experiment (`paper/compact-map/`). Full hardware specs, equivalence oracles, statistical methodology, and notebook reproduction instructions appear in **Appendix B**.
-
-# 4. When Structural Sharing Pays Off — and When It Doesn't
-
-Figure \ref{fig:rq1} and Table \ref{tab:backends} evaluate single-message overhead and multi-version scaling across single-clone `prost` (`0.14`), single-clone `buffa` (`0.9.2`), **Root-COW** (`Arc<PatientRecord>` using `Arc::make_mut`), **`ProtoArc` Hot COW**, and **`ProtoArc` Cold+Cache** (`StoreBackedTree`, 64 MiB cache budget) on longitudinal FHIR-shaped `PatientRecord`s [3] containing demographics, billing, confidential notes, encounters, $\ge 20$ observations (exercising v3 4-ary Merkle list collections), and 64 keyed clinical sections.
-
-\begin{table}[t]
-\centering
+\caption{Single-shot reads (Exp 1a) and $V=256$ retained versions of a 256\,KB record under precomputed 3-field nested edits (Exp 1b; 5-process medians).}
+\label{tab:core}
 \scriptsize
 \setlength{\tabcolsep}{2.8pt}
-\resizebox{\columnwidth}{!}{%
-\input{figures/table1_backends.tex}
-}
-\caption{Backend comparison (median $\pm$ IQR): stateless 180 B (\texttt{0.5KB}) control vs.\ $V=64$ retained versions under 3-field nested sub-message edits on 32 KB and 256 KB records.}
-\label{tab:backends}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Arm} & \textbf{180\,B} & \textbf{256\,KB} & \textbf{$V{=}256$ Fork} & \textbf{$V{=}256$ Heap} \\
+\midrule
+\texttt{buffa} (View / Clone) & 0.169\,$\mu$s & 6.55\,$\mu$s & 12.24\,$\mu$s & 67.3\,MiB \\
+\texttt{prost} (Dec / Clone) & 0.403\,$\mu$s & 27.05\,$\mu$s & 12.30\,$\mu$s & 66.3\,MiB \\
+Root-COW (\texttt{Arc<Msg>}) & --- & --- & 12.08\,$\mu$s & 66.3\,MiB \\
+\textbf{LazyProtoArc (View)} & \textbf{0.173\,$\mu$s} & \textbf{6.58\,$\mu$s} & --- & \textbf{0.0\,KiB} \\
+\textbf{ProtoArc (Deferred)} & 1.379\,$\mu$s & 52.37\,$\mu$s & \textbf{1.03\,$\mu$s} & \textbf{591\,KiB} \\
+\textbf{ProtoArc (SHA-256)} & --- & --- & \textbf{8.75\,$\mu$s} & \textbf{1.09\,MiB} \\
+\bottomrule
+\end{tabular}
 \end{table}
 
-**The cost of the first read.** A borrowed Buffa view of the 180-byte control took 0.16 $\mu$s. Prost took 0.60 $\mu$s to decode the same input, and building a ProtoArc tree took 2.48 $\mu$s. If a reader needs the message just once, constructing the entire tree adds work with little prospect of reuse.
+**Single-shot reads vs. retained history.** Table \ref{tab:core} and Figure \ref{fig:hero} show that `LazyProtoArc` eliminates the read-only penalty completely (0.173 vs.\ 0.169 $\mu$s on 180 B; 6.58 vs.\ 6.55 $\mu$s on 256 KB; 0 KiB heap). Once versions are retained, structural sharing dominates: across 256 versions of a 256 KB longitudinal clinical record [3], deferred `ProtoArc` forks take 1.03 $\mu$s and 591 KiB total (**12$\times$ faster, 115$\times$ less heap** than `prost`/`buffa`), and even **eager SHA-256 on every version** (8.75 $\mu$s, 1.09 MiB) is **1.4$\times$ faster and 61$\times$ smaller** than unauthenticated cloning. Whole-message `Arc::make_mut` provides no benefit because every version mutates the record.
 
-**Retaining versions.** The result changes for 64 retained versions of the 256 KB message. For a nested edit, cloning the Prost message took 20.80 $\mu$s per version and retained 17.07 MiB. A hot ProtoArc fork took 0.97 $\mu$s and retained 146.7 KiB across all versions. Sharing the entire message behind one reference-counted pointer does little for this workload because every version writes into the message.
+**Where is the real crossover? Uniform random edits.** To avoid synthetic prefix locality, Figure \ref{fig:density} sweeps $k \in \{1, 2, 4, 8, 16, 32, 48, 64\}$ uniform random edits per version drawn with replacement across all 64 sections ($V=16$), hitting the birthday-paradox regime at $\sqrt{64}=8$. Three crisp crossovers emerge:
 
-**Edit shape, edit density, and borrowed views.** At the same size and history length, a top-level scalar update cost 0.38 $\mu$s in the hot tree. An edit involving both a collection and a map took 6.88 $\mu$s. Updating six of the 64 sections cost 8.63 $\mu$s, and updating 32 cost 21.27 $\mu$s, approaching the cost of cloning a record. Figure \ref{fig:rq9} characterizes this crossover directly: with 16 retained versions and 32 of 64 sections edited (50\% density), the deferred fork took 16.38 $\mu$s against 13.84 $\mu$s for a Prost clone. For read-only work, retaining one borrowed view was decisive: at 32 reads, reuse cost 9.93 $\mu$s, whereas reconstructing the view each time cost 308.29 $\mu$s. With four reads and one write, converting a retained view to a mutable tree took 110.63 $\mu$s versus 99.03 $\mu$s for eager construction.
+1. *Eager SHA-256 vs.\ deep cloning:* `PARC3` v2 (`Radix16V1`, Appendix A) with SHA-256 (4.35--9.46 $\mu$s) beats unauthenticated `prost`/`buffa` cloning (10.4--10.6 $\mu$s) up to $k=4$ random edits ($\approx 6\%$ of the corpus), crossing between $k=4$ and $k=8$.
+2. *Deferred `ProtoArc` vs.\ deep cloning:* `v2` deferred (1.25--6.86 $\mu$s) beats cloning past the $\sqrt{N}=8$ birthday-paradox threshold, crossing between $k=8$ (12.5%) and $k=16$ (13.10 vs.\ 10.5--11.3 $\mu$s).
+3. *Profile v2 vs.\ Profile v1:* `v2` (`Radix16V1`) outperforms `v1` (`Inline`) by up to **3.7$\times$** at $k=1\text{--}8$, then crosses `v1` at $k \approx 12\text{--}16$ where uniform random edits saturate the 16 level-0 radix buckets ($16(1 - (15/16)^{16}) \approx 10.3$ buckets rebuilt per fork). On retained heap, `ProtoArc` never crosses: it stays **88$\times$ smaller at $k=1$**, **15$\times$ at $k=8$**, and **2.7$\times$ at $k=64$**.
 
-\begin{figure*}[t]
+\begin{figure}[t]
 \centering
-\includegraphics[width=0.90\textwidth]{figures/fig9_density_and_lazy_view.pdf}
-\caption{Edit density and view reuse. Reconstructing a borrowed view repeatedly obscures the advantage of retaining it for the lifetime of the input.}
-\label{fig:rq9}
-\end{figure*}
+\includegraphics[width=\columnwidth]{figures/fig2_random_crossover.pdf}
+\caption{Uniform random-edit crossover across 64 sections (256\,KB, $V=16$, 5-process medians $\pm$ range). Deferred \texttt{ProtoArc} beats cloning past $\sqrt{N}=8$ and crosses between $k=8$ and $k=16$; retained heap stays 2.7--88$\times$ smaller throughout.}
+\label{fig:density}
+\end{figure}
 
-**Deferring authentication across speculative branches.** Figure \ref{fig:rq7} separates the work of building a fork from the work of authenticating it. On the 256 KB input, decoding with SHA-256 took 278.24 $\mu$s versus 93.34 $\mu$s without immediate hashing. A warm incremental fork with SHA-256 took 7.61 $\mu$s, while `PlainHash` (which commits individual values for later redaction) took 13.91 $\mu$s; the noncryptographic hash serves as a timing control only. Across 64 speculative candidates, computing every root eagerly took 466.58 $\mu$s, whereas constructing all 64 candidates and computing only the single winning root took 31.92 $\mu$s (14.6$\times$ faster). When discarded branches never need independent commitments, deferred hashing turns speculative search into a structural-sharing workload rather than a hashing bottleneck.
-
-\begin{figure*}[t]
+\begin{figure}[b]
 \centering
-\includegraphics[width=0.90\textwidth]{figures/fig7_hash_ablation.pdf}
-\caption{Hashing costs for cold decoding, incremental updates, selective retrieval and speculative branches. The final panel varies the number of candidates that need an authenticated root.}
-\label{fig:rq7}
-\end{figure*}
+\includegraphics[width=\columnwidth]{figures/fig3_speculative64.pdf}
+\caption{64 speculative branches off a committed 256\,KB base. Deferring SHA-256 until only the winning branch commits yields a 12.0$\times$ speedup on scalar edits and 2.5$\times$ on nested section edits.}
+\label{fig:spec}
+\end{figure}
 
-# 5. Reading Only What You Are Allowed to See
+**Deferred hashing in speculative search.** When a runtime explores 64 candidate transitions and commits only one winner (Figure \ref{fig:spec}), deferring `root_hash` avoids hashing the 63 discarded branches: total latency drops from 457.8 $\mu$s to 38.0 $\mu$s (**12.0$\times$ faster**, 89 KiB heap) on scalar edits, and from 758.4 $\mu$s to 302.4 $\mu$s (**2.5$\times$ faster**, 526 KiB) on nested section edits---outperforming 64 unauthenticated `prost` clones (745--784 $\mu$s, 16.6 MiB) on both.
 
-Figure \ref{fig:rq2} compares `ProtoArc::select_hydrating` (under both `DecodeOptions::untrusted()` and `DecodeOptions::trusted()`) against conventional `prost` full decode-redact-encode and **zero-copy `buffa` view redaction (`buffa_view_redact`)** on a cold 256 KB record (100 keyed sections) across visible fractions $f \in \{1\%, 5\%, 10\%, 25\%, 50\%, 100\%\}$. All four arms include identical header fields (`demographics`, `version`, `tenant_id`) and identical timed boundaries from stored bytes through serialized wire output (`Vec<u8>`), verified to **0-byte discrepancy** at every point (1,969 B at 1\%, 9,461 B at 5\%, 18,826 B at 10\%, 46,921 B at 25\%, 93,746 B at 50\%, and 254,297 B at 100\%).
+# 4. Selective Cold Disclosure
 
-\begin{figure*}[t]
+Figure \ref{fig:cold} evaluates reading an authorized fraction $f \in \{1\%, 5\%, 10\%, 25\%, 50\%, 100\%\}$ of a cold-stored 256 KB, 100-section record into byte-identical serialized Protobuf output (0-byte discrepancy verified at every point). Crucially, both byte counters and timers include `ProtoArc::from_cold` (fetching and decoding the 4.4 KB `PARC3` v1 root block).
+
+At 1% visibility (1,970 B disclosed), `ProtoArc` fetches 6,754 B (3.43$\times$ read amplification) versus 255,001 B (129$\times$) for full-record decoding---**37.8$\times$ less storage traffic** (**17.2$\times$** less at 5%, **10.2$\times$** less at 10%, **4.6$\times$** less at 25%).
+
+\begin{figure}[t]
 \centering
-\includegraphics[width=0.90\textwidth]{figures/fig2_selective_hydration.pdf}
-\caption{Selective reads of a cold 256 KB record. The four methods deliver the same projection. Read amplification divides the bytes fetched by the bytes disclosed.}
-\label{fig:rq2}
-\end{figure*}
+\includegraphics[width=\columnwidth]{figures/fig4_selective_cold.pdf}
+\caption{Root-inclusive cold read amplification on a 256\,KB, 100-section record (0-byte wire discrepancy). Skipping hidden subtrees cuts fetched bytes by 37.8$\times$ at 1\% visibility.}
+\label{fig:cold}
+\end{figure}
 
-At 1\% visibility, selective hydration fetched 2,106 bytes for 1,969 bytes of output. With verification it took 5.02 $\mu$s, compared with 12.77 $\mu$s for the borrowed view and 49.50 $\mu$s for full decoding. At 5\% visibility, the borrowed view was already faster than verified hydration (13.87 vs.\ 16.83 $\mu$s), and full decoding moved ahead between 10\% and 25\% visibility. Skipping hidden data continues to save storage traffic even after per-block traversal and digest verification erase the local CPU latency advantage.
+**Honest in-RAM CPU boundary.** Because our block store is an in-memory `HashMap` (0 ns I/O), our CPU timing reflects pure block-reassembly cost without storage or network latency. At 1% visibility, verified `ProtoArc` hydration (26.0 $\mu$s) still beats `prost` full decode-and-redact (36.7 $\mu$s) and ties at 5% (37.7 vs.\ 37.6 $\mu$s), but lags an L2-resident zero-copy `buffa` view (11.5--12.5 $\mu$s). At 100% visibility, reassembling 804 small per-node blocks in RAM costs 393 $\mu$s (274 $\mu$s trusted) versus 44--50 $\mu$s over a contiguous wire buffer. Selective hydration pays off over real I/O tiers or narrow visibility slices; callers needing 100% of an already-resident record should serve raw wire bytes directly.
 
-**How physical block size and disclosure locality shift the crossover.** Figure \ref{fig:rq10} tests coarse leaf-block packing (4 KiB and 16 KiB blocks) under matched byte-identical wire output. At 25\% visibility, a 4 KiB block layout took 31.89 $\mu$s for contiguous sections and 57.98 $\mu$s for scattered sections; with 16 KiB blocks the corresponding times were 36.67 and 110.07 $\mu$s, while full decoding took approximately 53 $\mu$s in both cases. Larger blocks reduce lookup overhead but force a reader to fetch unrelated sections when access patterns are scattered---showing that disclosure locality is a first-order physical layout dimension.
+# 5. Improving Existing Systems
 
-\begin{figure*}[t]
+**Speculative authorization with AWS Cedar.** Admitting untrusted edits often requires materializing a speculative post-state before running authorization rules so rejected edits leave canonical state untouched. Figure \ref{fig:cedar} benchmarks `cedar-policy` 4.16.0 [4] over a 256 KB record with 64 guarded clinical sections (64 edits, 32 allowed / 32 refused, 100% verdict parity verified across all arms; all `PolicySet`s pre-parsed and cached outside the timed loop; candidate drops occur symmetrically after timing). Hydrating the full record into Cedar `Entities` costs 259.1 $\mu$s per edit (72.7 MiB churn). Optimizing the flat baseline with minimal entities and pre-indexed policy buckets drops latency to 24.6 $\mu$s (16.6 MiB live, 18.3 MiB churn). Swapping `prost::clone` for `ProtoArc::fork` on that *already-optimized* Cedar baseline cuts decision latency further to **16.9 $\mu$s** (**1.46$\times$ faster**), reduces retained memory **37.7$\times$** (450 KiB), and cuts allocation churn **5.8$\times$** (3.1 MiB).
+
+\begin{figure}[t]
 \centering
-\includegraphics[width=0.90\textwidth]{figures/fig10_merkle_cutoff.pdf}
-\caption{Block size and locality at matched output. Solid lines represent contiguous selections. Dashed lines represent scattered selections of the same size.}
-\label{fig:rq10}
-\end{figure*}
+\includegraphics[width=\columnwidth]{figures/fig5_cedar.pdf}
+\caption{Speculative AWS Cedar 4.16.0 authorization (256\,KB, 64 guarded sections, cached policies). Replacing deep clones with \texttt{ProtoArc::fork} improves even the strongest indexed baseline by 1.46$\times$ latency and 5.8$\times$ churn.}
+\label{fig:cedar}
+\end{figure}
 
-# 6. Avoiding Redundant Work Downstream: Caches, Policy, and Subscriptions
+**Authenticated storage with Commonware QMDB.** Authenticated databases such as Commonware QMDB (`2026.11.0`) authenticate flat key-value logs efficiently, but storing whole serialized Protobuf records forces every small field edit to rewrite and re-hash the entire blob. Figure \ref{fig:qmdb} evaluates 16 concurrent candidate blocks, each applying 8 distinct 2-field edits across **64 truly distinct** structured records (unique narratives, binary attachments, encounters, and observations---zero cross-record deduplication) as actual wire size grows from 11.2 to 65.1 KiB.
 
-## 6.1 Visibility-Scoped Caching & Multi-Tier Hierarchies
-
-Figure \ref{fig:rq3} and Table \ref{tab:mutations} evaluate view-cache maintenance across $K \in \{1, 4, 16, 64\}$ **pairwise-distinct** 4-section visibility classes (`{c, c+7, c+19, c+37} mod 64`, with class 0 also authorized for `confidential`) on a 128 KB record over 64 mutations. Every arm maintains serialized `Vec<u8>` narrow 4-section views ($\approx 1.7$ KB each) verified byte-identical across arms. To separate representation hashing from syntactic path filtering, we compare four arms: (1) `version_keyed`, (2) `dependency_indexed_prost` (a static field-dependency index without hashing), (3) `visibility_treehash`, and (4) `indexed_visibility_treehash`.
-
-\begin{figure*}[t]
+\begin{figure}[b]
 \centering
-\includegraphics[width=0.90\textwidth]{figures/fig3_invalidation_amplification.pdf}
-\caption{Cache maintenance under edits with different visibility. The dependency index knows which fields were touched. Digest comparison can also detect when an edit leaves the visible value unchanged.}
-\label{fig:rq3}
-\end{figure*}
+\includegraphics[width=\columnwidth]{figures/fig6_qmdb.pdf}
+\caption{Composing \texttt{ProtoArc} beneath Commonware QMDB (\texttt{fixed::Db} indexing 32\,B roots) vs.\ flat \texttt{variable::Db} across 64 truly distinct records (5-process medians $\pm$ range). Update cost becomes independent of unchanged payload size.}
+\label{fig:qmdb}
+\end{figure}
+
+Composing `ProtoArc` beneath `QMDB fixed::Db` (indexing 32-byte `TreeHash` roots while writing only modified `PA3M` blocks) keeps block commit latency **nearly flat** (173 $\to$ 176 $\to$ 183 $\mu$s), retained heap flat (484--626 KiB), and total written bytes flat at **25.5 KiB/block** (including 64 B per `fixed::Db` key+digest index entry). Meanwhile, `QMDB variable::Db` with `prost` or `buffa` scales linearly to **821--829 $\mu$s**, **34.7 MiB** heap, and **521.4 KiB/block** written. At 65.1 KiB, composition improves QMDB by **4.5$\times$ latency, 73$\times$ retained memory, and 20.4$\times$ fewer written bytes** without replacing the storage engine.
+
+# 6. Same Commitment, Faster Physical Layout
+
+Separating commitment rules from physical layout allows major optimizations without breaking existing roots or proofs. In our standalone 16-way radix `MerkleMap`, each branch originally retained both a general `ProtoNode` and a separate child table. Replacing that duplication with a 16-bit occupancy bitmap, dense child pointers, and single-pass routing-digest sorting keeps the wire encoding, routing function, and proof verifier completely unchanged.
+
+In an independent paired binary compiling both layouts side-by-side (`paper/compact-map/`, 5 OS processes $\times$ 32 alternating rounds over 64 retained forks of a 1,024-key map), both layouts agreed bit-for-bit on SHA-256 and BLAKE3 roots, inclusion proofs, absence proofs, and deletion witnesses across 576 edits while cutting retained heap by **86.7%** and fork latency by **40.3%** (Table \ref{tab:compact}). Appendix A demonstrates the complementary axis: explicitly evolving the commitment rule itself via versioned profiles.
 
 \begin{table}[t]
 \centering
+\caption{Paired physical-layout experiment (\texttt{paper/compact-map/}, 64 forks of 1,024 keys, 5-process medians). Both layouts emit bit-for-bit identical SHA-256 and BLAKE3 roots and proofs.}
+\label{tab:compact}
 \scriptsize
-\setlength{\tabcolsep}{2.5pt}
-\resizebox{\columnwidth}{!}{%
-\input{figures/table2_mutations.tex}
-}
-\caption{4-arm cache maintenance CPU ($\mu$s/op) and view re-encodings across 64 operations on a 128 KB record at $K=16$ and $K=64$.}
-\label{tab:mutations}
-\end{table}
-
-**When a digest beats a dependency index.** For confidential edits at $K=64$, a local dependency index and its digest-checking counterpart each re-encoded 64 views, with the index costing 1.09 $\mu$s per operation versus 7.28 $\mu$s for digest checking. For idempotent re-ingestion, however, comparing visible content reduced re-encodings from 4,096 to 2,048. That saving matters when downstream work is expensive or a remote consumer reuses a cached result across versions; over a trusted local edit stream, the cheaper dependency index remains a strong baseline.
-
-**Two-tier Memcached serving and production Twitter Cluster 52 replay.** Over loopback Memcached and ConnectRPC (Figure \ref{fig:rq4}, 2,000-op trace, 16 views of a 32 KB record), keying every view by version produced 806 L2 misses, while both the dependency index and visible-content digest cut misses to 197. The subtree cache recorded zero L2 misses but fetched 1,086,299 bytes versus 516,864 for the two view caches because a single request can touch many small blocks even when all are resident. To test production Zipfian key skew, deletes, and mixed TTLs, Figure \ref{fig:rq12} replays the first **1,000,000 operations** of Twitter Cache Trace Cluster 52 (`cluster52.sort.zst` [12]: 255,333 unique keys, 3,090 clients mapped to $K = 16$ visibility classes, 921,543 reads, 70,119 writes split 50\% confidential / 25\% idempotent / 25\% public, and 8,338 deletes) over a 2 MiB L1 + $\{8, 32, 128\}$ MiB L2 LRU+TTL hierarchy. At 128 MiB L2, `visibility_treehash` achieves the highest combined hit rate (**35.55\%** vs.\ 32.89\% `version_keyed` and 35.25\% `dependency_indexed`), while **`subtree_block_cache` cuts origin bandwidth by 20.5\%** (**788.9 MiB** vs.\ 991.7 MiB `version_keyed` and 956.9 MiB `dependency_indexed`) because untouched `PA3*` section blocks are shared across all 16 visibility classes.
-
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.90\textwidth]{figures/fig4_l1_l2_hierarchy.pdf}
-\caption{Two-tier caching and loopback RPC serving for 16 views of a 32 KB record. Cache misses, transferred bytes and local processing costs measure different aspects of reuse.}
-\label{fig:rq4}
-\end{figure*}
-
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.90\textwidth]{figures/fig12_twitter_cluster52.pdf}
-\caption{One million operations from Twitter Cluster 52 [12]. We replay the access pattern against synthetic structured values. The byte counts describe this adaptation of the trace.}
-\label{fig:rq12}
-\end{figure*}
-
-## 6.2 Speculative Policy Enforcement
-
-Admitting candidate state transitions `(before, after)` from untrusted peers or agents requires evaluating RBAC hierarchies and multi-field invariants before committing mutations. Figure \ref{fig:rq6} benchmarks **five arms** enforcing $R \in \{16, 64, 256\}$ stateful rules (`principal in Role` hierarchy across 67 roles, tenant immutability, billing balance/copay bounds, confidentiality flags, and `resource.sections[key].role_class` guards across all 64 clinical sections) using `cedar-policy 4.15.0` [4] on 256 KB records. All static `Actor`/`Role` entities (134 nodes) are pre-parsed once into a shared base `Entities` graph so per-edit `Entities` timing measures solely the dynamic `Record` entity update. All five arms pass the **$64 \times 8 = 512$-case Cartesian differential suite** with **100\% verdict and post-sequence v3 `TreeHash` parity**.
-
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.90\textwidth]{figures/fig6_stateful_firewall.pdf}
-\caption{Transition authorization. Reducing the number of entities and policies evaluated changes the baseline against which structural sharing should be measured.}
-\label{fig:rq6}
-\end{figure*}
-
-At 256 rules and 256 KB, cloning and constructing the full entity set cost 431.46 $\mu$s per decision. Materializing only the needed entities reduced the median to 175.25 $\mu$s, and indexing policies brought it to 60.46 $\mu$s. With those optimizations in place, replacing cloning with a `ProtoArc` fork reduced the median to 48.50 $\mu$s and cut allocation churn from 33.01 to 17.16 MiB. The specialized field-path evaluator took 4.92 $\mu$s on the tested rules; its speed depends on compiling the restricted predicates directly, and the differential suite covers the fixture's cases rather than general Cedar language equivalence.
-
-## 6.3 State Streaming, Cursors, and Synchronous Watchers
-
-Figures \ref{fig:rq5} and \ref{fig:rq8} evaluate subscriber push, historical cursor replay, and synchronous predicate matching. With 256 subscribers over TCP loopback, selective push took 96.96 $\mu$s and delivered 5,120 bytes (159.83 $\mu$s with `FieldProof`s), compared with 10.79 ms and 1,310,720 bytes for broadcasting and filtering with Prost. For 256-block cursor replay, the Buffa cursor was faster (7.88 vs.\ 23.58 $\mu$s), while the ProtoArc cursor retained 9.0$\times$ less heap (7.72 vs.\ 69.16 MiB). For 1,024 watchers (64 distinct predicates replicated 16$\times$), a linear CEL scan took 8.65 ms per edit, an indexed `CelWatchSet` took 155 $\mu$s, and path-only `WatchSet` matching took 420 ns (answering the narrower question of which paths were touched). With 64 concurrent producer branches, the shared tree retained 1.92 MiB versus 16.79 MiB for Prost clones.
-
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.90\textwidth]{figures/fig5_chain_stream.pdf}
-\caption{Selective push and replay. Routing an edit directly to affected subscribers saves fan-out work. Efficiently scanning a retained history is a different workload.}
-\label{fig:rq5}
-\end{figure*}
-
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.90\textwidth]{figures/fig8_watch_and_multimmit.pdf}
-\caption{Subscription routing and independent producer branches. Path lookup, indexed predicate evaluation and full predicate scans provide different levels of filtering.}
-\label{fig:rq8}
-\end{figure*}
-
-# 7. Evolving Representation Without Breaking Trust
-
-## 7.1 Composing with Authenticated Storage (Commonware QMDB)
-
-Figure \ref{fig:rq11} reports our Commonware QMDB (`commonware-storage 2026.11.0`) experiment on an in-memory runtime where candidates are built sequentially and retained concurrently. Panel (a) illustrates the engineering costs of several flat-state representations: for one edit across 64 forks of 1,024 keys, the compact `MerkleMap` with SHA-256 took 2.28 $\mu$s (versus 2.24 $\mu$s for QMDB MMR and 2.81 $\mu$s for MMB), while with eight edits it took 13.14 $\mu$s versus 5.15--5.86 $\mu$s for QMDB (the representations differ in key/value widths and hashing schedules, so Section 7.2 isolates map layout under identical inputs).
-
-Panel (b) holds the edits fixed while growing unchanged structured data: each of 16 candidates edits two fields in each of eight distinct records drawn from 64 synthetic FHIR-shaped messages. Across actual wire sizes of 9.3, 33.5, and 64.1 KiB, the compact map with ProtoArc values took 146, 163, and 167 $\mu$s per candidate, and a **fixed-width QMDB index over ProtoArc digests** took 145, 161, and 168 $\mu$s---nearly flat as unchanged record size grew 7$\times$---whereas variable-width QMDB storing serialized records scaled linearly from 172--176 to 441 to 812--814 $\mu$s. At 64.1 KiB, the block store received 23.5 KiB of value blocks per candidate versus 512.6 KiB of serialized record data (excluding outer index persistence and durable disk I/O). Composing ProtoArc values beneath an existing authenticated database lets authenticated update cost become largely independent of unchanged payload size without replacing the storage engine.
-
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.90\textwidth]{figures/fig11_commonware_qmdb.pdf}
-\caption{Main RQ11 study, five repetitions. (a) Fork time for different state representations and hashing schedules. (b) Eight records edited per candidate with 16 candidates retained. The advantage of updating only affected subtrees grows as the unchanged portion of each record grows.}
-\label{fig:rq11}
-\end{figure*}
-
-## 7.2 Same Commitment, Faster Physical Layout
-
-A map branch can retain a general Protocol Buffer node and a separate table of children, even though both encode the same edges. We removed this duplication from the standalone 16-way radix map: each branch holds a 16-bit occupancy mask and a dense array of child pointers, while the encoder visits occupied slots in increasing field-number order and sees the exact same bucket as before. Each incoming edit computes its routing digest once, sorting by `(digest, key, seq)` to partition contiguous slices in-place, and direct bucket hashing avoids constructing a second node. The format, routing function, and proof verifier remain completely unchanged.
-
-**Paired experiment.** We compiled the original map at `1ee408c` and the compact implementation at `d249c8a` (adding per-algorithm digest caching and typed nested-collection errors) into one optimized Rust binary. Both fork the same warm 1,024-entry parent using identical prebuilt string keys and 64-byte values across 64 retained candidates.
-
-\begin{center}
-\small
-\setlength{\tabcolsep}{4pt}
-\begin{tabular}{lrrr}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrr@{}}
 \toprule
- & \multicolumn{2}{c}{Time per fork ($\mu$s)} & Heap (KiB) \\
-Edits / schedule & Original & Compact & Original / compact \\
+\textbf{Edits / sched.} & \textbf{Orig ($\mu$s)} & \textbf{Cmp ($\mu$s)} & \textbf{Heap (Orig / Cmp)} \\
 \midrule
-1 / SHA-256 & 3.953 & 2.226 & 524 / 71 \\
-1 / deferred & 1.371 & 0.266 & 524 / 71 \\
-8 / SHA-256 & 20.580 & 12.277 & 2,885 / 384 \\
-8 / deferred & 8.323 & 2.610 & 2,885 / 384 \\
+1 / SHA-256 & 3.953 & \textbf{2.226} & 524 / \textbf{71\,KiB} \\
+1 / deferred & 1.371 & \textbf{0.266} & 524 / \textbf{71\,KiB} \\
+8 / SHA-256 & 20.580 & \textbf{12.277} & 2,885 / \textbf{384\,KiB} \\
+8 / deferred & 8.323 & \textbf{2.610} & 2,885 / \textbf{384\,KiB} \\
 \bottomrule
 \end{tabular}
-\end{center}
+\end{table}
 
-Each cell reports the median of five process medians alternating execution order over 32 timed rounds after one warm-up. For eight edits with SHA-256, process medians ranged from 20.36 to 20.75 $\mu$s for the original and from 12.12 to 12.39 $\mu$s for the compact map: **retained heap fell by 86.7\% while latency fell by 40.3\%**, with even larger gains under deferred roots. Across 128 candidate maps and 512 successive batches with deletions, reinsertion, and duplicate keys (576 edits total), both implementations agreed bit-for-bit on SHA-256 and BLAKE3 roots, inclusion proofs, absence proofs, and deletion witnesses. Appendix A then demonstrates the complementary axis: explicitly evolving the *commitment rule itself* via a versioned profile (`PARC3` v1 $\to$ v2).
+# 7. Boundaries, Security & Related Work
 
-# 8. Security Boundaries, Limitations, and Related Work
+**When simpler flat codecs win.** Our measurements identify three concrete boundaries where flat buffers or zero-copy `buffa` views remain superior: (1) *dense random rewrites* touching $>12\text{--}20\%$ of a record per version (deferred) or $>6\%$ (eager SHA-256), where flat cloning wins latency even though `ProtoArc` still saves heap; (2) *wide reads ($>10\text{--}100\%$) over already-resident RAM*, where scanning one contiguous wire buffer avoids per-node block reassembly; and (3) *durable disk I/O and WAN latency*, which remain unmeasured here (our QMDB and cold-store benchmarks run in-memory / deterministic storage).
 
-**Scoped Observer & Leakage Model.** We do *not* assert a general information-flow or side-channel-freedom theorem. Consider a remote client or cache observer $\mathcal{O}_A$ authorized solely for visibility mask $M_A$, interacting over an RPC or shared L2 cache interface and observing `(disclosed_wire, view_etag, response_latency)`. Relative to version-keyed serving (which increments a visible version tag and invalidates $\mathcal{O}_A$'s cached entry on every hidden write $F \to F'$), keying ETags and L2 entries by the projected `RedactionMode::None` digest $h_A = \mathrm{TreeHash}(V(F, A))$ eliminates *logical version-bump and cache-miss notifications* whenever $V(F', A) = V(F, A)$. However, four leakage channels remain outside `protoarc` and require system-level controls: (1) *shared-resource timing and eviction* (CPU contention during concurrent hidden writes or capacity-driven L1/L2 evictions can still correlate with hidden write volume); (2) *authorized payload size and list cardinality* (compacted vs.\ positional list projection and variable string lengths reflect authorized content size); (3) *global-root `FieldProof` witnesses* (under `None`, inline sibling scalars appear in cleartext; under `PlainHash`, unsalted `0x11` `Stub` digests over low-entropy scalars permit dictionary guessing until salted `SaltedHash` commitments are used); and (4) *cumulative inference across sequential authorized queries*, which requires stateful disclosure accounting above the representation layer.
+**Scoped security boundaries.** `protoarc` provides cryptographic commitment and selective projection, not general side-channel freedom. Four channels remain outside the representation layer: (1) shared-resource timing and cache eviction contention; (2) authorized payload length and list cardinality; (3) global-root `FieldProof` witnesses (`None` exposes inline sibling scalars; unsalted `PlainHash` stubs over low-entropy scalars require salted commitments); and (4) cumulative inference across sequential authorized queries.
 
-**Related Work & Limitations.** Zero-copy wire formats (`Cap'n Proto` [9], `FlatBuffers`, `buffa` [2]) optimize single-version wire reading; `protoarc` builds directly on `buffa`'s descriptor and `mmap` slab layer to add content-addressed multi-version sharing and selective cold hydration. Unlike untyped Prolly trees [10], `protoarc` commits directly to typed Protobuf Edition 2023 schemas [7] with automatic 4-ary chunked lists above 16 elements, serving as a verifiable storage and projection layer beneath policy and incremental-computation engines (`Cedar` [4], `OpenFGA` [11], Qune). The map experiment measures warm in-memory updates. Network latency, storage durability and larger data sets may change the tradeoffs.
+**Related work.** Zero-copy wire formats (`Cap'n Proto` [6], `FlatBuffers`, `buffa` [2]) optimize single-version wire reading; `protoarc` builds directly atop `buffa` to add multi-version structural sharing and selective cold hydration. Unlike untyped Prolly trees [7], `protoarc` commits directly to typed Protobuf Edition 2023 schemas [5]. Raw CSVs (`paper/data/run-{1..5}.csv`, `paper/compact-map/run-{1..5}.csv`), plotting scripts (`paper/plot_figures.py`), and a standalone micro-reproduction suite (`bench/reproduction/`) ship in the public repository.
 
-# 9. Conclusion
+# 8. Conclusion
 
-The strongest reason to retain a field tree is repeated use of the same data. A small update can share most of its parent, a selective read can skip hidden subtrees, and a speculative branch can defer hashing until a consumer needs its root. A single read of a small message offers little opportunity to recover the cost of building the tree. Dense edits and scattered reads also narrow the advantage.
-
-The compact map experiment separates two decisions. The commitment determines what a verifier must reconstruct. The in-memory layout determines what the writer must retain to produce it. Changing the latter reduced the heap cost of eight-key forks by 86.7\% without changing the observed roots or proofs. Larger maps, mixed read and write workloads, and the cost of durable indexing remain open measurements.
+Verifiable structural sharing over Protocol Buffers is far cheaper than conventional wisdom assumes. By keeping read-only paths on zero-copy `buffa` views (`LazyProtoArc`), promoting on first write, and deferring hashing until commitment, `protoarc` matches flat codecs on one-shot reads, beats unauthenticated cloning by an order of magnitude on retained versions, and directly accelerates existing systems such as AWS Cedar and Commonware QMDB---while exposing clear, measurable crossovers where flat wire buffers remain the right choice.
 
 # References
 
-\begin{footnotesize}
-\setlength{\parskip}{0.9pt}
-\noindent [1] Tokio Contributors. \emph{prost: A Protocol Buffers implementation for the Rust Language}, v0.14, 2025.
+\begin{scriptsize}
+\setlength{\parskip}{0.5pt}
+\noindent [1] Tokio Contributors. \emph{prost: A Protocol Buffers implementation for Rust}, v0.14, 2025.
+[2] Anthropic. \emph{buffa: Pure-Rust Protocol Buffers with zero-copy views}, v0.9.2, 2026.
+[3] J.\ Walonoski et al. ``Synthea: Synthetic patient and electronic health care record generation,'' \emph{JAMIA}, 25(3):230--238, 2018; Google \emph{HL7 FHIR Protocol Buffers}.
+[4] J.\ W.\ Cutler et al. ``Cedar: A New Language for Expressive, Fast, Safe, and Analyzable Authorization,'' \emph{OOPSLA}, 2024 (\texttt{cedar-policy} v4.16.0).
+[5] Google. \emph{Protocol Buffers Edition 2023 Specification: Explicit Field Presence}, 2023.
+[6] K.\ Varda. \emph{Cap'n Proto: Infinitely Fast Data Interchange}, 2014.
+[7] DoltHub / Noms Authors. \emph{Prolly Trees: Probabilistic B-Trees for Content-Addressed Storage}, 2016.
+\end{scriptsize}
 
-\noindent [2] Anthropic. \emph{buffa: Pure-Rust Protocol Buffers with zero-copy message views}, v0.9.2, 2026.
+\clearpage
 
-\noindent [3] J.\ Walonoski et al. ``Synthea: An approach, method, and software mechanism for generating synthetic patients and the synthetic electronic health care record,'' \emph{JAMIA}, 25(3):230--238, 2018; Google \emph{HL7 FHIR Protocol Buffers}.
-
-\noindent [4] J.\ W.\ Cutler et al. ``Cedar: A New Language for Expressive, Fast, Safe, and Analyzable Authorization,'' \emph{OOPSLA}, 2024 (\texttt{cedar-policy} v4.15.0).
-
-\noindent [5] B.\ Fitzpatrick. ``Distributed caching with Memcached,'' \emph{Linux Journal}, 2004(124), 2004.
-
-\noindent [6] ConnectRPC Authors. \emph{connect-rust: Multi-protocol Connect, gRPC, and gRPC-Web runtime for Rust}, v0.10.0, 2026.
-
-\noindent [7] Google. \emph{Protocol Buffers Edition 2023 Specification: Explicit Field Presence}, 2023.
-
-\noindent [8] K.\ Montanez. \emph{Amazon Access Samples}, UCI Machine Learning Repository (Dataset 216), 2011.
-
-\noindent [9] K.\ Varda. \emph{Cap'n Proto: Infinitely Fast Data Interchange}, 2014.
-
-\noindent [10] DoltHub / Noms Authors. \emph{Prolly Trees: Probabilistic B-Trees for Content-Addressed Storage}, 2016.
-
-\noindent [11] R.\ Pang et al. ``Zanzibar: Google's Consistent, Global Authorization System,'' \emph{USENIX ATC}, 2019; OpenFGA Project.
-
-\noindent [12] J.\ Yang, Y.\ Yue, and K.\ V.\ Rashmi. ``A large scale analysis of hundreds of in-memory cache clusters at Twitter,'' \emph{OSDI}, 2020.
-\end{footnotesize}
-
-## Appendix A: Profile Evolution (`PARC3` v1 $\to$ `PARC3` v2)
-
-Commitment format v3 separates a record's *logical Protobuf value* from its *commitment profile* (`PARC3` / `PATD`). To illustrate why explicit commitment profiles exist---and how they differ from commitment-preserving physical optimizations---we trace a single running example throughout this appendix: a 256-account `ChainState` message (`block_height = 1000`, `accounts = {"0x0001": Acc1, ..., "0x0100": Acc256}`) subjected to an identical 1-account mutation (`accounts["0x0001"].balance_gwei += 100`) or sibling-scalar mutation (`block_height = 1001`).
-
-**1. What does `PARC3` v1 represent?** Under `PARC3` v1 (`MapScheme::Inline`, the v0.3 default), every `map<K, V>` field is serialized inline (`0x0F`) inside its parent `ProtoNode` body as a canonically sorted sequence of `(key, value_or_digest)` entries. For small, frequently read maps (e.g., $\le 16$ HTTP headers, tags, or metadata attributes), inline encoding is an intentional, minimal design: lookups require a single `BTreeMap::get` with zero extra `Arc` indirections, and committing the parent node requires only one hash pass over a compact contiguous buffer.
-
-**2. Where does v1 break down?** Inline maps fail to isolate untouched map entries from mutations. In our 256-account `ChainState` example, updating `accounts["0x0001"].balance_gwei` shares the 255 untouched `AccountState` child subtrees by `Arc`, yet `NodeDraft` must clone the entire 256-entry `BTreeMap` and re-serialize and re-hash all 256 `(42 B address, 32 B digest)` pairs ($\approx 20\text{ KiB}$) inside the root `PA3M` body ($O(N)$ time and heap per fork). Worse, even a 1-scalar edit to `block_height` that touches *zero* accounts still re-hashes all 256 inline map entries because they live in the root's `body(N)` (`29.88 us` under SHA-256).
-
-**3. What does `PARC3` v2 represent differently?** `PARC3` v2 (`PATD` v3 for single-algorithm cold descriptors and the C ABI) introduces `MapScheme::Radix16V1 { threshold: u32 }` (default `threshold = 16`). Maps with $\le 16$ entries remain inline (`0x0F`); maps exceeding `threshold` are promoted to an independently committed 16-way radix `MerkleMap` referenced in the parent `PA3M` body by a 34-byte `FieldKindTag::MapCollection = 0x12 || varint(len) || root[32]` entry under the dedicated domain tag `protoarc:v3:map:radix16:v1` (preserving legacy standalone `MerkleMap` roots under `protoarc:v3:collection`). Figure~\ref{fig:v1_v2_diag} contrasts the exact nodes copied and rehashed for the identical `accounts["0x0001"]` edit under both profiles.
-
-\begin{figure*}[t]
-\centering
+\twocolumn[{
+\noindent{\large\bfseries Appendix A: Commitment Profiles (\texttt{PARC3} v1 $\to$ v2)}
+\vspace{6pt}
+\begin{center}
 \begin{tikzpicture}[
-  node distance=3.8mm and 4.5mm,
-  dirty/.style={draw=red!75!black, fill=red!10, rounded corners=2pt, font=\scriptsize\ttfamily, inner sep=2.5pt, align=center, thick},
-  shared/.style={draw=green!50!black, fill=green!8, rounded corners=2pt, font=\scriptsize\ttfamily, inner sep=2.5pt, align=center},
-  panel/.style={draw=black!35, dashed, rounded corners=3pt, inner sep=5pt},
-  arr/.style={-{Stealth[length=3.5pt]}, semithick}
+  node distance=3.4mm and 4.2mm,
+  dirty/.style={draw=red!75!black, fill=red!8, rounded corners=2pt, font=\scriptsize, inner sep=2.4pt, align=center, semithick},
+  shared/.style={draw=teal!65!black, fill=teal!7, rounded corners=2pt, font=\scriptsize, inner sep=2.4pt, align=center},
+  arr/.style={-{Stealth[length=3.6pt]}, semithick}
 ]
-  % Left Panel: PARC3 v1 (Inline 0x0F)
-  \node[dirty] (v1root) {\textbf{Root PA3M} (copied + rehashed)\\\texttt{block\_height=1000}\\\texttt{0x0F map[256]}: \textbf{ALL 256 entries}\\\textbf{cloned \& rehashed ($\approx$20 KiB)}};
-  \node[dirty, below left=6mm and -4mm of v1root] (v1a1) {\texttt{Acc[0x0001]}\\(copied + rehashed)};
-  \node[shared, below right=6mm and -4mm of v1root] (v1rest) {\texttt{Acc[0x0002..0x0100]}\\(255 subtrees shared)};
+  % Left Panel: PARC3 v1
+  \node[dirty] (v1root) {\textbf{Root Node} (copied + rehashed)\\\texttt{block\_height=1000}\\\texttt{0x0F map[256]}: \textbf{all 256 entries}\\\textbf{cloned \& rehashed ($\approx$20 KiB)}};
+  \node[dirty, below left=5.2mm and -3mm of v1root] (v1a1) {\texttt{Acc[0x0001]}\\(copied + rehashed)};
+  \node[shared, below right=5.2mm and -3mm of v1root] (v1rest) {\texttt{Acc[0x0002..0x0100]}\\(255 subtrees shared)};
   \draw[arr, red!75!black] (v1root) -- (v1a1);
-  \draw[arr, green!50!black] (v1root) -- (v1rest);
-  \node[above=2mm of v1root, font=\footnotesize\bfseries] {(a) \texttt{PARC3} v1 (\texttt{MapScheme::Inline}, \texttt{0x0F}) — $O(N)$ rehash};
+  \draw[arr, teal!65!black] (v1root) -- (v1rest);
+  \node[above=2.0mm of v1root, font=\footnotesize\bfseries] {(a) \texttt{PARC3} v1 (\texttt{Inline}, \texttt{0x0F}) --- $O(N)$ rehash};
 
-  % Right Panel: PARC3 v2 (Radix16V1 0x12)
-  \node[dirty, right=18mm of v1root] (v2root) {\textbf{Root PA3M} (copied + rehashed)\\\texttt{block\_height=1000}\\\texttt{0x12 MapCollection(256, root)} (34 B)};
-  \node[dirty, below=5.5mm of v2root] (v2b0) {\textbf{Radix Bucket L0} (16-way)\\1 slot updated, 15 shared};
-  \node[dirty, below left=5.5mm and 0mm of v2b0] (v2b1) {\textbf{Bucket L1 $\to$ Leaf}\\\texttt{0x0001} $\to$ \texttt{Acc[0x0001]}};
-  \node[shared, below right=5.5mm and 0mm of v2b0] (v2s) {\textbf{15/16 Sibling Buckets}\\shared by \texttt{Arc} (0 copy, 0 hash)};
+  % Right Panel: PARC3 v2
+  \node[dirty, right=28mm of v1root] (v2root) {\textbf{Root Node} (copied + rehashed)\\\texttt{block\_height=1000}\\\texttt{0x12 MapCollection(256, root)} (34\,B)};
+  \node[dirty, below=4.8mm of v2root] (v2b0) {\textbf{Radix Bucket L0} (16-way)\\1 slot updated, 15 shared};
+  \node[dirty, below left=4.8mm and 2mm of v2b0] (v2b1) {\textbf{Bucket L1 $\to$ Leaf}\\\texttt{0x0001} $\to$ \texttt{Acc[0x0001]}};
+  \node[shared, below right=4.8mm and 2mm of v2b0] (v2s) {\textbf{15/16 Sibling Buckets}\\shared by \texttt{Arc} (0 copy, 0 hash)};
   \draw[arr, red!75!black] (v2root) -- (v2b0);
   \draw[arr, red!75!black] (v2b0) -- (v2b1);
-  \draw[arr, green!50!black] (v2b0) -- (v2s);
-  \node[above=2mm of v2root, font=\footnotesize\bfseries] {(b) \texttt{PARC3} v2 (\texttt{MapScheme::Radix16V1}, \texttt{0x12}) — $O(\log_{16} N)$};
+  \draw[arr, teal!65!black] (v2b0) -- (v2s);
+  \node[above=2.0mm of v2root, font=\footnotesize\bfseries] {(b) \texttt{PARC3} v2 (\texttt{Radix16V1}, \texttt{0x12}) --- $O(\log_{16} N)$};
 \end{tikzpicture}
-\caption{\textbf{Running Example (\texttt{ChainState}, 256 accounts, identical 1-account edit):} Red nodes are copied and rehashed; green nodes are shared in $O(1)$ via \texttt{Arc}. Under \texttt{PARC3} v1 (a), all 256 inline map entries are cloned and rehashed in the root body (even on a sibling \texttt{block\_height} edit). Under \texttt{PARC3} v2 (b), the root commits a 34-byte \texttt{0x12} map root and only 2--3 radix buckets along the mutated key's path are rebuilt. Both trees emit byte-identical Protobuf wire payloads.}
-\label{fig:v1_v2_diag}
-\end{figure*}
+\par\vspace{3pt}
+\begin{minipage}{0.96\textwidth}
+\small\textbf{Figure 8: Running Example (\texttt{ChainState}, 256 accounts, identical 1-account edit):} Red nodes are copied and rehashed; green nodes are shared in $O(1)$ via \texttt{Arc}. Both profiles emit byte-identical canonical Protobuf wire payloads.
+\end{minipage}
+\end{center}
+\vspace{6pt}
+}]
 
-**4. Why these design choices?**
-- *Radix width 16 & threshold 16:* Width 16 keeps a 256-entry map at depth 2 (and a 64K-entry map at depth 4) while fitting a compact `u16` occupancy bitmap in one cache line; `threshold = 16` matches v3's `COLLECTION_THRESHOLD` so small maps avoid trie indirection.
-- *Deterministic SHA-256 routing separated from commitment hashing:* `Radix16V1` fixes key nibble routing to SHA-256 (`keyed_map_radix_sha256`), decoupling trie topology from the commitment hasher. A single physical `MerkleMap` therefore produces and verifies both SHA-256 and BLAKE3 roots and inclusion/absence proofs (`verify_radix16_v1_inclusion_with` / `verify_radix16_v1_absence_with`).
-- *Canonical collapse & reader enforcement:* Single-entry subtrees collapse to a `SingleLeaf`, and `decode_node_body_for_profile` rejects any 17-entry inline map (`0x0F`) or 16-entry `MapCollection` (`0x12`) under `threshold = 16`, guaranteeing that identical logical states always yield a unique canonical root regardless of insertion order, deletion, or threshold oscillation.
-- *Read/write tradeoffs:* Point lookups on promoted maps add 1--3 `Arc` hops plus one SHA-256 key-routing digest compared to an inline `BTreeMap::get`, and full wire serialization collects entries in sorted key order; in exchange, forks and hashes drop from $O(N)$ to $O(\log_{16} N)$ (and sibling-scalar edits drop to $O(1)$).
+Commitment format v3 separates a record's *logical Protobuf value* from its *commitment profile* (`PARC3` / `PATD`). Lazy construction (`LazyProtoArc`) and deferred hashing are *not* profile switches: they are in-memory execution choices that yield bit-for-bit identical digests under any profile. A profile switches only normative rules that determine digest bytes---hash algorithms, redaction mode, chunking thresholds, and map commitment scheme. We trace one running example throughout: a 256-account `ChainState` (`block_height = 1000`, `accounts = {"0x0001": Acc1, ..., "0x0100": Acc256}`) subjected to an identical 1-account balance update or sibling-scalar `block_height` update.
 
-**5. What does a commitment profile buy us?** A profile makes the boundary between *physical optimization* and *commitment evolution* explicit (Table~\ref{tab:evolution_axes}). Changing `MerkleMap` from its original `ProtoNode`-backed layout to the compact bitmap layout (Section 7.2) improved speed and heap **without changing any commitment root**. Moving from `PARC3` v1 to `PARC3` v2 **changes the commitment rule** for maps $> 16$ entries while preserving the exact logical Protobuf value (`0 B` wire discrepancy), existing v1 roots, and verification semantics. External protocols can pin either the algorithm set alone (`algorithm_set_digest`, invariant across v1 and v2) or the complete commitment configuration (`full_profile_digest`, `protoarc:v3:profile:full`), enabling explicit, reproducible migration between profiles without invalidating historical v1 data.
+**1. What does `PARC3` v1 represent?** Under `PARC3` v1 (`MapScheme::Inline`, the v0.3 default), every `map<K, V>` field is serialized inline (`0x0F`) inside its parent `ProtoNode` body as a canonically sorted list of `(key, value_or_digest)` entries. For small, frequently read maps ($\le 16$ headers or tags), inline encoding is minimal and fast: point lookups need one `BTreeMap::get` with zero extra `Arc` hops, and committing the parent takes one hash pass over a contiguous buffer.
+
+**2. Where does v1 break down?** Inline maps fail to isolate untouched entries from mutations. In our 256-account `ChainState`, updating `accounts["0x0001"]` shares the 255 untouched `AccountState` subtrees by `Arc`, yet the root must clone the 256-entry map and re-hash all 256 `(address, 32 B digest)` pairs ($\approx 20$ KiB) on every fork ($O(N)$ time and heap). Worse, even a sibling-scalar edit to `block_height` that touches *zero* accounts re-hashes all 256 inline map entries (28.81 $\mu$s under SHA-256).
+
+**3. What does `PARC3` v2 represent differently?** `PARC3` v2 (`PATD` v3 for single-algorithm cold descriptors and the C ABI) adds `MapScheme::Radix16V1 { threshold: 16 }`. Maps with $\le 16$ entries remain inline (`0x0F`); maps exceeding `threshold` promote to an independently committed 16-way radix `MerkleMap` referenced in the parent body by a 34-byte `0x12 || varint(len) || root[32]` entry under the dedicated domain tag `protoarc:v3:map:radix16:v1`. Figure 8 contrasts the exact nodes copied and rehashed for the identical 1-account edit under both profiles.
 
 \begin{table}[t]
 \centering
-\caption{\textbf{Two orthogonal axes of evolution in ProtoArc.} Physical representation can evolve behind a fixed commitment (Section 7.2), or commitment rules can evolve explicitly via versioned profiles (Appendix A) while preserving logical Protobuf values.}
-\label{tab:evolution_axes}
+\caption{Exp 6 (\texttt{ChainState}, 256 accounts, 5-process medians): \texttt{PARC3} v1 (\texttt{Inline}) vs.\ \texttt{PARC3} v2 (\texttt{Radix16V1}), verified for 0-byte canonical Protobuf wire parity.}
+\label{tab:v1v2}
 \scriptsize
-\begin{tabular}{lccc}
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lrrr@{}}
 \toprule
-\textbf{Change} & \textbf{Logical} & \textbf{Commitment} & \textbf{Physical} \\
+\textbf{Operation (64 forks)} & \textbf{v1 Inline} & \textbf{v2 Radix16} & \textbf{v2 Effect} \\
 \midrule
-Original $\to$ compact \texttt{MerkleMap} & Preserved & Preserved & Changed \\
-Profile \texttt{PARC3} v1 $\to$ v2 map & Preserved & Changed & Changed \\
+Sibling scalar (SHA-256) & 28.81\,$\mu$s & \textbf{0.68\,$\mu$s} & \textbf{42.4$\times$ faster} \\
+1-acct fork (SHA-256) & 43.78\,$\mu$s & \textbf{4.22\,$\mu$s} & \textbf{10.4$\times$ faster} \\
+1-acct fork (deferred) & 13.58\,$\mu$s & \textbf{1.05\,$\mu$s} & \textbf{12.9$\times$ faster} \\
+1-acct heap (64 forks) & 1,916\,KiB & \textbf{158\,KiB} & \textbf{12.1$\times$ smaller} \\
+8-acct fork (SHA-256) & 52.70\,$\mu$s & \textbf{20.53\,$\mu$s} & \textbf{2.57$\times$ faster} \\
+8-acct heap (64 forks) & 2,259\,KiB & \textbf{734\,KiB} & \textbf{3.08$\times$ smaller} \\
+\midrule
+Point \texttt{get} lookup & \textbf{0.058\,$\mu$s} & 0.126\,$\mu$s & $+68$\,ns \\
+Full \texttt{to\_wire} (113\,KiB) & \textbf{116.6\,$\mu$s} & 138.2\,$\mu$s & $+18.5\%$ \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\begin{figure*}[t]
-\centering
-\includegraphics[width=\textwidth]{figures/fig13_profile_v2_appendix.pdf}
-\caption{\textbf{Appendix A (RQ12): Profile Evolution from \texttt{PARC3} v1 (\texttt{Inline 0x0F}) to \texttt{PARC3} v2 (\texttt{Radix16V1 0x12}).} Median per-fork / per-version latency (a) and incremental live heap across 64 concurrent forks or retained versions (b) for 256-account \texttt{ChainState} and 256 KiB 64-section FHIR records. Every arm passes 0-byte canonical Protobuf wire equivalence (\texttt{to\_wire\_compiled(v2) == to\_wire\_compiled(v1)}).}
-\label{fig:profile_v2}
-\end{figure*}
+**4. Why these design choices?**
 
-\begin{table*}[t]
-\centering
-\caption{\textbf{Appendix A (RQ12): \texttt{PARC3} v1 (\texttt{Inline 0x0F}) vs.\ \texttt{PARC3} v2 (\texttt{Radix16V1 0x12}).} Median per-fork / per-version latency and incremental live heap across 64 concurrent forks or retained versions (all arms verified for 0-byte canonical Protobuf wire equivalence).}
-\label{tab:profile_v2}
-\small
-\begin{tabular}{lrrr}
-\toprule
-\textbf{Workload ($P=64$ forks or $V=64$ versions)} & \textbf{\texttt{PARC3} v1 (\texttt{0x0F})} & \textbf{\texttt{PARC3} v2 (\texttt{0x12})} & \textbf{v2 Improvement} \\
-\midrule
-\textbf{Chain256 Sibling Scalar} (\texttt{block\_height}, SHA-256) & 29.88\,$\mu$s (49.5\,KiB) & \textbf{0.607\,$\mu$s} (49.5\,KiB) & \textbf{49.2$\times$ faster} ($O(N)\!\to\!O(1)$) \\
-\textbf{Chain256 1-Account Fork} ($U=1$, SHA-256) & 50.95\,$\mu$s (1,916\,KiB) & \textbf{3.93\,$\mu$s} (\textbf{159\,KiB}) & \textbf{13.0$\times$ faster, 12.1$\times$ less heap} \\
-\textbf{Chain256 1-Account Fork} ($U=1$, Lazy) & 17.21\,$\mu$s (1,916\,KiB) & \textbf{1.06\,$\mu$s} (\textbf{159\,KiB}) & \textbf{16.2$\times$ faster, 12.1$\times$ less heap} \\
-\textbf{Chain256 8-Account Fork} ($U=8$, SHA-256) & 57.31\,$\mu$s (2,259\,KiB) & \textbf{21.54\,$\mu$s} (\textbf{738\,KiB}) & \textbf{2.66$\times$ faster, 3.06$\times$ less heap} \\
-\textbf{Chain256 8-Account Fork} ($U=8$, Lazy) & 17.26\,$\mu$s (2,259\,KiB) & \textbf{7.03\,$\mu$s} (\textbf{738\,KiB}) & \textbf{2.46$\times$ faster, 3.06$\times$ less heap} \\
-\textbf{FHIR 256\,KiB Sibling Scalar} (\texttt{version}, SHA-256) & 8.42\,$\mu$s (482.1\,KiB) & \textbf{2.43\,$\mu$s} (482.1\,KiB) & \textbf{3.47$\times$ faster} \\
-\textbf{FHIR 256\,KiB Nested Section} ($V=64$, SHA-256) & 13.60\,$\mu$s (947.6\,KiB) & \textbf{4.86\,$\mu$s} (\textbf{644.9\,KiB}) & \textbf{2.80$\times$ faster, 1.47$\times$ less heap} \\
-\textbf{FHIR 256\,KiB Nested Section} ($V=64$, Lazy) & 4.68\,$\mu$s (486.7\,KiB) & \textbf{1.21\,$\mu$s} (\textbf{184.0\,KiB}) & \textbf{3.89$\times$ faster, 2.65$\times$ less heap} \\
-\bottomrule
-\end{tabular}
-\end{table*}
+- *Radix width 16 \& threshold 16:* Width 16 keeps a 256-entry map at depth 2 (64K at depth 4) while fitting a `u16` occupancy mask in one cache line; `threshold = 16` matches v3's list threshold so small maps avoid indirection.
+- *SHA-256 routing decoupled from commitment hashing:* `Radix16V1` fixes key-nibble routing to SHA-256, decoupling trie topology from the commitment hasher so one physical `MerkleMap` produces and verifies both SHA-256 and BLAKE3 roots and proofs.
+- *Canonical collapse \& reader enforcement:* Single-entry subtrees collapse to a leaf, and profile-aware decoding rejects any 17-entry inline map (`0x0F`) or 16-entry `MapCollection` (`0x12`) under `threshold = 16`, guaranteeing a unique canonical root regardless of insertion order, deletion, or threshold oscillation.
+- *Read/write tradeoffs:* As Table \ref{tab:v1v2} measures directly, promoted maps add +68 ns to point lookups (0.058 $\to$ 0.126 $\mu$s) and +18.5% to full wire encoding (116.6 $\to$ 138.2 $\mu$s) in exchange for **42.4$\times$** faster sibling-scalar updates and **10.4$\times$** faster / **12.1$\times$** smaller 1-account forks.
 
-Figure~\ref{fig:profile_v2} summarizes the head-to-head RQ12 comparison across identical logical Protobuf mutations with **0-byte wire discrepancy** verified across every fork and version: promoting maps $> 16$ entries under `PARC3` v2 eliminates the $O(N)$ inline-map rehash cliff (**49.2x faster** on `ChainState` sibling-scalar edits, **13.0x faster** and **12.1x less retained heap** on 1-account forks, and **2.80x--3.89x faster** on 64-section FHIR nested edits) while preserving complete wire compatibility and coexistence with `PARC3` v1.
-
-## Appendix B: Experimental Methodology & Reproducibility
-
-**B.1 Hardware and Software Environment.** All main-study trials ran via `bench/protoarc-paper-bench --require-clean-git` on an Apple M4 Max (16 logical CPUs, ARMv8 SHA2 hardware extensions, macOS aarch64, `rustc 1.100.0 --release`), pinned at clean `protoarc` commit `edfcda2` (`protoarc_git_dirty = false`) and superproject commit `4cd4be7` (`superproject_git_dirty = false`). Section 7.2 uses a separate single-binary paired experiment (`paper/compact-map/`) comparing `1ee408c` and `d249c8a`.
-
-**B.2 Workload Construction and Data Provenance.** Longitudinal clinical records follow HL7 FHIR / Synthea [3] schemas (`PatientRecord` with demographics, billing, confidential notes, encounters, $\ge 20$ observations, and 64--100 keyed sections). Cache-hierarchy replay uses the first 1,000,000 operations of Twitter Cache Trace Cluster 52 (`cluster52.sort.zst` [12]: 255,333 unique keys, 3,090 clients mapped to $K=16$ visibility classes, 921,543 reads, 70,119 writes, 8,338 deletes). Stateful authorization exercises `cedar-policy 4.15.0` [4] over a 67-role RBAC hierarchy (modeled on UCI Amazon Access Samples [8]) and 64 guarded clinical sections. Blockchain streaming uses 256-account `ChainState` records with 4 storage slots per account; authenticated storage composition uses `commonware-storage 2026.11.0` (`fixed::Db` and `variable::Db`).
-
-**B.3 Semantic Equivalence and Correctness Oracles.** Every trial records a three-state `OracleReport` (`passed`, `failed`, or `not_applicable`) counting strictly the assertions executed by that arm. Across 741 records, **732 pass (41,110 deduplicated assertions)**, **9 are `not_applicable`** (experimental non-cryptographic `xxh3_128` `AlgorithmId(200)` timing controls), and **0 fail**:
-
-- *Versioning (RQ1, RQ9):* Mid-history and final states are cross-verified across four independent v3 hashers (`ProtoArc`, `ProstTree`, `BuffaTree`, `root_from_wire`).
-- *Hydration, Caching & RPC (RQ2--RQ4, RQ10):* Every disclosed `Vec<u8>` wire payload is verified against reference `prost` projections for **0-byte wire discrepancy** and 4-hasher canonical v3 `TreeHash` equality across all $K$ visibility classes.
-- *Streaming & Replay (RQ5):* Final 32-block and 256-block roots, all $K$ subscriber slot values, emitted `FieldProof`s (`verify_proof`), and `SlotCursor` histories are verified against `prost`.
-- *Stateful Cedar Authorization (RQ6):* All 5 arms execute a **$64 \times 8 = 512$-case Cartesian differential suite** (`64/64` sections, `67/67` roles, `sec_002` wrong-role counterexample, and exact guarded-section refusal counts `6/6`, `30/30`, `64/64` at $R=16, 64, 256$) verifying 100\% verdict and post-sequence `TreeHash` parity (`2,056` checks per coordinate).
-- *Profile Evolution (RQ12):* Every fork and version verifies 0-byte canonical wire parity (`to_wire_compiled(v2) == to_wire_compiled(v1)`).
-
-**B.4 Measurement Boundaries and Allocation Accounting.** Timed regions hold input/output formats identical across competing arms (e.g., stored bytes to serialized `Vec<u8>` in RQ2/RQ10; prebuilt diffs to retained branches in RQ1/RQ11/RQ12). A custom `#[global_allocator]` (`PeakCountingAlloc`) records incremental retained live heap deltas, peak deltas, and cumulative allocation churn, excluding parent fixtures and prebuilt edits.
-
-**B.5 Repetition, Dispersion and Statistical Limitations.** Outer independent repetitions are separated from workload coordinates ($n = 7$ for RQ1--RQ3, RQ6--RQ7; $n = 5$ for heavy $256\text{ KB}\times V{=}256$, RQ4--RQ5, RQ9--RQ12; $n = 3$ for 1M-op Twitter Cluster 52 replay). Prose, tables, and error bars report across-repetition **medians** and **interquartile ranges (IQR)**; RQ8 reports inner-loop `p50`/`p99`. All measurements run on a single macOS ARM64 host in-memory or over TCP loopback; durable disk I/O and WAN latency remain future work.
-
-**B.6 Artifact Provenance and Reproduction.** The retained Qune Science evidence bundle (`paper/data/science_study_bundle.json`, `study_id = 27b54303-ff0c-515d-ad09-6b53220f6017`, 741 records) is generated by `protoarc-paper-bench --require-clean-git`. Executing `paper/reproduce_figures.ipynb` verifies `protoarc_git_dirty == False` and `superproject_git_dirty == False`, regenerates all 13 figures and LaTeX tables, and `paper/build.sh` compiles `protoarc.pdf`.
-
-## Appendix C: Commitment Format v3 & Executable Specification Vectors
-
-**Unified Node Grammar.** For every message node $N$, the persisted block is a 4-byte ASCII magic (`PA3M` under `RedactionMode::None`, `PH3M` under `RedactionMode::PlainHash`) followed by a single canonical minimal-LEB128 byte sequence $\mathrm{body}(N)$, and the node's `TreeHash` under pluggable `HasherAlg` $\mathcal{H}$ (`AlgorithmId = 1` SHA-256, `2` BLAKE3) is $\mathcal{H}(\mathrm{tag}_{\text{mode}} \,\|\, \mathrm{body}(N))$:
-
-\begin{footnotesize}
-\begin{equation*}
-\begin{aligned}
-\mathrm{tag}_{\text{None}} &= \texttt{"protoarc:v3:message"}, \\
-\mathrm{tag}_{\text{PH}} &= \texttt{"protoarc:v3:ph:message"}, \\
-\mathrm{body}(N) &= \mathrm{leb}(|N.\text{fields}|) \,\big\|\, \Big\|_{f \in \text{asc}} \big(\mathrm{leb}(f) \,\|\, \kappa(v_f) \,\|\, \mathrm{enc}_{\text{mode}}(v_f)\big) \\
-&\quad \big\|\, \mathrm{leb}(|N.U|) \,\big\|\, \Big\|_{u \in N.U} \big(\mathrm{leb}(u.\text{num}) \,\|\, u.\text{wt}_8 \,\|\, \mathrm{enc}_u(u)\big).
-\end{aligned}
-\end{equation*}
-\end{footnotesize}
-
-\noindent Non-minimal varints, trailing bytes, out-of-order field numbers, and legacy v2 `PAB3` blocks are refused on decode. Each `FieldKindTag` $\kappa(v) \in \{\texttt{0x01}\dots\texttt{0x12}\}$ disambiguates types with zero cross-type collisions: `0x01`--`0x02` (`Int32`/`Int64` zigzag), `0x03`--`0x04` (`Uint32`/`Uint64` LEB128), `0x05`--`0x08` (`Fixed32`/`Fixed64`/`Sfixed32`/`Sfixed64` LE, including exact IEEE-754 float/double bit patterns distinguishing `+0.0` from `-0.0` and distinct `NaN` payloads), `0x09` (`Bool`), `0x0A` (`Enum` zigzag), `0x0B` (`Bytes` via `protoarc:v3:bytes`), `0x0C` (`String` via `protoarc:v3:string`), `0x0D` (`Message` as $\mathrm{alg}_8 \,\|\, h_{\text{child}}$), `0x0E` (inline `Repeated` $\le 16$ items), `0x0F` (inline sorted `Map`), `0x10` (4-ary `ListCollection` $> 16$ items under `protoarc:v3:collection:root`), `0x11` (`Stub` in `PlainHash` mode), and `0x12` (`MapCollection` in `PARC3` v2 `MapScheme::Radix16V1` under `protoarc:v3:map:radix16:v1`).
-
-**Executable v3 Specification Vectors.** Prior to running any benchmark trial, `protoarc-paper-bench` executes seven normative v3 vectors (`src/spec_vectors.rs`, 25 assertions): (V1) empty `PA3M` block `PA3M\x00\x00` matching $\mathrm{SHA256}(\texttt{"protoarc:v3:message\textbackslash x00\textbackslash x00"})$ and deterministic refusal of legacy v2 `PAB3` magic; (V2) normative 2-field unified LEB128 message `{1: int32(7), 2: "0123456789abcdef"}` matching digest `270688feb8686876...`; (V3) IEEE-754 `+0.0` vs.\ `-0.0` digest separation; (V4) `COLLECTION_THRESHOLD` transition from 16 inline `int32`s (`0x0E`, `376207c0...`) to 17-element 4-ary Merkle list collection (`0x10`, `c0cc8d9a...`); (V5) `Hot`/`Cold` `PA3M` dehydration invariance on 32 KB FHIR records; (V6) `PlainHash` (`PH3M`) canonical-root preservation across 4-section redaction and sibling-scalar hiding in `FieldProof`; and (V7) 4-way cross-codec digest parity across `ProtoArc`, `BuffaTree`, `ProstTree`, and one-pass tree-free `root_from_wire` (plus BLAKE3 `AlgorithmId = 2`).
-
+**5. What does a profile buy us?** Explicit profiles separate *physical optimization* (Section 6: Original $\to$ compact `MerkleMap`, logical value preserved, commitment preserved, physical layout changed) from *commitment evolution* (`PARC3` v1 $\to$ v2: logical value preserved with 0-byte wire discrepancy, commitment and layout changed). External protocols can pin either the algorithm set alone (`algorithm_set_digest`, invariant across v1 and v2) or the full configuration (`full_profile_digest`), enabling reproducible migration without invalidating historical v1 data.

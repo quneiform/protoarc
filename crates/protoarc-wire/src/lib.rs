@@ -8,6 +8,7 @@ pub mod any;
 pub mod buffa_backend;
 pub mod compiled_schema;
 pub mod descriptor_path;
+pub mod lazy;
 pub mod mask;
 pub mod scheme;
 pub mod wire;
@@ -29,6 +30,7 @@ pub use compiled_schema::{
     CompiledSchemaRegistry, CompiledValueKind, from_wire_compiled, from_wire_compiled_observed,
     to_wire_compiled, to_wire_compiled_declared,
 };
+pub use lazy::LazyProtoArc;
 pub use mask::{
     ProjectedBundle, field_kinds, mask_from_named_paths, mask_from_proto, project_arc_for_paths,
     project_arc_for_paths_hydrating, project_root_for_paths,

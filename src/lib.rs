@@ -12,7 +12,7 @@ pub use protoarc_tree::{
     cache, diff, digest, merkle_collection, node, observer, path, profile, proof, remote, store,
     traits, typed_cow, value, watch,
 };
-pub use protoarc_wire::{buffa_backend, compiled_schema, scheme, wire};
+pub use protoarc_wire::{buffa_backend, compiled_schema, lazy, scheme, wire};
 
 pub use bytes::Bytes;
 pub use protoarc_tree::{
@@ -50,8 +50,8 @@ pub use protoarc_wire::{
     BuffaBackendError, BuffaTree, CanonicalScheme, CompiledField, CompiledFieldKind,
     CompiledMapKeyKind, CompiledMessage, CompiledSchema, CompiledSchemaRegistry, CompiledValueKind,
     CosmosAdr027Scheme, DeclaredScheme, EncodingScheme, ExactScheme, ImplementationScheme,
-    PackageSemVer, PackageVersionRange, ProtoArcWireExt, ProtoSchema, SchemeError, WireError,
-    from_wire, from_wire_compiled, from_wire_compiled_observed, from_wire_raw,
+    LazyProtoArc, PackageSemVer, PackageVersionRange, ProtoArcWireExt, ProtoSchema, SchemeError,
+    WireError, from_wire, from_wire_compiled, from_wire_compiled_observed, from_wire_raw,
     from_wire_with_scheme, root_from_wire, root_from_wire_with, root_from_wire_with_scheme,
     roots_from_wire, to_wire_compiled, to_wire_compiled_declared, to_wire_raw, to_wire_with_scheme,
 };
