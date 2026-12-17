@@ -179,7 +179,7 @@ At 1% visibility (1,970 B disclosed), `ProtoArc` fetches 6,754 B (3.43$\times$ r
 \label{fig:cold}
 \end{figure}
 
-**Honest in-RAM CPU boundary.** Because our block store is an in-memory `HashMap` (0 ns I/O), our CPU timing reflects pure block-reassembly cost without storage or network latency. Even at 1% visibility, verified `ProtoArc` hydration (26.0 $\mu$s) lags an L2-resident zero-copy `buffa` view (11.5--12.5 $\mu$s). At 100% visibility, reassembling 804 small per-node blocks in RAM costs 393 $\mu$s (274 $\mu$s trusted) versus 44--50 $\mu$s over a contiguous wire buffer. Selective hydration pays off over real I/O tiers (disk, WAN, or untrusted host DRAM outside a TEE); callers reading $>10\%$ of an already-resident record should serve raw wire bytes via `buffa`.
+**Honest in-RAM CPU boundary.** With an in-memory `HashMap` store (0 ns I/O), verified `ProtoArc` hydration at 1% (26.0 $\mu$s) lags an L2-resident `buffa` view (11.5--12.5 $\mu$s); at 100%, reassembling 804 per-node blocks costs 393 $\mu$s (274 $\mu$s trusted) vs.\ 44--50 $\mu$s over a contiguous buffer. Saving 248 KB at 1% amortizes the +14 $\mu$s CPU tax below $\approx 18$ GB/s when fetches are level-batched or cached; unbatched RTTs, random small-block IOPS, or wide RAM reads ($>10\%$) negate that gain (disk/WAN I/O remain unmeasured).
 
 # 5. Improving Existing Systems
 
