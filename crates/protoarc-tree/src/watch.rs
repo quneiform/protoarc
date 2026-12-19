@@ -185,8 +185,11 @@ impl WatchSet {
 }
 
 fn path_changed(before: &ProtoArc, after: &ProtoArc, path: &FieldPath) -> bool {
-    let b = before.get(path).ok().flatten();
-    let a = after.get(path).ok().flatten();
+    let (Ok(b), Ok(a)) = (before.get(path), after.get(path)) else {
+        // Conservatively invalidate whenever either side cannot resolve `path`
+        // (e.g., an unhydrated cold ancestor/leaf or unavailable block).
+        return true;
+    };
     match (b, a) {
         (None, None) => false,
         (Some(bv), Some(av)) => !field_value_same(bv, av),
@@ -201,6 +204,10 @@ fn field_value_same(a: &FieldValue, b: &FieldValue) -> bool {
         }
         (FieldValue::Message(NodeRef::Cold(ha)), FieldValue::Message(NodeRef::Cold(hb))) => {
             ha == hb
+        }
+        (FieldValue::Message(NodeRef::Hot(na)), FieldValue::Message(NodeRef::Cold(hb)))
+        | (FieldValue::Message(NodeRef::Cold(hb)), FieldValue::Message(NodeRef::Hot(na))) => {
+            na.tree_hash() == hb.primary()
         }
         (FieldValue::Bytes(ba), FieldValue::Bytes(bb)) => ba == bb,
         (FieldValue::String(sa), FieldValue::String(sb)) => sa == sb,
@@ -313,5 +320,122 @@ mod tests {
         )]);
         let next = base.fork(&diff).unwrap();
         assert_eq!(ws.match_transition(&base, &next), vec![WatchId(10)]);
+    }
+
+    #[test]
+    fn cold_watch_invalidation_before_and_after_hydration() {
+        use crate::store::MemStore;
+
+        // 1. Nested message with field path [1, 1] = 100.
+        let p_11 = FieldPath::new(vec![PathStep::field(1), PathStep::field(1)]);
+        let child_v1 = Arc::new(ProtoNode::new(
+            RedactionMode::None,
+            BTreeMap::from([(1, FieldValue::Scalar(Scalar::Int64(100)))]),
+            Vec::new(),
+        ));
+        let v1 = ProtoArc::new(
+            RedactionMode::None,
+            BTreeMap::from([(1, FieldValue::Message(NodeRef::Hot(child_v1)))]),
+            Vec::new(),
+        );
+
+        // 2. Register watch on [1, 1].
+        let mut ws = WatchSet::new();
+        ws.watch(WatchId(1), vec![p_11.clone()]);
+
+        // 3. Fork with replacement value 999.
+        let diff = FieldDiff::new(vec![FieldEdit::set(
+            p_11.clone(),
+            FieldValue::Scalar(Scalar::Int64(999)),
+        )]);
+        let v2 = v1.fork(&diff).unwrap();
+
+        // 4. Confirm match_diff and hot match_transition both identify the watch.
+        assert_eq!(ws.match_diff(&diff), vec![WatchId(1)]);
+        assert_eq!(ws.match_transition(&v1, &v2), vec![WatchId(1)]);
+
+        // 5. Dehydrate both versions into MemStore.
+        let store = MemStore::new();
+        let r1 = v1.dehydrate(&store).unwrap();
+        let r2 = v2.dehydrate(&store).unwrap();
+
+        // 6. Reopen both through ProtoArc::from_cold.
+        let cold1 = ProtoArc::from_cold(r1, &store, RedactionMode::None).unwrap();
+        let cold2 = ProtoArc::from_cold(r2, &store, RedactionMode::None).unwrap();
+
+        // 7. Confirm their roots differ (and equal-root optimization still short-circuits).
+        assert_ne!(cold1.tree_hash(), cold2.tree_hash());
+        assert!(ws.match_transition(&cold1, &cold1).is_empty());
+
+        // 8. Confirm match_transition identifies the watch BEFORE and AFTER explicit hydration.
+        assert_eq!(ws.match_transition(&cold1, &cold2), vec![WatchId(1)]);
+        let hyd1 = cold1.hydrate_path(&p_11, &store).unwrap();
+        let hyd2 = cold2.hydrate_path(&p_11, &store).unwrap();
+        assert_eq!(ws.match_transition(&hyd1, &hyd2), vec![WatchId(1)]);
+    }
+
+    #[test]
+    fn cold_watch_covers_ancestor_replacement_insertion_deletion_and_unavailable_blocks() {
+        use crate::store::MemStore;
+
+        let p_1 = FieldPath::new(vec![PathStep::field(1)]);
+        let p_11 = FieldPath::new(vec![PathStep::field(1), PathStep::field(1)]);
+        let p_12 = FieldPath::new(vec![PathStep::field(1), PathStep::field(2)]);
+        let mut ws = WatchSet::new();
+        ws.watch(WatchId(11), vec![p_11.clone()]);
+        ws.watch(WatchId(12), vec![p_12.clone()]);
+
+        let empty_arc = ProtoArc::new(RedactionMode::None, BTreeMap::new(), Vec::new());
+        let child_a = Arc::new(ProtoNode::new(
+            RedactionMode::None,
+            BTreeMap::from([(1, FieldValue::Scalar(Scalar::Int64(10)))]),
+            Vec::new(),
+        ));
+        let with_a = ProtoArc::new(
+            RedactionMode::None,
+            BTreeMap::from([(1, FieldValue::Message(NodeRef::Hot(child_a)))]),
+            Vec::new(),
+        );
+        let child_b = Arc::new(ProtoNode::new(
+            RedactionMode::None,
+            BTreeMap::from([
+                (1, FieldValue::Scalar(Scalar::Int64(10))),
+                (2, FieldValue::Scalar(Scalar::Int64(20))),
+            ]),
+            Vec::new(),
+        ));
+        let with_ab = ProtoArc::new(
+            RedactionMode::None,
+            BTreeMap::from([(1, FieldValue::Message(NodeRef::Hot(child_b)))]),
+            Vec::new(),
+        );
+
+        let store = MemStore::new();
+        let r_empty = empty_arc.dehydrate(&store).unwrap();
+        let r_a = with_a.dehydrate(&store).unwrap();
+        let r_ab = with_ab.dehydrate(&store).unwrap();
+
+        let c_empty = ProtoArc::from_cold(r_empty, &store, RedactionMode::None).unwrap();
+        let c_a = ProtoArc::from_cold(r_a, &store, RedactionMode::None).unwrap();
+        let c_ab = ProtoArc::from_cold(r_ab, &store, RedactionMode::None).unwrap();
+
+        // Insertion (empty -> a) fires WatchId(11); Deletion (a -> empty) fires WatchId(11).
+        assert!(ws.match_transition(&c_empty, &c_a).contains(&WatchId(11)));
+        assert!(ws.match_transition(&c_a, &c_empty).contains(&WatchId(11)));
+
+        // Ancestor replacement (a -> ab) conservatively invalidates watches under cold [1].
+        let rep = ws.match_transition(&c_a, &c_ab);
+        assert!(rep.contains(&WatchId(11)) && rep.contains(&WatchId(12)));
+
+        // After hydrating [1] on both, only [1, 2] changed!
+        let h_a = c_a.hydrate_path(&p_1, &store).unwrap();
+        let h_ab = c_ab.hydrate_path(&p_1, &store).unwrap();
+        assert_eq!(ws.match_transition(&h_a, &h_ab), vec![WatchId(12)]);
+
+        // Unavailable block (empty store -> cold node cannot hydrate) still conservatively fires.
+        let missing_store = MemStore::new();
+        let c_missing = ProtoArc::from_cold(r_a, &store, RedactionMode::None).unwrap();
+        assert!(c_missing.hydrate_path(&p_11, &missing_store).is_err());
+        assert!(ws.match_transition(&c_missing, &c_ab).contains(&WatchId(11)));
     }
 }
