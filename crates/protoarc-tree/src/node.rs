@@ -2940,30 +2940,53 @@ pub(crate) fn hydrate_node_path_with_cache(
             vec[*idx] = hydrated_item;
             fields.insert(head.field_number, FieldValue::repeated(vec));
         }
-        Some(Subscript::Key(k)) => {
-            let FieldValue::Map(entries) = val else {
+        Some(Subscript::Key(k)) => match val {
+            FieldValue::Map(entries) => {
+                let Some(item) = entries.get(k) else {
+                    return Ok(Arc::clone(node));
+                };
+                let (hydrated_item, _) = hydrate_value(
+                    item,
+                    head.field_number,
+                    tail,
+                    alg,
+                    store,
+                    opts,
+                    chunk_config,
+                    node.mode,
+                    node_cache,
+                )?;
+                let mut map = entries.as_ref().clone();
+                map.insert(k.clone(), hydrated_item);
+                fields.insert(head.field_number, FieldValue::map(map));
+            }
+            FieldValue::MerkleMap(mm) => {
+                let Some(item) = mm.get(k) else {
+                    return Ok(Arc::clone(node));
+                };
+                let (hydrated_item, _) = hydrate_value(
+                    item,
+                    head.field_number,
+                    tail,
+                    alg,
+                    store,
+                    opts,
+                    chunk_config,
+                    node.mode,
+                    node_cache,
+                )?;
+                let updated_mm = mm.insert(k.clone(), hydrated_item)?;
+                fields.insert(
+                    head.field_number,
+                    FieldValue::MerkleMap(Arc::new(updated_mm)),
+                );
+            }
+            _ => {
                 return Err(ArcError::NotAMap {
                     field_number: head.field_number,
                 });
-            };
-            let Some(item) = entries.get(k) else {
-                return Ok(Arc::clone(node));
-            };
-            let (hydrated_item, _) = hydrate_value(
-                item,
-                head.field_number,
-                tail,
-                alg,
-                store,
-                opts,
-                chunk_config,
-                node.mode,
-                node_cache,
-            )?;
-            let mut map = entries.as_ref().clone();
-            map.insert(k.clone(), hydrated_item);
-            fields.insert(head.field_number, FieldValue::map(map));
-        }
+            }
+        },
         Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
             return Err(ArcError::inexact(head.field_number, s));
         }

@@ -352,6 +352,7 @@ fn is_empty_collection(v: &FieldValue) -> bool {
     match v {
         FieldValue::Repeated(items) => items.is_empty(),
         FieldValue::Map(entries) => entries.is_empty(),
+        FieldValue::MerkleMap(mm) => mm.is_empty(),
         _ => false,
     }
 }
@@ -379,6 +380,7 @@ fn first_cold(root: &ProtoNode, steps: &[PathStep]) -> Option<ColdStop> {
             (None, v) => v,
             (Some(Subscript::Index(i)), FieldValue::Repeated(items)) => items.get(*i)?,
             (Some(Subscript::Key(k)), FieldValue::Map(entries)) => entries.get(k)?,
+            (Some(Subscript::Key(k)), FieldValue::MerkleMap(mm)) => mm.get(k)?,
             (Some(Subscript::Index(_) | Subscript::Key(_)), _) => return None,
             // Every draft entry point refuses these before walking (`require_exact`).
             (Some(Subscript::Wildcard | Subscript::Range(_)), _) => return None,
