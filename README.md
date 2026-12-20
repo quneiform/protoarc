@@ -17,7 +17,7 @@
 
 ---
 
-**`protoarc` v0.4.1** is a descriptor-driven Rust compiler (`protoarc-codegen`) and structural-sharing runtime built alongside [`buffa`](https://github.com/anthropics/buffa) (`no_std`-clean core; zero `prost` or prover dependencies in core).
+**`protoarc` v0.4.1** is a descriptor-driven Rust *information* compiler (`protoarc-codegen`) and structural-sharing runtime built alongside [`buffa`](https://github.com/anthropics/buffa) (`no_std`-clean core; zero `prost` or prover dependencies in core).
 
 Its design follows a single thesis: **the cost of maintaining, selectively disclosing, and proving computations over structured data is governed by how explicitly the representation exposes unchanged substructure.** Rather than locking every workload into stateless flat buffers or mandatory per-write Merkle trees, `protoarc` decouples four orthogonal principles—*version everything; propagate what changes; share what makes sense and is permitted; prove what matters*:
 
