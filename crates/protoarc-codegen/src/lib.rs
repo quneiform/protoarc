@@ -25,7 +25,7 @@ use thiserror::Error;
 
 use crate::flat::emit_compiled_flat;
 use crate::ir::SchemaIr;
-use crate::merkle::emit_compiled_merkle;
+use crate::merkle::emit_compiled_merkle_with_options;
 use crate::persistent::emit_compiled_persistent;
 
 /// Errors returned during descriptor loading or Rust code generation.
@@ -164,7 +164,11 @@ impl Config {
         let fds = FileDescriptorSet::decode_from_slice(&bytes)?;
         let ir =
             SchemaIr::from_descriptor_set(&fds, &self.packages, &self.messages, &self.module_root)?;
-        Ok(emit_compiled_merkle(&ir, &bytes))
+        Ok(emit_compiled_merkle_with_options(
+            &ir,
+            &bytes,
+            self.use_bytes_type,
+        ))
     }
 
     /// Generate ALL three compiled tiers (`Flat` + `Persistent` + `Merkle`) into one source file.
@@ -177,7 +181,11 @@ impl Config {
         combined.push('\n');
         combined.push_str(&emit_compiled_persistent(&ir, self.use_bytes_type));
         combined.push('\n');
-        combined.push_str(&emit_compiled_merkle(&ir, &bytes));
+        combined.push_str(&emit_compiled_merkle_with_options(
+            &ir,
+            &bytes,
+            self.use_bytes_type,
+        ));
         Ok(combined)
     }
 

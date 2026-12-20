@@ -32,10 +32,11 @@ use protoarc_codegen_conformance::protoarc_compiled_persistent::{
 };
 use protoarc_tree::{
     BlockStore, CachedBlockStore, CelestiaNamespacedDaStore, ClassEpochKey, CommittedProtoArc,
-    CountingBlockStore, CutBoundDerivedIndex, Dehydrator, DescriptorBinding,
-    EncryptedTeeBlockStore, EpochSaltKey, FieldPath, FieldValue, IndexDependencyBasis, MapKey,
-    MemStore, MerkleMap, ProtoArc, ProtoArcValue, ProtoNode, RedactionMode, SaltedRecordTree,
-    Sha256Alg, SieveError, unwrap_key_in_attested_tee, verify_proof, verify_salted_leaf_proof,
+    CountingBlockStore, CutBoundDerivedIndex, DecodeOptions, Dehydrator, DescriptorBinding,
+    EncryptedTeeBlockStore, EpochSaltKey, FieldDiff, FieldEdit, FieldPath, FieldValue,
+    IndexDependencyBasis, MapKey, MemStore, MerkleMap, MmapSealedOptions, MmapSealedStore, NodeRef,
+    PathStep, ProtoArc, ProtoArcValue, ProtoNode, RedactionMode, SaltedRecordTree, Sha256Alg,
+    SieveError, SlabBacking, unwrap_key_in_attested_tee, verify_proof, verify_salted_leaf_proof,
     wrap_key_for_attested_tee,
 };
 use protoarc_wire::extract_use_class_sieve;
@@ -232,6 +233,7 @@ pub fn run_memo_content_diversity(
         }
         Profile::VersionedCow => {
             let parent = EhrPatientRecordPersistent::from_flat(&parent_flat);
+            drop(parent_flat);
             let h0 = live_heap();
             let mut heads = Vec::with_capacity(chains);
             let mut total_delta_bytes = 0u64;
@@ -270,6 +272,7 @@ pub fn run_memo_content_diversity(
             let store = CountingBlockStore::new(MemStore::new());
             let mut dehyd = Dehydrator::new(&store);
             let parent = EhrPatientRecordMerkle::from_flat(&parent_flat);
+            drop(parent_flat);
             let _ = parent.dehydrate_session(&mut dehyd).unwrap();
             let c0 = store.counters();
 
@@ -501,6 +504,7 @@ pub fn run_competitive_baseline(
                     );
                 }
                 let base_trie = MerkleMap::from_entries(base_entries).unwrap();
+                drop(parent_flat);
                 let _ = base_trie.promoted_root_hash(&alg).unwrap();
 
                 let h0 = live_heap();
@@ -696,7 +700,8 @@ pub fn run_competitive_baseline(
             let k = params["k"].as_u64().unwrap_or(256) as usize;
             let cuts = params["cuts"].as_u64().unwrap_or(256) as usize;
             let queries = params["queries"].as_u64().unwrap_or(4_096) as usize;
-            let base = build_unique_base(k, 64);
+            let pad_bytes = params["value_pad_bytes"].as_u64().unwrap_or(64) as usize;
+            let base = build_unique_base(k, pad_bytes);
 
             if baseline_arm == "kv_patch_overlay" {
                 let mut cur = KvPatchOverlayBranch::from_base(Arc::new(base));
@@ -823,8 +828,58 @@ pub fn run_multithread_branch_scaling(
     let per_thread = total_branches.div_ceil(threads);
 
     match cfg.profile {
+        Profile::FlatPfd1 | Profile::PlainBuffa => {
+            let h0 = live_heap();
+            let t0 = Instant::now();
+            let mut retained = Vec::with_capacity(total_branches);
+            for c in 0..total_branches {
+                let mut fork = parent_flat.clone();
+                for e in 0..edits_per_block {
+                    let step = c * edits_per_block + e;
+                    let idx = (step.wrapping_mul(2654435761) >> 4) % k;
+                    let med = MedicationLine {
+                        dmd_code: DMD_VOCAB[step % DMD_VOCAB.len()].into(),
+                        amount_cents: (step as i64) + 5000,
+                        memo: b"COMPACT-CONCURRENT-EDIT".to_vec(),
+                        issued_on: "2025-09-15".into(),
+                        ..Default::default()
+                    };
+                    fork.medications.insert(format!("m_{idx:04}"), med);
+                }
+                let rkey = format!("m_{:04}", (c * 13) % k);
+                black_box(fork.medications.get(&rkey));
+                retained.push(fork);
+            }
+            let wall_ns = t0.elapsed().as_nanos() as u64;
+            let hd = (live_heap() - h0).max(0) as u64;
+            let total_kept = retained.len();
+            drop(retained);
+            BenchRecord {
+                case: case_id.to_string(),
+                workload: "multithread_branch_scaling".into(),
+                profile: cfg.label.clone(),
+                is_protoarc: false,
+                outcome: if total_kept == total_branches {
+                    "ok".into()
+                } else {
+                    "err".into()
+                },
+                comportance_ok: total_kept == total_branches,
+                protoarc_version: env!("CARGO_PKG_VERSION"),
+                metrics: BenchMetrics {
+                    op_ns: wall_ns / (total_branches as u64),
+                    bytes_written: 0,
+                    live_heap_bytes: hd,
+                    peak_rss_bytes: peak_rss_bytes(),
+                    blocks_written: None,
+                    store_lookups: None,
+                    l3_bytes_read: None,
+                },
+            }
+        }
         Profile::VersionedCow => {
             let parent = EhrPatientRecordPersistent::from_flat(&parent_flat);
+            drop(parent_flat);
             let h0 = live_heap();
             let mut wall_ns = 0u64;
             let start_bar = std::sync::Barrier::new(threads + 1);
@@ -3471,6 +3526,154 @@ pub fn run_creativetrace_adversarial_lifecycle(
             blocks_written: Some(stable_linked as u64),
             store_lookups: Some(diag_leaked_linked as u64),
             l3_bytes_read: None,
+        },
+    }
+}
+
+/// Realistic multi-GiB Cold `MmapSealedStore`-backed Multimmit speculative fork benchmark.
+///
+/// Streams `shards * accounts_per_shard * payload_bytes` (e.g., `160 * 1,024 * 64 KiB = 10.0 GiB`)
+/// of unique PRNG account state into OS-enforced read-only `MmapSealedStore` slabs on NVMe,
+/// drops all hot shard trees so only `NodeRef::Cold(TreeHash)` remains at the root, then forks
+/// `chains` simultaneous Multimmit candidate chains (`edits_per_block` cross-shard account writes
+/// each) via on-demand `hydrate_path_with` + `fork` + `PARC3 v2` Merkle root computation.
+pub fn run_multimmit_cold_mmap(
+    case_id: &str,
+    params: &serde_json::Value,
+    cfg: &RunConfig,
+) -> BenchRecord {
+    let shards = params["shards"].as_u64().unwrap_or(160) as usize;
+    let accounts_per_shard = params["accounts_per_shard"].as_u64().unwrap_or(1_024) as usize;
+    let payload_bytes = params["payload_bytes"].as_u64().unwrap_or(65_536) as usize;
+    let chains = params["chains"].as_u64().unwrap_or(64) as usize;
+    let edits_per_block = params["edits_per_block"].as_u64().unwrap_or(8) as usize;
+    let l2_cache_mib = params["l2_cache_mib"].as_u64().unwrap_or(128) as usize;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "protoarc-multimmit-mmap-{}-{}",
+        case_id,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(tmp_dir.clone());
+
+    let sealed = MmapSealedStore::open_with(
+        &tmp_dir,
+        MmapSealedOptions {
+            small_slab_capacity: 256 * 1024 * 1024,
+            backing: SlabBacking::File,
+        },
+    )
+    .expect("open MmapSealedStore");
+
+    let mut root_shards = std::collections::BTreeMap::new();
+    let mut buf = vec![0u8; payload_bytes];
+    for s in 0..shards {
+        let mut acct_map = std::collections::BTreeMap::new();
+        for a in 0..accounts_per_shard {
+            let global_id = (s * accounts_per_shard + a) as u64;
+            fill_prng_bytes("protoarc:multimmit:10gib", global_id, 0, &mut buf);
+            acct_map.insert(MapKey::String(format!("a_{a:04}")), FieldValue::bytes(&buf));
+        }
+        let mut shard_fields = std::collections::BTreeMap::new();
+        shard_fields.insert(1u32, FieldValue::map(acct_map));
+        let shard_arc = ProtoArc::new(RedactionMode::None, shard_fields, vec![])
+            .with_map_scheme(protoarc_tree::MapScheme::Radix16V1 { threshold: 16 })
+            .expect("radix16 shard");
+        let shard_hash = shard_arc.dehydrate(&sealed).expect("dehydrate shard");
+        root_shards.insert(
+            MapKey::String(format!("s_{s:03}")),
+            FieldValue::Message(NodeRef::cold(shard_hash)),
+        );
+    }
+
+    let mut root_fields = std::collections::BTreeMap::new();
+    root_fields.insert(1u32, FieldValue::map(root_shards));
+    let root_arc = ProtoArc::new(RedactionMode::None, root_fields, vec![])
+        .with_map_scheme(protoarc_tree::MapScheme::Radix16V1 { threshold: 16 })
+        .expect("radix16 root");
+    let root_hash = root_arc.dehydrate(&sealed).expect("dehydrate root");
+    drop(root_arc);
+
+    // Count exact bytes hydrated during Multimmit candidate forking via CountingBlockStore + L2.
+    let counting = Arc::new(CountingBlockStore::new(sealed));
+    let l2 = CachedBlockStore::new(Arc::clone(&counting), l2_cache_mib * 1024 * 1024);
+    let v2_opts = DecodeOptions::trusted()
+        .with_map_scheme(protoarc_tree::MapScheme::Radix16V1 { threshold: 16 });
+    let cold_root = ProtoArc::from_cold_with(root_hash, &l2, &v2_opts, RedactionMode::None)
+        .expect("from_cold root");
+
+    let h0 = live_heap();
+    let c0 = counting.counters();
+    let t0 = Instant::now();
+    let mut retained: Vec<ProtoArc> = Vec::with_capacity(chains);
+    let mut last_root = root_hash;
+    for c in 0..chains {
+        let mut fork = cold_root.clone();
+        for e in 0..edits_per_block {
+            let step = c * edits_per_block + e;
+            let s_idx = (step.wrapping_mul(2654435761) >> 8) % shards;
+            let a_idx = (step.wrapping_mul(2246822519) >> 8) % accounts_per_shard;
+            let shard_path = FieldPath::new(vec![PathStep::key(
+                1,
+                MapKey::String(format!("s_{s_idx:03}")),
+            )]);
+            fork = fork
+                .hydrate_path_with(&shard_path, &l2, &v2_opts)
+                .expect("hydrate shard from MmapSealedStore");
+            let acct_path = FieldPath::new(vec![
+                PathStep::key(1, MapKey::String(format!("s_{s_idx:03}"))),
+                PathStep::key(1, MapKey::String(format!("a_{a_idx:04}"))),
+            ]);
+            let edit_payload = format!("multimmit-chain-{c}-edit-{e}").into_bytes();
+            fork = fork
+                .fork(&FieldDiff::new(vec![FieldEdit::set(
+                    acct_path,
+                    FieldValue::bytes(&edit_payload),
+                )]))
+                .expect("apply fork edit");
+        }
+        last_root = fork.tree_hash();
+        black_box(last_root);
+        retained.push(fork);
+    }
+    let wall_ns = t0.elapsed().as_nanos() as u64;
+    let hd = (live_heap() - h0).max(0) as u64;
+    let c1 = counting.counters();
+    let l3_reads = c1.bytes_read.saturating_sub(c0.bytes_read);
+    let lookups = c1.gets.saturating_sub(c0.gets);
+    let total_kept = retained.len();
+    let root_changed = last_root != root_hash;
+    drop(retained);
+    drop(cold_root);
+    drop(l2);
+    let reclaimed_delta = (live_heap() - h0).max(0) as u64;
+    let reclaim_ok = reclaimed_delta <= 65_536;
+    let ok = total_kept == chains && root_changed && reclaim_ok;
+
+    BenchRecord {
+        case: case_id.to_string(),
+        workload: "multimmit_cold_mmap".into(),
+        profile: cfg.label.clone(),
+        is_protoarc: true,
+        outcome: if ok { "ok".into() } else { "err".into() },
+        comportance_ok: ok,
+        protoarc_version: env!("CARGO_PKG_VERSION"),
+        metrics: BenchMetrics {
+            op_ns: wall_ns / (chains as u64),
+            bytes_written: reclaimed_delta,
+            live_heap_bytes: hd,
+            peak_rss_bytes: peak_rss_bytes(),
+            blocks_written: None,
+            store_lookups: Some(lookups),
+            l3_bytes_read: Some(l3_reads),
         },
     }
 }

@@ -445,6 +445,25 @@ impl ProtoNode {
         Self::new_with_kind(NodeKind::Message, mode, fields, unknown)
     }
 
+    /// Construct a message `ProtoNode` of redaction `mode` whose direct `fields` already obey
+    /// `map_scheme` (avoiding a second rewrite pass over pre-promoted `MerkleMap` entries).
+    pub fn new_with_map_scheme(
+        mode: RedactionMode,
+        map_scheme: protoarc_rule::MapScheme,
+        fields: BTreeMap<u32, FieldValue>,
+        unknown: Vec<UnknownField>,
+    ) -> Self {
+        Self {
+            kind: NodeKind::Message,
+            mode,
+            chunk_config: provisional_chunk_config(),
+            map_scheme,
+            fields,
+            unknown,
+            cache: NodeHashCache::default(),
+        }
+    }
+
     /// Construct a `ProtoNode` with an explicit [`NodeKind`], redaction mode and
     /// [`ChunkTreeConfig`].
     pub fn with_chunk_config(
