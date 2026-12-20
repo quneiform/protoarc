@@ -2106,6 +2106,9 @@ fn run_case(spec: &CaseSpec, cfg: &RunConfig) -> BenchRecord {
         "multithread_branch_scaling" => {
             r5_benches::run_multithread_branch_scaling(&spec.id, &spec.parameters, cfg)
         }
+        "multimmit_cold_mmap" => {
+            r5_benches::run_multimmit_cold_mmap(&spec.id, &spec.parameters, cfg)
+        }
         "cohort_sdc_aggregation" => {
             r5_benches::run_cohort_sdc_aggregation(&spec.id, &spec.parameters, cfg)
         }

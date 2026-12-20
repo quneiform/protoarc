@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "matched_1gib_p64_kv_overlay",
+      "profiles": ["versioned_cow"],
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "branch_100mib",
+        "arm": "kv_patch_overlay",
+        "k": 131072,
+        "value_pad_bytes": 8192,
+        "chains": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "matched_1gib_p64_opaque_kv",
+      "profiles": ["witnessable_eager"],
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "branch_100mib",
+        "arm": "opaque_merkle_kv",
+        "k": 131072,
+        "value_pad_bytes": 8192,
+        "chains": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "matched_1gib_p64_protoarc",
+      "profiles": ["versioned_cow", "committed_epoch", "witnessable_eager"],
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "branch_100mib",
+        "k": 131072,
+        "value_pad_bytes": 8192,
+        "chains": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "matched_1gib_partial_16kib_opaque_kv",
+      "profiles": ["witnessable_eager"],
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "partial_scalar_edit_16kib_blob",
+        "arm": "opaque_merkle_kv",
+        "k": 65536,
+        "value_pad_bytes": 16384,
+        "chains": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "matched_1gib_partial_16kib_protoarc",
+      "profiles": ["witnessable_eager"],
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "partial_scalar_edit_16kib_blob",
+        "k": 65536,
+        "value_pad_bytes": 16384,
+        "chains": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "matched_1gib_cuts_c256_kv_overlay",
+      "profiles": ["versioned_cow"],
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "cuts_c256_historical_reads",
+        "arm": "kv_patch_overlay",
+        "k": 131072,
+        "value_pad_bytes": 8192,
+        "cuts": 256,
+        "queries": 4096
+      }
+    },
+    {
+      "id": "matched_1gib_cuts_c256_protoarc",
+      "profiles": ["versioned_cow"],
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "cuts_c256_historical_reads",
+        "k": 131072,
+        "value_pad_bytes": 8192,
+        "cuts": 256,
+        "queries": 4096
+      }
+    },
+    {
+      "id": "matched_4gib_p64_kv_overlay",
+      "profiles": ["versioned_cow"],
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "branch_100mib",
+        "arm": "kv_patch_overlay",
+        "k": 524288,
+        "value_pad_bytes": 8192,
+        "chains": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "matched_4gib_p64_opaque_kv",
+      "profiles": ["witnessable_eager"],
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "branch_100mib",
+        "arm": "opaque_merkle_kv",
+        "k": 524288,
+        "value_pad_bytes": 8192,
+        "chains": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "matched_4gib_p64_protoarc",
+      "profiles": ["versioned_cow", "committed_epoch", "witnessable_eager"],
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "branch_100mib",
+        "k": 524288,
+        "value_pad_bytes": 8192,
+        "chains": 64,
+        "edits_per_block": 8
+      }
+    }
+  ]
+}

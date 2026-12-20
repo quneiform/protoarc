@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "multimmit_1gib_p64",
+      "profiles": ["versioned_cow", "witnessable_eager"],
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "k": 131072,
+        "value_pad_bytes": 8192,
+        "chains": 64,
+        "threads": 1,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "multimmit_4gib_p64",
+      "profiles": ["versioned_cow"],
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "k": 524288,
+        "value_pad_bytes": 8192,
+        "chains": 64,
+        "threads": 1,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "multimmit_cold_4gib_p64",
+      "profiles": ["witnessable_eager"],
+      "parameters": {
+        "workload": "multimmit_cold_mmap",
+        "shards": 64,
+        "accounts_per_shard": 1024,
+        "payload_bytes": 65536,
+        "chains": 64,
+        "edits_per_block": 8,
+        "l2_cache_mib": 128
+      }
+    },
+    {
+      "id": "multimmit_cold_10gib_p64",
+      "profiles": ["witnessable_eager"],
+      "parameters": {
+        "workload": "multimmit_cold_mmap",
+        "shards": 160,
+        "accounts_per_shard": 1024,
+        "payload_bytes": 65536,
+        "chains": 64,
+        "edits_per_block": 8,
+        "l2_cache_mib": 128
+      }
+    },
+    {
+      "id": "multimmit_cold_10gib_p1024",
+      "profiles": ["witnessable_eager"],
+      "parameters": {
+        "workload": "multimmit_cold_mmap",
+        "shards": 160,
+        "accounts_per_shard": 1024,
+        "payload_bytes": 65536,
+        "chains": 1024,
+        "edits_per_block": 8,
+        "l2_cache_mib": 128
+      }
+    }
+  ]
+}
