@@ -1,0 +1,144 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "ehrql_k16",
+      "parameters": {
+        "workload": "ehrql_power_scale",
+        "k": 16,
+        "iters": 32,
+        "epoch_size": 16
+      }
+    },
+    {
+      "id": "ehrql_k256",
+      "parameters": {
+        "workload": "ehrql_power_scale",
+        "k": 256,
+        "iters": 32,
+        "epoch_size": 16
+      }
+    },
+    {
+      "id": "ehrql_k4096",
+      "parameters": {
+        "workload": "ehrql_power_scale",
+        "k": 4096,
+        "iters": 32,
+        "epoch_size": 16
+      }
+    },
+    {
+      "id": "abci_multimmit_p16",
+      "parameters": {
+        "workload": "abci_multimmit_chains",
+        "chains": 16,
+        "k": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "abci_multimmit_p256",
+      "parameters": {
+        "workload": "abci_multimmit_chains",
+        "chains": 256,
+        "k": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "abci_multimmit_p1024",
+      "parameters": {
+        "workload": "abci_multimmit_chains",
+        "chains": 1024,
+        "k": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "abci_multimmit_p2048",
+      "parameters": {
+        "workload": "abci_multimmit_chains",
+        "chains": 2048,
+        "k": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "abci_multimmit_p4096",
+      "parameters": {
+        "workload": "abci_multimmit_chains",
+        "chains": 4096,
+        "k": 64,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "abci_state_1mib_p16",
+      "parameters": {
+        "workload": "abci_multimmit_chains",
+        "chains": 16,
+        "k": 1024,
+        "value_pad_bytes": 1024,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "abci_state_10mib_p16",
+      "parameters": {
+        "workload": "abci_multimmit_chains",
+        "chains": 16,
+        "k": 4096,
+        "value_pad_bytes": 2560,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "abci_state_100mib_p16",
+      "parameters": {
+        "workload": "abci_multimmit_chains",
+        "chains": 16,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "abci_state_100mib_p16_sizepreserving",
+      "parameters": {
+        "workload": "abci_multimmit_chains",
+        "chains": 16,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "preserve_value_size": true,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "retained_cuts_c256",
+      "parameters": {
+        "workload": "retained_cuts",
+        "k": 256,
+        "cuts": 256
+      }
+    },
+    {
+      "id": "disclosure_a32",
+      "parameters": {
+        "workload": "multi_audience_disclosure",
+        "k": 256,
+        "audiences": 32
+      }
+    },
+    {
+      "id": "tre_shard_3tier_n16k",
+      "parameters": {
+        "workload": "cache_hierarchy_3tier",
+        "shard_patients": 16384,
+        "ops": 4096,
+        "l1_bytes": 524288,
+        "l2_bytes": 2097152
+      }
+    }
+  ]
+}

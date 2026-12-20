@@ -1,0 +1,442 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "memo_div_boilerplate_100mib_p16",
+      "parameters": {
+        "workload": "memo_content_diversity",
+        "memo_mode": "repeated_padding",
+        "unique_base": true,
+        "chains": 16,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "flat_pfd1",
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "memo_div_shared_prng_100mib_p16",
+      "parameters": {
+        "workload": "memo_content_diversity",
+        "memo_mode": "shared_prng",
+        "unique_base": true,
+        "chains": 16,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "flat_pfd1",
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "memo_div_provider_template_100mib_p16",
+      "parameters": {
+        "workload": "memo_content_diversity",
+        "memo_mode": "provider_template",
+        "unique_base": true,
+        "chains": 16,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "flat_pfd1",
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "memo_div_unique_branch_100mib_p16",
+      "parameters": {
+        "workload": "memo_content_diversity",
+        "memo_mode": "unique_per_branch",
+        "unique_base": true,
+        "chains": 16,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "flat_pfd1",
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "memo_div_unique_edit_100mib_p16",
+      "parameters": {
+        "workload": "memo_content_diversity",
+        "memo_mode": "unique_per_edit",
+        "unique_base": true,
+        "chains": 16,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "plain_buffa",
+        "flat_pfd1",
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "baseline_overlay_100mib_p16",
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "branch_100mib",
+        "arm": "kv_patch_overlay",
+        "chains": 16,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "baseline_opaque_merkle_kv_100mib_p16",
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "branch_100mib",
+        "arm": "opaque_merkle_kv",
+        "chains": 16,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "baseline_partial_edit_opaque_kv_16kib",
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "partial_scalar_edit_16kib_blob",
+        "arm": "opaque_merkle_kv",
+        "chains": 16,
+        "k": 1024,
+        "value_pad_bytes": 16384,
+        "edits_per_block": 8
+      }
+    },
+    {
+      "id": "baseline_partial_edit_protoarc_16kib",
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "partial_scalar_edit_16kib_blob",
+        "arm": "witnessable_eager",
+        "chains": 16,
+        "k": 1024,
+        "value_pad_bytes": 16384,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "baseline_cuts_c256_overlay_reads",
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "cuts_c256_historical_reads",
+        "arm": "kv_patch_overlay",
+        "k": 256,
+        "cuts": 256,
+        "queries": 4096
+      }
+    },
+    {
+      "id": "baseline_cuts_c256_cow_reads",
+      "parameters": {
+        "workload": "competitive_baselines",
+        "baseline_mode": "cuts_c256_historical_reads",
+        "arm": "versioned_cow",
+        "k": 256,
+        "cuts": 256,
+        "queries": 4096
+      },
+      "profiles": [
+        "versioned_cow"
+      ]
+    },
+    {
+      "id": "scale_1mib_p1024",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 1,
+        "chains": 1024,
+        "k": 256,
+        "value_pad_bytes": 4096,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "scale_10mib_p1024",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 1,
+        "chains": 1024,
+        "k": 2048,
+        "value_pad_bytes": 5120,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "scale_100mib_p256",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 1,
+        "chains": 256,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "scale_100mib_p1024",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 1,
+        "chains": 1024,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "scale_100mib_p4096",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 1,
+        "chains": 4096,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "scale_256mib_p1024",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 1,
+        "chains": 1024,
+        "k": 32768,
+        "value_pad_bytes": 8192,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "concurrency_100mib_p1024_t1",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 1,
+        "chains": 1024,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "concurrency_100mib_p1024_t4",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 4,
+        "chains": 1024,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "concurrency_100mib_p1024_t8",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 8,
+        "chains": 1024,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "concurrency_100mib_p1024_t16",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 16,
+        "chains": 1024,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "cohort_sdc_n16k_b16",
+      "parameters": {
+        "workload": "cohort_sdc_aggregation",
+        "patients": 16384,
+        "branches": 16,
+        "updates_per_branch": 64
+      },
+      "profiles": [
+        "plain_buffa",
+        "versioned_cow",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "salting_pa3m_k256_a32",
+      "parameters": {
+        "workload": "epoch_salting_and_tee_da",
+        "submode": "salting_k256",
+        "arm": "deterministic_pa3m",
+        "k": 256,
+        "audiences": 32
+      }
+    },
+    {
+      "id": "salting_epoch_prf_k256_a32",
+      "parameters": {
+        "workload": "epoch_salting_and_tee_da",
+        "submode": "salting_k256",
+        "arm": "epoch_salted_prf",
+        "k": 256,
+        "audiences": 32
+      }
+    },
+    {
+      "id": "tre_encrypted_tee_3tier_n4k",
+      "parameters": {
+        "workload": "epoch_salting_and_tee_da",
+        "submode": "encrypted_tee_3tier",
+        "shard_patients": 4096,
+        "ops": 4096,
+        "l2_bytes": 524288
+      },
+      "profiles": [
+        "plain_buffa",
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "celestia_da_epoch_cut_n1024",
+      "parameters": {
+        "workload": "epoch_salting_and_tee_da",
+        "submode": "celestia_da_epoch_cut",
+        "clients": 1024
+      }
+    },
+    {
+      "id": "prio_snip_full_n16k",
+      "parameters": {
+        "workload": "prio_snip_aggregation",
+        "patients": 16384,
+        "prefilter_cohort": false
+      }
+    },
+    {
+      "id": "prio_snip_context_eligible_n16k",
+      "parameters": {
+        "workload": "prio_snip_aggregation",
+        "patients": 16384,
+        "prefilter_cohort": true
+      }
+    },
+    {
+      "id": "planar_cut_opensafely_n1024",
+      "parameters": {
+        "workload": "cross_domain_planar_cuts",
+        "domain": "opensafely",
+        "records": 1024
+      }
+    },
+    {
+      "id": "planar_cut_creativetrace_n1024",
+      "parameters": {
+        "workload": "cross_domain_planar_cuts",
+        "domain": "creativetrace",
+        "records": 1024
+      }
+    },
+    {
+      "id": "hypothesis_fork_n16k_h10000",
+      "parameters": {
+        "workload": "derived_hypothesis_branching",
+        "patients": 16384,
+        "hypotheses": 10000,
+        "edits_per_hypothesis": 8
+      },
+      "profiles": [
+        "plain_buffa",
+        "versioned_cow"
+      ]
+    },
+    {
+      "id": "creativetrace_adversarial_lifecycle_n256",
+      "parameters": {
+        "workload": "creativetrace_adversarial_lifecycle",
+        "meetings": 256
+      }
+    }
+  ]
+}

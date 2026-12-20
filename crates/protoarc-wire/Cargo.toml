@@ -1,0 +1,31 @@
+[package]
+name = "protoarc-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Descriptor-guided protobuf wire decoding, encoding schemes, and one-pass ProtoArc v2 rooting"
+build = "build.rs"
+
+[features]
+default = []
+mmap = ["protoarc-tree/mmap"]
+
+[dependencies]
+protoarc-rule.workspace = true
+protoarc-tree.workspace = true
+buffa.workspace = true
+buffa-descriptor.workspace = true
+buffa-types.workspace = true
+bytes.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+buffa-build = "0.9.2"
+protoc-bin-vendored = "3.3.0"
+
+[dev-dependencies]
+buffa-descriptor = { version = "0.9.2", features = ["reflect", "views"] }
+sha2 = "0.11"

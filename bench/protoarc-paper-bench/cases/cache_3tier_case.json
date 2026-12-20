@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "tre_shard_3tier_n16k",
+      "parameters": {
+        "workload": "cache_hierarchy_3tier",
+        "shard_patients": 16384,
+        "ops": 4096,
+        "l1_bytes": 524288,
+        "l2_bytes": 2097152
+      }
+    }
+  ]
+}

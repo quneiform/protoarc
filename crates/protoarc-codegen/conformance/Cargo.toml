@@ -1,0 +1,26 @@
+[package]
+name = "protoarc-codegen-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Differential conformance suite verifying ProtoArc[compiled, flat] against generic ProtoArc across all Protobuf field types, presence modes, oneofs, maps, repeated fields, and unknown fields"
+publish = false
+build = "build.rs"
+
+[dependencies]
+buffa.workspace = true
+buffa-descriptor.workspace = true
+bytes.workspace = true
+protoarc-tree.workspace = true
+protoarc-wire.workspace = true
+
+[dev-dependencies]
+protoarc-rule.workspace = true
+sha2.workspace = true
+
+[build-dependencies]
+buffa-build = "0.9.2"
+protoarc-codegen = { path = ".." }
+protoc-bin-vendored = "3.3.0"

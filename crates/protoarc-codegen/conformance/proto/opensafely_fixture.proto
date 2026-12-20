@@ -1,0 +1,76 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+edition = "2023";
+package protoarc.opensafely;
+
+import "protoarc/path.proto";
+
+option features.field_presence = IMPLICIT;
+
+// ── Domain A: Longitudinal Clinical Cohort (`EhrPatientRecord`) ──────────────
+
+message PatientHeader {
+  string mrn = 1 [(protoarc.sieve) = { use_classes: ["identity"], require_epoch_salt: true }];
+  int64 version = 2 [(protoarc.sieve) = { use_classes: ["context", "audit"] }];
+  int32 age_band = 3 [(protoarc.sieve) = { use_classes: ["context", "audit"] }];
+  int32 region_id = 4 [(protoarc.sieve) = { use_classes: ["context", "audit"] }];
+  bytes public_blob = 5 [(protoarc.sieve) = { use_classes: ["context", "audit"] }];
+}
+
+message MedicationLine {
+  string dmd_code = 1 [(protoarc.sieve) = { use_classes: ["journal", "audit"] }];
+  int64 amount_cents = 2 [(protoarc.sieve) = { use_classes: ["journal", "audit"] }];
+  bytes memo = 3 [(protoarc.sieve) = { use_classes: ["restricted"], require_epoch_salt: true }];
+  string issued_on = 4 [(protoarc.sieve) = { use_classes: ["journal", "audit"] }];
+}
+
+message ClinicalEvent {
+  string snomed_code = 1 [(protoarc.sieve) = { use_classes: ["journal", "audit"] }];
+  int64 value_scaled = 2 [(protoarc.sieve) = { use_classes: ["journal", "audit"] }];
+  bytes body = 3 [(protoarc.sieve) = { use_classes: ["restricted"], require_epoch_salt: true }];
+}
+
+message ConfidentialSection {
+  string canary = 1 [(protoarc.sieve) = { use_classes: ["identity", "restricted"], require_epoch_salt: true }];
+  bytes notes = 2 [(protoarc.sieve) = { use_classes: ["restricted"], require_epoch_salt: true }];
+}
+
+message EhrPatientRecord {
+  PatientHeader patient = 1;
+  map<string, MedicationLine> medications = 2;
+  map<string, ClinicalEvent> clinical_events = 3;
+  ConfidentialSection confidential = 4;
+}
+
+// ── Domain B: Collaborative Attribution Ledger (`CreativeTraceRecord`) ───────
+// Uses the exact same four extensible descriptor planes (`identity`, `context`,
+// `journal`, `restricted`) to test planar sufficiency and secondary linkage.
+
+message ParticipantIdentity {
+  string speaker_name = 1 [(protoarc.sieve) = { use_classes: ["identity"], require_epoch_salt: true }];
+  string org_affiliation = 2 [(protoarc.sieve) = { use_classes: ["identity"], require_epoch_salt: true }];
+}
+
+message SessionContext {
+  string meeting_id = 1 [(protoarc.sieve) = { use_classes: ["context", "audit"] }];
+  string role = 2 [(protoarc.sieve) = { use_classes: ["context", "audit"] }];
+  string project = 3 [(protoarc.sieve) = { use_classes: ["context", "audit"] }];
+  int32 phase = 4 [(protoarc.sieve) = { use_classes: ["context", "audit"] }];
+}
+
+message DeliberationTurn {
+  int32 turn_number = 1 [(protoarc.sieve) = { use_classes: ["journal", "audit"] }];
+  string concept_tag = 2 [(protoarc.sieve) = { use_classes: ["journal", "audit"] }];
+  bool introduced_idea = 3 [(protoarc.sieve) = { use_classes: ["journal", "audit"] }];
+  bytes private_draft = 4 [(protoarc.sieve) = { use_classes: ["restricted"], require_epoch_salt: true }];
+  string utterance = 5 [(protoarc.sieve) = { use_classes: ["journal", "audit"] }];
+  string speaker_role = 6 [(protoarc.sieve) = { use_classes: ["journal", "audit"] }];
+}
+
+message CreativeTraceRecord {
+  ParticipantIdentity identity = 1;
+  SessionContext context = 2;
+  map<string, DeliberationTurn> turns = 3;
+  bytes unpublished_deliberation = 4 [(protoarc.sieve) = { use_classes: ["restricted"], require_epoch_salt: true }];
+}

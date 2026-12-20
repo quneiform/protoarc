@@ -1,0 +1,12 @@
+[package]
+name = "protoarc-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic in-process simulator and guard-drop canary harness for protoarc"
+
+[dependencies]
+protoarc-rule = { path = "../protoarc-rule", features = ["alloc", "sim-canaries"] }
+protoarc-tree.workspace = true

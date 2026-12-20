@@ -1,0 +1,22 @@
+[package]
+name = "protoarc-codegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Descriptor-driven ProtoArc v0.4 compiler emitting specialized Flat, Persistent, and Committed Protobuf implementations over Buffa types"
+
+[dependencies]
+buffa.workspace = true
+buffa-descriptor.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+buffa-build = "0.9.2"
+buffa-types.workspace = true
+bytes.workspace = true
+protoarc-rule.workspace = true
+protoarc-tree.workspace = true
+protoarc-wire.workspace = true
+protoc-bin-vendored = "3.3.0"

@@ -1,0 +1,25 @@
+[package]
+name = "protoarc-tree"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Immutable copy-on-write protobuf trees, BlockStore, MerkleCollection, MerkleMap, and mmap slabs"
+
+[features]
+default = []
+mmap = ["dep:memmap2"]
+mmap-sealed = ["mmap", "dep:libc"]
+
+[dependencies]
+blake3.workspace = true
+protoarc-rule.workspace = true
+bytes.workspace = true
+memmap2 = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sha2 = { version = "0.11" }
