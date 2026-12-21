@@ -1,0 +1,163 @@
+[module]
+name = "protoarc"
+version = "0.4.3"
+description = "Verifiable, structurally shared, copy-on-write Protocol Buffer trees"
+
+[requires]
+"qn.build.cargo" = "^0.3"
+
+[build.protoarc-rule]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-rule/SPEC.md", "crates/protoarc-rule/src/**/*", "crates/protoarc-rule/tests/**/*"]
+
+[build.protoarc-rule.manifest]
+directory = "crates/protoarc-rule"
+lib = { path = "src/lib.rs" }
+package = { description = "no_std structural tree-hash rules, proof/witness verification, and spec vectors for protoarc", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-rule", rust-version = "1.88" }
+
+[build.protoarc-rule.manifest.dependencies]
+blake3 = { default-features = false, version = "1.8" }
+sha2 = { default-features = false, version = "0.11" }
+
+[build.protoarc-rule.manifest.features]
+alloc = []
+default = ["alloc"]
+sim-canaries = []
+
+[build.protoarc-tree]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-tree/src/**/*", "crates/protoarc-tree/tests/**/*"]
+requires = ["protoarc-rule"]
+
+[build.protoarc-tree.manifest]
+directory = "crates/protoarc-tree"
+lib = { path = "src/lib.rs" }
+package = { description = "Immutable copy-on-write protobuf trees, BlockStore, MerkleCollection, MerkleMap, and mmap slabs", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-tree", rust-version = "1.88" }
+
+[build.protoarc-tree.manifest.dependencies]
+blake3 = { default-features = false, version = "1.8" }
+bytes = { version = "1" }
+libc = { optional = true, version = "0.2" }
+memmap2 = { optional = true, version = "0.9" }
+protoarc-rule = { unit = "protoarc-rule" }
+sha2 = { default-features = false, version = "0.11" }
+thiserror = { version = "2" }
+
+[build.protoarc-tree.manifest.dev-dependencies]
+sha2 = { version = "0.11" }
+
+[build.protoarc-tree.manifest.features]
+default = []
+mmap = ["dep:memmap2"]
+mmap-sealed = ["mmap", "dep:libc"]
+
+[build.protoarc-wire]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-wire/build.rs", "crates/protoarc-wire/src/**/*", "crates/protoarc-wire/tests/**/*", "proto/**/*"]
+requires = ["protoarc-rule", "protoarc-tree"]
+
+[build.protoarc-wire.manifest]
+directory = "crates/protoarc-wire"
+lib = { path = "src/lib.rs" }
+package = { build = "build.rs", description = "Descriptor-guided protobuf wire decoding, encoding schemes, and one-pass ProtoArc v2 rooting", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-wire", rust-version = "1.88" }
+
+[build.protoarc-wire.manifest.dependencies]
+buffa = { default-features = false, version = "0.9.2" }
+buffa-descriptor = { features = ["reflect"], version = "0.9.2" }
+buffa-types = { version = "0.9.2" }
+bytes = { version = "1" }
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-tree = { unit = "protoarc-tree" }
+sha2 = { default-features = false, version = "0.11" }
+thiserror = { version = "2" }
+
+[build.protoarc-wire.manifest.dev-dependencies]
+buffa-descriptor = { features = ["reflect", "views"], version = "0.9.2" }
+sha2 = { version = "0.11" }
+
+[build.protoarc-wire.manifest.build-dependencies]
+buffa-build = { version = "0.9.2" }
+protoc-bin-vendored = { version = "3.3.0" }
+
+[build.protoarc-wire.manifest.features]
+default = []
+mmap = ["protoarc-tree/mmap"]
+
+[build.protoarc-codegen]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-codegen/src/**/*", "crates/protoarc-codegen/tests/**/*"]
+requires = ["protoarc-rule", "protoarc-tree", "protoarc-wire"]
+
+[build.protoarc-codegen.manifest]
+directory = "crates/protoarc-codegen"
+lib = { path = "src/lib.rs" }
+package = { description = "Descriptor-driven ProtoArc v0.4 compiler emitting specialized Flat, Persistent, and Committed Protobuf implementations over Buffa types", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-codegen", rust-version = "1.88" }
+
+[build.protoarc-codegen.manifest.dependencies]
+buffa = { default-features = false, version = "0.9.2" }
+buffa-descriptor = { features = ["reflect"], version = "0.9.2" }
+thiserror = { version = "2" }
+
+[build.protoarc-codegen.manifest.dev-dependencies]
+buffa-build = { version = "0.9.2" }
+buffa-types = { version = "0.9.2" }
+bytes = { version = "1" }
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-tree = { unit = "protoarc-tree" }
+protoarc-wire = { unit = "protoarc-wire" }
+protoc-bin-vendored = { version = "3.3.0" }
+
+[build.protoarc]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["src/**/*", "tests/**/*"]
+requires = ["protoarc-rule", "protoarc-tree", "protoarc-wire"]
+
+[build.protoarc.manifest]
+directory = "."
+lib = { path = "src/lib.rs" }
+package = { description = "Verifiable, structurally shared, copy-on-write Protocol Buffer trees", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc", rust-version = "1.88" }
+
+[build.protoarc.manifest.dependencies]
+bytes = { version = "1" }
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-tree = { unit = "protoarc-tree" }
+protoarc-wire = { unit = "protoarc-wire" }
+
+[build.protoarc.manifest.dev-dependencies]
+buffa = { default-features = false, version = "0.9.2" }
+buffa-descriptor = { features = ["reflect", "views"], version = "0.9.2" }
+sha2 = { version = "0.11" }
+
+[build.protoarc.manifest.features]
+default = []
+mmap = ["protoarc-tree/mmap", "protoarc-wire/mmap"]
+
+[test.suites.tree-mmap-sealed]
+unit = "protoarc-tree"
+features = ["mmap-sealed"]
+description = "protoarc-tree with MmapSealedStore (mmap-sealed)"
+
+[check.suites.tree-mmap-sealed]
+unit = "protoarc-tree"
+features = ["mmap-sealed"]
+description = "protoarc-tree with MmapSealedStore (mmap-sealed)"
+
+[test.suites.protoarc-mmap]
+unit = "protoarc"
+features = ["mmap"]
+description = "protoarc root tests with the mmap feature (tests/mmap_slab.rs)"
+
+[check.suites.protoarc-mmap]
+unit = "protoarc"
+features = ["mmap"]
+description = "protoarc root tests with the mmap feature (tests/mmap_slab.rs)"
