@@ -93,7 +93,7 @@ mmap = ["protoarc-tree/mmap"]
 provider = "qn.build.cargo"
 schema = 2
 toolchain = "rust"
-inputs = ["crates/protoarc-codegen/src/**/*", "crates/protoarc-codegen/tests/**/*"]
+inputs = ["crates/protoarc-codegen/src/**/*"]
 requires = ["protoarc-rule", "protoarc-tree", "protoarc-wire"]
 
 [build.protoarc-codegen.manifest]
