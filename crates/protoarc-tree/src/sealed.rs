@@ -53,6 +53,13 @@ const IDX_VERSION_V2: u32 = 2;
 const IDX_V1_HEADER_LEN: usize = 24;
 const IDX_V2_HEADER_LEN: usize = 32;
 const IDX_ENTRY_LEN: usize = 56;
+const GLOBAL_IDX_MAGIC: &[u8; 4] = b"PASG";
+const GLOBAL_IDX_VERSION_V1: u32 = 1;
+const GLOBAL_IDX_HEADER_LEN: usize = 40;
+const GLOBAL_PREFIX_SLOTS: usize = 65_537;
+const GLOBAL_PREFIX_BYTES: usize = GLOBAL_PREFIX_SLOTS * 8;
+const GLOBAL_ENTRIES_OFFSET: usize = GLOBAL_IDX_HEADER_LEN + GLOBAL_PREFIX_BYTES;
+const GLOBAL_ENTRY_LEN: usize = 64;
 const WAL_MAGIC: &[u8; 4] = b"PAWL";
 const WAL_RECORD_HEADER_LEN: usize = 4 + 1 + 32 + 4; // magic + alg + hash + u32 len
 const DEFAULT_SMALL_SLAB_CAPACITY: usize = 1 << 20;
@@ -264,9 +271,136 @@ impl MmappedV2Slab {
         }
         None
     }
+    fn contains_key(&self, hash: &TreeHash) -> bool {
+        if self.count == 0 || !self.bloom_may_contain(hash) {
+            return false;
+        }
+        let mut target_key = [0u8; 33];
+        target_key[0] = hash.algorithm_id().as_u8();
+        target_key[1..33].copy_from_slice(hash.as_bytes());
+        let entries = &self.idx_map[IDX_V2_HEADER_LEN..self.bloom_offset];
+        let mut lo = 0usize;
+        let mut hi = self.count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = mid * IDX_ENTRY_LEN;
+            match entries[at..at + 33].cmp(&target_key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+}
+
+/// A single `PROT_READ`-mmapped global index (`PASG` v1) covering all slabs with
+/// `slab_id <= max_slab_id`, providing `O(1)` Bloom negative rejection and 16-bit
+/// hash-prefix bucketed binary search (~8 comparisons at 22M chunks).
+struct MmappedGlobalIndex {
+    max_slab_id: u64,
+    count: usize,
+    idx_map: Mmap,
+    bloom_offset: usize,
+    bloom_mask: usize,
+}
+
+impl MmappedGlobalIndex {
+    #[inline]
+    fn bloom_may_contain(&self, hash: &TreeHash) -> bool {
+        let (h1, h2) = bloom_hashes(hash);
+        let bloom = &self.idx_map[self.bloom_offset..];
+        for i in 0..7u64 {
+            let bit = (h1.wrapping_add(i.wrapping_mul(h2)) as usize) & self.bloom_mask;
+            if (bloom[bit >> 3] & (1u8 << (bit & 7))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn bucket_range(&self, hash: &TreeHash) -> (usize, usize) {
+        let b = hash.as_bytes();
+        let bucket = u16::from_be_bytes([b[0], b[1]]) as usize;
+        let p_off = GLOBAL_IDX_HEADER_LEN + bucket * 8;
+        let lo = u64::from_le_bytes(
+            self.idx_map[p_off..p_off + 8]
+                .try_into()
+                .expect("8 bytes"),
+        ) as usize;
+        let hi = u64::from_le_bytes(
+            self.idx_map[p_off + 8..p_off + 16]
+                .try_into()
+                .expect("8 bytes"),
+        ) as usize;
+        (lo, hi)
+    }
+
+    fn find_entry(&self, hash: &TreeHash) -> Option<(u64, usize, usize)> {
+        if self.count == 0 || !self.bloom_may_contain(hash) {
+            return None;
+        }
+        let target_bytes = hash.as_bytes();
+        let target_alg = hash.algorithm_id().as_u8();
+        let (mut lo, mut hi) = self.bucket_range(hash);
+        let entries = &self.idx_map[GLOBAL_ENTRIES_OFFSET..self.bloom_offset];
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = mid * GLOBAL_ENTRY_LEN;
+            match entries[at..at + 32]
+                .cmp(target_bytes)
+                .then_with(|| entries[at + 32].cmp(&target_alg))
+            {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let slab_id = u64::from_le_bytes(
+                        entries[at + 40..at + 48].try_into().expect("8 bytes"),
+                    );
+                    let offset = u64::from_le_bytes(
+                        entries[at + 48..at + 56].try_into().expect("8 bytes"),
+                    ) as usize;
+                    let len = u64::from_le_bytes(
+                        entries[at + 56..at + 64].try_into().expect("8 bytes"),
+                    ) as usize;
+                    return Some((slab_id, offset, len));
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn contains_key(&self, hash: &TreeHash) -> bool {
+        self.find_entry(hash).is_some()
+    }
+
+    fn lookup(
+        &self,
+        hash: &TreeHash,
+        slabs_by_id: &HashMap<u64, (Arc<SlabPin>, usize)>,
+    ) -> Option<Located> {
+        let (slab_id, offset, len) = self.find_entry(hash)?;
+        let (slab, data_len) = slabs_by_id.get(&slab_id)?;
+        if offset.checked_add(len).is_none_or(|end| end > *data_len) {
+            return None;
+        }
+        Some(Located {
+            slab: Arc::clone(slab),
+            slab_id,
+            leaf: LeafRef {
+                offset,
+                len,
+                tree_hash: *hash,
+            },
+        })
+    }
 }
 
 struct SealedIndex {
+    slabs_by_id: HashMap<u64, (Arc<SlabPin>, usize)>,
+    global: Option<MmappedGlobalIndex>,
     v2_slabs: Vec<MmappedV2Slab>,
     legacy_v1: HashMap<TreeHash, Located>,
     total_entries: usize,
@@ -275,6 +409,8 @@ struct SealedIndex {
 impl SealedIndex {
     fn new() -> Self {
         Self {
+            slabs_by_id: HashMap::new(),
+            global: None,
             v2_slabs: Vec::new(),
             legacy_v1: HashMap::new(),
             total_entries: 0,
@@ -287,11 +423,16 @@ impl SealedIndex {
     }
 
     fn get(&self, hash: &TreeHash) -> Option<Located> {
-        // Search newest-to-oldest so hot recently-sealed slabs hit first.
+        // Search newest-to-oldest delta slabs first, then O(1) global index.
         for slab in self.v2_slabs.iter().rev() {
             if let Some(found) = slab.lookup(hash) {
                 return Some(found);
             }
+        }
+        if let Some(global) = &self.global
+            && let Some(found) = global.lookup(hash, &self.slabs_by_id)
+        {
+            return Some(found);
         }
         if !self.legacy_v1.is_empty() {
             return self.legacy_v1.get(hash).cloned();
@@ -301,10 +442,22 @@ impl SealedIndex {
 
     #[inline]
     fn contains_key(&self, hash: &TreeHash) -> bool {
-        self.get(hash).is_some()
+        for slab in self.v2_slabs.iter().rev() {
+            if slab.contains_key(hash) {
+                return true;
+            }
+        }
+        if let Some(global) = &self.global
+            && global.contains_key(hash)
+        {
+            return true;
+        }
+        !self.legacy_v1.is_empty() && self.legacy_v1.contains_key(hash)
     }
 
     fn push_v2_slab(&mut self, slab: MmappedV2Slab) {
+        self.slabs_by_id
+            .insert(slab.slab_id, (Arc::clone(&slab.slab), slab.data_len));
         self.total_entries = self.total_entries.saturating_add(slab.count);
         self.v2_slabs.push(slab);
     }
@@ -378,6 +531,7 @@ impl Writer {
 pub struct MmapSealedStore {
     slabs: PathBuf,
     wal_path: PathBuf,
+    global_idx_path: PathBuf,
     page_size: usize,
     small_capacity: usize,
     backing: SlabBacking,
@@ -452,12 +606,14 @@ impl MmapSealedStore {
             drop(memfd_read_only(&memfd()?)?);
         }
 
-        let (index, next_id) = load(&slabs)?;
+        let global_idx_path = dir.join("global.idx");
+        let (index, next_id) = load(&slabs, &global_idx_path)?;
         let wal_path = dir.join("active.wal");
 
         let store = Self {
             slabs,
             wal_path: wal_path.clone(),
+            global_idx_path,
             page_size,
             small_capacity,
             backing: options.backing,
@@ -669,6 +825,59 @@ impl MmapSealedStore {
             }
             None => Ok(()),
         }
+    }
+
+    /// Compact all sealed `PASI` v2 per-slab `.idx` files into a single `PROT_READ`-mmapped
+    /// `<dir>/global.idx` (`PASG` v1) with a 16-bit hash-prefix offset table and a single global
+    /// 10-bit/key Bloom filter.
+    ///
+    /// After compaction, both `contains_key` and `get` are `O(1)` across all compacted slabs
+    /// (1 Bloom check + 1 bucketed binary search) regardless of how many slabs exist on disk,
+    /// and cold reopen maps `global.idx` directly without opening covered per-slab `.idx` files.
+    pub fn compact_index(&self) -> Result<(), SealedStoreError> {
+        let _w = self.writer.lock().map_err(|_| SealedStoreError::Poisoned)?;
+        let (entries, max_slab_id) = {
+            let idx = self.index_read()?;
+            if idx.v2_slabs.is_empty() {
+                return Ok(());
+            }
+            let total_est = idx.total_entries.saturating_sub(idx.legacy_v1.len());
+            let mut entries: Vec<([u8; 32], u8, u64, u64, u64)> = Vec::with_capacity(total_est);
+            let mut max_slab_id = idx.global.as_ref().map_or(0u64, |g| g.max_slab_id);
+
+            if let Some(g) = &idx.global {
+                let raw = &g.idx_map[GLOBAL_ENTRIES_OFFSET..g.bloom_offset];
+                for i in 0..g.count {
+                    let at = i * GLOBAL_ENTRY_LEN;
+                    let hash: [u8; 32] = raw[at..at + 32].try_into().expect("32 bytes");
+                    let alg = raw[at + 32];
+                    let slab_id = u64::from_le_bytes(raw[at + 40..at + 48].try_into().expect("8"));
+                    let offset = u64::from_le_bytes(raw[at + 48..at + 56].try_into().expect("8"));
+                    let len = u64::from_le_bytes(raw[at + 56..at + 64].try_into().expect("8"));
+                    entries.push((hash, alg, slab_id, offset, len));
+                }
+            }
+            for slab in &idx.v2_slabs {
+                max_slab_id = max_slab_id.max(slab.slab_id);
+                let raw = &slab.idx_map[IDX_V2_HEADER_LEN..slab.bloom_offset];
+                for i in 0..slab.count {
+                    let at = i * IDX_ENTRY_LEN;
+                    let alg = raw[at];
+                    let hash: [u8; 32] = raw[at + 1..at + 33].try_into().expect("32 bytes");
+                    let offset = u64::from_le_bytes(raw[at + 40..at + 48].try_into().expect("8"));
+                    let len = u64::from_le_bytes(raw[at + 48..at + 56].try_into().expect("8"));
+                    entries.push((hash, alg, slab.slab_id, offset, len));
+                }
+            }
+            (entries, max_slab_id)
+        };
+
+        let new_global = write_and_map_global_index(&self.global_idx_path, max_slab_id, entries)?;
+        let mut idx = self.index.write().map_err(|_| SealedStoreError::Poisoned)?;
+        idx.total_entries = new_global.count.saturating_add(idx.legacy_v1.len());
+        idx.global = Some(new_global);
+        idx.v2_slabs.clear();
+        Ok(())
     }
 
     /// Borrow the sealed chunk stored under `hash` without copying it.
@@ -1027,8 +1236,141 @@ fn parse_name(name: &str) -> Option<SlabFile> {
     u64::from_str_radix(stem, 16).ok().map(kind)
 }
 
-/// Map every committed slab and its `PASI` index under `slabs` and remove uncommitted leftovers.
-fn load(slabs: &Path) -> Result<(SealedIndex, u64), SealedStoreError> {
+/// Write sorted `PASG` v1 `<dir>/global.idx` with a 16-bit prefix offset table and a single
+/// global 10-bit/key Bloom filter via atomic rename, then map it `PROT_READ`.
+fn write_and_map_global_index(
+    global_path: &Path,
+    max_slab_id: u64,
+    mut entries: Vec<([u8; 32], u8, u64, u64, u64)>,
+) -> Result<MmappedGlobalIndex, SealedStoreError> {
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+
+    let count = entries.len();
+    let bloom_bytes = bloom_bytes_for_count(count);
+    let bloom_offset = GLOBAL_ENTRIES_OFFSET + count * GLOBAL_ENTRY_LEN;
+    let bloom_mask = (bloom_bytes * 8) - 1;
+
+    let mut prefix = vec![0u64; GLOBAL_PREFIX_SLOTS];
+    for (hash, _, _, _, _) in &entries {
+        let bucket = u16::from_be_bytes([hash[0], hash[1]]) as usize;
+        prefix[bucket + 1] += 1;
+    }
+    for b in 1..GLOBAL_PREFIX_SLOTS {
+        prefix[b] += prefix[b - 1];
+    }
+
+    let tmp = global_path.with_extension("idx.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(io_at(&tmp))?;
+
+    // Header (40 bytes)
+    let mut header = [0u8; GLOBAL_IDX_HEADER_LEN];
+    header[0..4].copy_from_slice(GLOBAL_IDX_MAGIC);
+    header[4..8].copy_from_slice(&GLOBAL_IDX_VERSION_V1.to_le_bytes());
+    header[8..16].copy_from_slice(&max_slab_id.to_le_bytes());
+    header[16..24].copy_from_slice(&(count as u64).to_le_bytes());
+    header[24..32].copy_from_slice(&(bloom_bytes as u64).to_le_bytes());
+    file.write_all(&header).map_err(io_at(&tmp))?;
+
+    // 16-bit prefix table (524,296 bytes)
+    let mut prefix_bytes = Vec::with_capacity(GLOBAL_PREFIX_BYTES);
+    for off in &prefix {
+        prefix_bytes.extend_from_slice(&off.to_le_bytes());
+    }
+    file.write_all(&prefix_bytes).map_err(io_at(&tmp))?;
+    drop(prefix_bytes);
+    drop(prefix);
+
+    // Stream sorted 64-byte entries in 4 MiB chunks while populating the global Bloom filter.
+    let mut bloom = vec![0u8; bloom_bytes];
+    let mut chunk_buf = Vec::with_capacity(4 << 20);
+    for (hash, alg, slab_id, offset, len) in entries {
+        let mut rec = [0u8; GLOBAL_ENTRY_LEN];
+        rec[0..32].copy_from_slice(&hash);
+        rec[32] = alg;
+        rec[40..48].copy_from_slice(&slab_id.to_le_bytes());
+        rec[48..56].copy_from_slice(&offset.to_le_bytes());
+        rec[56..64].copy_from_slice(&len.to_le_bytes());
+        chunk_buf.extend_from_slice(&rec);
+        if chunk_buf.len() >= (4 << 20) {
+            file.write_all(&chunk_buf).map_err(io_at(&tmp))?;
+            chunk_buf.clear();
+        }
+        let h1 = u64::from_le_bytes(hash[0..8].try_into().expect("8")) ^ u64::from(alg);
+        let h2 = u64::from_le_bytes(hash[8..16].try_into().expect("8")) | 1;
+        for k in 0..7u64 {
+            let bit = (h1.wrapping_add(k.wrapping_mul(h2)) as usize) & bloom_mask;
+            bloom[bit >> 3] |= 1u8 << (bit & 7);
+        }
+    }
+    if !chunk_buf.is_empty() {
+        file.write_all(&chunk_buf).map_err(io_at(&tmp))?;
+    }
+    file.write_all(&bloom).map_err(io_at(&tmp))?;
+    file.sync_data().map_err(io_at(&tmp))?;
+    drop(file);
+    drop(bloom);
+
+    fs::rename(&tmp, global_path).map_err(io_at(global_path))?;
+    let _ = fs::set_permissions(global_path, fs::Permissions::from_mode(0o444));
+    let ro = File::open(global_path).map_err(io_at(global_path))?;
+    let total_len = bloom_offset + bloom_bytes;
+    let idx_map = map_read_only(&ro, total_len, global_path)?;
+    Ok(MmappedGlobalIndex {
+        max_slab_id,
+        count,
+        idx_map,
+        bloom_offset,
+        bloom_mask,
+    })
+}
+
+fn try_load_global_index(global_path: &Path) -> Option<MmappedGlobalIndex> {
+    let _ = fs::remove_file(global_path.with_extension("idx.tmp"));
+    let file = File::open(global_path).ok()?;
+    let idx_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if idx_len < GLOBAL_ENTRIES_OFFSET {
+        return None;
+    }
+    // SAFETY: committed `global.idx` is immutable (0444) after atomic rename.
+    let idx_map = unsafe { MmapOptions::new().len(idx_len).map(&file) }.ok()?;
+    if &idx_map[0..4] != GLOBAL_IDX_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(idx_map[4..8].try_into().ok()?);
+    if version != GLOBAL_IDX_VERSION_V1 {
+        return None;
+    }
+    let u64_at = |at: usize| u64::from_le_bytes(idx_map[at..at + 8].try_into().expect("8 bytes"));
+    let max_slab_id = u64_at(8);
+    let count = usize::try_from(u64_at(16)).ok()?;
+    let bloom_bytes = usize::try_from(u64_at(24)).ok()?;
+    if bloom_bytes < 64 || !bloom_bytes.is_power_of_two() {
+        return None;
+    }
+    let bloom_offset = count
+        .checked_mul(GLOBAL_ENTRY_LEN)?
+        .checked_add(GLOBAL_ENTRIES_OFFSET)?;
+    if bloom_offset.checked_add(bloom_bytes) != Some(idx_len) {
+        return None;
+    }
+    Some(MmappedGlobalIndex {
+        max_slab_id,
+        count,
+        idx_map,
+        bloom_offset,
+        bloom_mask: (bloom_bytes * 8) - 1,
+    })
+}
+
+/// Map every committed slab and its `PASI` index (or `PASG` global index) under `slabs` and remove
+/// uncommitted leftovers.
+fn load(slabs: &Path, global_idx_path: &Path) -> Result<(SealedIndex, u64), SealedStoreError> {
     let mut bins = Vec::new();
     let mut idxs = std::collections::BTreeSet::new();
     let mut leftovers = Vec::new();
@@ -1057,13 +1399,34 @@ fn load(slabs: &Path) -> Result<(SealedIndex, u64), SealedStoreError> {
     }
     bins.sort_unstable();
     let mut index = SealedIndex::new();
+    let global = try_load_global_index(global_idx_path);
+    let covered_max_id = global.as_ref().map(|g| g.max_slab_id);
+    if let Some(g) = global {
+        index.total_entries = g.count;
+        index.global = Some(g);
+    }
+
     for id in bins {
         let bin = slabs.join(format!("{id:016x}.bin"));
         if !idxs.remove(&id) {
             leftovers.push(bin);
             continue;
         }
-        load_slab(slabs, id, &bin, &mut index)?;
+        if covered_max_id.is_some_and(|max_id| id <= max_id) {
+            // Covered by `global.idx`: mmap only `<id>.bin` (skip opening `<id>.idx`).
+            let bin_file = File::open(&bin).map_err(io_at(&bin))?;
+            let file_len = usize::try_from(bin_file.metadata().map_err(io_at(&bin))?.len())
+                .map_err(|e| SealedStoreError::Corrupt {
+                    path: bin.clone(),
+                    reason: e.to_string(),
+                })?;
+            // SAFETY: committed slab files are read-only (0444) and immutable.
+            let bin_map = unsafe { MmapOptions::new().map(&bin_file) }.map_err(io_at(&bin))?;
+            let slab = SlabPin::from_sealed_map(bin_map, file_len);
+            index.slabs_by_id.insert(id, (slab, file_len));
+        } else {
+            load_slab(slabs, id, &bin, &mut index)?;
+        }
     }
     if let Some(id) = idxs.into_iter().next() {
         return Err(SealedStoreError::Corrupt {

@@ -540,3 +540,57 @@ fn mmap_sealed_store_seal_failure_refuses_writes() {
         assert!(!slabs.join("0000000000000001.bin").exists());
     }
 }
+
+#[test]
+fn mmap_sealed_store_global_index_compaction_and_delta_reopen() {
+    for backing in backings() {
+        let dir = TempDir::new("global-idx");
+        let opts = MmapSealedOptions {
+            small_slab_capacity: 64 << 10,
+            backing,
+        };
+        let store = MmapSealedStore::open_with(dir.path(), opts).expect("open");
+        let mut expected = Vec::new();
+        for i in 1u64..=300 {
+            let bytes = chunk_bytes(i, 512);
+            let h = commit(&store, &bytes);
+            expected.push((h, bytes));
+            if i % 60 == 0 {
+                store.flush().expect("flush");
+            }
+        }
+        store.flush().expect("flush");
+        store.compact_index().expect("compact_index");
+        assert!(dir.path().join("global.idx").is_file());
+        assert_eq!(store.len().unwrap(), 300);
+
+        // Append a new delta slab after compaction.
+        for i in 301u64..=350 {
+            let bytes = chunk_bytes(i, 512);
+            let h = commit(&store, &bytes);
+            expected.push((h, bytes));
+        }
+        store.flush().expect("flush delta");
+        assert_eq!(store.len().unwrap(), 350);
+        drop(store);
+
+        // Reopen cold: loads `global.idx` for slabs 0..=max + delta slab for 301..=350.
+        let reopened = MmapSealedStore::open_with(dir.path(), opts).expect("reopen");
+        assert_eq!(reopened.len().unwrap(), 350);
+        for (h, bytes) in &expected {
+            assert!(reopened.contains(h).unwrap());
+            let got = reopened.get(h).unwrap().expect("present");
+            assert_eq!(got.as_ref(), bytes.as_slice());
+        }
+        // Negative lookup misses in O(1) via global Bloom filter.
+        assert!(!reopened.contains(&TreeHash::sha256([0xEE; 32])).unwrap());
+
+        // Second compaction folds delta slab into `global.idx`.
+        reopened.compact_index().expect("recompact");
+        assert_eq!(reopened.len().unwrap(), 350);
+        for (h, bytes) in &expected {
+            let got = reopened.get(h).unwrap().expect("present after recompact");
+            assert_eq!(got.as_ref(), bytes.as_slice());
+        }
+    }
+}
