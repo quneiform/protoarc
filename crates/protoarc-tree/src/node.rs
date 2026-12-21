@@ -2961,8 +2961,19 @@ pub(crate) fn hydrate_node_path_with_cache(
                 fields.insert(head.field_number, FieldValue::map(map));
             }
             FieldValue::MerkleMap(mm) => {
-                let Some(item) = mm.get(k) else {
-                    return Ok(Arc::clone(node));
+                let mm_hydrated = mm.hydrate_key_path(k, alg, store, opts)?;
+                let Some(item) = mm_hydrated.get(k) else {
+                    fields.insert(
+                        head.field_number,
+                        FieldValue::MerkleMap(Arc::new(mm_hydrated)),
+                    );
+                    return Ok(rebuilt_after_hydration(
+                        node,
+                        fields,
+                        hydrated_levels,
+                        alg,
+                        chunk_config,
+                    ));
                 };
                 let (hydrated_item, _) = hydrate_value(
                     item,
@@ -2975,7 +2986,7 @@ pub(crate) fn hydrate_node_path_with_cache(
                     node.mode,
                     node_cache,
                 )?;
-                let updated_mm = mm.insert(k.clone(), hydrated_item)?;
+                let updated_mm = mm_hydrated.insert(k.clone(), hydrated_item)?;
                 fields.insert(
                     head.field_number,
                     FieldValue::MerkleMap(Arc::new(updated_mm)),

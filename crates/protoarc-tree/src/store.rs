@@ -1161,8 +1161,8 @@ fn node_from_decoded_with_store(
     decoded: DecodedNode,
     verified_hash: TreeHash,
     chunk_config: ChunkTreeConfig,
-    alg: &dyn HasherAlg,
-    store: &(impl BlockStore + ?Sized),
+    _alg: &dyn HasherAlg,
+    _store: &(impl BlockStore + ?Sized),
     opts: &DecodeOptions,
 ) -> Result<ProtoNode, ArcError> {
     let alg_id = verified_hash.algorithm_id();
@@ -1178,14 +1178,11 @@ fn node_from_decoded_with_store(
         let fv = match v {
             DecodedValue::MapCollection { len, digest } => {
                 let target = TreeHash::with_algorithm_id(alg_id, digest);
-                let mm = crate::merkle_collection::MerkleMap::hydrate_from_store(
+                let mm = crate::merkle_collection::MerkleMap::from_cold_map_root(
                     target,
                     len,
-                    alg,
-                    store,
-                    opts,
                     chunk_config,
-                )?;
+                );
                 FieldValue::MerkleMap(Arc::new(mm))
             }
             other => field_value_from_decoded(other, alg_id),

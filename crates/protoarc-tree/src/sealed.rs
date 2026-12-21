@@ -18,35 +18,18 @@
 //! it, in this process as in any other, and a freshly sealed slab carries the same guarantee as one
 //! mapped again by [`MmapSealedStore::open`].
 //!
-//! With [`SlabBacking::File`] a slab is filled through a shared mapping of `slabs/<slab_id>.bin`.
-//! Sealing unmaps it, truncates the file to whole pages, makes it 0444, syncs it, and maps it again
-//! from an `O_RDONLY` descriptor. With [`SlabBacking::Memfd`] (Linux) a slab is filled in a
-//! `memfd` and persisted to `slabs/<slab_id>.bin`. The `memfd` is then sealed with
-//! `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` and mapped through an `O_RDONLY`
-//! reopen of `/proc/self/fd/<fd>`, so no process can change the bytes behind the mapping. Mapping
-//! through the `O_RDWR` descriptor would keep `VM_SHARED`, which kernels without the Linux 6.7
-//! change "permit write-sealed memfd read-only shared mappings" refuse on a write-sealed `memfd`
-//! with `EPERM`; a read-only descriptor maps on every kernel. `/proc` must be mounted; `open`
-//! refuses `Memfd` backing when `memfd_create` or the `/proc` reopen fails.
+//! # Persistence & Zero-RAM Index (`PASI` v2)
 //!
-//! # Persistence
+//! Each sealed slab is `slabs/<slab_id>.bin` plus `slabs/<slab_id>.idx`. `PASI` v2 `.idx` files
+//! store sorted 56-byte `(alg, hash, offset, len)` entries followed by an inline 10-bit-per-key
+//! Bloom filter and are mapped `PROT_READ` directly on [`MmapSealedStore::open`] in `O(#slabs)`
+//! time with near-zero heap allocation. Legacy `PASI` v1 `.idx` files remain readable.
 //!
-//! Each sealed slab is `slabs/<slab_id>.bin` plus `slabs/<slab_id>.idx`, the index of the chunks
-//! it holds (`hash -> (offset, len)`; the slab id is the file name). A slab is committed when its
-//! `.idx` is renamed into place. [`MmapSealedStore::open`] maps every committed `.bin` `PROT_READ`
-//! directly and removes slabs that never committed (a `.bin` without its `.idx`, or a leftover
-//! `.idx.tmp`). It checks each index against its slab's length but does not hash the chunks again:
-//! like [`crate::MemStore`], the store keeps the hash its caller gave on commit.
-//!
-//! Any other file in `slabs/` makes `open` fail with [`SealedStoreError::UnexpectedFile`],
-//! including a `.DS_Store` that Finder writes into a folder it has shown, or a `._*` AppleDouble
-//! file on a volume without extended attributes. Keep the store directory out of Finder.
-//!
-//! A small chunk is durable only once its slab is sealed; a large one is durable when `commit`
-//! returns. If sealing a slab of small chunks fails, the chunks it held are lost: the store reports
-//! [`SealedStoreError::SealFailed`] from then on for every write and for every read of those
-//! chunks, while chunks sealed earlier stay readable. Dropping the store seals the active slab the
-//! way `BufWriter` flushes on drop, ignoring errors; call [`MmapSealedStore::flush`] to see them.
+//! For low-latency per-block durability without sealing a new `0444` slab on every block, callers
+//! may call [`MmapSealedStore::sync_active`], which appends newly written active-slab chunks to
+//! `<dir>/active.wal` with a single `sync_data()` barrier and replays them automatically on
+//! crash recovery; sealing a full slab or calling [`MmapSealedStore::flush`] commits an immutable
+//! `0444` `PASI` v2 slab and truncates `active.wal`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -65,9 +48,13 @@ use crate::slab::{ALIGNMENT, FrozenLeaf, LeafRef, SlabError, SlabPin};
 use crate::store::{BlockStore, StoreError};
 
 const IDX_MAGIC: &[u8; 4] = b"PASI";
-const IDX_VERSION: u32 = 1;
-const IDX_HEADER_LEN: usize = 24;
+const IDX_VERSION_V1: u32 = 1;
+const IDX_VERSION_V2: u32 = 2;
+const IDX_V1_HEADER_LEN: usize = 24;
+const IDX_V2_HEADER_LEN: usize = 32;
 const IDX_ENTRY_LEN: usize = 56;
+const WAL_MAGIC: &[u8; 4] = b"PAWL";
+const WAL_RECORD_HEADER_LEN: usize = 4 + 1 + 32 + 4; // magic + alg + hash + u32 len
 const DEFAULT_SMALL_SLAB_CAPACITY: usize = 1 << 20;
 
 /// Errors from opening, writing, or reading a [`MmapSealedStore`].
@@ -162,6 +149,24 @@ impl Default for MmapSealedOptions {
     }
 }
 
+impl MmapSealedStore {
+    /// Compute the threshold above which a single chunk gets its own dedicated slab.
+    ///
+    /// When `small_capacity <= DEFAULT_SMALL_SLAB_CAPACITY` (`1 MiB`), preserves the legacy
+    /// `page_size` threshold (so single-page chunks seal immediately). When callers configure a
+    /// larger `small_slab_capacity` (e.g. `16 MiB`–`64 MiB` for multi-GiB stores), packs chunks
+    /// up to `small_capacity / 8` (at most `1 MiB`) into shared slabs so `4 KiB`-page Linux hosts
+    /// do not spawn hundreds of thousands of single-chunk slabs or exhaust `vm.max_map_count`.
+    #[inline]
+    fn dedicated_threshold(&self) -> usize {
+        if self.small_capacity > DEFAULT_SMALL_SLAB_CAPACITY {
+            (self.small_capacity / 8).clamp(self.page_size, DEFAULT_SMALL_SLAB_CAPACITY)
+        } else {
+            self.page_size
+        }
+    }
+}
+
 /// Where a sealed chunk lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkLocation {
@@ -177,7 +182,135 @@ struct Located {
     leaf: LeafRef,
 }
 
-/// The slab being filled. Nothing in it is readable until it is sealed.
+#[inline]
+fn bloom_hashes(hash: &TreeHash) -> (u64, u64) {
+    let b = hash.as_bytes();
+    let h1 = u64::from_le_bytes(b[0..8].try_into().expect("8 bytes"))
+        ^ u64::from(hash.algorithm_id().as_u8());
+    let h2 = u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")) | 1;
+    (h1, h2)
+}
+
+#[inline]
+fn bloom_bytes_for_count(count: usize) -> usize {
+    // 10 bits per key (~0.8% false positive rate at k = 7), power-of-two byte length >= 64.
+    let raw = count.saturating_mul(10).div_ceil(8).max(64);
+    raw.next_power_of_two()
+}
+
+struct MmappedV2Slab {
+    slab_id: u64,
+    slab: Arc<SlabPin>,
+    data_len: usize,
+    idx_map: Mmap,
+    count: usize,
+    bloom_offset: usize,
+    bloom_mask: usize,
+}
+
+impl MmappedV2Slab {
+    #[inline]
+    fn bloom_may_contain(&self, hash: &TreeHash) -> bool {
+        let (h1, h2) = bloom_hashes(hash);
+        let bloom = &self.idx_map[self.bloom_offset..];
+        for i in 0..7u64 {
+            let bit = (h1.wrapping_add(i.wrapping_mul(h2)) as usize) & self.bloom_mask;
+            if (bloom[bit >> 3] & (1u8 << (bit & 7))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn lookup(&self, hash: &TreeHash) -> Option<Located> {
+        if self.count == 0 || !self.bloom_may_contain(hash) {
+            return None;
+        }
+        let mut target_key = [0u8; 33];
+        target_key[0] = hash.algorithm_id().as_u8();
+        target_key[1..33].copy_from_slice(hash.as_bytes());
+
+        let entries = &self.idx_map[IDX_V2_HEADER_LEN..self.bloom_offset];
+        let mut lo = 0usize;
+        let mut hi = self.count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = mid * IDX_ENTRY_LEN;
+            let entry_key = &entries[at..at + 33];
+            match entry_key.cmp(&target_key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let offset = u64::from_le_bytes(
+                        entries[at + 40..at + 48].try_into().expect("8 bytes"),
+                    ) as usize;
+                    let len = u64::from_le_bytes(
+                        entries[at + 48..at + 56].try_into().expect("8 bytes"),
+                    ) as usize;
+                    if offset.checked_add(len).is_none_or(|end| end > self.data_len) {
+                        return None;
+                    }
+                    return Some(Located {
+                        slab: Arc::clone(&self.slab),
+                        slab_id: self.slab_id,
+                        leaf: LeafRef {
+                            offset,
+                            len,
+                            tree_hash: *hash,
+                        },
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+struct SealedIndex {
+    v2_slabs: Vec<MmappedV2Slab>,
+    legacy_v1: HashMap<TreeHash, Located>,
+    total_entries: usize,
+}
+
+impl SealedIndex {
+    fn new() -> Self {
+        Self {
+            v2_slabs: Vec::new(),
+            legacy_v1: HashMap::new(),
+            total_entries: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.total_entries
+    }
+
+    fn get(&self, hash: &TreeHash) -> Option<Located> {
+        // Search newest-to-oldest so hot recently-sealed slabs hit first.
+        for slab in self.v2_slabs.iter().rev() {
+            if let Some(found) = slab.lookup(hash) {
+                return Some(found);
+            }
+        }
+        if !self.legacy_v1.is_empty() {
+            return self.legacy_v1.get(hash).cloned();
+        }
+        None
+    }
+
+    #[inline]
+    fn contains_key(&self, hash: &TreeHash) -> bool {
+        self.get(hash).is_some()
+    }
+
+    fn push_v2_slab(&mut self, slab: MmappedV2Slab) {
+        self.total_entries = self.total_entries.saturating_add(slab.count);
+        self.v2_slabs.push(slab);
+    }
+}
+
+/// The slab being filled. Nothing in it is readable zero-copy until it is sealed.
 struct Active {
     id: u64,
     map: MmapMut,
@@ -187,6 +320,8 @@ struct Active {
     entries: Vec<(TreeHash, usize, usize)>,
     /// `hash -> (offset, len)` of the chunks written so far.
     pending: HashMap<TreeHash, (usize, usize)>,
+    /// Number of prefix entries already synced to `active.wal`.
+    wal_synced: usize,
 }
 
 impl Active {
@@ -212,6 +347,7 @@ struct SealFailure {
 struct Writer {
     next_id: u64,
     active: Option<Active>,
+    wal: Option<File>,
     failed: Option<SealFailure>,
 }
 
@@ -237,14 +373,15 @@ impl Writer {
 /// [`BlockStore::get`] signature returns an owned `Arc<[u8]>`, so that path copies.
 ///
 /// Writes are serialised on one writer lock. A read of a sealed chunk takes only the index read
-/// lock. It never waits for a write in progress, only for the short index write lock a seal takes
-/// to publish a slab's chunks (`std` `RwLock` lets a waiting writer go first).
+/// lock and probes the `PROT_READ`-mmapped `PASI` v2 Bloom + sorted index with zero heap lookup
+/// structures.
 pub struct MmapSealedStore {
     slabs: PathBuf,
+    wal_path: PathBuf,
     page_size: usize,
     small_capacity: usize,
     backing: SlabBacking,
-    index: RwLock<HashMap<TreeHash, Located>>,
+    index: RwLock<SealedIndex>,
     writer: Mutex<Writer>,
     _lock: File,
 }
@@ -273,7 +410,7 @@ impl MmapSealedStore {
         Self::open_with(dir, MmapSealedOptions::default())
     }
 
-    /// Open (or create) the store in `dir`, mapping every committed slab `PROT_READ`.
+    /// Open (or create) the store in `dir`, mapping every committed slab and `PASI` v2 index `PROT_READ`.
     pub fn open_with(
         dir: impl AsRef<Path>,
         options: MmapSealedOptions,
@@ -310,16 +447,17 @@ impl MmapSealedStore {
             });
         }
 
-        // Memfd backing needs memfd_create and the /proc reopen that seal() maps through; refuse
-        // it here, at open, rather than at the first seal.
         #[cfg(target_os = "linux")]
         if options.backing == SlabBacking::Memfd {
             drop(memfd_read_only(&memfd()?)?);
         }
 
         let (index, next_id) = load(&slabs)?;
-        Ok(Self {
+        let wal_path = dir.join("active.wal");
+
+        let store = Self {
             slabs,
+            wal_path: wal_path.clone(),
             page_size,
             small_capacity,
             backing: options.backing,
@@ -327,10 +465,58 @@ impl MmapSealedStore {
             writer: Mutex::new(Writer {
                 next_id,
                 active: None,
+                wal: None,
                 failed: None,
             }),
             _lock: lock,
-        })
+        };
+
+        // Crash recovery: replay any complete WAL records from `<dir>/active.wal` and seal them.
+        if wal_path.is_file() {
+            let meta = fs::metadata(&wal_path).map_err(io_at(&wal_path))?;
+            if meta.len() > 0 {
+                store.recover_wal(&wal_path)?;
+            }
+        }
+
+        Ok(store)
+    }
+
+    fn recover_wal(&self, wal_path: &Path) -> Result<(), SealedStoreError> {
+        let mut buf = Vec::new();
+        File::open(wal_path)
+            .and_then(|mut f| f.read_to_end(&mut buf))
+            .map_err(io_at(wal_path))?;
+        let mut pos = 0usize;
+        let mut recovered = Vec::new();
+        while pos + WAL_RECORD_HEADER_LEN <= buf.len() {
+            if &buf[pos..pos + 4] != WAL_MAGIC {
+                break;
+            }
+            let Ok(alg) = AlgorithmId::from_u8(buf[pos + 4]) else {
+                break;
+            };
+            let hash_bytes: [u8; 32] = buf[pos + 5..pos + 37].try_into().expect("32 bytes");
+            let len = u32::from_le_bytes(buf[pos + 37..pos + 41].try_into().expect("4 bytes"))
+                as usize;
+            let data_start = pos + WAL_RECORD_HEADER_LEN;
+            let Some(data_end) = data_start.checked_add(len) else {
+                break;
+            };
+            if data_end > buf.len() {
+                break;
+            }
+            let hash = TreeHash::with_algorithm_id(alg, hash_bytes);
+            recovered.push((hash, Arc::<[u8]>::from(&buf[data_start..data_end])));
+            pos = data_end;
+        }
+        if !recovered.is_empty() {
+            self.commit_batch(&recovered)?;
+            self.flush()?;
+        }
+        // Truncate/remove recovered WAL.
+        let _ = fs::remove_file(wal_path);
+        Ok(())
     }
 
     /// The page size slabs are aligned to; chunks of at least this length get their own slab.
@@ -360,6 +546,28 @@ impl MmapSealedStore {
         }
         let mut w = self.writer.lock().map_err(|_| SealedStoreError::Poisoned)?;
         w.refuse_writes()?;
+        self.commit_locked(&mut w, hash, bytes)
+    }
+
+    /// Commit a batch of `(hash, bytes)` pairs under a single writer lock acquisition.
+    pub fn commit_batch(&self, blocks: &[(TreeHash, Arc<[u8]>)]) -> Result<(), SealedStoreError> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let mut w = self.writer.lock().map_err(|_| SealedStoreError::Poisoned)?;
+        w.refuse_writes()?;
+        for (hash, bytes) in blocks {
+            self.commit_locked(&mut w, *hash, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn commit_locked(
+        &self,
+        w: &mut Writer,
+        hash: TreeHash,
+        bytes: &[u8],
+    ) -> Result<(), SealedStoreError> {
         if self.index_read()?.contains_key(&hash)
             || w.active
                 .as_ref()
@@ -367,17 +575,18 @@ impl MmapSealedStore {
         {
             return Ok(());
         }
-        if bytes.len() >= self.page_size {
-            let id = take_id(&mut w);
+        if bytes.len() >= self.dedicated_threshold() {
+            let id = take_id(w);
             let mut slab = self.new_slab(id, bytes.len().next_multiple_of(self.page_size))?;
             slab.write(hash, bytes);
             return self.seal(slab);
         }
         if !w.active.as_ref().is_some_and(|a| a.fits(bytes.len())) {
             if let Some(full) = w.active.take() {
-                self.seal_small(&mut w, full)?;
+                self.seal_small(w, full)?;
+                self.truncate_wal_locked(w)?;
             }
-            let id = take_id(&mut w);
+            let id = take_id(w);
             w.active = Some(self.new_slab(id, self.small_capacity)?);
         }
         w.active
@@ -387,12 +596,77 @@ impl MmapSealedStore {
         Ok(())
     }
 
-    /// Seal the active slab, making every committed chunk readable and durable.
+    /// Make all pending active-slab chunks crash-durable with a single `sync_data()` WAL append
+    /// without sealing a new `0444` slab on every block.
+    ///
+    /// When the active slab fills or [`MmapSealedStore::flush`] is called, the slab is sealed into
+    /// an immutable `0444` `PASI` v2 slab and `active.wal` is truncated.
+    pub fn sync_active(&self) -> Result<(), SealedStoreError> {
+        let mut w = self.writer.lock().map_err(|_| SealedStoreError::Poisoned)?;
+        w.refuse_writes()?;
+        let Some(ref mut active) = w.active else {
+            return Ok(());
+        };
+        if active.wal_synced >= active.entries.len() {
+            return Ok(());
+        }
+
+        let new_entries = &active.entries[active.wal_synced..];
+        let total_bytes: usize = new_entries
+            .iter()
+            .map(|(_, _, len)| WAL_RECORD_HEADER_LEN + *len)
+            .sum();
+        let mut buf = Vec::with_capacity(total_bytes);
+        for &(hash, offset, len) in new_entries {
+            buf.extend_from_slice(WAL_MAGIC);
+            buf.push(hash.algorithm_id().as_u8());
+            buf.extend_from_slice(hash.as_bytes());
+            buf.extend_from_slice(&(len as u32).to_le_bytes());
+            buf.extend_from_slice(&active.map[offset..offset + len]);
+        }
+        let synced_up_to = active.entries.len();
+
+        let wal_file = match w.wal.as_mut() {
+            Some(f) => f,
+            None => {
+                let f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.wal_path)
+                    .map_err(io_at(&self.wal_path))?;
+                w.wal = Some(f);
+                w.wal.as_mut().expect("wal just opened")
+            }
+        };
+        wal_file.write_all(&buf).map_err(io_at(&self.wal_path))?;
+        wal_file.sync_data().map_err(io_at(&self.wal_path))?;
+        if let Some(ref mut active) = w.active {
+            active.wal_synced = synced_up_to;
+        }
+        Ok(())
+    }
+
+    fn truncate_wal_locked(&self, w: &mut Writer) -> Result<(), SealedStoreError> {
+        if let Some(wal) = w.wal.take() {
+            let _ = wal.set_len(0);
+            drop(wal);
+            let _ = fs::remove_file(&self.wal_path);
+        } else if self.wal_path.exists() {
+            let _ = fs::remove_file(&self.wal_path);
+        }
+        Ok(())
+    }
+
+    /// Seal the active slab, making every committed chunk readable zero-copy and durable.
     pub fn flush(&self) -> Result<(), SealedStoreError> {
         let mut w = self.writer.lock().map_err(|_| SealedStoreError::Poisoned)?;
         w.refuse_writes()?;
         match w.active.take() {
-            Some(active) => self.seal_small(&mut w, active),
+            Some(active) => {
+                self.seal_small(&mut w, active)?;
+                self.truncate_wal_locked(&mut w)?;
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -402,11 +676,11 @@ impl MmapSealedStore {
     /// A chunk still in the active slab is refused with [`SealedStoreError::Pending`]: it has no
     /// read-only page to borrow until its slab is sealed. [`BlockStore::get`] copies it instead.
     pub fn chunk(&self, hash: &TreeHash) -> Result<Option<FrozenLeaf>, SealedStoreError> {
-        if let Some(found) = self.index_read()?.get(hash).cloned() {
+        if let Some(found) = self.index_read()?.get(hash) {
             return Ok(Some(found.slab.leaf(found.leaf)?));
         }
         let w = self.writer.lock().map_err(|_| SealedStoreError::Poisoned)?;
-        if let Some(found) = self.index_read()?.get(hash).cloned() {
+        if let Some(found) = self.index_read()?.get(hash) {
             return Ok(Some(found.slab.leaf(found.leaf)?));
         }
         w.refuse_lost(hash)?;
@@ -424,16 +698,14 @@ impl MmapSealedStore {
         let copy = |found: Located| -> Result<Arc<[u8]>, SealedStoreError> {
             Ok(Arc::from(found.slab.leaf(found.leaf)?.as_bytes()))
         };
-        if let Some(found) = self.index_read()?.get(hash).cloned() {
+        if let Some(found) = self.index_read()?.get(hash) {
             return copy(found).map(Some);
         }
         let w = self.writer.lock().map_err(|_| SealedStoreError::Poisoned)?;
-        if let Some(found) = self.index_read()?.get(hash).cloned() {
+        if let Some(found) = self.index_read()?.get(hash) {
             return copy(found).map(Some);
         }
         w.refuse_lost(hash)?;
-        // The active slab's pages are written only under the writer lock held here, and are
-        // published to no reader, so reading them now races nothing.
         Ok(w.active.as_ref().and_then(|a| {
             a.pending
                 .get(hash)
@@ -450,9 +722,7 @@ impl MmapSealedStore {
         }))
     }
 
-    fn index_read(
-        &self,
-    ) -> Result<std::sync::RwLockReadGuard<'_, HashMap<TreeHash, Located>>, SealedStoreError> {
+    fn index_read(&self) -> Result<std::sync::RwLockReadGuard<'_, SealedIndex>, SealedStoreError> {
         self.index.read().map_err(|_| SealedStoreError::Poisoned)
     }
 
@@ -479,8 +749,7 @@ impl MmapSealedStore {
                 op: "slab ftruncate",
                 source,
             })?;
-        // SAFETY: the descriptor is private to this store until the slab is sealed, so nothing
-        // else resizes or writes it while this mapping is live.
+        // SAFETY: the descriptor is private to this store until the slab is sealed.
         let map = unsafe { MmapOptions::new().len(capacity).map_mut(&fd) }.map_err(|source| {
             SealedStoreError::Os {
                 op: "slab mmap",
@@ -494,6 +763,7 @@ impl MmapSealedStore {
             cursor: 0,
             entries: Vec::new(),
             pending: HashMap::new(),
+            wal_synced: 0,
         })
     }
 
@@ -509,7 +779,7 @@ impl MmapSealedStore {
         })
     }
 
-    /// Seal `active` read-only, commit it to disk, then publish its chunks to readers.
+    /// Seal `active` read-only, commit sorted `PASI` v2 `.idx`, then publish to readers.
     fn seal(&self, active: Active) -> Result<(), SealedStoreError> {
         let Active {
             id,
@@ -530,13 +800,12 @@ impl MmapSealedStore {
         let used = cursor.max(1).next_multiple_of(self.page_size);
         let sealed = match self.backing {
             SlabBacking::File => {
-                map.flush_range(0, used).map_err(io_at(&bin))?;
                 // Unmap before truncating: no mapping may reach past the new end of the file.
                 drop(map);
                 fd.set_len(used as u64).map_err(io_at(&bin))?;
                 fd.set_permissions(fs::Permissions::from_mode(0o444))
                     .map_err(io_at(&bin))?;
-                fd.sync_all().map_err(io_at(&bin))?;
+                fd.sync_data().map_err(io_at(&bin))?;
                 drop(fd);
                 map_read_only(&File::open(&bin).map_err(io_at(&bin))?, used, &bin)?
             }
@@ -550,7 +819,7 @@ impl MmapSealedStore {
                 file.write_all(&map[..used]).map_err(io_at(&bin))?;
                 file.set_permissions(fs::Permissions::from_mode(0o444))
                     .map_err(io_at(&bin))?;
-                file.sync_all().map_err(io_at(&bin))?;
+                file.sync_data().map_err(io_at(&bin))?;
                 drop(file);
                 // F_SEAL_WRITE is refused while a writable shared mapping exists.
                 drop(map);
@@ -567,37 +836,34 @@ impl MmapSealedStore {
                 if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
                     return Err(os("fcntl(F_ADD_SEALS)"));
                 }
-                // A shared mapping through `fd` (O_RDWR) keeps VM_SHARED, which kernels without
-                // the 6.7 write-sealed memfd change refuse. An O_RDONLY reopen maps without it.
                 let (ro, ro_path) = memfd_read_only(&fd)?;
                 drop(fd);
                 map_read_only(&ro, used, &ro_path)?
             }
         };
 
-        write_index(&self.slabs, id, cursor, &entries)?;
+        let (idx_map, sorted_count, bloom_offset, bloom_mask) =
+            write_and_map_v2_index(&self.slabs, id, cursor, entries)?;
 
         let slab = SlabPin::from_sealed_map(sealed, cursor);
+        let v2_slab = MmappedV2Slab {
+            slab_id: id,
+            slab,
+            data_len: cursor,
+            idx_map,
+            count: sorted_count,
+            bloom_offset,
+            bloom_mask,
+        };
         let mut index = self.index.write().map_err(|_| SealedStoreError::Poisoned)?;
-        for (hash, offset, len) in entries {
-            index.entry(hash).or_insert_with(|| Located {
-                slab: Arc::clone(&slab),
-                slab_id: id,
-                leaf: LeafRef {
-                    offset,
-                    len,
-                    tree_hash: hash,
-                },
-            });
-        }
+        index.push_v2_slab(v2_slab);
         Ok(())
     }
 }
 
 /// Map the first `len` bytes of `file`, opened read-only, `PROT_READ`.
 fn map_read_only(file: &File, len: usize, path: &Path) -> Result<Mmap, SealedStoreError> {
-    // SAFETY: `file` is a sealed slab: a 0444 file this store never writes again, or a memfd
-    // sealed against writes and resizing. Nothing changes or shrinks it under the mapping.
+    // SAFETY: `file` is a sealed slab (0444 or write-sealed memfd).
     unsafe { MmapOptions::new().len(len).map(file) }.map_err(io_at(path))
 }
 
@@ -608,14 +874,16 @@ impl Drop for MmapSealedStore {
 }
 
 impl BlockStore for MmapSealedStore {
-    /// Copies the chunk into an owned `Arc<[u8]>`, from its sealed slab or, while it is still
-    /// pending, from the active slab. [`MmapSealedStore::chunk`] does not copy.
     fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
         Ok(self.copy_chunk(hash)?)
     }
 
     fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
         Ok(self.commit(hash, &bytes)?)
+    }
+
+    fn put_many(&self, blocks: &[(TreeHash, Arc<[u8]>)]) -> Result<(), StoreError> {
+        Ok(self.commit_batch(blocks)?)
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
@@ -656,7 +924,6 @@ fn memfd() -> Result<File, SealedStoreError> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// Reopen `memfd` read-only through `/proc/self/fd/<fd>`, returning the file and that path.
 #[cfg(target_os = "linux")]
 fn memfd_read_only(memfd: &File) -> Result<(File, PathBuf), SealedStoreError> {
     let path = PathBuf::from(format!("/proc/self/fd/{}", memfd.as_raw_fd()));
@@ -664,25 +931,65 @@ fn memfd_read_only(memfd: &File) -> Result<(File, PathBuf), SealedStoreError> {
     Ok((file, path))
 }
 
-/// Write `<id>.idx` through a temporary file and rename it into place, committing the slab.
-fn write_index(
+/// Write sorted `PASI` v2 `<id>.idx` (with inline 10-bit/key Bloom filter) via temp-file rename,
+/// then map it `PROT_READ` directly.
+fn write_and_map_v2_index(
     slabs: &Path,
     id: u64,
     data_len: usize,
-    entries: &[(TreeHash, usize, usize)],
-) -> Result<(), SealedStoreError> {
-    let mut buf = Vec::with_capacity(IDX_HEADER_LEN + entries.len() * IDX_ENTRY_LEN);
-    buf.extend_from_slice(IDX_MAGIC);
-    buf.extend_from_slice(&IDX_VERSION.to_le_bytes());
-    buf.extend_from_slice(&(data_len as u64).to_le_bytes());
-    buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    mut entries: Vec<(TreeHash, usize, usize)>,
+) -> Result<(Mmap, usize, usize, usize), SealedStoreError> {
+    entries.sort_unstable_by(|a, b| {
+        a.0.algorithm_id()
+            .as_u8()
+            .cmp(&b.0.algorithm_id().as_u8())
+            .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+    });
+    // Deduplicate identical hashes within the slab, checking length conflict.
+    let mut deduped: Vec<(TreeHash, usize, usize)> = Vec::with_capacity(entries.len());
     for (hash, offset, len) in entries {
-        buf.push(hash.algorithm_id().as_u8());
-        buf.extend_from_slice(hash.as_bytes());
-        buf.extend_from_slice(&[0u8; 7]);
-        buf.extend_from_slice(&(*offset as u64).to_le_bytes());
-        buf.extend_from_slice(&(*len as u64).to_le_bytes());
+        if let Some(prev) = deduped.last()
+            && prev.0 == hash
+        {
+            if prev.2 != len {
+                return Err(SealedStoreError::LengthConflict {
+                    hash,
+                    first: prev.2,
+                    second: len,
+                });
+            }
+            continue;
+        }
+        deduped.push((hash, offset, len));
     }
+
+    let count = deduped.len();
+    let bloom_bytes = bloom_bytes_for_count(count);
+    let bloom_offset = IDX_V2_HEADER_LEN + count * IDX_ENTRY_LEN;
+    let bloom_mask = (bloom_bytes * 8) - 1;
+
+    let mut buf = vec![0u8; bloom_offset + bloom_bytes];
+    buf[0..4].copy_from_slice(IDX_MAGIC);
+    buf[4..8].copy_from_slice(&IDX_VERSION_V2.to_le_bytes());
+    buf[8..16].copy_from_slice(&(data_len as u64).to_le_bytes());
+    buf[16..24].copy_from_slice(&(count as u64).to_le_bytes());
+    buf[24..32].copy_from_slice(&(bloom_bytes as u64).to_le_bytes());
+
+    let (entries_part, bloom) = buf.split_at_mut(bloom_offset);
+    for (i, (hash, offset, len)) in deduped.iter().enumerate() {
+        let at = IDX_V2_HEADER_LEN + i * IDX_ENTRY_LEN;
+        entries_part[at] = hash.algorithm_id().as_u8();
+        entries_part[at + 1..at + 33].copy_from_slice(hash.as_bytes());
+        entries_part[at + 40..at + 48].copy_from_slice(&(*offset as u64).to_le_bytes());
+        entries_part[at + 48..at + 56].copy_from_slice(&(*len as u64).to_le_bytes());
+
+        let (h1, h2) = bloom_hashes(hash);
+        for k in 0..7u64 {
+            let bit = (h1.wrapping_add(k.wrapping_mul(h2)) as usize) & bloom_mask;
+            bloom[bit >> 3] |= 1u8 << (bit & 7);
+        }
+    }
+
     let tmp = slabs.join(format!("{id:016x}.idx.tmp"));
     let idx = slabs.join(format!("{id:016x}.idx"));
     let mut file = OpenOptions::new()
@@ -691,12 +998,13 @@ fn write_index(
         .open(&tmp)
         .map_err(io_at(&tmp))?;
     file.write_all(&buf).map_err(io_at(&tmp))?;
-    file.sync_all().map_err(io_at(&tmp))?;
+    file.sync_data().map_err(io_at(&tmp))?;
     drop(file);
     fs::rename(&tmp, &idx).map_err(io_at(&idx))?;
-    File::open(slabs)
-        .and_then(|d| d.sync_all())
-        .map_err(io_at(slabs))
+    let _ = fs::set_permissions(&idx, fs::Permissions::from_mode(0o444));
+    let ro_idx = File::open(&idx).map_err(io_at(&idx))?;
+    let idx_map = map_read_only(&ro_idx, buf.len(), &idx)?;
+    Ok((idx_map, count, bloom_offset, bloom_mask))
 }
 
 enum SlabFile {
@@ -719,10 +1027,8 @@ fn parse_name(name: &str) -> Option<SlabFile> {
     u64::from_str_radix(stem, 16).ok().map(kind)
 }
 
-type Loaded = (HashMap<TreeHash, Located>, u64);
-
-/// Map every committed slab under `slabs` and remove the uncommitted ones.
-fn load(slabs: &Path) -> Result<Loaded, SealedStoreError> {
+/// Map every committed slab and its `PASI` index under `slabs` and remove uncommitted leftovers.
+fn load(slabs: &Path) -> Result<(SealedIndex, u64), SealedStoreError> {
     let mut bins = Vec::new();
     let mut idxs = std::collections::BTreeSet::new();
     let mut leftovers = Vec::new();
@@ -750,7 +1056,7 @@ fn load(slabs: &Path) -> Result<Loaded, SealedStoreError> {
         }
     }
     bins.sort_unstable();
-    let mut index = HashMap::new();
+    let mut index = SealedIndex::new();
     for id in bins {
         let bin = slabs.join(format!("{id:016x}.bin"));
         if !idxs.remove(&id) {
@@ -775,82 +1081,117 @@ fn load_slab(
     slabs: &Path,
     id: u64,
     bin: &Path,
-    index: &mut HashMap<TreeHash, Located>,
+    index: &mut SealedIndex,
 ) -> Result<(), SealedStoreError> {
     let idx = slabs.join(format!("{id:016x}.idx"));
     let corrupt = |reason: String| SealedStoreError::Corrupt {
         path: idx.clone(),
         reason,
     };
-    let mut buf = Vec::new();
-    File::open(&idx)
-        .and_then(|mut f| f.read_to_end(&mut buf))
-        .map_err(io_at(&idx))?;
-    if buf.len() < IDX_HEADER_LEN || &buf[..4] != IDX_MAGIC {
+    let idx_file = File::open(&idx).map_err(io_at(&idx))?;
+    let idx_len = usize::try_from(idx_file.metadata().map_err(io_at(&idx))?.len())
+        .map_err(|e| corrupt(e.to_string()))?;
+    if idx_len < IDX_V1_HEADER_LEN {
         return Err(corrupt("missing PASI header".into()));
     }
-    let u64_at = |at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().expect("8 bytes"));
-    let version = u32::from_le_bytes(buf[4..8].try_into().expect("4 bytes"));
-    if version != IDX_VERSION {
-        return Err(corrupt(format!("unknown index version {version}")));
+    // SAFETY: committed `.idx` files are immutable after rename.
+    let idx_map = unsafe { MmapOptions::new().len(idx_len).map(&idx_file) }.map_err(io_at(&idx))?;
+    if &idx_map[0..4] != IDX_MAGIC {
+        return Err(corrupt("missing PASI header".into()));
     }
+    let version = u32::from_le_bytes(idx_map[4..8].try_into().expect("4 bytes"));
+    let u64_at = |at: usize| u64::from_le_bytes(idx_map[at..at + 8].try_into().expect("8 bytes"));
     let data_len = usize::try_from(u64_at(8)).map_err(|e| corrupt(e.to_string()))?;
     let count = usize::try_from(u64_at(16)).map_err(|e| corrupt(e.to_string()))?;
-    if count
-        .checked_mul(IDX_ENTRY_LEN)
-        .and_then(|n| n.checked_add(IDX_HEADER_LEN))
-        != Some(buf.len())
-    {
-        return Err(corrupt(format!(
-            "{} bytes do not hold {count} entries",
-            buf.len()
-        )));
-    }
 
-    let file = File::open(bin).map_err(io_at(bin))?;
-    let file_len = file.metadata().map_err(io_at(bin))?.len();
+    let bin_file = File::open(bin).map_err(io_at(bin))?;
+    let file_len = bin_file.metadata().map_err(io_at(bin))?.len();
     if file_len < data_len as u64 {
         return Err(corrupt(format!(
             "slab file holds {file_len} bytes, index records {data_len}"
         )));
     }
     // SAFETY: committed slab files are read-only (0444) and never written by this store again.
-    let map = unsafe { MmapOptions::new().map(&file) }.map_err(io_at(bin))?;
-    let slab = SlabPin::from_sealed_map(map, data_len);
+    let bin_map = unsafe { MmapOptions::new().map(&bin_file) }.map_err(io_at(bin))?;
+    let slab = SlabPin::from_sealed_map(bin_map, data_len);
 
-    for i in 0..count {
-        let at = IDX_HEADER_LEN + i * IDX_ENTRY_LEN;
-        let alg = AlgorithmId::from_u8(buf[at]).map_err(|e| corrupt(e.to_string()))?;
-        let bytes: [u8; 32] = buf[at + 1..at + 33].try_into().expect("32 bytes");
-        let hash = TreeHash::with_algorithm_id(alg, bytes);
-        let offset = usize::try_from(u64_at(at + 40)).map_err(|e| corrupt(e.to_string()))?;
-        let len = usize::try_from(u64_at(at + 48)).map_err(|e| corrupt(e.to_string()))?;
-        let leaf = LeafRef {
-            offset,
-            len,
-            tree_hash: hash,
-        };
-        slab.leaf(leaf)?;
-        match index.get(&hash) {
-            Some(found) if found.leaf.len != len => {
-                return Err(SealedStoreError::LengthConflict {
-                    hash,
-                    first: found.leaf.len,
-                    second: len,
-                });
+    match version {
+        IDX_VERSION_V2 => {
+            if idx_len < IDX_V2_HEADER_LEN {
+                return Err(corrupt("truncated PASI v2 header".into()));
             }
-            Some(_) => {}
-            None => {
-                index.insert(
-                    hash,
-                    Located {
-                        slab: Arc::clone(&slab),
-                        slab_id: id,
-                        leaf,
-                    },
-                );
+            let bloom_bytes = usize::try_from(u64_at(24)).map_err(|e| corrupt(e.to_string()))?;
+            if bloom_bytes < 64 || !bloom_bytes.is_power_of_two() {
+                return Err(corrupt(format!("invalid PASI v2 bloom_bytes {bloom_bytes}")));
             }
+            let bloom_offset = count
+                .checked_mul(IDX_ENTRY_LEN)
+                .and_then(|n| n.checked_add(IDX_V2_HEADER_LEN))
+                .ok_or_else(|| corrupt("PASI v2 entry length overflow".into()))?;
+            if bloom_offset.checked_add(bloom_bytes) != Some(idx_len) {
+                return Err(corrupt(format!(
+                    "{idx_len} bytes do not hold {count} entries + {bloom_bytes} bloom bytes"
+                )));
+            }
+            index.push_v2_slab(MmappedV2Slab {
+                slab_id: id,
+                slab,
+                data_len,
+                idx_map,
+                count,
+                bloom_offset,
+                bloom_mask: (bloom_bytes * 8) - 1,
+            });
+            Ok(())
         }
+        IDX_VERSION_V1 => {
+            if count
+                .checked_mul(IDX_ENTRY_LEN)
+                .and_then(|n| n.checked_add(IDX_V1_HEADER_LEN))
+                != Some(idx_len)
+            {
+                return Err(corrupt(format!(
+                    "{idx_len} bytes do not hold {count} entries"
+                )));
+            }
+            for i in 0..count {
+                let at = IDX_V1_HEADER_LEN + i * IDX_ENTRY_LEN;
+                let alg = AlgorithmId::from_u8(idx_map[at]).map_err(|e| corrupt(e.to_string()))?;
+                let bytes: [u8; 32] = idx_map[at + 1..at + 33].try_into().expect("32 bytes");
+                let hash = TreeHash::with_algorithm_id(alg, bytes);
+                let offset =
+                    usize::try_from(u64_at(at + 40)).map_err(|e| corrupt(e.to_string()))?;
+                let len = usize::try_from(u64_at(at + 48)).map_err(|e| corrupt(e.to_string()))?;
+                let leaf = LeafRef {
+                    offset,
+                    len,
+                    tree_hash: hash,
+                };
+                slab.leaf(leaf)?;
+                match index.legacy_v1.get(&hash) {
+                    Some(found) if found.leaf.len != len => {
+                        return Err(SealedStoreError::LengthConflict {
+                            hash,
+                            first: found.leaf.len,
+                            second: len,
+                        });
+                    }
+                    Some(_) => {}
+                    None => {
+                        index.legacy_v1.insert(
+                            hash,
+                            Located {
+                                slab: Arc::clone(&slab),
+                                slab_id: id,
+                                leaf,
+                            },
+                        );
+                        index.total_entries += 1;
+                    }
+                }
+            }
+            Ok(())
+        }
+        other => Err(corrupt(format!("unknown index version {other}"))),
     }
-    Ok(())
 }

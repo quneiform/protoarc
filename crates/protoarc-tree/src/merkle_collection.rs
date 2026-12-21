@@ -401,6 +401,9 @@ enum MapTree {
         count: usize,
         cache: MapHashes,
     },
+    Cold {
+        hash: TreeHash,
+    },
 }
 
 /// Zero-allocation `NodeView<TreeHash>` for a `MapTree::Internal` bucket node,
@@ -497,6 +500,7 @@ impl MapTree {
             Self::SingleLeaf { .. } => 1,
             Self::MultiLeaf { entries, .. } => entries.len(),
             Self::Internal { count, .. } => *count,
+            Self::Cold { .. } => 1,
         }
     }
 
@@ -506,10 +510,17 @@ impl MapTree {
         chunk_config: ChunkTreeConfig,
     ) -> Result<TreeHash, ArcError> {
         let id = alg.algorithm_id();
+        if let Self::Cold { hash } = self {
+            if hash.algorithm_id() == id {
+                return Ok(*hash);
+            }
+            return Err(ArcError::MissingAlgorithmHash { algorithm: id });
+        }
         let cache = match self {
             Self::SingleLeaf { cache, .. }
             | Self::MultiLeaf { cache, .. }
             | Self::Internal { cache, .. } => cache,
+            Self::Cold { .. } => unreachable!(),
         };
         if let Some(h) = cache.get(id) {
             return Ok(h);
@@ -525,6 +536,15 @@ impl MapTree {
         chunk_config: ChunkTreeConfig,
     ) -> Result<TreeHash, ArcError> {
         match self {
+            Self::Cold { hash } => {
+                if hash.algorithm_id() == alg.algorithm_id() {
+                    Ok(*hash)
+                } else {
+                    Err(ArcError::MissingAlgorithmHash {
+                        algorithm: alg.algorithm_id(),
+                    })
+                }
+            }
             Self::SingleLeaf { key, value, .. } => {
                 let child_hash = match value {
                     FieldValue::Message(nref) => Some(nref.hash_for(alg)?),
@@ -606,6 +626,10 @@ impl MapTree {
             return Ok(hash);
         }
         let block = match self {
+            Self::Cold { hash } => {
+                // Untouched cold radix-16 subtrie is already persisted in `store`.
+                return Ok(*hash);
+            }
             Self::SingleLeaf { key, value, .. } => {
                 crate::store::dehydrate_value_into(value, &chunk_config, alg, batch)?;
                 let child_hash = match value {
@@ -776,6 +800,203 @@ impl MapTree {
         }))
     }
 
+    /// Decode a single `PA3B` bucket from `store`, keeping all child slots of an `Internal`
+    /// bucket as `MapTree::Cold { hash }` so untouched subtries consume zero RAM and zero I/O.
+    fn load_shallow_from_store(
+        hash: TreeHash,
+        alg: &dyn HasherAlg,
+        store: &(impl crate::store::BlockStore + ?Sized),
+        opts: &crate::store::DecodeOptions,
+        depth: usize,
+    ) -> Result<Arc<Self>, ArcError> {
+        if depth > 64 {
+            return Err(ArcError::DecodeBlock(
+                "radix-16 map depth exceeds 64 nibbles".into(),
+            ));
+        }
+        let bytes = store
+            .get(&hash)
+            .map_err(|e| ArcError::Store(e.to_string()))?
+            .ok_or(ArcError::MissingBlock(hash))?;
+        if opts.verify_hash {
+            match protoarc_rule::verify_stored_block(hash, &bytes, alg, RedactionMode::None) {
+                Ok(NodeKind::Bucket) => {}
+                Ok(other) => {
+                    return Err(ArcError::DecodeBlock(format!(
+                        "expected Bucket block in radix-16 map, found {other:?}"
+                    )));
+                }
+                Err(protoarc_rule::RuleError::BlockDigestMismatch) => {
+                    let actual = protoarc_rule::hash_node_block_body(
+                        alg,
+                        NodeKind::Bucket,
+                        RedactionMode::None,
+                        &bytes[4..],
+                    )
+                    .map_err(crate::store::decode_error)?;
+                    return Err(ArcError::CorruptBlock {
+                        expected: hash,
+                        actual,
+                    });
+                }
+                Err(e) => return Err(crate::store::decode_error(e)),
+            }
+        }
+        let decoded = protoarc_rule::decode_node_block(&bytes, opts.max_depth)
+            .map_err(crate::store::decode_error)?;
+        if decoded.kind != NodeKind::Bucket || decoded.mode != RedactionMode::None {
+            return Err(ArcError::DecodeBlock(
+                "radix-16 map node must be a NONE Bucket block".into(),
+            ));
+        }
+        let alg_id = alg.algorithm_id();
+        let cache = MapHashes::default();
+        cache.put(alg_id, hash);
+
+        if decoded.fields.len() == 1
+            && let Some((1, protoarc_rule::DecodedValue::Map(entries))) =
+                decoded.fields.into_iter().next()
+        {
+            if entries.is_empty() {
+                return Err(ArcError::DecodeBlock("empty radix-16 map leaf".into()));
+            }
+            if entries.len() == 1 {
+                let (k, v) = entries.into_iter().next().unwrap();
+                let fv = crate::store::field_value_from_decoded(v, alg_id);
+                let digest = routing_digest(&k);
+                return Ok(Arc::new(Self::SingleLeaf {
+                    digest,
+                    key: k,
+                    value: fv,
+                    cache,
+                }));
+            }
+            let map: BTreeMap<MapKey, FieldValue> = entries
+                .into_iter()
+                .map(|(k, v)| (k, crate::store::field_value_from_decoded(v, alg_id)))
+                .collect();
+            return Ok(Arc::new(Self::MultiLeaf {
+                entries: map,
+                cache,
+            }));
+        }
+
+        let decoded = protoarc_rule::decode_node_block(&bytes, opts.max_depth)
+            .map_err(crate::store::decode_error)?;
+        let mut bitmap = 0u16;
+        let mut slots = Vec::with_capacity(decoded.fields.len());
+        for (fnum, val) in decoded.fields {
+            if !(2..=17).contains(&fnum) {
+                return Err(ArcError::DecodeBlock(format!(
+                    "invalid radix-16 internal slot field {fnum}"
+                )));
+            }
+            let nib = (fnum - 2) as u8;
+            let protoarc_rule::DecodedValue::Message(child_arr) = val else {
+                return Err(ArcError::DecodeBlock(
+                    "radix-16 internal slot must be a message digest".into(),
+                ));
+            };
+            let child_hash = TreeHash::with_algorithm_id(alg_id, child_arr);
+            bitmap |= 1u16 << nib;
+            slots.push(Arc::new(Self::Cold { hash: child_hash }));
+        }
+        if slots.is_empty() {
+            return Err(ArcError::DecodeBlock("empty radix-16 internal node".into()));
+        }
+        let count = slots.len();
+        Ok(Arc::new(Self::Internal {
+            children: CompactChildren {
+                bitmap,
+                slots: slots.into_boxed_slice(),
+            },
+            count,
+            cache,
+        }))
+    }
+
+    fn hydrate_all(
+        self: &Arc<Self>,
+        depth: usize,
+        alg: &dyn HasherAlg,
+        store: &(impl crate::store::BlockStore + ?Sized),
+        opts: &crate::store::DecodeOptions,
+    ) -> Result<Arc<Self>, ArcError> {
+        let cur = match self.as_ref() {
+            Self::Cold { hash } => Self::load_from_store(*hash, alg, store, opts, depth)?,
+            _ => Arc::clone(self),
+        };
+        match cur.as_ref() {
+            Self::SingleLeaf { .. } | Self::MultiLeaf { .. } => Ok(cur),
+            Self::Internal {
+                children, cache, ..
+            } => {
+                let mut next_slots = Vec::with_capacity(children.slots.len());
+                let mut total = 0usize;
+                for ch in children.slots.iter() {
+                    let h = ch.hydrate_all(depth + 1, alg, store, opts)?;
+                    total += h.count();
+                    next_slots.push(h);
+                }
+                let next_cache = MapHashes::default();
+                if let Some(h) = cache.get(alg.algorithm_id()) {
+                    next_cache.put(alg.algorithm_id(), h);
+                }
+                Ok(Arc::new(Self::Internal {
+                    children: CompactChildren {
+                        bitmap: children.bitmap,
+                        slots: next_slots.into_boxed_slice(),
+                    },
+                    count: total,
+                    cache: next_cache,
+                }))
+            }
+            Self::Cold { .. } => unreachable!(),
+        }
+    }
+
+    fn hydrate_key_path(
+        self: &Arc<Self>,
+        digest: &[u8; 32],
+        depth: usize,
+        alg: &dyn HasherAlg,
+        store: &(impl crate::store::BlockStore + ?Sized),
+        opts: &crate::store::DecodeOptions,
+    ) -> Result<Arc<Self>, ArcError> {
+        let cur = match self.as_ref() {
+            Self::Cold { hash } => Self::load_shallow_from_store(*hash, alg, store, opts, depth)?,
+            _ => Arc::clone(self),
+        };
+        match cur.as_ref() {
+            Self::SingleLeaf { .. } | Self::MultiLeaf { .. } => Ok(cur),
+            Self::Internal {
+                children,
+                count,
+                cache,
+            } => {
+                let nib = nibble_at(digest, depth);
+                let Some(child) = children.get(nib) else {
+                    return Ok(cur);
+                };
+                let next_child = child.hydrate_key_path(digest, depth + 1, alg, store, opts)?;
+                if Arc::ptr_eq(&next_child, child) {
+                    return Ok(cur);
+                }
+                let next_children = children.with_set(nib, next_child);
+                let next_cache = MapHashes::default();
+                if let Some(h) = cache.get(alg.algorithm_id()) {
+                    next_cache.put(alg.algorithm_id(), h);
+                }
+                Ok(Arc::new(Self::Internal {
+                    children: next_children,
+                    count: *count,
+                    cache: next_cache,
+                }))
+            }
+            Self::Cold { .. } => unreachable!(),
+        }
+    }
+
     fn from_sorted_entries(
         entries: &mut [([u8; 32], MapKey, FieldValue)],
         depth: usize,
@@ -846,6 +1067,8 @@ fn check_map_value(value: &FieldValue) -> Result<(), ArcError> {
 #[derive(Debug, Clone)]
 pub struct MerkleMap {
     root: Option<Arc<MapTree>>,
+    len: usize,
+    cold_map_root: Option<TreeHash>,
     chunk_config: ChunkTreeConfig,
 }
 
@@ -868,7 +1091,24 @@ impl MerkleMap {
     pub fn empty() -> Self {
         Self {
             root: None,
+            len: 0,
+            cold_map_root: None,
             chunk_config: provisional_chunk_config(),
+        }
+    }
+
+    /// Construct a cold `PARC3` v2 `MerkleMap` handle holding only its verified `PA3X` root
+    /// digest and entry count; zero `PA3B` bucket blocks are read until a key path is hydrated.
+    pub(crate) fn from_cold_map_root(
+        target: TreeHash,
+        len: usize,
+        chunk_config: ChunkTreeConfig,
+    ) -> Self {
+        Self {
+            root: None,
+            len,
+            cold_map_root: Some(target),
+            chunk_config,
         }
     }
 
@@ -889,13 +1129,19 @@ impl MerkleMap {
     ) -> Result<Self, ArcError> {
         let map: BTreeMap<MapKey, FieldValue> = entries.into_iter().collect();
         map.values().try_for_each(check_map_value)?;
+        let len = map.len();
         let mut sorted: Vec<([u8; 32], MapKey, FieldValue)> = map
             .into_iter()
             .map(|(k, v)| (routing_digest(&k), k, v))
             .collect();
         sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let root = MapTree::from_sorted_entries(&mut sorted, 0);
-        Ok(Self { root, chunk_config })
+        Ok(Self {
+            root,
+            len,
+            cold_map_root: None,
+            chunk_config,
+        })
     }
 
     /// Collect all entries in canonical ascending [`MapKey`] order.
@@ -910,13 +1156,18 @@ impl MerkleMap {
     /// Compute the `PARC3` v2 (`MapScheme::Radix16V1`) promoted map root digest under `alg`,
     /// binding `protoarc:v3:map:radix16:v1 || varint(len) || inner_root`.
     pub fn promoted_root_hash(&self, alg: &dyn HasherAlg) -> Result<TreeHash, ArcError> {
+        if let Some(h) = self.cold_map_root
+            && h.algorithm_id() == alg.algorithm_id()
+        {
+            return Ok(h);
+        }
         let inner = match &self.root {
             None => None,
             Some(r) => Some(r.hash_for(alg, self.chunk_config)?),
         };
         Ok(protoarc_rule::hash_map_radix16_root_dyn(
             alg,
-            self.len(),
+            self.len,
             inner,
         )?)
     }
@@ -934,15 +1185,105 @@ impl MerkleMap {
         }
         if let Some(ref root) = self.root {
             let inner_hash = root.dehydrate_into(alg, self.chunk_config, batch)?;
-            let block = protoarc_rule::encode_map_root_block(self.len(), &inner_hash);
+            let block = protoarc_rule::encode_map_root_block(self.len, &inner_hash);
             batch.push(root_hash, block)?;
         }
         Ok(root_hash)
     }
 
+    /// Hydrate every remaining `Cold` bucket in this `MerkleMap` from `store`.
+    pub fn hydrate_all_with(
+        &self,
+        alg: &dyn HasherAlg,
+        store: &(impl crate::store::BlockStore + ?Sized),
+        opts: &crate::store::DecodeOptions,
+    ) -> Result<Self, ArcError> {
+        if self.root.is_none()
+            && let Some(target) = self.cold_map_root
+        {
+            return Self::hydrate_from_store(
+                target,
+                self.len,
+                alg,
+                store,
+                opts,
+                self.chunk_config,
+            );
+        }
+        let Some(ref root) = self.root else {
+            return Ok(self.clone());
+        };
+        let next_root = root.hydrate_all(0, alg, store, opts)?;
+        Ok(Self {
+            root: Some(next_root),
+            len: self.len,
+            cold_map_root: self.cold_map_root,
+            chunk_config: self.chunk_config,
+        })
+    }
+
+    /// Hydrate only the `O(log_16 N)` radix-16 path to `key` from `store`, keeping all untouched
+    /// sibling subtries `Cold`.
+    pub(crate) fn hydrate_key_path(
+        &self,
+        key: &MapKey,
+        alg: &dyn HasherAlg,
+        store: &(impl crate::store::BlockStore + ?Sized),
+        opts: &crate::store::DecodeOptions,
+    ) -> Result<Self, ArcError> {
+        let root = match (&self.root, self.cold_map_root) {
+            (Some(r), _) => Arc::clone(r),
+            (None, Some(target)) => {
+                let alg_id = alg.algorithm_id();
+                if target.algorithm_id() != alg_id {
+                    return Err(ArcError::DecodeBlock(format!(
+                        "map collection algorithm mismatch: expected {alg_id:?}, found {:?}",
+                        target.algorithm_id()
+                    )));
+                }
+                let root_bytes = store
+                    .get(&target)
+                    .map_err(|e| ArcError::Store(e.to_string()))?
+                    .ok_or(ArcError::MissingBlock(target))?;
+                let body =
+                    crate::store::expect_block(&root_bytes, protoarc_rule::BlockKind::MapRoot)?;
+                let (len, inner_arr) = protoarc_rule::decode_map_root_body(body)
+                    .map_err(crate::store::decode_error)?;
+                let inner_hash = TreeHash::with_algorithm_id(alg_id, inner_arr);
+                if opts.verify_hash {
+                    let actual =
+                        protoarc_rule::hash_map_radix16_root_dyn(alg, len, Some(inner_hash))?;
+                    if actual != target {
+                        return Err(ArcError::CorruptBlock {
+                            expected: target,
+                            actual,
+                        });
+                    }
+                }
+                if len != self.len {
+                    return Err(ArcError::DecodeBlock(format!(
+                        "map collection {target} holds {len} entries; its parent says {}",
+                        self.len
+                    )));
+                }
+                Arc::new(MapTree::Cold { hash: inner_hash })
+            }
+            (None, None) => return Ok(self.clone()),
+        };
+        let digest = routing_digest(key);
+        let next_root = root.hydrate_key_path(&digest, 0, alg, store, opts)?;
+        Ok(Self {
+            root: Some(next_root),
+            len: self.len,
+            cold_map_root: self.cold_map_root,
+            chunk_config: self.chunk_config,
+        })
+    }
+
     /// Hydrate a `PARC3` v2 promoted map from `store` starting at its `PA3X` root block `target`.
     /// Every `PA3X` and `PA3B` block is digest-verified when `opts.verify_hash` is true; entry
     /// message/blob values remain `Cold` until read.
+    #[allow(dead_code)]
     pub(crate) fn hydrate_from_store(
         target: TreeHash,
         expected_len: usize,
@@ -989,6 +1330,8 @@ impl MerkleMap {
         }
         Ok(Self {
             root: Some(root),
+            len,
+            cold_map_root: Some(target),
             chunk_config,
         })
     }
@@ -1015,11 +1358,11 @@ impl MerkleMap {
 
     /// Number of entries in this map.
     pub fn len(&self) -> usize {
-        self.root.as_ref().map_or(0, |r| r.count())
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len == 0
     }
 
     /// Look up `key` in `O(log N)` steps (precomputing routing digest once).
@@ -1038,6 +1381,7 @@ impl MerkleMap {
                     cur = children.get(nib)?;
                     depth += 1;
                 }
+                MapTree::Cold { .. } => return None,
             }
         }
     }
@@ -1054,7 +1398,7 @@ impl MerkleMap {
             None => None,
             Some(r) => Some(r.hash_for(alg, self.chunk_config)?),
         };
-        Ok(alg.hash_collection_root(self.len(), inner)?)
+        Ok(alg.hash_collection_root(self.len, inner)?)
     }
 
     /// Return a new `MerkleMap` with `key -> value` inserted or updated, sharing untouched
@@ -1063,9 +1407,11 @@ impl MerkleMap {
     pub fn insert(&self, key: MapKey, value: FieldValue) -> Result<Self, ArcError> {
         check_map_value(&value)?;
         let digest = routing_digest(&key);
-        let root = insert_tree(self.root.as_ref(), digest, key, value, 0);
+        let (root, added) = insert_tree(self.root.as_ref(), digest, key, value, 0);
         Ok(Self {
             root: Some(root),
+            len: self.len.saturating_add(usize::from(added)),
+            cold_map_root: None,
             chunk_config: self.chunk_config,
         })
     }
@@ -1076,9 +1422,11 @@ impl MerkleMap {
             return self.clone();
         };
         let digest = routing_digest(key);
-        let next = remove_tree(root, &digest, key, 0);
+        let (next, removed) = remove_tree(root, &digest, key, 0);
         Self {
             root: next,
+            len: self.len.saturating_sub(usize::from(removed)),
+            cold_map_root: None,
             chunk_config: self.chunk_config,
         }
     }
@@ -1124,9 +1472,12 @@ impl MerkleMap {
                 deduped.push((d, k, v));
             }
         }
-        let next = batch_tree(self.root.as_ref(), &deduped, 0);
+        let (next, delta) = batch_tree(self.root.as_ref(), &deduped, 0);
+        let next_len = (self.len as isize + delta).max(0) as usize;
         Ok(Self {
             root: next,
+            len: next_len,
+            cold_map_root: None,
             chunk_config: self.chunk_config,
         })
     }
@@ -1221,6 +1572,9 @@ impl MerkleMap {
                     });
                     cur = next.as_ref();
                     depth += 1;
+                }
+                MapTree::Cold { hash } => {
+                    return Err(ArcError::ColdNode(*hash));
                 }
             }
         }
@@ -1319,6 +1673,9 @@ impl MerkleMap {
                             });
                         }
                     }
+                }
+                MapTree::Cold { hash } => {
+                    return Err(ArcError::ColdNode(*hash));
                 }
             }
         }
@@ -1452,6 +1809,9 @@ impl MerkleMap {
                         }
                     }
                 }
+                MapTree::Cold { hash } => {
+                    return Err(ArcError::ColdNode(*hash));
+                }
             }
         }
     }
@@ -1511,6 +1871,9 @@ fn maybe_build_sibling_proof(
             }
             KeyedMapSiblingProof::InternalSlots(slots)
         }
+        MapTree::Cold { hash } => {
+            return Err(ArcError::ColdNode(*hash));
+        }
     }))
 }
 
@@ -1547,6 +1910,7 @@ fn collect_tree_entries(tree: &MapTree, out: &mut BTreeMap<MapKey, FieldValue>) 
                 collect_tree_entries(child, out);
             }
         }
+        MapTree::Cold { .. } => {}
     }
 }
 
@@ -1554,13 +1918,16 @@ fn build_internal_from_children(children: CompactChildren) -> Option<Arc<MapTree
     if children.len() == 0 {
         return None;
     }
+    let has_cold = children
+        .slots
+        .iter()
+        .any(|c| matches!(c.as_ref(), MapTree::Cold { .. }));
     let count: usize = children.slots.iter().map(|c| c.count()).sum();
-    if count == 1 {
-        // Collapse single-entry subtree back to canonical SingleLeaf (reusing existing Arc!).
+    if children.len() == 1 && matches!(children.slots[0].as_ref(), MapTree::SingleLeaf { .. }) {
+        return Some(Arc::clone(&children.slots[0]));
+    }
+    if !has_cold && count == 1 {
         let only = children.slots.into_vec().into_iter().next().unwrap();
-        if matches!(only.as_ref(), MapTree::SingleLeaf { .. }) {
-            return Some(only);
-        }
         let mut all = Vec::with_capacity(1);
         collect_all_entries(&only, &mut all);
         return MapTree::from_sorted_entries(&mut all, 0);
@@ -1587,6 +1954,7 @@ fn collect_all_entries(tree: &MapTree, out: &mut Vec<([u8; 32], MapKey, FieldVal
                 collect_all_entries(c, out);
             }
         }
+        MapTree::Cold { .. } => {}
     }
 }
 
@@ -1596,14 +1964,17 @@ fn insert_tree(
     key: MapKey,
     value: FieldValue,
     depth: usize,
-) -> Arc<MapTree> {
+) -> (Arc<MapTree>, bool) {
     match cur.map(Arc::as_ref) {
-        None => Arc::new(MapTree::SingleLeaf {
-            digest,
-            key,
-            value,
-            cache: MapHashes::default(),
-        }),
+        None => (
+            Arc::new(MapTree::SingleLeaf {
+                digest,
+                key,
+                value,
+                cache: MapHashes::default(),
+            }),
+            true,
+        ),
         Some(MapTree::SingleLeaf {
             digest: d0,
             key: k0,
@@ -1611,30 +1982,55 @@ fn insert_tree(
             ..
         }) => {
             if k0 == &key {
-                return Arc::new(MapTree::SingleLeaf {
+                return (
+                    Arc::new(MapTree::SingleLeaf {
+                        digest,
+                        key,
+                        value,
+                        cache: MapHashes::default(),
+                    }),
+                    false,
+                );
+            }
+            let mut two = vec![(*d0, k0.clone(), v0.clone()), (digest, key, value)];
+            two.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            (
+                MapTree::from_sorted_entries(&mut two, depth).expect("non-empty"),
+                true,
+            )
+        }
+        Some(MapTree::MultiLeaf { entries, .. }) => {
+            let mut next = entries.clone();
+            let added = next.insert(key, value).is_none();
+            (
+                Arc::new(MapTree::MultiLeaf {
+                    entries: next,
+                    cache: MapHashes::default(),
+                }),
+                added,
+            )
+        }
+        Some(MapTree::Internal { children, .. }) => {
+            let nib = nibble_at(&digest, depth);
+            let (updated_child, added) =
+                insert_tree(children.get(nib), digest, key, value, depth + 1);
+            let next_children = children.with_set(nib, updated_child);
+            (
+                build_internal_from_children(next_children).expect("non-empty"),
+                added,
+            )
+        }
+        Some(MapTree::Cold { .. }) => {
+            // Caller should hydrate the key path via `hydrate_key_path` before mutating.
+            (
+                Arc::new(MapTree::SingleLeaf {
                     digest,
                     key,
                     value,
                     cache: MapHashes::default(),
-                });
-            }
-            let mut two = vec![(*d0, k0.clone(), v0.clone()), (digest, key, value)];
-            two.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            MapTree::from_sorted_entries(&mut two, depth).expect("non-empty")
-        }
-        Some(MapTree::MultiLeaf { entries, .. }) => {
-            let mut next = entries.clone();
-            next.insert(key, value);
-            Arc::new(MapTree::MultiLeaf {
-                entries: next,
-                cache: MapHashes::default(),
-            })
-        }
-        Some(MapTree::Internal { children, .. }) => {
-            let nib = nibble_at(&digest, depth);
-            let updated_child = insert_tree(children.get(nib), digest, key, value, depth + 1);
-            let next_children = children.with_set(nib, updated_child);
-            build_internal_from_children(next_children).expect("non-empty")
+                }),
+                false,
+            )
         }
     }
 }
@@ -1644,49 +2040,57 @@ fn remove_tree(
     digest: &[u8; 32],
     key: &MapKey,
     depth: usize,
-) -> Option<Arc<MapTree>> {
+) -> (Option<Arc<MapTree>>, bool) {
     match cur.as_ref() {
         MapTree::SingleLeaf { key: k0, .. } => {
             if k0 == key {
-                None
+                (None, true)
             } else {
-                Some(Arc::clone(cur))
+                (Some(Arc::clone(cur)), false)
             }
         }
         MapTree::MultiLeaf { entries, .. } => {
             if !entries.contains_key(key) {
-                return Some(Arc::clone(cur));
+                return (Some(Arc::clone(cur)), false);
             }
             let mut next = entries.clone();
             next.remove(key);
             if next.is_empty() {
-                None
+                (None, true)
             } else if next.len() == 1 {
                 let (k, v) = next.into_iter().next().unwrap();
-                Some(Arc::new(MapTree::SingleLeaf {
-                    digest: routing_digest(&k),
-                    key: k,
-                    value: v,
-                    cache: MapHashes::default(),
-                }))
+                (
+                    Some(Arc::new(MapTree::SingleLeaf {
+                        digest: routing_digest(&k),
+                        key: k,
+                        value: v,
+                        cache: MapHashes::default(),
+                    })),
+                    true,
+                )
             } else {
-                Some(Arc::new(MapTree::MultiLeaf {
-                    entries: next,
-                    cache: MapHashes::default(),
-                }))
+                (
+                    Some(Arc::new(MapTree::MultiLeaf {
+                        entries: next,
+                        cache: MapHashes::default(),
+                    })),
+                    true,
+                )
             }
         }
         MapTree::Internal { children, .. } => {
             let nib = nibble_at(digest, depth);
             let Some(child) = children.get(nib) else {
-                return Some(Arc::clone(cur));
+                return (Some(Arc::clone(cur)), false);
             };
-            let next_children = match remove_tree(child, digest, key, depth + 1) {
+            let (next_child, removed) = remove_tree(child, digest, key, depth + 1);
+            let next_children = match next_child {
                 Some(updated) => children.with_set(nib, updated),
                 None => children.with_removed(nib),
             };
-            build_internal_from_children(next_children)
+            (build_internal_from_children(next_children), removed)
         }
+        MapTree::Cold { .. } => (Some(Arc::clone(cur)), false),
     }
 }
 
@@ -1696,9 +2100,9 @@ fn batch_tree(
     cur: Option<&Arc<MapTree>>,
     edits: &[([u8; 32], MapKey, Option<FieldValue>)],
     depth: usize,
-) -> Option<Arc<MapTree>> {
+) -> (Option<Arc<MapTree>>, isize) {
     if edits.is_empty() {
-        return cur.cloned();
+        return (cur.cloned(), 0);
     }
     match cur.map(Arc::as_ref) {
         None => {
@@ -1706,7 +2110,8 @@ fn batch_tree(
                 .iter()
                 .filter_map(|(d, k, v)| v.as_ref().map(|val| (*d, k.clone(), val.clone())))
                 .collect();
-            MapTree::from_sorted_entries(&mut entries, depth)
+            let added = entries.len() as isize;
+            (MapTree::from_sorted_entries(&mut entries, depth), added)
         }
         Some(MapTree::SingleLeaf {
             digest: d0,
@@ -1728,10 +2133,12 @@ fn batch_tree(
             if kept_old {
                 entries.push((*d0, k0.clone(), v0.clone()));
             }
+            let delta = (entries.len() as isize) - 1;
             entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            MapTree::from_sorted_entries(&mut entries, depth)
+            (MapTree::from_sorted_entries(&mut entries, depth), delta)
         }
         Some(MapTree::MultiLeaf { entries, .. }) => {
+            let old_len = entries.len() as isize;
             let mut next = entries.clone();
             for (_, k, v) in edits {
                 match v {
@@ -1743,30 +2150,37 @@ fn batch_tree(
                     }
                 }
             }
+            let delta = (next.len() as isize) - old_len;
             if next.is_empty() {
-                None
+                (None, delta)
             } else if next.len() == 1 {
                 let (k, v) = next.into_iter().next().unwrap();
-                Some(Arc::new(MapTree::SingleLeaf {
-                    digest: routing_digest(&k),
-                    key: k,
-                    value: v,
-                    cache: MapHashes::default(),
-                }))
+                (
+                    Some(Arc::new(MapTree::SingleLeaf {
+                        digest: routing_digest(&k),
+                        key: k,
+                        value: v,
+                        cache: MapHashes::default(),
+                    })),
+                    delta,
+                )
             } else {
-                Some(Arc::new(MapTree::MultiLeaf {
-                    entries: next,
-                    cache: MapHashes::default(),
-                }))
+                (
+                    Some(Arc::new(MapTree::MultiLeaf {
+                        entries: next,
+                        cache: MapHashes::default(),
+                    })),
+                    delta,
+                )
             }
         }
         Some(MapTree::Internal { children, .. }) => {
-            // Merge existing `CompactChildren` with contiguous nibble runs in `edits` in one pass!
             let mut next_bitmap = 0u16;
             let mut next_slots: Vec<Arc<MapTree>> = Vec::with_capacity(children.len() + 4);
             let mut e_idx = 0usize;
             let mut c_bm = children.bitmap;
             let mut c_idx = 0usize;
+            let mut total_delta: isize = 0;
 
             while c_bm != 0 || e_idx < edits.len() {
                 let c_nib = if c_bm != 0 {
@@ -1798,17 +2212,23 @@ fn batch_tree(
                     } else {
                         None
                     };
-                    if let Some(updated) = batch_tree(existing, &edits[e_idx..e_end], depth + 1) {
+                    let (updated_opt, d) = batch_tree(existing, &edits[e_idx..e_end], depth + 1);
+                    total_delta += d;
+                    if let Some(updated) = updated_opt {
                         next_bitmap |= 1u16 << nib;
                         next_slots.push(updated);
                     }
                     e_idx = e_end;
                 }
             }
-            build_internal_from_children(CompactChildren {
-                bitmap: next_bitmap,
-                slots: next_slots.into_boxed_slice(),
-            })
+            (
+                build_internal_from_children(CompactChildren {
+                    bitmap: next_bitmap,
+                    slots: next_slots.into_boxed_slice(),
+                }),
+                total_delta,
+            )
         }
+        Some(MapTree::Cold { .. }) => (cur.cloned(), 0),
     }
 }
