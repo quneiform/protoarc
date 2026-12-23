@@ -12,7 +12,14 @@ const PROTO_FILES: &[&str] = &["protoarc/path.proto"];
 fn main() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
-    let proto_dir = manifest_dir.join("../../proto");
+    // Prefer the crate-local proto directory when packaged for crates.io, falling back to
+    // the repository root `proto/` directory in workspace checkouts.
+    let local_proto = manifest_dir.join("proto");
+    let proto_dir = if local_proto.join(PROTO_FILES[0]).exists() {
+        local_proto
+    } else {
+        manifest_dir.join("../../proto")
+    };
 
     println!("cargo:rerun-if-changed=build.rs");
     for rel in PROTO_FILES {

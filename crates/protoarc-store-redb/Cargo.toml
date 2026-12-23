@@ -16,4 +16,4 @@ thiserror.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-protoarc-tree = { path = "../protoarc-tree", features = ["conformance", "mmap-protected-slab"] }
+protoarc-tree = { version = "0.5.1", path = "../protoarc-tree", features = ["conformance", "mmap-protected-slab"] }

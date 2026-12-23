@@ -138,7 +138,24 @@ on query shape (verified in `crates/protoarc-store-redb/tests/morton_maps.rs`):
 
 ---
 
-## 7. Formal TLA+ State Machines (`proofs/tla/`)
+## 7. Supported Post-Quantum zkVM Targets (`protoarc-rule` `#![no_std]`)
+
+`protoarc-rule` (`default-features = false, features = ["alloc"]`) compiles cleanly across all
+three evaluated post-quantum RISC-V zkVM backends with zero prover dependencies in core:
+
+| zkVM Backend | Security Model | Hiding (ZK)? | Guest ISA | `K=4,096` Single-Entry (`Radix16V1` vs Flat) | `K=256` Federated Positive (`2B-pos` vs `2A` / `2C`) |
+|---|---|---|---|---:|---:|
+| **Lattice Jolt Akita** | Lattice PQ (~90-bit est.) | No | `RV64IM` + SHA-256 inline | `374.0 ms` (**`9.24×`** vs flat) | — |
+| **Lattice Jolt Whiteout** (`akita,zk`) | Lattice PQ+ZK (~90-bit est.) | **Yes** (`UntrustedAdvice`) | `RV64IM` + SHA-256 inline | `523.7 ms` (**`7.07×`** vs flat) | `552.4 ms` (**`4.63×`** vs `2A`, `1.14×` vs `2C`) |
+| **Open Magnetar** (`provable-120`, ePrint 2026/2423) | **120-bit provable** standard-hash PQ (`SHA-256` / `SHA-384`) | No (public input only in v1) | **Strict `RV64I`** (no SHA-256 precompile) | **`765.7 ms`** (**`59.1×`** vs flat; `25.6×` less RSS) | **`687.7 ms`** (**`63.3×`** vs `2A`, **`2.89×`** vs `2C`; `SHA-384`: `1,211.9 ms`) |
+
+Use **Jolt Whiteout** when witnesses contain confidential fields requiring zero-knowledge hiding;
+use **Open Magnetar (`provable-120`)** when conservative standard-hash post-quantum integrity
+(zero lattices, zero curves) is required.
+
+---
+
+## 8. Formal TLA+ State Machines (`proofs/tla/`)
 
 Every 0.5 state machine is exhaustively verified by TLC with paired negative bug-reproduction
 configs:
