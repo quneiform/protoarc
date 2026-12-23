@@ -2,6 +2,34 @@
 
 All notable changes to `protoarc` are documented in this file.
 
+## [0.5.1] - 2026-12-23
+
+### Crates.io Packaging & Release Hygiene
+- **`protoarc-wire` standalone packaging:** Bundled `crates/protoarc-wire/proto/protoarc/path.proto`
+  with an automatic `build.rs` local-first lookup and a byte-equality sync test against
+  `proto/protoarc/path.proto`, enabling standalone `cargo publish` for all 8 workspace crates
+  (`protoarc-rule`, `protoarc-tree`, `protoarc-wire`, `protoarc-codegen`, `protoarc-store-redb`,
+  `protoarc-store-sqlite`, `protoarc-store-fjall`, `protoarc`).
+- **Root crate `include` allowlist:** Anchored root `Cargo.toml` `include` patterns (`/README.md`,
+  `/src/**`, `/tests/**`, `/examples/**`, etc.) so `devnotes/`, `bench/`, `proofs/`, and
+  `scripts/` are excluded from the published `protoarc` `.crate` archive.
+- **Copybara & metadata polish:** Excluded root `BUILD.bazel` alongside `**/BUILD.bazel` and
+  `Qrate.toml` in `copy.bara.sky`; aligned dev-dependency versions across store crates and updated
+  `protoarc-codegen` description to v0.5.
+
+### Post-Quantum zkVM Support: Open Magnetar (`BinarySpartan` RV64I, `provable-120`)
+- Added **Open Magnetar** (`provable-120`, strict `RV64I`, standard-hash `SHA-256` / `SHA-384`
+  PQ, non-hiding) alongside Lattice Jolt Akita and Lattice Jolt Whiteout (`akita,zk`) in
+  `docs/protoarc-05-guide.md` and `README.md`, verified end-to-end against `protoarc-rule 0.5.1`
+  (`#![no_std]`):
+  - `K = 4,096` single-entry disclosure: **`765.7 ms`** (`59.1×` faster and `25.6×` lower Peak RSS
+    than flat Protobuf at `45.2 s` / `25.7 GiB`; salted `Radix16V1`: `826.5 ms`, `54.7×`).
+  - `K = 256` federated OpenSAFELY cohort: **`379.6 ms`** on $O(1)$ `context`-ineligible
+    (`114.8×` vs. monolithic flat, `5.23×` vs. manual `Flat 4-Plane Split`), **`687.7 ms`** on
+    $O(\log_{16} K)$ positive (`63.3×` vs. flat, `2.89×` vs. `Flat 4-Plane Split`; `SHA-384`
+    ~128-bit quantum BHT: `1,211.9 ms`), and **`18.60 s`** on $\Omega(K)$ excluded (`2.34×` vs.
+    monolithic flat).
+
 ## [0.5.0] - 2026-12-23
 
 ProtoArc 0.5 introduces pluggable physical storage providers with Hold-based retention and
