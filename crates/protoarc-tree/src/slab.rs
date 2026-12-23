@@ -214,7 +214,7 @@ impl fmt::Debug for SlabPin {
 
 impl SlabPin {
     /// Wrap an already sealed read-only mapping whose first `logical_len` bytes hold leaves.
-    #[cfg(feature = "mmap-sealed")]
+    #[cfg(feature = "mmap-protected-slab")]
     pub(crate) fn from_sealed_map(mmap: Mmap, logical_len: usize) -> Arc<Self> {
         debug_assert!(logical_len <= mmap.len());
         Arc::new(Self { mmap, logical_len })

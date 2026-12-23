@@ -10,7 +10,9 @@
 use std::sync::Arc;
 
 pub use protoarc_rule::ProtoArcProfile;
-use protoarc_rule::{AlgorithmId, Blake3Alg, HasherAlg, RuleError, Sha256Alg, TreeHash};
+use protoarc_rule::{
+    AlgorithmId, Blake3Alg, HasherAlg, Keccak256Alg, RuleError, Sha256Alg, TreeHash,
+};
 
 use crate::chunk_view::{ChunkReader, ColdView, TreeDesc, ViewError};
 use crate::migrate::MigrateError;
@@ -20,11 +22,13 @@ use crate::store::{BlockStore, DecodeOptions, dehydrate_node_with};
 
 static SHA256: Sha256Alg = Sha256Alg::new();
 static BLAKE3: Blake3Alg = Blake3Alg::new();
+static KECCAK256: Keccak256Alg = Keccak256Alg::new();
 
 pub(crate) fn builtin_hasher(alg: AlgorithmId) -> Result<&'static dyn HasherAlg, ArcError> {
     match alg {
         AlgorithmId::SHA256 => Ok(&SHA256),
         AlgorithmId::BLAKE3 => Ok(&BLAKE3),
+        AlgorithmId::KECCAK256 => Ok(&KECCAK256),
         other => Err(ArcError::Rule(RuleError::InvalidAlgorithmId(other.as_u8()))),
     }
 }

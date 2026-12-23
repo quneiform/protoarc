@@ -399,7 +399,7 @@ fn encode_value(out: &mut Vec<u8>, value: &FieldValue) -> Result<(), DiffCodecEr
             }
         }
         FieldValue::MerkleMap(mm) => {
-            let entries = mm.collect_entries();
+            let entries = mm.collect_entries_checked()?;
             out.push(V_MAP);
             put_varint(out, entries.len() as u64);
             for (k, v) in &entries {

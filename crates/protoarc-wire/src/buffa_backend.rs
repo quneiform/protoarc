@@ -624,7 +624,9 @@ fn field_value_to_buffa_field(
             let entries: &std::collections::BTreeMap<MapKey, FieldValue> = match val {
                 FieldValue::Map(entries) => entries.as_ref(),
                 FieldValue::MerkleMap(mm) => {
-                    owned_entries = mm.collect_entries();
+                    owned_entries = mm
+                        .collect_entries_checked()
+                        .map_err(|_| BuffaBackendError::UnsupportedColdRef)?;
                     &owned_entries
                 }
                 _ => {

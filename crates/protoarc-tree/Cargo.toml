@@ -9,8 +9,11 @@ description = "Immutable copy-on-write protobuf trees, BlockStore, MerkleCollect
 
 [features]
 default = []
+conformance = []
 mmap = ["dep:memmap2"]
-mmap-sealed = ["mmap", "dep:libc"]
+mmap-protected-slab = ["mmap", "dep:libc"]
+# Deprecated compatibility alias; prefer `mmap-protected-slab`.
+mmap-sealed = ["mmap-protected-slab"]
 
 [dependencies]
 blake3.workspace = true
@@ -22,4 +25,5 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+protoarc-tree = { path = ".", features = ["conformance"] }
 sha2 = { version = "0.11" }

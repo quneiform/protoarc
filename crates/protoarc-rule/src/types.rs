@@ -10,8 +10,8 @@ use crate::error::RuleError;
 
 /// Named hash algorithm tags.
 ///
-/// `Sha256 = 1` and `Blake3 = 2` are defined (BLAKE3's id is proposed on
-/// `quneiform/protoarc#3`); other ids stay unnamed [`AlgorithmId`]s.
+/// `Sha256 = 1`, `Blake3 = 2`, and `Keccak256 = 3` are defined; other ids stay unnamed
+/// [`AlgorithmId`]s.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -20,6 +20,8 @@ pub enum HashAlgorithm {
     Sha256 = 1,
     /// BLAKE3 (32-byte output, the default output length).
     Blake3 = 2,
+    /// Keccak-256 (32-byte output, Ethereum / Binary Jolt compatible hash primitive).
+    Keccak256 = 3,
 }
 
 impl HashAlgorithm {
@@ -28,6 +30,7 @@ impl HashAlgorithm {
         match v {
             1 => Some(Self::Sha256),
             2 => Some(Self::Blake3),
+            3 => Some(Self::Keccak256),
             _ => None,
         }
     }
@@ -37,6 +40,7 @@ impl HashAlgorithm {
         match self {
             Self::Sha256 => "sha256",
             Self::Blake3 => "blake3",
+            Self::Keccak256 => "keccak256",
         }
     }
 }
@@ -104,6 +108,8 @@ impl AlgorithmId {
     pub const SHA256: Self = Self(HashAlgorithm::Sha256 as u8);
     /// Identifier for BLAKE3 (`2`, proposed on `quneiform/protoarc#3`).
     pub const BLAKE3: Self = Self(HashAlgorithm::Blake3 as u8);
+    /// Identifier for Keccak-256 (`3`).
+    pub const KECCAK256: Self = Self(HashAlgorithm::Keccak256 as u8);
 
     /// Construct an `AlgorithmId` from a non-zero byte.
     pub const fn from_u8(v: u8) -> Result<Self, RuleError> {

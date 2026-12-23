@@ -1,0 +1,269 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "cohort_sdc_plain_buffa_n16k_b16",
+      "parameters": {
+        "workload": "cohort_sdc_aggregation",
+        "arm": "plain_buffa",
+        "patients": 16384,
+        "branches": 16,
+        "updates_per_branch": 64
+      }
+    },
+    {
+      "id": "cohort_sdc_flat_4plane_split_n16k_b16",
+      "parameters": {
+        "workload": "cohort_sdc_aggregation",
+        "arm": "flat_4plane_split",
+        "patients": 16384,
+        "branches": 16,
+        "updates_per_branch": 64
+      }
+    },
+    {
+      "id": "cohort_sdc_versioned_cow_n16k_b16",
+      "parameters": {
+        "workload": "cohort_sdc_aggregation",
+        "arm": "versioned_cow",
+        "patients": 16384,
+        "branches": 16,
+        "updates_per_branch": 64
+      }
+    },
+    {
+      "id": "cohort_sdc_witnessable_eager_n16k_b16",
+      "parameters": {
+        "workload": "cohort_sdc_aggregation",
+        "arm": "witnessable_eager",
+        "patients": 16384,
+        "branches": 16,
+        "updates_per_branch": 64
+      }
+    },
+    {
+      "id": "cohort_sdc_cut_bound_derived_index_n16k_b16",
+      "parameters": {
+        "workload": "cohort_sdc_aggregation",
+        "arm": "cut_bound_derived_index",
+        "patients": 16384,
+        "branches": 16,
+        "updates_per_branch": 64
+      }
+    },
+    {
+      "id": "mt_arc_contention_shared_parent_t1",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 1,
+        "chains": 16384,
+        "k": 1024,
+        "value_pad_bytes": 64,
+        "edits_per_block": 8,
+        "arc_isolation": "shared_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_arc_contention_shared_parent_t2",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 2,
+        "chains": 16384,
+        "k": 1024,
+        "value_pad_bytes": 64,
+        "edits_per_block": 8,
+        "arc_isolation": "shared_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_arc_contention_shared_parent_t4",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 4,
+        "chains": 16384,
+        "k": 1024,
+        "value_pad_bytes": 64,
+        "edits_per_block": 8,
+        "arc_isolation": "shared_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_arc_contention_shared_parent_t8",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 8,
+        "chains": 16384,
+        "k": 1024,
+        "value_pad_bytes": 64,
+        "edits_per_block": 8,
+        "arc_isolation": "shared_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_arc_contention_shared_parent_t16",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 16,
+        "chains": 16384,
+        "k": 1024,
+        "value_pad_bytes": 64,
+        "edits_per_block": 8,
+        "arc_isolation": "shared_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_arc_contention_independent_parent_t1",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 1,
+        "chains": 16384,
+        "k": 1024,
+        "value_pad_bytes": 64,
+        "edits_per_block": 8,
+        "arc_isolation": "independent_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_arc_contention_independent_parent_t2",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 2,
+        "chains": 16384,
+        "k": 1024,
+        "value_pad_bytes": 64,
+        "edits_per_block": 8,
+        "arc_isolation": "independent_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_arc_contention_independent_parent_t4",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 4,
+        "chains": 16384,
+        "k": 1024,
+        "value_pad_bytes": 64,
+        "edits_per_block": 8,
+        "arc_isolation": "independent_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_arc_contention_independent_parent_t8",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 8,
+        "chains": 16384,
+        "k": 1024,
+        "value_pad_bytes": 64,
+        "edits_per_block": 8,
+        "arc_isolation": "independent_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_arc_contention_independent_parent_t16",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 16,
+        "chains": 16384,
+        "k": 1024,
+        "value_pad_bytes": 64,
+        "edits_per_block": 8,
+        "arc_isolation": "independent_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_matched_100mib_p4096_memo6400_t1",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 1,
+        "chains": 4096,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8,
+        "edit_memo_bytes": 6400,
+        "arc_isolation": "shared_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_matched_100mib_p4096_memo6400_shared_t8",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 8,
+        "chains": 4096,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8,
+        "edit_memo_bytes": 6400,
+        "arc_isolation": "shared_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    },
+    {
+      "id": "mt_matched_100mib_p4096_memo6400_indep_t8",
+      "parameters": {
+        "workload": "multithread_branch_scaling",
+        "threads": 8,
+        "chains": 4096,
+        "k": 16384,
+        "value_pad_bytes": 6400,
+        "edits_per_block": 8,
+        "edit_memo_bytes": 6400,
+        "arc_isolation": "independent_parent"
+      },
+      "profiles": [
+        "versioned_cow",
+        "committed_epoch",
+        "witnessable_eager"
+      ]
+    }
+  ]
+}

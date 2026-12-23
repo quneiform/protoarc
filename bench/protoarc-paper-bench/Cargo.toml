@@ -4,7 +4,7 @@ members = ["."]
 
 [package]
 name = "protoarc-paper-bench"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -19,7 +19,7 @@ buffa = { version = "0.9.2", default-features = false }
 buffa-descriptor = { version = "0.9.2", features = ["reflect"] }
 libc = "0.2"
 protoarc-codegen-conformance = { path = "../../crates/protoarc-codegen/conformance" }
-protoarc-tree = { path = "../../crates/protoarc-tree", features = ["mmap", "mmap-sealed"] }
+protoarc-tree = { path = "../../crates/protoarc-tree", features = ["mmap", "mmap-protected-slab"] }
 protoarc-wire = { path = "../../crates/protoarc-wire" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

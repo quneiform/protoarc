@@ -127,7 +127,7 @@ impl<'a> ProtoDraft<'a> {
     /// Make every message along `steps` hot in `arc`.
     fn hot_along(&self, arc: ProtoArc, steps: &[PathStep]) -> Result<ProtoArc, ArcError> {
         match self.hydrator {
-            Some(h) => hydrate_messages_along(arc, steps, h.store, h.alg, &h.opts),
+            Some(h) => hydrate_messages_along(arc, steps, false, h.store, h.alg, &h.opts),
             None => Ok(arc),
         }
     }
@@ -247,7 +247,10 @@ impl<'a> ProtoDraft<'a> {
             return Ok(());
         }
 
-        let next = current.fork(&FieldDiff::new(vec![edit.clone()]))?;
+        let next = match self.hydrator {
+            Some(h) => fork_single_with_store(current, &edit, h.store, h.alg, &h.opts)?,
+            None => current.fork(&FieldDiff::new(vec![edit.clone()]))?,
+        };
 
         // An earlier edit with no list index whose path covers this one absorbs it. There is
         // at most one: a covering edit drops the edits below it, and later ones fold into it.
@@ -620,12 +623,15 @@ enum ColdStop {
     Message(usize),
     /// A cold list collection at this depth that the path indexes into.
     List(usize),
+    /// A lazy `MerkleMap` at this depth whose `PA3X`/`PA3B` path to the key is `Cold`.
+    MapKey(usize),
 }
 
 /// The first `Cold` thing along `steps` in `root` that the edit at `steps` must decode: a
-/// message it descends through (never the last step's own value), or a list collection it
-/// indexes into (at any step). `None` when there is none, or when the walk stops at an
-/// absent or non-message value, which the caller's edit reports itself.
+/// message it descends through (never the last step's own value), a list collection it
+/// indexes into (at any step), or a lazy `MerkleMap` whose radix path to the key is `Cold`.
+/// `None` when there is none, or when the walk stops at an absent or non-message value, which
+/// the caller's edit reports itself.
 fn first_cold(root: &ProtoNode, steps: &[PathStep]) -> Option<ColdStop> {
     let mut node = root;
     for (depth, step) in steps.iter().enumerate() {
@@ -637,7 +643,12 @@ fn first_cold(root: &ProtoNode, steps: &[PathStep]) -> Option<ColdStop> {
             (None, v) => v,
             (Some(Subscript::Index(i)), FieldValue::Repeated(items)) => items.get(*i)?,
             (Some(Subscript::Key(k)), FieldValue::Map(entries)) => entries.get(k)?,
-            (Some(Subscript::Key(k)), FieldValue::MerkleMap(mm)) => mm.get(k)?,
+            (Some(Subscript::Key(k)), FieldValue::MerkleMap(mm)) => match mm.get_checked(k) {
+                Ok(Some(v)) => v,
+                Ok(None) => return None,
+                Err(ArcError::ColdNode(_)) => return Some(ColdStop::MapKey(depth)),
+                Err(_) => return None,
+            },
             (Some(Subscript::Index(_) | Subscript::Key(_)), _) => return None,
             // Every draft entry point refuses these before walking (`require_exact`).
             (Some(Subscript::Wildcard | Subscript::Range(_)), _) => return None,
@@ -654,31 +665,126 @@ fn first_cold(root: &ProtoNode, steps: &[PathStep]) -> Option<ColdStop> {
     None
 }
 
-/// Decode every `Cold` message along `steps` (above the last step) and every list collection
-/// they index into, one at a time, from `store`. A walk that reaches a chunked value stops
-/// there, so `bytes`/`string` chunks are never read.
+/// Decode every `Cold` message along `steps` (above the last step), every list collection
+/// they index into, and every lazy `MerkleMap` key path, one at a time, from `store`. A walk
+/// that reaches a chunked value stops there, so `bytes`/`string` chunks are never read.
 fn hydrate_messages_along(
     mut arc: ProtoArc,
     steps: &[PathStep],
+    for_remove: bool,
     store: &dyn BlockStore,
     alg: &dyn HasherAlg,
     opts: &DecodeOptions,
 ) -> Result<ProtoArc, ArcError> {
     while let Some(stop) = first_cold(arc.root(), steps) {
-        let prefix = match stop {
-            ColdStop::Message(depth) => steps[..=depth].to_vec(),
+        let cfg = *arc.root().chunk_config();
+        match stop {
+            ColdStop::Message(depth) => {
+                let prefix = steps[..=depth].to_vec();
+                arc = arc.hydrate_path_with_alg_and_config(
+                    &FieldPath::new(prefix),
+                    alg,
+                    store,
+                    opts,
+                    cfg,
+                )?;
+            }
             // The list itself, not the element: a step without its index.
             ColdStop::List(depth) => {
                 let mut prefix = steps[..depth].to_vec();
                 prefix.push(PathStep::field(steps[depth].field_number));
-                prefix
+                arc = arc.hydrate_path_with_alg_and_config(
+                    &FieldPath::new(prefix),
+                    alg,
+                    store,
+                    opts,
+                    cfg,
+                )?;
             }
-        };
-        let cfg = *arc.root().chunk_config();
-        arc =
-            arc.hydrate_path_with_alg_and_config(&FieldPath::new(prefix), alg, store, opts, cfg)?;
+            ColdStop::MapKey(depth) => {
+                let prefix = steps[..=depth].to_vec();
+                if depth + 1 < steps.len() {
+                    // Descending into the map entry's message: hydrate both map key path & message.
+                    arc = arc.hydrate_path_with_alg_and_config(
+                        &FieldPath::new(prefix),
+                        alg,
+                        store,
+                        opts,
+                        cfg,
+                    )?;
+                } else {
+                    // Stopping at the map key itself: hydrate only the PA3X/PA3B radix structure
+                    // without loading chunked bytes/strings or overwritten messages.
+                    let root = crate::node::hydrate_map_key_structure(
+                        arc.root(),
+                        &prefix,
+                        for_remove,
+                        alg,
+                        store,
+                        opts,
+                        cfg,
+                    )?;
+                    arc = ProtoArc::from_node(root);
+                }
+            }
+        }
     }
     Ok(arc)
+}
+
+/// Apply `edit` to `arc`, hydrating any `Cold` sibling or map structure needed when a `Remove`
+/// on a lazy `MerkleMap` triggers canonical collapse or demotion below the inline threshold.
+fn fork_single_with_store(
+    mut arc: ProtoArc,
+    edit: &FieldEdit,
+    store: &dyn BlockStore,
+    alg: &dyn HasherAlg,
+    opts: &DecodeOptions,
+) -> Result<ProtoArc, ArcError> {
+    let is_remove = matches!(edit.op, EditOp::Remove);
+    arc = hydrate_messages_along(arc, edit.path.steps(), is_remove, store, alg, opts)?;
+    match arc.fork(&FieldDiff::new(vec![edit.clone()])) {
+        Ok(next) => Ok(next),
+        Err(ArcError::ColdNode(_)) if is_remove => {
+            // A Remove on a lazy MerkleMap may need either a 2->1 Cold sibling check or full
+            // hydration when demoting below threshold. Try sibling hydration first, then full map.
+            let cfg = *arc.root().chunk_config();
+            let steps = edit.path.steps();
+            if steps
+                .last()
+                .is_some_and(|s| matches!(s.subscript, Some(Subscript::Key(_))))
+            {
+                let root = crate::node::hydrate_map_key_structure(
+                    arc.root(),
+                    steps,
+                    true,
+                    alg,
+                    store,
+                    opts,
+                    cfg,
+                )?;
+                arc = ProtoArc::from_node(root);
+                match arc.fork(&FieldDiff::new(vec![edit.clone()])) {
+                    Ok(next) => return Ok(next),
+                    Err(ArcError::ColdNode(_)) => {
+                        let mut map_field_path = steps[..steps.len() - 1].to_vec();
+                        map_field_path.push(PathStep::field(steps[steps.len() - 1].field_number));
+                        arc = arc.hydrate_path_with_alg_and_config(
+                            &FieldPath::new(map_field_path),
+                            alg,
+                            store,
+                            opts,
+                            cfg,
+                        )?;
+                        return arc.fork(&FieldDiff::new(vec![edit.clone()]));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(ArcError::ColdNode(protoarc_rule::TreeHash::ZERO))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 impl ProtoArc {
@@ -704,8 +810,7 @@ impl ProtoArc {
             if edit.path.is_empty() {
                 return Err(ArcError::EmptyPath);
             }
-            arc = hydrate_messages_along(arc, edit.path.steps(), &store, alg, opts)?;
-            arc = arc.fork(&FieldDiff::new(vec![edit.clone()]))?;
+            arc = fork_single_with_store(arc, edit, &store, alg, opts)?;
         }
         Ok(arc)
     }

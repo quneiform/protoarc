@@ -9,6 +9,8 @@
 <p align="center">
   <a href="crates/protoarc-rule/SPEC.md">PARC3 Grammar &amp; Vectors</a> &middot;
   <a href="SPEC.md">Architecture Spec</a> &middot;
+  <a href="docs/protoarc-05-guide.md">0.5 Developer Guide</a> &middot;
+  <a href="CHANGELOG.md">Changelog</a> &middot;
   <a href="proofs/ProtoArcDisclosure.lean">Lean 4 Proofs</a> &middot;
   <a href="CONTRIBUTING.md">Contributing</a> &middot;
   <a href="SECURITY.md">Security</a> &middot;
@@ -17,7 +19,7 @@
 
 ---
 
-**`protoarc` v0.4.1** is a descriptor-driven Rust compiler (`protoarc-codegen`) and structural-sharing runtime built alongside [`buffa`](https://github.com/anthropics/buffa) (`no_std`-clean core; zero `prost` or prover dependencies in core).
+**`protoarc` v0.5.0** is a descriptor-driven Rust *information* compiler (`protoarc-codegen`) and structural-sharing runtime built alongside [`buffa`](https://github.com/anthropics/buffa) (`no_std`-clean core; zero `prost` or prover dependencies in core).
 
 Its design follows a single thesis: **the cost of maintaining, selectively disclosing, and proving computations over structured data is governed by how explicitly the representation exposes unchanged substructure.** Rather than locking every workload into stateless flat buffers or mandatory per-write Merkle trees, `protoarc` decouples four orthogonal principles—*version everything; propagate what changes; share what makes sense and is permitted; prove what matters*:
 
@@ -60,7 +62,7 @@ Measured on Apple M4 Max (`rustc --release`, IEC binary units; CPU conditions ag
 |---|---|---|---|
 | **Single-key update (`K = 4,096`, `380.3 KiB` record)** | `330.2 µs` · `389,445 B` (`Plain Buffa` encode + SHA-256) | **`3.33 µs` · `59 B`** (`Versioned COW`)<br>**`19.25 µs` · `1,794 B`** (`Witnessable`) | **`6,601×` smaller** incremental wire payload; **`17.2×` faster** authenticated updates. |
 | **`101.4 MiB` synthetic branching (`P = 16`, size-preserving `50.4 KiB` [`51,597 B`] delta/br, zero hashing)** | `12.94 ms`/br · `108.2 MiB`/br (`Flat PFD1`) | **`19.97 µs`/br · `55.3 KiB`/br** (`Versioned COW`; `21.8 MiB` measured across `P = 4,096` scalar-edit branches) | **`648×` faster** branching and **`2,003×` lower per-branch heap** across measured forks (zero analytical extrapolations). |
-| **`101.4 MiB` Merkle-committed branching (`P = 16`, `PARC3 v2`)** | `57.69 ms`/br · `108.2 MiB`/br (`Plain Buffa`) | **`97.83 µs`/br · `125.6 KiB`/br** (`Committed` winner/16)<br>**`160.2 µs`/br · `136.4 KiB`/br** (`Witnessable`; `21.9 MiB` across `P = 1,024` at `259 MiB`) | **`360×`–`590×` faster** than `Plain Buffa`, with direct measured residency up to `259 MiB × P = 1,024` and `10.0 GiB` Cold `MmapSealedStore`. |
+| **`101.4 MiB` Merkle-committed branching (`P = 16`, `PARC3 v2`)** | `57.69 ms`/br · `108.2 MiB`/br (`Plain Buffa`) | **`97.83 µs`/br · `125.6 KiB`/br** (`Committed` winner/16)<br>**`160.2 µs`/br · `136.4 KiB`/br** (`Witnessable`; `21.9 MiB` across `P = 1,024` at `259 MiB`) | **`360×`–`590×` faster** than `Plain Buffa`, with direct measured residency up to `259 MiB × P = 1,024` and `10.0 GiB` Cold `MmapProtectedSlab`. |
 | **Branch count scaling to `P = 4,096` (`K = 64`)** | `12.60 µs`/br · `135.10 MiB` inc. heap (`Plain Buffa`) | **`4.15 µs`/br · `10.64 MiB`** (`Versioned COW`)<br>**`44.50 µs`/br · `78.40 MiB`** (`Witnessable`) | **`12.7×` lower retained heap** (`Versioned COW`) at `4,096` concurrent branches. |
 | **Retaining `C = 256` historical cuts (`K = 256`)** | `25.21 µs`/cut · `33.69 MiB` inc. heap (`Flat PFD1`) | **`0.87 µs`/cut · `0.16 MiB` inc. heap** (`Versioned COW`) | **`29.0×` faster** cut retention and **`210×` less incremental heap** at identical `59 B` deltas. |
 | **32-audience selective disclosure (`K = 256`, 32 distinct masks)** | `67.69 µs` · `8,201 B`/audience (`Plain Buffa`) | **`6.83 µs` · `26 B`** (`Flat PFD1`)<br>**`34.55 µs` · `206 B`** (`Witnessable` incl. `180 B` `PFV1` proof) | **`315×` smaller** unauthenticated deltas; **`39.8×` smaller** verifiable disclosures. |

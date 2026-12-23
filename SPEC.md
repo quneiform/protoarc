@@ -16,7 +16,7 @@ Status: **v0.4.0** (commitment format v3 `PARC3`, profile v2 `MapScheme::Radix16
 2. **`protoarc-tree`** (`crates/protoarc-tree`, zero `buffa` dependency):
    - Immutable structurally shared `ProtoNode` / `ProtoArc`, single-rebuild batched copy-on-write `fork`, `select` / `drop` / `apply(Mask)`, on-demand per-algorithm hash caching, and `Hot` (`Arc<ProtoNode>`) / `Cold` (`ColdRef`, `ColdCollection`) residency invariance.
    - Transactional `FieldDeltaV1` (`PFD1`) binary delta codec with bounded validation (duplicate-field and duplicate-key rejection, depth `<= 64`, item count `<= 65,536`, payload `<= 64 MiB`).
-   - Fallible `BlockStore` implementations (`MemStore`, `ShardedBlockStore`, `CachedBlockStore`, optional `MmapSealedStore`) and borrowed `Dehydrator<'store, S>` persistence sessions keeping immutable nodes oblivious to store residency.
+   - Fallible `BlockStore` implementations (`MemStore`, `ShardedBlockStore`, `CachedBlockStore`, optional `MmapProtectedSlab`) and borrowed `Dehydrator<'store, S>` persistence sessions keeping immutable nodes oblivious to store residency.
    - Compact `u16`-bitmap 16-way persistent radix `MerkleMap` (`PARC3` v2 `MapScheme::Radix16V1`), 4-ary `MerkleCollection`, proof/absence/witness generators, and optional `mmap` `SlabBuilder` / `SlabPin` / `FrozenLeaf`.
    - `migrate_v2_to_v3` historical format migration reader (isolated in private `migrate::v2`).
 3. **`protoarc-wire`** (`crates/protoarc-wire`, `buffa 0.9.2` + `buffa-descriptor`):

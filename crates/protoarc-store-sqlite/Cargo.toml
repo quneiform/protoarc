@@ -1,0 +1,19 @@
+[package]
+name = "protoarc-store-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+description = "Single-file WAL B-tree StorageProvider for ProtoArc backed by SQLite (rusqlite)"
+
+[dependencies]
+bytes.workspace = true
+protoarc-rule.workspace = true
+protoarc-tree.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+protoarc-tree = { path = "../protoarc-tree", features = ["conformance"] }

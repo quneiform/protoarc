@@ -1042,7 +1042,9 @@ fn encode_compiled_field(
             let entries: &BTreeMap<MapKey, FieldValue> = match value {
                 FieldValue::Map(entries) => entries.as_ref(),
                 FieldValue::MerkleMap(mm) => {
-                    owned_entries = mm.collect_entries();
+                    owned_entries = mm
+                        .collect_entries_checked()
+                        .map_err(|_| WireError::ColdNodeCannotEncode)?;
                     &owned_entries
                 }
                 _ => {

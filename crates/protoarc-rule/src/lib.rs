@@ -56,8 +56,8 @@ pub use collection::{
 };
 pub use error::RuleError;
 pub use hasher::{
-    Blake3Alg, Blake3Hasher, HasherAlg, HasherSink, RuleHasher, RuleHasherAlg, Sha256Alg,
-    Sha256Hasher,
+    Blake3Alg, Blake3Hasher, HasherAlg, HasherSink, Keccak256Alg, Keccak256Hasher, RuleHasher,
+    RuleHasherAlg, Sha256Alg, Sha256Hasher,
 };
 pub use profile::{
     MAP_COLLECTION_THRESHOLD, MAP_SCHEME_TAG_RADIX16_V1, MAX_PROFILE_ALGORITHMS, MapScheme,
