@@ -1,0 +1,1582 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! `MmapProtectedSlab`: a [`BlockStore`] whose committed chunks live in `mmap` slabs the OS holds
+//! read-only.
+//!
+//! # Sealing
+//!
+//! - A chunk of at least one page gets a dedicated page-aligned slab, sealed when it is committed.
+//! - Smaller chunks pack, 8-byte aligned, into one active slab. They become readable without a
+//!   copy only once that slab is sealed: when the next chunk does not fit, or on
+//!   [`MmapProtectedSlab::flush`]. Until then [`MmapProtectedSlab::chunk`] refuses them with
+//!   [`ProtectedSlabError::Pending`], and [`BlockStore::get`] copies them out of the active slab
+//!   under the writer lock. A read never seals a slab.
+//!
+//! A reader therefore never sees a page that is still writable, and sealing never changes the
+//! protection of a page a writer is filling.
+//!
+//! Every sealed slab is published through a fresh `PROT_READ` mapping of a read-only descriptor,
+//! never through the mapping the writer filled. The kernel then refuses `mprotect(PROT_WRITE)` on
+//! it, in this process as in any other, and a freshly sealed slab carries the same guarantee as one
+//! mapped again by [`MmapProtectedSlab::open`].
+//!
+//! With [`SlabBacking::File`] a slab is filled through a shared mapping of `slabs/<slab_id>.bin`.
+//! Sealing unmaps it, truncates the file to whole pages, makes it 0444, syncs it, and maps it again
+//! from an `O_RDONLY` descriptor. With [`SlabBacking::Memfd`] (Linux) a slab is filled in a
+//! `memfd` and persisted to `slabs/<slab_id>.bin`. The `memfd` is then sealed with
+//! `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` and mapped through an `O_RDONLY`
+//! reopen of `/proc/self/fd/<fd>`, so no process can change the bytes behind the mapping. Mapping
+//! through the `O_RDWR` descriptor would keep `VM_SHARED`, which kernels without the Linux 6.7
+//! change "permit write-sealed memfd read-only shared mappings" refuse on a write-sealed `memfd`
+//! with `EPERM`; a read-only descriptor maps on every kernel. `/proc` must be mounted; `open`
+//! refuses `Memfd` backing when `memfd_create` or the `/proc` reopen fails.
+//!
+//! # Persistence
+//!
+//! Each sealed slab is `slabs/<slab_id>.bin` plus `slabs/<slab_id>.idx`, the index of the chunks
+//! it holds (`hash -> (offset, len)`; the slab id is the file name). A slab is committed when its
+//! `.idx` is renamed into place. [`MmapProtectedSlab::open`] maps every committed `.bin` `PROT_READ`
+//! directly and removes slabs that never committed (a `.bin` without its `.idx`, or a leftover
+//! `.idx.tmp`). It checks each index against its slab's length but does not hash the chunks again:
+//! like [`crate::MemStore`], the store keeps the hash its caller gave on commit.
+//!
+//! Any other file in `slabs/` makes `open` fail with [`ProtectedSlabError::UnexpectedFile`],
+//! including a `.DS_Store` that Finder writes into a folder it has shown, or a `._*` AppleDouble
+//! file on a volume without extended attributes. Keep the store directory out of Finder.
+//!
+//! A small chunk is durable only once its slab is sealed; a large one is durable when `commit`
+//! returns. If sealing a slab of small chunks fails, the chunks it held are lost: the store reports
+//! [`ProtectedSlabError::ProtectFailed`] from then on for every write and for every read of those
+//! chunks, while chunks sealed earlier stay readable. Dropping the store seals the active slab the
+//! way `BufWriter` flushes on drop, ignoring errors; call [`MmapProtectedSlab::flush`] to see them.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use memmap2::{Mmap, MmapMut, MmapOptions};
+use thiserror::Error;
+
+use protoarc_rule::{AlgorithmId, TreeHash};
+
+use crate::slab::{ALIGNMENT, FrozenLeaf, LeafRef, SlabError, SlabPin};
+use crate::store::{BlockStore, StoreError};
+
+const IDX_MAGIC: &[u8; 4] = b"PASI";
+const IDX_VERSION: u32 = 1;
+const IDX_HEADER_LEN: usize = 24;
+const IDX_ENTRY_LEN: usize = 56;
+const PASG_MAGIC: &[u8; 4] = b"PASG";
+const PASG_VERSION: u32 = 1;
+const WAL_MAGIC: &[u8; 4] = b"PAWL";
+const WAL_VERSION: u32 = 1;
+const GLOBAL_IDX_FILE: &str = "global.idx";
+const GLOBAL_IDX_TMP_FILE: &str = "global.idx.tmp";
+const ACTIVE_WAL_FILE: &str = "active.wal";
+const DEFAULT_SMALL_SLAB_CAPACITY: usize = 1 << 20;
+
+/// Errors from opening, writing, or reading a [`MmapProtectedSlab`].
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum ProtectedSlabError {
+    #[error("protected slab I/O error at {path}: {source}")]
+    Io { path: PathBuf, source: io::Error },
+    #[error("{op} failed: {source}")]
+    Os { op: &'static str, source: io::Error },
+    #[error("protected slab directory {0} is already open in another MmapProtectedSlab")]
+    Locked(PathBuf),
+    #[error("corrupt slab {path}: {reason}")]
+    Corrupt { path: PathBuf, reason: String },
+    #[error("unexpected file {0} in the slab directory")]
+    UnexpectedFile(PathBuf),
+    #[error("chunk {hash:?} is stored with two lengths, {first} and {second}")]
+    LengthConflict {
+        hash: TreeHash,
+        first: usize,
+        second: usize,
+    },
+    #[error("small slab capacity {capacity} is below the page size {page_size}")]
+    SmallSlabCapacity { capacity: usize, page_size: usize },
+    #[error("a MmapProtectedSlab lock was poisoned by a panicking thread")]
+    Poisoned,
+    #[error("chunk {0:?} is committed but its slab is not protected yet; flush to read it")]
+    Pending(TreeHash),
+    #[error(
+        "protecting a slab failed earlier ({0}); the store refuses writes and the chunks that \
+         slab held are lost"
+    )]
+    ProtectFailed(String),
+    #[error(transparent)]
+    Slab(#[from] SlabError),
+}
+
+fn io_at(path: &Path) -> impl FnOnce(io::Error) -> ProtectedSlabError + '_ {
+    move |source| ProtectedSlabError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn os(op: &'static str) -> ProtectedSlabError {
+    ProtectedSlabError::Os {
+        op,
+        source: io::Error::last_os_error(),
+    }
+}
+
+/// Where a slab is filled before it is sealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlabBacking {
+    /// A shared mapping of the slab file, sealed with `mprotect(PROT_READ)`.
+    File,
+    /// A `memfd` sealed with `F_SEAL_WRITE` and mapped `PROT_READ`, persisted to the slab file.
+    #[cfg(target_os = "linux")]
+    Memfd,
+}
+
+impl Default for SlabBacking {
+    /// `Memfd` on Linux, `File` elsewhere.
+    fn default() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::Memfd
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::File
+        }
+    }
+}
+
+/// Options for [`MmapProtectedSlab::open_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MmapProtectedSlabOptions {
+    /// Bytes reserved for each slab that packs small chunks, rounded up to the page size.
+    pub small_slab_capacity: usize,
+    /// How slabs are filled and sealed. Choosing `Memfd` where `memfd_create` fails is an error.
+    pub backing: SlabBacking,
+}
+
+impl Default for MmapProtectedSlabOptions {
+    fn default() -> Self {
+        Self {
+            small_slab_capacity: DEFAULT_SMALL_SLAB_CAPACITY,
+            backing: SlabBacking::default(),
+        }
+    }
+}
+
+/// Where a sealed chunk lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkLocation {
+    pub slab_id: u64,
+    pub offset: usize,
+    pub len: usize,
+}
+
+/// Summary reported by [`MmapProtectedSlab::compact_slabs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlabCompactionReport {
+    /// Number of victim slabs retired in this compaction pass.
+    pub slabs_retired: usize,
+    /// Number of fresh compacted target slabs sealed in this pass.
+    pub slabs_created: usize,
+    /// Number of retired slabs physically unlinked immediately (zero active `ReadGuard`s).
+    pub slabs_unlinked: usize,
+    /// Number of retired slabs deferred because at least one `FrozenLeaf` / `ReadGuard` is still live.
+    pub slabs_deferred: usize,
+    /// Number of live chunks copied into compacted slabs.
+    pub chunks_copied: usize,
+    /// Number of dead chunks removed from the index.
+    pub chunks_reclaimed: usize,
+}
+
+#[derive(Clone)]
+struct Located {
+    slab: Arc<SlabPin>,
+    slab_id: u64,
+    leaf: LeafRef,
+}
+
+struct SlabMeta {
+    slab: Arc<SlabPin>,
+    data_len: usize,
+    hashes: Vec<TreeHash>,
+}
+
+/// The slab being filled. Nothing in it is readable until it is sealed.
+struct Active {
+    id: u64,
+    map: MmapMut,
+    /// The slab file for `File` backing, the `memfd` for `Memfd` backing.
+    fd: File,
+    cursor: usize,
+    entries: Vec<(TreeHash, usize, usize)>,
+    /// Number of leading entries in `entries` already synced to `active.wal`.
+    wal_synced_count: usize,
+    /// `hash -> (offset, len)` of the chunks written so far.
+    pending: HashMap<TreeHash, (usize, usize)>,
+}
+
+impl Active {
+    fn fits(&self, len: usize) -> bool {
+        self.cursor.next_multiple_of(ALIGNMENT) + len <= self.map.len()
+    }
+
+    fn write(&mut self, hash: TreeHash, bytes: &[u8]) {
+        let offset = self.cursor.next_multiple_of(ALIGNMENT);
+        self.map[offset..offset + bytes.len()].copy_from_slice(bytes);
+        self.cursor = offset + bytes.len();
+        self.pending.insert(hash, (offset, bytes.len()));
+        self.entries.push((hash, offset, bytes.len()));
+    }
+}
+
+/// A slab of small chunks that could not be sealed.
+struct SealFailure {
+    reason: String,
+    lost: HashSet<TreeHash>,
+}
+
+struct Writer {
+    next_id: u64,
+    active: Option<Active>,
+    failed: Option<SealFailure>,
+}
+
+impl Writer {
+    fn refuse_writes(&self) -> Result<(), ProtectedSlabError> {
+        match &self.failed {
+            Some(f) => Err(ProtectedSlabError::ProtectFailed(f.reason.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn refuse_lost(&self, hash: &TreeHash) -> Result<(), ProtectedSlabError> {
+        match &self.failed {
+            Some(f) if f.lost.contains(hash) => {
+                Err(ProtectedSlabError::ProtectFailed(f.reason.clone()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A content-addressed [`BlockStore`] of chunks in `PROT_READ` slabs, read without copying.
+///
+/// [`MmapProtectedSlab::chunk`] returns a [`FrozenLeaf`] borrowing the sealed mapping. The
+/// [`BlockStore::get`] signature returns an owned `Arc<[u8]>`, so that path copies.
+///
+/// Writes are serialised on one writer lock. A read of a sealed chunk takes only the index read
+/// lock. It never waits for a write in progress, only for the short index write lock a seal takes
+/// to publish a slab's chunks (`std` `RwLock` lets a waiting writer go first).
+pub struct MmapProtectedSlab {
+    dir: PathBuf,
+    slabs: PathBuf,
+    page_size: usize,
+    small_capacity: usize,
+    backing: SlabBacking,
+    index: RwLock<HashMap<TreeHash, Located>>,
+    slabs_meta: RwLock<BTreeMap<u64, SlabMeta>>,
+    retired_slabs: Mutex<Vec<(u64, Arc<SlabPin>)>>,
+    loaded_from_pasg: bool,
+    writer: Mutex<Writer>,
+    _lock: File,
+}
+
+impl std::fmt::Debug for MmapProtectedSlab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmapProtectedSlab")
+            .field("slabs", &self.slabs)
+            .field("page_size", &self.page_size)
+            .field("small_capacity", &self.small_capacity)
+            .field("backing", &self.backing)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The OS page size.
+pub fn page_size() -> usize {
+    // SAFETY: `sysconf` reads a process-wide constant and has no preconditions.
+    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(n).expect("sysconf(_SC_PAGESIZE) returned a non-positive page size")
+}
+
+impl MmapProtectedSlab {
+    /// Open (or create) the store in `dir` with default options.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, ProtectedSlabError> {
+        Self::open_with(dir, MmapProtectedSlabOptions::default())
+    }
+
+    /// Open (or create) the store in `dir`, mapping every committed slab `PROT_READ`.
+    pub fn open_with(
+        dir: impl AsRef<Path>,
+        options: MmapProtectedSlabOptions,
+    ) -> Result<Self, ProtectedSlabError> {
+        let dir = dir.as_ref();
+        let page_size = page_size();
+        if options.small_slab_capacity < page_size {
+            return Err(ProtectedSlabError::SmallSlabCapacity {
+                capacity: options.small_slab_capacity,
+                page_size,
+            });
+        }
+        let small_capacity = options.small_slab_capacity.next_multiple_of(page_size);
+        let slabs = dir.join("slabs");
+        fs::create_dir_all(&slabs).map_err(io_at(&slabs))?;
+
+        let lock_path = dir.join("lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(io_at(&lock_path))?;
+        // SAFETY: `lock` is an open descriptor owned for the duration of the call.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(ProtectedSlabError::Locked(dir.to_path_buf()));
+            }
+            return Err(ProtectedSlabError::Io {
+                path: lock_path,
+                source: err,
+            });
+        }
+
+        // Memfd backing needs memfd_create and the /proc reopen that seal() maps through; refuse
+        // it here, at open, rather than at the first seal.
+        #[cfg(target_os = "linux")]
+        if options.backing == SlabBacking::Memfd {
+            drop(memfd_read_only(&memfd()?)?);
+        }
+
+        let (index, slabs_meta, next_id, loaded_from_pasg) = load(dir, &slabs)?;
+        let store = Self {
+            dir: dir.to_path_buf(),
+            slabs,
+            page_size,
+            small_capacity,
+            backing: options.backing,
+            index: RwLock::new(index),
+            slabs_meta: RwLock::new(slabs_meta),
+            retired_slabs: Mutex::new(Vec::new()),
+            loaded_from_pasg,
+            writer: Mutex::new(Writer {
+                next_id,
+                active: None,
+                failed: None,
+            }),
+            _lock: lock,
+        };
+        store.replay_wal()?;
+        Ok(store)
+    }
+
+    /// Whether [`Self::open_with`] fast-loaded the slab index from `PASG` (`global.idx`).
+    pub fn loaded_from_global_index(&self) -> bool {
+        self.loaded_from_pasg
+    }
+
+    /// Number of currently live sealed slabs.
+    pub fn slab_count(&self) -> usize {
+        self.slabs_meta.read().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Number of retired slabs waiting on active [`FrozenLeaf`] (`ReadGuard`) handles before
+    /// physical unlinking.
+    pub fn retired_slab_count(&self) -> usize {
+        self.retired_slabs.lock().map(|r| r.len()).unwrap_or(0)
+    }
+
+    /// The page size slabs are aligned to; chunks of at least this length get their own slab.
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    pub fn backing(&self) -> SlabBacking {
+        self.backing
+    }
+
+    /// Number of sealed chunks. Chunks still in the active slab are not counted, though
+    /// [`BlockStore::contains`] reports them.
+    pub fn len(&self) -> Result<usize, ProtectedSlabError> {
+        Ok(self.index_read()?.len())
+    }
+
+    pub fn is_empty(&self) -> Result<bool, ProtectedSlabError> {
+        Ok(self.len()? == 0)
+    }
+
+    /// Commit `bytes` under `hash`. A chunk of at least one page is sealed before this returns;
+    /// a smaller one is sealed with its slab.
+    pub fn commit(&self, hash: TreeHash, bytes: &[u8]) -> Result<(), ProtectedSlabError> {
+        if self.index_read()?.contains_key(&hash) {
+            return Ok(());
+        }
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        w.refuse_writes()?;
+        if self.index_read()?.contains_key(&hash)
+            || w.active
+                .as_ref()
+                .is_some_and(|a| a.pending.contains_key(&hash))
+        {
+            return Ok(());
+        }
+        if bytes.len() >= self.page_size {
+            let id = take_id(&mut w);
+            let mut slab = self.new_slab(id, bytes.len().next_multiple_of(self.page_size))?;
+            slab.write(hash, bytes);
+            return self.seal(slab);
+        }
+        if !w.active.as_ref().is_some_and(|a| a.fits(bytes.len())) {
+            if let Some(full) = w.active.take() {
+                self.seal_small(&mut w, full)?;
+            }
+            let id = take_id(&mut w);
+            w.active = Some(self.new_slab(id, self.small_capacity)?);
+        }
+        w.active
+            .as_mut()
+            .expect("active slab was just ensured")
+            .write(hash, bytes);
+        Ok(())
+    }
+
+    /// Seal the active slab, making every committed chunk readable and durable.
+    pub fn flush(&self) -> Result<(), ProtectedSlabError> {
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        w.refuse_writes()?;
+        match w.active.take() {
+            Some(active) => self.seal_small(&mut w, active),
+            None => Ok(()),
+        }
+    }
+
+    /// Persist all uncommitted small chunks in the active slab to `active.wal` and `sync_all`
+    /// WITHOUT sealing a full slab. Returns the number of newly WAL-synced chunks.
+    pub fn sync_active(&self) -> Result<usize, ProtectedSlabError> {
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        w.refuse_writes()?;
+        let Some(active) = w.active.as_mut() else {
+            return Ok(0);
+        };
+        if active.wal_synced_count >= active.entries.len() {
+            return Ok(0);
+        }
+
+        let wal_path = self.dir.join(ACTIVE_WAL_FILE);
+        let need_header =
+            !wal_path.exists() || fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) == 0;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&wal_path)
+            .map_err(io_at(&wal_path))?;
+        if need_header {
+            let mut hdr = [0u8; 8];
+            hdr[..4].copy_from_slice(WAL_MAGIC);
+            hdr[4..8].copy_from_slice(&WAL_VERSION.to_le_bytes());
+            file.write_all(&hdr).map_err(io_at(&wal_path))?;
+        }
+
+        let mut synced = 0usize;
+        for &(hash, offset, len) in &active.entries[active.wal_synced_count..] {
+            let payload = &active.map[offset..offset + len];
+            let rec = encode_wal_record(hash, payload);
+            file.write_all(&rec).map_err(io_at(&wal_path))?;
+            synced += 1;
+        }
+        file.sync_all().map_err(io_at(&wal_path))?;
+        active.wal_synced_count = active.entries.len();
+        Ok(synced)
+    }
+
+    /// Atomically write the `PASG` (`global.idx`) fast-reopen index stamped with every live
+    /// committed slab's `(slab_id, data_len, entry_count)`.
+    pub fn write_global_index(&self) -> Result<(), ProtectedSlabError> {
+        let idx = self.index_read()?;
+        let meta = self
+            .slabs_meta
+            .read()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        write_pasg(&self.dir, &meta, &idx)
+    }
+
+    /// Physically compact sealed slabs whose dead-chunk fraction (`dead / total`) is at least
+    /// `min_dead_ratio`, copying surviving chunks in `live_set` into fresh strictly monotonic
+    /// target slabs BEFORE retiring victim slabs, and deferring physical `unlink` until all
+    /// active [`FrozenLeaf`] (`ReadGuard`) handles referencing each victim have dropped.
+    pub fn compact_slabs(
+        &self,
+        live_set: &HashSet<TreeHash>,
+        min_dead_ratio: f64,
+    ) -> Result<SlabCompactionReport, ProtectedSlabError> {
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        w.refuse_writes()?;
+
+        // Evict any dead chunks still sitting in an unsealed active slab before sealing/compacting.
+        if let Some(active) = w.active.take() {
+            let mut live_active = Vec::new();
+            for &(h, offset, len) in &active.entries {
+                if live_set.contains(&h) {
+                    live_active.push((h, active.map[offset..offset + len].to_vec()));
+                }
+            }
+            drop(active);
+            remove_wal_if_exists(&self.dir)?;
+            if !live_active.is_empty() {
+                let id = take_id(&mut w);
+                let total_bytes: usize = live_active
+                    .iter()
+                    .map(|(_, b)| b.len().next_multiple_of(ALIGNMENT))
+                    .sum();
+                let cap = total_bytes
+                    .max(self.small_capacity)
+                    .next_multiple_of(self.page_size);
+                let mut slab = self.new_slab(id, cap)?;
+                for (h, bytes) in live_active {
+                    slab.write(h, &bytes);
+                }
+                self.seal(slab)?;
+            }
+        }
+
+        // Identify victim slabs exceeding `min_dead_ratio`.
+        let victims: Vec<(u64, Vec<TreeHash>, Vec<TreeHash>)> = {
+            let meta = self
+                .slabs_meta
+                .read()
+                .map_err(|_| ProtectedSlabError::Poisoned)?;
+            let mut out = Vec::new();
+            for (&slab_id, sm) in meta.iter() {
+                if sm.hashes.is_empty() {
+                    continue;
+                }
+                let mut live = Vec::new();
+                let mut dead = Vec::new();
+                for &h in &sm.hashes {
+                    if live_set.contains(&h) {
+                        live.push(h);
+                    } else {
+                        dead.push(h);
+                    }
+                }
+                if dead.is_empty() {
+                    continue;
+                }
+                let ratio = (dead.len() as f64) / (sm.hashes.len() as f64);
+                if ratio >= min_dead_ratio {
+                    out.push((slab_id, live, dead));
+                }
+            }
+            out
+        };
+
+        let mut report = SlabCompactionReport::default();
+        if victims.is_empty() {
+            report.slabs_unlinked = self.sweep_retired_slabs()?;
+            report.slabs_deferred = self.retired_slab_count();
+            return Ok(report);
+        }
+
+        for (victim_id, live_hashes, dead_hashes) in victims {
+            // 1. Copy live chunks into a fresh monotonic target slab and seal+sync FIRST!
+            let mut copied: Vec<(TreeHash, Vec<u8>)> = Vec::with_capacity(live_hashes.len());
+            {
+                let idx = self.index_read()?;
+                for &h in &live_hashes {
+                    if let Some(loc) = idx.get(&h)
+                        && loc.slab_id == victim_id
+                    {
+                        let leaf = loc.slab.leaf(loc.leaf)?;
+                        copied.push((h, leaf.as_bytes().to_vec()));
+                    }
+                }
+            }
+
+            if !copied.is_empty() {
+                let target_id = take_id(&mut w);
+                let needed: usize = copied
+                    .iter()
+                    .map(|(_, b)| b.len().next_multiple_of(ALIGNMENT))
+                    .sum::<usize>()
+                    .max(self.page_size);
+                let cap = needed.next_multiple_of(self.page_size);
+                let mut target = self.new_slab(target_id, cap)?;
+                for (h, bytes) in &copied {
+                    target.write(*h, bytes);
+                }
+                self.seal_overwrite(target)?;
+                report.slabs_created += 1;
+                report.chunks_copied += copied.len();
+            }
+
+            // 2. Closed-index removal of dead chunks from `victim_id` and retire `victim_id`.
+            {
+                let mut idx = self
+                    .index
+                    .write()
+                    .map_err(|_| ProtectedSlabError::Poisoned)?;
+                for &h in &dead_hashes {
+                    if idx.get(&h).is_some_and(|loc| loc.slab_id == victim_id) {
+                        idx.remove(&h);
+                        report.chunks_reclaimed += 1;
+                    }
+                }
+            }
+            let retired_pin = {
+                let mut meta = self
+                    .slabs_meta
+                    .write()
+                    .map_err(|_| ProtectedSlabError::Poisoned)?;
+                meta.remove(&victim_id).map(|sm| sm.slab)
+            };
+            if let Some(pin) = retired_pin {
+                let mut retired = self
+                    .retired_slabs
+                    .lock()
+                    .map_err(|_| ProtectedSlabError::Poisoned)?;
+                retired.push((victim_id, pin));
+                report.slabs_retired += 1;
+            }
+        }
+
+        drop(w);
+        report.slabs_unlinked = self.sweep_retired_slabs()?;
+        report.slabs_deferred = self.retired_slab_count();
+        self.write_global_index()?;
+        Ok(report)
+    }
+
+    /// Physically unlink any retired slabs whose `Arc<SlabPin>` has no remaining external
+    /// [`FrozenLeaf`] (`ReadGuard`) holders (`strong_count == 1`). Unmaps first, then removes
+    /// `<id>.idx` BEFORE `<id>.bin` for crash-safe atomic cleanup.
+    pub fn sweep_retired_slabs(&self) -> Result<usize, ProtectedSlabError> {
+        let mut retired = self
+            .retired_slabs
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        let mut unlinked = 0usize;
+        let mut still_pinned = Vec::new();
+        for (id, pin) in retired.drain(..) {
+            if Arc::strong_count(&pin) == 1 {
+                // Unmap cleanly BEFORE removing files!
+                drop(pin);
+                let idx_path = self.slabs.join(format!("{id:016x}.idx"));
+                let bin_path = self.bin_path(id);
+                if idx_path.exists() {
+                    fs::remove_file(&idx_path).map_err(io_at(&idx_path))?;
+                }
+                if bin_path.exists() {
+                    let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o644));
+                    fs::remove_file(&bin_path).map_err(io_at(&bin_path))?;
+                }
+                unlinked += 1;
+            } else {
+                still_pinned.push((id, pin));
+            }
+        }
+        *retired = still_pinned;
+        if unlinked > 0 {
+            let _ = File::open(&self.slabs).and_then(|d| d.sync_all());
+        }
+        Ok(unlinked)
+    }
+
+    fn replay_wal(&self) -> Result<(), ProtectedSlabError> {
+        let wal_path = self.dir.join(ACTIVE_WAL_FILE);
+        if !wal_path.exists() {
+            return Ok(());
+        }
+        let raw = fs::read(&wal_path).map_err(io_at(&wal_path))?;
+        let records = decode_wal_records(&raw);
+        for (hash, payload) in records {
+            if !self.index_read()?.contains_key(&hash) {
+                self.commit(hash, &payload)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Borrow the sealed chunk stored under `hash` without copying it.
+    ///
+    /// A chunk still in the active slab is refused with [`ProtectedSlabError::Pending`]: it has no
+    /// read-only page to borrow until its slab is sealed. [`BlockStore::get`] copies it instead.
+    pub fn chunk(&self, hash: &TreeHash) -> Result<Option<FrozenLeaf>, ProtectedSlabError> {
+        if let Some(found) = self.index_read()?.get(hash).cloned() {
+            return Ok(Some(found.slab.leaf(found.leaf)?));
+        }
+        let w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        if let Some(found) = self.index_read()?.get(hash).cloned() {
+            return Ok(Some(found.slab.leaf(found.leaf)?));
+        }
+        w.refuse_lost(hash)?;
+        if w.active
+            .as_ref()
+            .is_some_and(|a| a.pending.contains_key(hash))
+        {
+            return Err(ProtectedSlabError::Pending(*hash));
+        }
+        Ok(None)
+    }
+
+    /// Copy the chunk under `hash`, sealed or still in the active slab. Never seals a slab.
+    fn copy_chunk(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, ProtectedSlabError> {
+        let copy = |found: Located| -> Result<Arc<[u8]>, ProtectedSlabError> {
+            Ok(Arc::from(found.slab.leaf(found.leaf)?.as_bytes()))
+        };
+        if let Some(found) = self.index_read()?.get(hash).cloned() {
+            return copy(found).map(Some);
+        }
+        let w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        if let Some(found) = self.index_read()?.get(hash).cloned() {
+            return copy(found).map(Some);
+        }
+        w.refuse_lost(hash)?;
+        // The active slab's pages are written only under the writer lock held here, and are
+        // published to no reader, so reading them now races nothing.
+        Ok(w.active.as_ref().and_then(|a| {
+            a.pending
+                .get(hash)
+                .map(|&(offset, len)| Arc::from(&a.map[offset..offset + len]))
+        }))
+    }
+
+    /// Where the sealed chunk under `hash` lives, without sealing the active slab.
+    pub fn location(&self, hash: &TreeHash) -> Result<Option<ChunkLocation>, ProtectedSlabError> {
+        Ok(self.index_read()?.get(hash).map(|found| ChunkLocation {
+            slab_id: found.slab_id,
+            offset: found.leaf.offset,
+            len: found.leaf.len,
+        }))
+    }
+
+    /// Return all hashes currently stored in sealed slabs and the active unsealed slab.
+    pub fn hashes(&self) -> Result<Vec<TreeHash>, ProtectedSlabError> {
+        let w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        let idx = self.index_read()?;
+        let mut out: Vec<TreeHash> = idx.keys().copied().collect();
+        if let Some(active) = &w.active {
+            for &h in active.pending.keys() {
+                if !idx.contains_key(&h) {
+                    out.push(h);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn index_read(
+        &self,
+    ) -> Result<std::sync::RwLockReadGuard<'_, HashMap<TreeHash, Located>>, ProtectedSlabError>
+    {
+        self.index.read().map_err(|_| ProtectedSlabError::Poisoned)
+    }
+
+    fn bin_path(&self, id: u64) -> PathBuf {
+        self.slabs.join(format!("{id:016x}.bin"))
+    }
+
+    fn new_slab(&self, id: u64, capacity: usize) -> Result<Active, ProtectedSlabError> {
+        let fd = match self.backing {
+            SlabBacking::File => {
+                let path = self.bin_path(id);
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(io_at(&path))?
+            }
+            #[cfg(target_os = "linux")]
+            SlabBacking::Memfd => memfd()?,
+        };
+        fd.set_len(capacity as u64)
+            .map_err(|source| ProtectedSlabError::Os {
+                op: "slab ftruncate",
+                source,
+            })?;
+        // SAFETY: the descriptor is private to this store until the slab is sealed, so nothing
+        // else resizes or writes it while this mapping is live.
+        let map = unsafe { MmapOptions::new().len(capacity).map_mut(&fd) }.map_err(|source| {
+            ProtectedSlabError::Os {
+                op: "slab mmap",
+                source,
+            }
+        })?;
+        Ok(Active {
+            id,
+            map,
+            fd,
+            cursor: 0,
+            entries: Vec::new(),
+            wal_synced_count: 0,
+            pending: HashMap::new(),
+        })
+    }
+
+    /// Seal a slab of small chunks. If that fails, every chunk it held is lost, so the store
+    /// refuses further writes and reports the failure on reads of those chunks.
+    fn seal_small(&self, w: &mut Writer, active: Active) -> Result<(), ProtectedSlabError> {
+        let lost: HashSet<TreeHash> = active.pending.keys().copied().collect();
+        self.seal(active).inspect_err(|e| {
+            w.failed = Some(SealFailure {
+                reason: e.to_string(),
+                lost,
+            });
+        })
+    }
+
+    /// Seal `active` read-only, commit it to disk, then publish its chunks to readers.
+    fn seal(&self, active: Active) -> Result<(), ProtectedSlabError> {
+        self.seal_inner(active, false)
+    }
+
+    /// Seal `active` for compaction, atomically overwriting existing `index` locations for copied
+    /// chunks so they point to the new compacted slab.
+    fn seal_overwrite(&self, active: Active) -> Result<(), ProtectedSlabError> {
+        self.seal_inner(active, true)
+    }
+
+    fn seal_inner(&self, active: Active, overwrite_index: bool) -> Result<(), ProtectedSlabError> {
+        let Active {
+            id,
+            map,
+            fd,
+            cursor,
+            entries,
+            ..
+        } = active;
+        let bin = self.bin_path(id);
+        if entries.is_empty() {
+            if self.backing == SlabBacking::File {
+                drop(map);
+                fs::remove_file(&bin).map_err(io_at(&bin))?;
+            }
+            return Ok(());
+        }
+        let used = cursor.max(1).next_multiple_of(self.page_size);
+        let sealed = match self.backing {
+            SlabBacking::File => {
+                map.flush_range(0, used).map_err(io_at(&bin))?;
+                // Unmap before truncating: no mapping may reach past the new end of the file.
+                drop(map);
+                fd.set_len(used as u64).map_err(io_at(&bin))?;
+                fd.set_permissions(fs::Permissions::from_mode(0o444))
+                    .map_err(io_at(&bin))?;
+                fd.sync_all().map_err(io_at(&bin))?;
+                drop(fd);
+                map_read_only(&File::open(&bin).map_err(io_at(&bin))?, used, &bin)?
+            }
+            #[cfg(target_os = "linux")]
+            SlabBacking::Memfd => {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&bin)
+                    .map_err(io_at(&bin))?;
+                file.write_all(&map[..used]).map_err(io_at(&bin))?;
+                file.set_permissions(fs::Permissions::from_mode(0o444))
+                    .map_err(io_at(&bin))?;
+                file.sync_all().map_err(io_at(&bin))?;
+                drop(file);
+                // F_SEAL_WRITE is refused while a writable shared mapping exists.
+                drop(map);
+                fd.set_len(used as u64)
+                    .map_err(|source| ProtectedSlabError::Os {
+                        op: "memfd ftruncate",
+                        source,
+                    })?;
+                let seals = libc::F_SEAL_WRITE
+                    | libc::F_SEAL_SHRINK
+                    | libc::F_SEAL_GROW
+                    | libc::F_SEAL_SEAL;
+                // SAFETY: `fd` is an open memfd created with MFD_ALLOW_SEALING.
+                if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+                    return Err(os("fcntl(F_ADD_SEALS)"));
+                }
+                // A shared mapping through `fd` (O_RDWR) keeps VM_SHARED, which kernels without
+                // the 6.7 write-sealed memfd change refuse. An O_RDONLY reopen maps without it.
+                let (ro, ro_path) = memfd_read_only(&fd)?;
+                drop(fd);
+                map_read_only(&ro, used, &ro_path)?
+            }
+        };
+
+        write_index(&self.slabs, id, cursor, &entries)?;
+
+        let slab = SlabPin::from_sealed_map(sealed, cursor);
+        let hashes: Vec<TreeHash> = entries.iter().map(|(h, _, _)| *h).collect();
+        {
+            let mut index = self
+                .index
+                .write()
+                .map_err(|_| ProtectedSlabError::Poisoned)?;
+            for (hash, offset, len) in entries {
+                let loc = Located {
+                    slab: Arc::clone(&slab),
+                    slab_id: id,
+                    leaf: LeafRef {
+                        offset,
+                        len,
+                        tree_hash: hash,
+                    },
+                };
+                if overwrite_index {
+                    index.insert(hash, loc);
+                } else {
+                    index.entry(hash).or_insert(loc);
+                }
+            }
+        }
+        {
+            let mut meta = self
+                .slabs_meta
+                .write()
+                .map_err(|_| ProtectedSlabError::Poisoned)?;
+            meta.insert(
+                id,
+                SlabMeta {
+                    slab,
+                    data_len: cursor,
+                    hashes,
+                },
+            );
+        }
+        if !overwrite_index {
+            // Safe to clear active.wal strictly AFTER <id>.idx has been atomically committed.
+            remove_wal_if_exists(&self.dir)?;
+        }
+        Ok(())
+    }
+}
+
+/// Map the first `len` bytes of `file`, opened read-only, `PROT_READ`.
+fn map_read_only(file: &File, len: usize, path: &Path) -> Result<Mmap, ProtectedSlabError> {
+    // SAFETY: `file` is a sealed slab: a 0444 file this store never writes again, or a memfd
+    // sealed against writes and resizing. Nothing changes or shrinks it under the mapping.
+    unsafe { MmapOptions::new().len(len).map(file) }.map_err(io_at(path))
+}
+
+impl Drop for MmapProtectedSlab {
+    fn drop(&mut self) {
+        let _ = self.flush();
+        let _ = self.sweep_retired_slabs();
+        // Explicitly release the BSD flock before closing `_lock` so a transient
+        // forked child or kernel delayed_fput reference to the same open file
+        // description cannot keep the directory locked after Drop returns.
+        // SAFETY: `self._lock` is a valid open file descriptor owned by `self`.
+        unsafe {
+            libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+impl BlockStore for MmapProtectedSlab {
+    /// Copies the chunk into an owned `Arc<[u8]>`, from its sealed slab or, while it is still
+    /// pending, from the active slab. [`MmapProtectedSlab::chunk`] does not copy.
+    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+        Ok(self.copy_chunk(hash)?)
+    }
+
+    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+        Ok(self.commit(hash, &bytes)?)
+    }
+
+    fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
+        if self.index_read()?.contains_key(hash) {
+            return Ok(true);
+        }
+        let w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        if self.index_read()?.contains_key(hash) {
+            return Ok(true);
+        }
+        w.refuse_lost(hash)?;
+        Ok(w.active
+            .as_ref()
+            .is_some_and(|a| a.pending.contains_key(hash)))
+    }
+}
+
+/// Borrowed block guard over a [`MmapProtectedSlab`]: zero-copy [`FrozenLeaf`] for sealed slabs,
+/// owned fallback for chunks still in the unsealed active slab.
+#[derive(Clone, Debug)]
+pub enum ProtectedSlabGuard {
+    Protected(FrozenLeaf),
+    Buffered(Arc<[u8]>),
+}
+
+impl AsRef<[u8]> for ProtectedSlabGuard {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Protected(leaf) => leaf.as_bytes(),
+            Self::Buffered(buf) => buf.as_ref(),
+        }
+    }
+}
+
+impl crate::provider::BlockReader for MmapProtectedSlab {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+        BlockStore::get(self, hash)
+    }
+
+    fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
+        BlockStore::contains(self, hash)
+    }
+}
+
+impl crate::provider::BorrowedBlockReader for MmapProtectedSlab {
+    type Guard<'a> = ProtectedSlabGuard;
+
+    fn get_borrowed<'a>(&'a self, hash: &TreeHash) -> Result<Option<Self::Guard<'a>>, StoreError> {
+        match self.chunk(hash) {
+            Ok(Some(leaf)) => Ok(Some(ProtectedSlabGuard::Protected(leaf))),
+            Ok(None) => Ok(None),
+            Err(ProtectedSlabError::Pending(_)) => {
+                Ok(self.copy_chunk(hash)?.map(ProtectedSlabGuard::Buffered))
+            }
+            Err(e) => Err(Box::new(e)),
+        }
+    }
+}
+
+impl crate::provider::DynBorrowedBlockReader for MmapProtectedSlab {
+    fn get_with(&self, hash: &TreeHash, f: &mut dyn FnMut(&[u8])) -> Result<bool, StoreError> {
+        match crate::provider::BorrowedBlockReader::get_borrowed(self, hash)? {
+            Some(guard) => {
+                f(guard.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+impl crate::provider::BlockWriter for MmapProtectedSlab {
+    fn put_borrowed(&self, block: crate::provider::BorrowedBlock<'_>) -> Result<(), StoreError> {
+        Ok(self.commit(block.hash, block.bytes)?)
+    }
+}
+
+fn take_id(w: &mut Writer) -> u64 {
+    let id = w.next_id;
+    w.next_id += 1;
+    id
+}
+
+#[cfg(target_os = "linux")]
+fn memfd() -> Result<File, ProtectedSlabError> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: the name is a NUL-terminated literal; the flags are valid for memfd_create.
+    let fd = unsafe {
+        libc::memfd_create(
+            c"protoarc-slab".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return Err(os("memfd_create"));
+    }
+    // SAFETY: `fd` was just returned by memfd_create and is owned by nobody else.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Reopen `memfd` read-only through `/proc/self/fd/<fd>`, returning the file and that path.
+#[cfg(target_os = "linux")]
+fn memfd_read_only(memfd: &File) -> Result<(File, PathBuf), ProtectedSlabError> {
+    let path = PathBuf::from(format!("/proc/self/fd/{}", memfd.as_raw_fd()));
+    let file = File::open(&path).map_err(io_at(&path))?;
+    Ok((file, path))
+}
+
+/// Write `<id>.idx` through a temporary file and rename it into place, committing the slab.
+fn write_index(
+    slabs: &Path,
+    id: u64,
+    data_len: usize,
+    entries: &[(TreeHash, usize, usize)],
+) -> Result<(), ProtectedSlabError> {
+    let mut buf = Vec::with_capacity(IDX_HEADER_LEN + entries.len() * IDX_ENTRY_LEN);
+    buf.extend_from_slice(IDX_MAGIC);
+    buf.extend_from_slice(&IDX_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(data_len as u64).to_le_bytes());
+    buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    for (hash, offset, len) in entries {
+        buf.push(hash.algorithm_id().as_u8());
+        buf.extend_from_slice(hash.as_bytes());
+        buf.extend_from_slice(&[0u8; 7]);
+        buf.extend_from_slice(&(*offset as u64).to_le_bytes());
+        buf.extend_from_slice(&(*len as u64).to_le_bytes());
+    }
+    let tmp = slabs.join(format!("{id:016x}.idx.tmp"));
+    let idx = slabs.join(format!("{id:016x}.idx"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(io_at(&tmp))?;
+    file.write_all(&buf).map_err(io_at(&tmp))?;
+    file.sync_all().map_err(io_at(&tmp))?;
+    drop(file);
+    fs::rename(&tmp, &idx).map_err(io_at(&idx))?;
+    File::open(slabs)
+        .and_then(|d| d.sync_all())
+        .map_err(io_at(slabs))
+}
+
+enum SlabFile {
+    Bin(u64),
+    Idx(u64),
+    IdxTmp(u64),
+}
+
+fn parse_name(name: &str) -> Option<SlabFile> {
+    let (stem, kind): (&str, fn(u64) -> SlabFile) = if let Some(s) = name.strip_suffix(".idx.tmp") {
+        (s, SlabFile::IdxTmp)
+    } else if let Some(s) = name.strip_suffix(".idx") {
+        (s, SlabFile::Idx)
+    } else {
+        (name.strip_suffix(".bin")?, SlabFile::Bin)
+    };
+    if stem.len() != 16 {
+        return None;
+    }
+    u64::from_str_radix(stem, 16).ok().map(kind)
+}
+
+type Loaded = (
+    HashMap<TreeHash, Located>,
+    BTreeMap<u64, SlabMeta>,
+    u64,
+    bool,
+);
+
+/// Map every committed slab under `slabs` (using `PASG` `global.idx` fast-path if its monotonic
+/// slab stamp matches disk, else rebuilding from per-slab `.idx` files) and remove uncommitted
+/// slab leftovers.
+fn load(dir: &Path, slabs: &Path) -> Result<Loaded, ProtectedSlabError> {
+    let mut bins = Vec::new();
+    let mut idxs = std::collections::BTreeSet::new();
+    let mut leftovers = Vec::new();
+    let mut next_id = 0u64;
+    for entry in fs::read_dir(slabs).map_err(io_at(slabs))? {
+        let path = entry.map_err(io_at(slabs))?.path();
+        let parsed = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(parse_name)
+            .ok_or_else(|| ProtectedSlabError::UnexpectedFile(path.clone()))?;
+        match parsed {
+            SlabFile::Bin(id) => {
+                next_id = next_id.max(id + 1);
+                bins.push(id);
+            }
+            SlabFile::Idx(id) => {
+                next_id = next_id.max(id + 1);
+                idxs.insert(id);
+            }
+            SlabFile::IdxTmp(id) => {
+                next_id = next_id.max(id + 1);
+                leftovers.push(path);
+            }
+        }
+    }
+    bins.sort_unstable();
+    let mut committed_ids = Vec::new();
+    for id in bins {
+        let bin = slabs.join(format!("{id:016x}.bin"));
+        if !idxs.remove(&id) {
+            leftovers.push(bin);
+            continue;
+        }
+        committed_ids.push(id);
+    }
+    if let Some(id) = idxs.into_iter().next() {
+        return Err(ProtectedSlabError::Corrupt {
+            path: slabs.join(format!("{id:016x}.idx")),
+            reason: "index has no slab file".into(),
+        });
+    }
+    for path in leftovers {
+        fs::remove_file(&path).map_err(io_at(&path))?;
+    }
+
+    // Clean any leftover partial global.idx.tmp.
+    let tmp_pasg = dir.join(GLOBAL_IDX_TMP_FILE);
+    if tmp_pasg.exists() {
+        let _ = fs::remove_file(&tmp_pasg);
+    }
+
+    // Fast path: load `PASG` (`global.idx`) if its monotonic slab-ID stamp matches disk!
+    if let Some((index, slabs_meta)) = try_load_pasg(dir, slabs, &committed_ids)? {
+        return Ok((index, slabs_meta, next_id, true));
+    }
+
+    let mut index = HashMap::new();
+    let mut slabs_meta = BTreeMap::new();
+    for id in committed_ids {
+        let bin = slabs.join(format!("{id:016x}.bin"));
+        load_slab(slabs, id, &bin, &mut index, &mut slabs_meta)?;
+    }
+    Ok((index, slabs_meta, next_id, false))
+}
+
+fn load_slab(
+    slabs: &Path,
+    id: u64,
+    bin: &Path,
+    index: &mut HashMap<TreeHash, Located>,
+    slabs_meta: &mut BTreeMap<u64, SlabMeta>,
+) -> Result<(), ProtectedSlabError> {
+    let idx = slabs.join(format!("{id:016x}.idx"));
+    let corrupt = |reason: String| ProtectedSlabError::Corrupt {
+        path: idx.clone(),
+        reason,
+    };
+    let mut buf = Vec::new();
+    File::open(&idx)
+        .and_then(|mut f| f.read_to_end(&mut buf))
+        .map_err(io_at(&idx))?;
+    if buf.len() < IDX_HEADER_LEN || &buf[..4] != IDX_MAGIC {
+        return Err(corrupt("missing PASI header".into()));
+    }
+    let u64_at = |at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().expect("8 bytes"));
+    let version = u32::from_le_bytes(buf[4..8].try_into().expect("4 bytes"));
+    if version != IDX_VERSION {
+        return Err(corrupt(format!("unknown index version {version}")));
+    }
+    let data_len = usize::try_from(u64_at(8)).map_err(|e| corrupt(e.to_string()))?;
+    let count = usize::try_from(u64_at(16)).map_err(|e| corrupt(e.to_string()))?;
+    if count
+        .checked_mul(IDX_ENTRY_LEN)
+        .and_then(|n| n.checked_add(IDX_HEADER_LEN))
+        != Some(buf.len())
+    {
+        return Err(corrupt(format!(
+            "{} bytes do not hold {count} entries",
+            buf.len()
+        )));
+    }
+
+    let file = File::open(bin).map_err(io_at(bin))?;
+    let file_len = file.metadata().map_err(io_at(bin))?.len();
+    if file_len < data_len as u64 {
+        return Err(corrupt(format!(
+            "slab file holds {file_len} bytes, index records {data_len}"
+        )));
+    }
+    // SAFETY: committed slab files are read-only (0444) and never written by this store again.
+    let map = unsafe { MmapOptions::new().map(&file) }.map_err(io_at(bin))?;
+    let slab = SlabPin::from_sealed_map(map, data_len);
+
+    let mut hashes = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = IDX_HEADER_LEN + i * IDX_ENTRY_LEN;
+        let alg = AlgorithmId::from_u8(buf[at]).map_err(|e| corrupt(e.to_string()))?;
+        let bytes: [u8; 32] = buf[at + 1..at + 33].try_into().expect("32 bytes");
+        let hash = TreeHash::with_algorithm_id(alg, bytes);
+        let offset = usize::try_from(u64_at(at + 40)).map_err(|e| corrupt(e.to_string()))?;
+        let len = usize::try_from(u64_at(at + 48)).map_err(|e| corrupt(e.to_string()))?;
+        let leaf = LeafRef {
+            offset,
+            len,
+            tree_hash: hash,
+        };
+        slab.leaf(leaf)?;
+        hashes.push(hash);
+        match index.get(&hash) {
+            Some(found) if found.leaf.len != len => {
+                return Err(ProtectedSlabError::LengthConflict {
+                    hash,
+                    first: found.leaf.len,
+                    second: len,
+                });
+            }
+            Some(_) => {}
+            None => {
+                index.insert(
+                    hash,
+                    Located {
+                        slab: Arc::clone(&slab),
+                        slab_id: id,
+                        leaf,
+                    },
+                );
+            }
+        }
+    }
+    slabs_meta.insert(
+        id,
+        SlabMeta {
+            slab,
+            data_len,
+            hashes,
+        },
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// PASG (`global.idx`) Fast-Reopen Index & Active WAL (`active.wal`)
+// ---------------------------------------------------------------------------
+
+fn write_pasg(
+    dir: &Path,
+    slabs_meta: &BTreeMap<u64, SlabMeta>,
+    index: &HashMap<TreeHash, Located>,
+) -> Result<(), ProtectedSlabError> {
+    let mut buf = Vec::with_capacity(16 + slabs_meta.len() * 24 + index.len() * 57);
+    buf.extend_from_slice(PASG_MAGIC);
+    buf.extend_from_slice(&PASG_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(slabs_meta.len() as u32).to_le_bytes());
+    for (&slab_id, sm) in slabs_meta {
+        buf.extend_from_slice(&slab_id.to_le_bytes());
+        buf.extend_from_slice(&(sm.data_len as u64).to_le_bytes());
+        buf.extend_from_slice(&(sm.hashes.len() as u64).to_le_bytes());
+    }
+    buf.extend_from_slice(&(index.len() as u64).to_le_bytes());
+    for (hash, loc) in index {
+        buf.extend_from_slice(&loc.slab_id.to_le_bytes());
+        buf.push(hash.algorithm_id().as_u8());
+        buf.extend_from_slice(hash.as_bytes());
+        buf.extend_from_slice(&(loc.leaf.offset as u64).to_le_bytes());
+        buf.extend_from_slice(&(loc.leaf.len as u64).to_le_bytes());
+    }
+
+    let tmp = dir.join(GLOBAL_IDX_TMP_FILE);
+    let final_path = dir.join(GLOBAL_IDX_FILE);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(io_at(&tmp))?;
+    file.write_all(&buf).map_err(io_at(&tmp))?;
+    file.sync_all().map_err(io_at(&tmp))?;
+    drop(file);
+    fs::rename(&tmp, &final_path).map_err(io_at(&final_path))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(io_at(dir))
+}
+
+#[allow(clippy::type_complexity)]
+fn try_load_pasg(
+    dir: &Path,
+    slabs: &Path,
+    committed_ids: &[u64],
+) -> Result<Option<(HashMap<TreeHash, Located>, BTreeMap<u64, SlabMeta>)>, ProtectedSlabError> {
+    let path = dir.join(GLOBAL_IDX_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let Ok(buf) = fs::read(&path) else {
+        return Ok(None);
+    };
+    if buf.len() < 12 || &buf[..4] != PASG_MAGIC {
+        return Ok(None);
+    }
+    let version = u32::from_le_bytes(buf[4..8].try_into().expect("4B"));
+    if version != PASG_VERSION {
+        return Ok(None);
+    }
+    let slab_count = u32::from_le_bytes(buf[8..12].try_into().expect("4B")) as usize;
+    if slab_count != committed_ids.len() {
+        return Ok(None);
+    }
+    let header_end = 12 + slab_count * 24;
+    if buf.len() < header_end + 8 {
+        return Ok(None);
+    }
+
+    let mut pasg_slabs: Vec<(u64, usize, usize)> = Vec::with_capacity(slab_count);
+    for (i, &expected_sid) in committed_ids.iter().enumerate() {
+        let at = 12 + i * 24;
+        let sid = u64::from_le_bytes(buf[at..at + 8].try_into().expect("8B"));
+        let data_len = usize::try_from(u64::from_le_bytes(
+            buf[at + 8..at + 16].try_into().expect("8B"),
+        ))
+        .unwrap_or(usize::MAX);
+        let entry_count = usize::try_from(u64::from_le_bytes(
+            buf[at + 16..at + 24].try_into().expect("8B"),
+        ))
+        .unwrap_or(usize::MAX);
+        // Strictly validate exact monotonic slab-ID set against disk!
+        if sid != expected_sid {
+            return Ok(None);
+        }
+        pasg_slabs.push((sid, data_len, entry_count));
+    }
+
+    let total_entries = usize::try_from(u64::from_le_bytes(
+        buf[header_end..header_end + 8].try_into().expect("8B"),
+    ))
+    .unwrap_or(usize::MAX);
+    let expected_len = header_end + 8 + total_entries.saturating_mul(57);
+    if buf.len() != expected_len {
+        return Ok(None);
+    }
+
+    // Map all committed slabs PROT_READ and verify lengths.
+    let mut slabs_meta: BTreeMap<u64, SlabMeta> = BTreeMap::new();
+    for (sid, data_len, entry_count) in pasg_slabs {
+        let bin = slabs.join(format!("{sid:016x}.bin"));
+        let file = File::open(&bin).map_err(io_at(&bin))?;
+        if file.metadata().map_err(io_at(&bin))?.len() < data_len as u64 {
+            return Ok(None);
+        }
+        // SAFETY: committed 0444 slab files are immutable.
+        let map = unsafe { MmapOptions::new().map(&file) }.map_err(io_at(&bin))?;
+        let slab = SlabPin::from_sealed_map(map, data_len);
+        slabs_meta.insert(
+            sid,
+            SlabMeta {
+                slab,
+                data_len,
+                hashes: Vec::with_capacity(entry_count.min(4096)),
+            },
+        );
+    }
+
+    let mut index = HashMap::with_capacity(total_entries);
+    for i in 0..total_entries {
+        let at = header_end + 8 + i * 57;
+        let sid = u64::from_le_bytes(buf[at..at + 8].try_into().expect("8B"));
+        let Ok(alg) = AlgorithmId::from_u8(buf[at + 8]) else {
+            return Ok(None);
+        };
+        let bytes: [u8; 32] = buf[at + 9..at + 41].try_into().expect("32B");
+        let hash = TreeHash::with_algorithm_id(alg, bytes);
+        let offset = usize::try_from(u64::from_le_bytes(
+            buf[at + 41..at + 49].try_into().expect("8B"),
+        ))
+        .unwrap_or(usize::MAX);
+        let len = usize::try_from(u64::from_le_bytes(
+            buf[at + 49..at + 57].try_into().expect("8B"),
+        ))
+        .unwrap_or(usize::MAX);
+        let Some(sm) = slabs_meta.get_mut(&sid) else {
+            return Ok(None);
+        };
+        let leaf = LeafRef {
+            offset,
+            len,
+            tree_hash: hash,
+        };
+        if sm.slab.leaf(leaf).is_err() {
+            return Ok(None);
+        }
+        sm.hashes.push(hash);
+        index.insert(
+            hash,
+            Located {
+                slab: Arc::clone(&sm.slab),
+                slab_id: sid,
+                leaf,
+            },
+        );
+    }
+
+    Ok(Some((index, slabs_meta)))
+}
+
+fn wal_tag(alg_id: u8, hash: &[u8; 32], payload: &[u8]) -> [u8; 8] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"protoarc:wal:v1:");
+    h.update(&[alg_id]);
+    h.update(hash);
+    h.update(&(payload.len() as u32).to_le_bytes());
+    h.update(payload);
+    let out = h.finalize();
+    out.as_bytes()[..8].try_into().expect("8 bytes")
+}
+
+fn encode_wal_record(hash: TreeHash, payload: &[u8]) -> Vec<u8> {
+    let mut rec = Vec::with_capacity(1 + 32 + 4 + payload.len() + 8);
+    rec.push(hash.algorithm_id().as_u8());
+    rec.extend_from_slice(hash.as_bytes());
+    rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    rec.extend_from_slice(payload);
+    rec.extend_from_slice(&wal_tag(
+        hash.algorithm_id().as_u8(),
+        hash.as_bytes(),
+        payload,
+    ));
+    rec
+}
+
+/// Decode all intact framed WAL records, stopping cleanly on any torn tail record.
+fn decode_wal_records(raw: &[u8]) -> Vec<(TreeHash, Vec<u8>)> {
+    let mut out = Vec::new();
+    if raw.len() < 8 || &raw[..4] != WAL_MAGIC {
+        return out;
+    }
+    let version = u32::from_le_bytes(raw[4..8].try_into().expect("4B"));
+    if version != WAL_VERSION {
+        return out;
+    }
+    let mut cur = &raw[8..];
+    while cur.len() >= 1 + 32 + 4 + 8 {
+        let alg_byte = cur[0];
+        let Ok(alg) = AlgorithmId::from_u8(alg_byte) else {
+            break;
+        };
+        let hash_bytes: [u8; 32] = cur[1..33].try_into().expect("32B");
+        let len = u32::from_le_bytes(cur[33..37].try_into().expect("4B")) as usize;
+        let rec_len = match (37usize).checked_add(len).and_then(|n| n.checked_add(8)) {
+            Some(n) if n <= cur.len() => n,
+            _ => break, // torn tail record
+        };
+        let payload = &cur[37..37 + len];
+        let tag: [u8; 8] = cur[37 + len..rec_len].try_into().expect("8B");
+        if wal_tag(alg_byte, &hash_bytes, payload) != tag {
+            break; // corrupt / torn tail record
+        }
+        out.push((
+            TreeHash::with_algorithm_id(alg, hash_bytes),
+            payload.to_vec(),
+        ));
+        cur = &cur[rec_len..];
+    }
+    out
+}
+
+fn remove_wal_if_exists(dir: &Path) -> Result<(), ProtectedSlabError> {
+    let wal_path = dir.join(ACTIVE_WAL_FILE);
+    if wal_path.exists() {
+        fs::remove_file(&wal_path).map_err(io_at(&wal_path))?;
+    }
+    Ok(())
+}

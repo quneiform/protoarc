@@ -1,0 +1,317 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! ProtoArc 0.5.5 `MmapProtectedSlab` v2 & `ProtectedSlabProvider` tests:
+//! - `active.wal` (`sync_active()`) durability without sealing a full slab + torn-tail tolerance
+//! - `PASG` (`global.idx`) fast reopen + automatic fallback on stale/corrupt `global.idx`
+//! - Online physical slab compaction with `ReadGuard`-safe deferred `unlink` (`FrozenLeaf`),
+//!   idle `SnapshotView` hold protection, and bounded disk growth under continuous churn.
+
+#![cfg(feature = "mmap-protected-slab")]
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use protoarc_tree::conformance::build_sample_arc;
+use protoarc_tree::{
+    BlockReader, BlockStore, BorrowedBlockReader, HasherAlg, MmapProtectedSlab,
+    MmapProtectedSlabOptions, ProtectedSlabGuard, ProtectedSlabProvider, PublishedManifest,
+    ReclaimOptions, Sha256Alg, SlabBacking, StorageProvider, SyncMode, VerifyMode,
+    WriteTransaction, dehydrate_into_tx,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "protoarc-055-sealed-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("mkdir");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("mkdir dst");
+    for entry in fs::read_dir(src).expect("read_dir") {
+        let entry = entry.expect("entry");
+        let name = entry.file_name();
+        if name == "lock" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(name);
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to);
+        } else {
+            fs::copy(&from, &to).expect("copy file");
+        }
+    }
+}
+
+#[test]
+fn wal_sync_active_survives_crash_with_torn_tail_without_sealing_slab() {
+    let dir = TempDir::new("wal-live");
+    let crash_dir = TempDir::new("wal-crash");
+    let sha = Sha256Alg::new();
+
+    let store = MmapProtectedSlab::open_with(
+        &dir.0,
+        MmapProtectedSlabOptions {
+            small_slab_capacity: 64 * 1024,
+            backing: SlabBacking::File,
+        },
+    )
+    .expect("open");
+
+    let mut pairs = Vec::new();
+    for i in 0u32..8 {
+        let payload = format!("wal-small-block-{i}").into_bytes();
+        let hash = sha.hash_parts(&[&payload]);
+        store.commit(hash, &payload).expect("commit");
+        pairs.push((hash, payload));
+    }
+    // Active slab is NOT sealed yet.
+    assert_eq!(store.slab_count(), 0);
+    let synced = store.sync_active().expect("sync_active");
+    assert_eq!(synced, 8);
+    assert_eq!(store.slab_count(), 0, "sync_active must not seal full slab");
+    assert!(dir.0.join("active.wal").exists());
+
+    // Snapshot directory while open (simulating SIGKILL before Drop::flush!) + append torn tail!
+    copy_dir_recursive(&dir.0, &crash_dir.0);
+    let mut wal = OpenOptions::new()
+        .append(true)
+        .open(crash_dir.0.join("active.wal"))
+        .expect("open crash wal");
+    wal.write_all(b"\x01partial-torn-tail-record-without-valid-tag")
+        .expect("append torn tail");
+    wal.sync_all().expect("sync");
+    drop(wal);
+
+    // Reopen crashed copy -> all 8 synced blocks survive; torn tail cleanly ignored!
+    let recovered = MmapProtectedSlab::open_with(
+        &crash_dir.0,
+        MmapProtectedSlabOptions {
+            small_slab_capacity: 64 * 1024,
+            backing: SlabBacking::File,
+        },
+    )
+    .expect("reopen crashed wal");
+    for (h, expected) in &pairs {
+        let got = BlockStore::get(&recovered, h)
+            .expect("get")
+            .expect("WAL block survived crash");
+        assert_eq!(got.as_ref(), expected.as_slice());
+    }
+
+    // Flushing seals the active slab and cleans up active.wal.
+    recovered.flush().expect("flush");
+    assert_eq!(recovered.slab_count(), 1);
+    assert!(!crash_dir.0.join("active.wal").exists());
+}
+
+#[test]
+fn pasg_global_index_fast_reopen_and_stale_fallback() {
+    let dir = TempDir::new("pasg");
+    let sha = Sha256Alg::new();
+
+    let provider = ProtectedSlabProvider::open_with(
+        &dir.0,
+        MmapProtectedSlabOptions {
+            small_slab_capacity: 64 * 1024,
+            backing: SlabBacking::File,
+        },
+        VerifyMode::TrustedMetadata,
+    )
+    .expect("open");
+
+    let arc = build_sample_arc(33, 6_000);
+    let s0 = provider.snapshot().expect("s0");
+    let mut tx = provider.begin_write().expect("begin_write");
+    let root = dehydrate_into_tx(&arc, &sha, &s0, &mut tx).expect("dehydrate");
+    drop(s0);
+    tx.publish_manifest(
+        "pasg/head",
+        &PublishedManifest::new(1, "p/1", vec![root], b"v1".as_slice()),
+    )
+    .expect("publish");
+    tx.commit(SyncMode::Synced).expect("commit");
+    drop(provider);
+
+    // 1. Clean reopen hits PASG global.idx fast path!
+    let reopened = ProtectedSlabProvider::open_with(
+        &dir.0,
+        MmapProtectedSlabOptions {
+            small_slab_capacity: 64 * 1024,
+            backing: SlabBacking::File,
+        },
+        VerifyMode::FullScan,
+    )
+    .expect("reopen pasg");
+    assert!(
+        reopened.protected_slab().loaded_from_global_index(),
+        "must fast-load from PASG global.idx"
+    );
+    assert!(
+        reopened
+            .snapshot()
+            .expect("snap")
+            .contains(&root)
+            .expect("root present")
+    );
+    drop(reopened);
+
+    // 2. Corrupt/stale global.idx -> transparently falls back to per-slab .idx rebuild!
+    fs::write(dir.0.join("global.idx"), b"PASG-stale-corrupt").expect("corrupt global.idx");
+    let rebuilt = ProtectedSlabProvider::open_with(
+        &dir.0,
+        MmapProtectedSlabOptions {
+            small_slab_capacity: 64 * 1024,
+            backing: SlabBacking::File,
+        },
+        VerifyMode::FullScan,
+    )
+    .expect("fallback rebuild");
+    assert!(
+        !rebuilt.protected_slab().loaded_from_global_index(),
+        "stale PASG must fall back to per-slab .idx"
+    );
+    assert!(
+        rebuilt
+            .snapshot()
+            .expect("snap")
+            .contains(&root)
+            .expect("root still present")
+    );
+}
+
+#[test]
+fn online_slab_compaction_defers_read_guard_unlink_and_reclaims_disk_under_churn() {
+    let dir = TempDir::new("compact");
+    let sha = Sha256Alg::new();
+    let opts = MmapProtectedSlabOptions {
+        small_slab_capacity: 64 * 1024,
+        backing: SlabBacking::File,
+    };
+
+    let provider =
+        ProtectedSlabProvider::open_with(&dir.0, opts, VerifyMode::TrustedMetadata).expect("open");
+
+    let mut roots = Vec::new();
+    let mut held_snap_gen5 = None;
+    let mut held_root_gen5 = None;
+
+    // 16 generations of disjoint trees -> creates multiple sealed slabs on disk.
+    for generation in 1u64..=16 {
+        let arc = build_sample_arc(generation, 5_000);
+        let snap = provider.snapshot().expect("snap");
+        let mut tx = provider.begin_write().expect("begin_write");
+        let r = dehydrate_into_tx(&arc, &sha, &snap, &mut tx).expect("dehydrate");
+        drop(snap);
+        tx.publish_manifest(
+            "churn/head",
+            &PublishedManifest::new(
+                generation,
+                "c/1",
+                vec![r],
+                format!("g{generation}").into_bytes(),
+            ),
+        )
+        .expect("publish");
+        tx.commit(SyncMode::Synced).expect("commit");
+        provider.sync().expect("seal generation slab");
+        roots.push(r);
+        if generation == 5 {
+            held_snap_gen5 = Some(provider.snapshot().expect("snap gen 5"));
+            held_root_gen5 = Some(r);
+        }
+    }
+    let slabs_before = provider.protected_slab().slab_count();
+    assert!(
+        slabs_before >= 16,
+        "expected >= 16 sealed slabs before compaction, got {slabs_before}"
+    );
+
+    // Borrow a zero-copy FrozenLeaf (`ReadGuard`) on a dead generation (gen 1) BEFORE compaction!
+    let snap_for_guard = provider.snapshot().expect("snap");
+    let guard_gen1 = snap_for_guard
+        .get_borrowed(&roots[0])
+        .expect("get_borrowed")
+        .expect("gen 1 still present before GC");
+    assert!(matches!(guard_gen1, ProtectedSlabGuard::Protected(_)));
+    let expected_gen1_bytes = guard_gen1.as_ref().to_vec();
+    drop(snap_for_guard);
+
+    // Run logical closed-index GC + physical slab compaction while BOTH `held_snap_gen5` and
+    // `guard_gen1` are alive!
+    let gc = provider
+        .reclaim_unreachable(ReclaimOptions::default())
+        .expect("reclaim");
+    assert!(gc.blocks_reclaimed >= 14 * 2);
+
+    let comp = provider.compact_slabs(0.5).expect("compact");
+    assert!(comp.slabs_retired >= 10);
+    assert!(
+        comp.slabs_deferred >= 1,
+        "victim slab held by active FrozenLeaf ReadGuard must be deferred"
+    );
+
+    // Active FrozenLeaf ReadGuard STILL reads exact bytes with zero SIGBUS/use-after-unmap!
+    assert_eq!(guard_gen1.as_ref(), expected_gen1_bytes.as_slice());
+
+    // Idle SnapshotView Hold STILL reads gen 5 cleanly!
+    let snap5 = held_snap_gen5.expect("snap5");
+    let root5 = held_root_gen5.expect("root5");
+    assert!(
+        snap5
+            .contains(&root5)
+            .expect("gen 5 protected by idle snap")
+    );
+
+    // Drop ReadGuard -> sweep physically unlinks the deferred slab!
+    drop(guard_gen1);
+    let swept = provider.sweep_retired_slabs().expect("sweep");
+    assert!(swept >= 1);
+    assert_eq!(provider.protected_slab().retired_slab_count(), 0);
+
+    // Drop idle SnapshotView -> final GC + compaction leaves strictly final gen 16 slabs on disk!
+    drop(snap5);
+    let _ = provider
+        .reclaim_unreachable(ReclaimOptions::default())
+        .expect("reclaim final");
+    let comp2 = provider.compact_slabs(0.1).expect("compact final");
+    assert_eq!(comp2.slabs_deferred, 0);
+    let slabs_after = provider.protected_slab().slab_count();
+    assert!(
+        slabs_after < slabs_before / 3,
+        "compaction must dramatically bound slab count: before={slabs_before}, after={slabs_after}"
+    );
+
+    // Verify reopened store passes FullScan & fast-loads from updated PASG global.idx!
+    drop(provider);
+    let reopened =
+        ProtectedSlabProvider::open_with(&dir.0, opts, VerifyMode::FullScan).expect("reopen");
+    assert!(reopened.protected_slab().loaded_from_global_index());
+    let final_snap = reopened.snapshot().expect("final snap");
+    assert!(
+        final_snap
+            .contains(roots.last().unwrap())
+            .expect("gen 16 live")
+    );
+    assert!(!final_snap.contains(&roots[0]).expect("gen 1 gone"));
+    assert!(!final_snap.contains(&root5).expect("gen 5 gone"));
+}

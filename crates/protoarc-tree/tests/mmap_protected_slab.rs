@@ -1,9 +1,9 @@
 // Copyright 2026 Brian Retford (Quneiform)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `MmapSealedStore`: OS-enforced read-only chunks (A1) and concurrent zero-copy reads while a
+//! `MmapProtectedSlab`: OS-enforced read-only chunks (A1) and concurrent zero-copy reads while a
 //! writer seals new slabs (A2), for every slab backing the platform has.
-#![cfg(feature = "mmap-sealed")]
+#![cfg(feature = "mmap-protected-slab")]
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,8 +12,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use protoarc_tree::{
-    BlockStore, FrozenLeaf, MmapSealedOptions, MmapSealedStore, SealedStoreError, SlabBacking,
-    TreeHash,
+    BlockStore, FrozenLeaf, MmapProtectedSlab, MmapProtectedSlabOptions, ProtectedSlabError,
+    SlabBacking, TreeHash,
 };
 use sha2::{Digest, Sha256};
 
@@ -69,7 +69,7 @@ fn chunk_bytes(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// Commit `bytes` keyed by their SHA-256 and return the key.
-fn commit(store: &MmapSealedStore, bytes: &[u8]) -> TreeHash {
+fn commit(store: &MmapProtectedSlab, bytes: &[u8]) -> TreeHash {
     let hash = TreeHash::sha256(sha(bytes));
     store.commit(hash, bytes).expect("commit");
     hash
@@ -87,10 +87,10 @@ fn backings() -> Vec<SlabBacking> {
     }
 }
 
-fn options(backing: SlabBacking) -> MmapSealedOptions {
-    MmapSealedOptions {
+fn options(backing: SlabBacking) -> MmapProtectedSlabOptions {
+    MmapProtectedSlabOptions {
         backing,
-        ..MmapSealedOptions::default()
+        ..MmapProtectedSlabOptions::default()
     }
 }
 
@@ -141,6 +141,8 @@ fn write_probe(ptr: *const u8) -> Option<i32> {
                 rlim_max: 0,
             };
             libc::setrlimit(libc::RLIMIT_CORE, &no_core);
+            #[cfg(target_os = "linux")]
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
             std::ptr::write_volatile(ptr.cast_mut(), 0xA5);
             libc::_exit(0);
         }
@@ -176,7 +178,7 @@ fn mmap_sealed_store_hardware_prot_read() {
 
     for backing in backings() {
         let dir = TempDir::new("prot");
-        let store = MmapSealedStore::open_with(dir.path(), options(backing)).expect("open");
+        let store = MmapProtectedSlab::open_with(dir.path(), options(backing)).expect("open");
         assert_eq!(store.backing(), backing);
         let page = store.page_size();
         let large = chunk_bytes(1, 4 << 20);
@@ -193,7 +195,7 @@ fn mmap_sealed_store_hardware_prot_read() {
 
         drop((large_leaf, small_leaf));
         drop(store);
-        let reopened = MmapSealedStore::open_with(dir.path(), options(backing)).expect("reopen");
+        let reopened = MmapProtectedSlab::open_with(dir.path(), options(backing)).expect("reopen");
         let leaf = reopened
             .chunk(&large_hash)
             .unwrap()
@@ -209,7 +211,7 @@ fn mmap_sealed_store_hardware_prot_read() {
 fn mmap_sealed_store_refuses_prot_write() {
     for backing in backings() {
         let dir = TempDir::new("prot-write");
-        let store = MmapSealedStore::open_with(dir.path(), options(backing)).expect("open");
+        let store = MmapProtectedSlab::open_with(dir.path(), options(backing)).expect("open");
         let page = store.page_size();
         let large = commit(&store, &chunk_bytes(3, page * 2));
         let small = commit(&store, &chunk_bytes(4, 128));
@@ -219,7 +221,7 @@ fn mmap_sealed_store_refuses_prot_write() {
             assert_never_writable(&leaf, page);
         }
         drop(store);
-        let reopened = MmapSealedStore::open_with(dir.path(), options(backing)).expect("reopen");
+        let reopened = MmapProtectedSlab::open_with(dir.path(), options(backing)).expect("reopen");
         let leaf = reopened.chunk(&large).unwrap().expect("reopened chunk");
         assert_never_writable(&leaf, page);
     }
@@ -241,17 +243,17 @@ fn concurrent_and_packing(backing: SlabBacking) {
     const SMALL: usize = 128;
 
     let dir = TempDir::new("concurrent");
-    let options = MmapSealedOptions {
+    let options = MmapProtectedSlabOptions {
         small_slab_capacity: 64 << 10,
         backing,
     };
-    let store = Arc::new(MmapSealedStore::open_with(dir.path(), options).expect("open"));
+    let store = Arc::new(MmapProtectedSlab::open_with(dir.path(), options).expect("open"));
     let page = store.page_size();
 
     // Chunks readers may ask for. Only sealed chunks are published to them.
     let published: Arc<Mutex<Vec<Published>>> = Arc::default();
     let mut seed = 0u64;
-    let mut commit_new = |store: &MmapSealedStore, len: usize| {
+    let mut commit_new = |store: &MmapProtectedSlab, len: usize| {
         seed += 1;
         let bytes = chunk_bytes(seed, len);
         let hash = commit(store, &bytes);
@@ -351,7 +353,7 @@ fn concurrent_and_packing(backing: SlabBacking) {
             assert!(
                 matches!(
                     store.chunk(&pending[0].0),
-                    Err(SealedStoreError::Pending(_))
+                    Err(ProtectedSlabError::Pending(_))
                 ),
                 "a chunk still in the active slab must not be readable zero-copy"
             );
@@ -422,7 +424,7 @@ fn concurrent_and_packing(backing: SlabBacking) {
         .map(|(h, _, _)| store.location(h).unwrap().unwrap())
         .collect();
     drop(store);
-    let reopened = MmapSealedStore::open_with(dir.path(), options).expect("reopen");
+    let reopened = MmapProtectedSlab::open_with(dir.path(), options).expect("reopen");
     assert_eq!(reopened.len().unwrap(), all.len());
     for ((hash, digest, len), at) in all.iter().zip(&locations) {
         let leaf = reopened.chunk(hash).unwrap().expect("reopened chunk");
@@ -442,12 +444,12 @@ fn concurrent_and_packing(backing: SlabBacking) {
 #[test]
 fn mmap_sealed_store_block_store_and_recovery() {
     let dir = TempDir::new("blockstore");
-    let store = MmapSealedStore::open(dir.path()).expect("open");
+    let store = MmapProtectedSlab::open(dir.path()).expect("open");
 
     // A second open of the same directory is refused while the first is live.
     assert!(matches!(
-        MmapSealedStore::open(dir.path()),
-        Err(SealedStoreError::Locked(_))
+        MmapProtectedSlab::open(dir.path()),
+        Err(ProtectedSlabError::Locked(_))
     ));
 
     let bytes: Arc<[u8]> = Arc::from(chunk_bytes(9, 300));
@@ -458,7 +460,7 @@ fn mmap_sealed_store_block_store_and_recovery() {
     // A pending chunk is not readable zero-copy; `get` copies it and seals nothing.
     assert!(matches!(
         store.chunk(&hash),
-        Err(SealedStoreError::Pending(h)) if h == hash
+        Err(ProtectedSlabError::Pending(h)) if h == hash
     ));
     assert_eq!(store.get(&hash).unwrap().as_deref(), Some(&bytes[..]));
     assert_eq!(
@@ -487,7 +489,7 @@ fn mmap_sealed_store_block_store_and_recovery() {
     drop(store);
     std::fs::write(slabs.join("00000000000000ff.bin"), [0u8; 16]).unwrap();
     std::fs::write(slabs.join("00000000000000fe.idx.tmp"), [0u8; 8]).unwrap();
-    let reopened = MmapSealedStore::open(dir.path()).expect("reopen");
+    let reopened = MmapProtectedSlab::open(dir.path()).expect("reopen");
     assert!(!slabs.join("00000000000000ff.bin").exists());
     assert!(!slabs.join("00000000000000fe.idx.tmp").exists());
     assert_eq!(reopened.get(&hash).unwrap().as_deref(), Some(&bytes[..]));
@@ -497,8 +499,8 @@ fn mmap_sealed_store_block_store_and_recovery() {
     drop(reopened);
     std::fs::write(slabs.join("notes.txt"), b"x").unwrap();
     assert!(matches!(
-        MmapSealedStore::open(dir.path()),
-        Err(SealedStoreError::UnexpectedFile(_))
+        MmapProtectedSlab::open(dir.path()),
+        Err(ProtectedSlabError::UnexpectedFile(_))
     ));
 }
 
@@ -508,7 +510,7 @@ fn mmap_sealed_store_block_store_and_recovery() {
 fn mmap_sealed_store_seal_failure_refuses_writes() {
     for backing in backings() {
         let dir = TempDir::new("seal-failure");
-        let store = MmapSealedStore::open_with(dir.path(), options(backing)).expect("open");
+        let store = MmapProtectedSlab::open_with(dir.path(), options(backing)).expect("open");
         let page = store.page_size();
         let large = chunk_bytes(5, page * 2);
         let large_hash = commit(&store, &large);
@@ -518,15 +520,19 @@ fn mmap_sealed_store_seal_failure_refuses_writes() {
         // The active slab is id 1. A file in the way of its index makes the seal fail.
         let slabs = dir.path().join("slabs");
         std::fs::write(slabs.join("0000000000000001.idx.tmp"), b"x").unwrap();
-        assert!(matches!(store.flush(), Err(SealedStoreError::Io { .. })));
+        assert!(matches!(store.flush(), Err(ProtectedSlabError::Io { .. })));
 
-        let refused =
-            |r: Result<_, SealedStoreError>| matches!(r, Err(SealedStoreError::SealFailed(_)));
+        let refused = |r: Result<_, ProtectedSlabError>| {
+            matches!(r, Err(ProtectedSlabError::ProtectFailed(_)))
+        };
         assert!(refused(store.flush()));
         assert!(refused(store.commit(TreeHash::sha256([7; 32]), b"new")));
         assert!(refused(store.chunk(&small_hash).map(|_| ())));
         let lost = store.contains(&small_hash).unwrap_err();
-        assert!(lost.to_string().contains("sealing a slab failed"), "{lost}");
+        assert!(
+            lost.to_string().contains("protecting a slab failed"),
+            "{lost}"
+        );
         assert!(store.get(&small_hash).is_err());
 
         let leaf = store.chunk(&large_hash).unwrap().expect("earlier chunk");
@@ -536,7 +542,7 @@ fn mmap_sealed_store_seal_failure_refuses_writes() {
         drop(store);
 
         // Reopening drops the half-sealed slab and keeps the sealed one.
-        let reopened = MmapSealedStore::open_with(dir.path(), options(backing)).expect("reopen");
+        let reopened = MmapProtectedSlab::open_with(dir.path(), options(backing)).expect("reopen");
         assert_eq!(reopened.len().unwrap(), 1);
         assert!(!reopened.contains(&small_hash).unwrap());
         assert!(!slabs.join("0000000000000001.idx.tmp").exists());

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Writes the format v2 migration fixture (run against the historical format-v2 revision only).
-#![cfg(feature = "mmap-sealed")]
+#![cfg(feature = "mmap-protected-slab")]
 
 #[path = "migrate_v2/trees.rs"]
 mod trees;
@@ -11,12 +11,12 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 
 use protoarc_rule::{HasherAlg, RuleHasherAlg, Sha256Alg};
-use protoarc_tree::{BlockStore, MmapSealedStore, StoreError, TreeHash};
+use protoarc_tree::{BlockStore, MmapProtectedSlab, StoreError, TreeHash};
 
 const OUT: &str = "/tmp/protoarc-v2-fixture";
 
 struct Both<'a> {
-    sealed: &'a MmapSealedStore,
+    sealed: &'a MmapProtectedSlab,
     dump: Mutex<Vec<(TreeHash, Arc<[u8]>)>>,
 }
 
@@ -45,7 +45,7 @@ fn write_v2_fixture() {
     let out = std::path::Path::new(OUT);
     let _ = std::fs::remove_dir_all(out);
     std::fs::create_dir_all(out).unwrap();
-    let sealed = MmapSealedStore::open(out.join("store")).unwrap();
+    let sealed = MmapProtectedSlab::open(out.join("store")).unwrap();
     let both = Both {
         sealed: &sealed,
         dump: Mutex::new(Vec::new()),

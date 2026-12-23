@@ -34,10 +34,10 @@ use protoarc_tree::{
     BlockStore, CachedBlockStore, CelestiaNamespacedDaStore, ClassEpochKey, CommittedProtoArc,
     CountingBlockStore, CutBoundDerivedIndex, DecodeOptions, Dehydrator, DescriptorBinding,
     EncryptedTeeBlockStore, EpochSaltKey, FieldDiff, FieldEdit, FieldPath, FieldValue,
-    IndexDependencyBasis, MapKey, MemStore, MerkleMap, MmapSealedOptions, MmapSealedStore, NodeRef,
-    PathStep, ProtoArc, ProtoArcValue, ProtoNode, RedactionMode, SaltedRecordTree, Sha256Alg,
-    SieveError, SlabBacking, unwrap_key_in_attested_tee, verify_proof, verify_salted_leaf_proof,
-    wrap_key_for_attested_tee,
+    IndexDependencyBasis, MapKey, MemStore, MerkleMap, MmapProtectedSlab, MmapProtectedSlabOptions,
+    NodeRef, PathStep, ProtoArc, ProtoArcValue, ProtoNode, RedactionMode, SaltedRecordTree,
+    Sha256Alg, SieveError, SlabBacking, unwrap_key_in_attested_tee, verify_proof,
+    verify_salted_leaf_proof, wrap_key_for_attested_tee,
 };
 use protoarc_wire::extract_use_class_sieve;
 use sha2::{Digest, Sha256};
@@ -351,6 +351,8 @@ pub fn run_memo_content_diversity(
         outcome: if ok { "ok".into() } else { "err".into() },
         comportance_ok: ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns,
             bytes_written,
@@ -474,6 +476,8 @@ pub fn run_competitive_baseline(
                     outcome: if ok { "ok".into() } else { "err".into() },
                     comportance_ok: ok,
                     protoarc_version: env!("CARGO_PKG_VERSION"),
+                    evidence_kind: "",
+                    fixture_kind: "",
                     metrics: BenchMetrics {
                         op_ns: ns,
                         bytes_written: payload_bytes / (chains as u64),
@@ -540,6 +544,8 @@ pub fn run_competitive_baseline(
                     outcome: "ok".into(),
                     comportance_ok: heads.len() == chains,
                     protoarc_version: env!("CARGO_PKG_VERSION"),
+                    evidence_kind: "",
+                    fixture_kind: "",
                     metrics: BenchMetrics {
                         op_ns: ns,
                         bytes_written: written / (chains as u64),
@@ -631,6 +637,8 @@ pub fn run_competitive_baseline(
                     outcome: "ok".into(),
                     comportance_ok: heads.len() == chains,
                     protoarc_version: env!("CARGO_PKG_VERSION"),
+                    evidence_kind: "",
+                    fixture_kind: "",
                     metrics: BenchMetrics {
                         op_ns: ns,
                         bytes_written: bytes_rehashed / (chains as u64),
@@ -682,6 +690,8 @@ pub fn run_competitive_baseline(
                 outcome: "ok".into(),
                 comportance_ok: heads.len() == chains,
                 protoarc_version: env!("CARGO_PKG_VERSION"),
+                evidence_kind: "",
+                fixture_kind: "",
                 metrics: BenchMetrics {
                     op_ns: ns,
                     bytes_written: (c1.bytes_written - c0.bytes_written) / (chains as u64),
@@ -743,6 +753,8 @@ pub fn run_competitive_baseline(
                     outcome: "ok".into(),
                     comportance_ok: history.len() == cuts,
                     protoarc_version: env!("CARGO_PKG_VERSION"),
+                    evidence_kind: "",
+                    fixture_kind: "",
                     metrics: BenchMetrics {
                         op_ns: ns,
                         bytes_written: 0,
@@ -796,6 +808,8 @@ pub fn run_competitive_baseline(
                 outcome: "ok".into(),
                 comportance_ok: history.len() == cuts,
                 protoarc_version: env!("CARGO_PKG_VERSION"),
+                evidence_kind: "",
+                fixture_kind: "",
                 metrics: BenchMetrics {
                     op_ns: ns,
                     bytes_written: 0,
@@ -813,6 +827,156 @@ pub fn run_competitive_baseline(
 
 // ── B3: Multi-Size × High-Branch Residency & Multi-Thread Concurrency ────────
 
+fn make_concurrent_edit_memo(
+    edit_memo_bytes: Option<usize>,
+    branch: usize,
+    edit: usize,
+) -> Vec<u8> {
+    match edit_memo_bytes {
+        None => b"COMPACT-CONCURRENT-EDIT".to_vec(),
+        Some(0) => Vec::new(),
+        Some(n) => {
+            let mut v = vec![0u8; n];
+            fill_prng_bytes(
+                "protoarc:r5:concurrent-unique-edit",
+                branch as u64,
+                edit as u64,
+                &mut v,
+            );
+            v
+        }
+    }
+}
+
+struct MtRunOutcome {
+    wall_ns: u64,
+    live_heap_delta: u64,
+    total_kept: usize,
+    total_delta_bytes: u64,
+    reclaimed_delta: u64,
+}
+
+fn make_mt_med(
+    branch: usize,
+    edit: usize,
+    edits_per_block: usize,
+    k: usize,
+    edit_memo_bytes: Option<usize>,
+) -> (String, MedicationLine) {
+    let step = branch * edits_per_block + edit;
+    let idx = (step.wrapping_mul(2654435761) >> 4) % k;
+    let med = MedicationLine {
+        dmd_code: DMD_VOCAB[step % DMD_VOCAB.len()].into(),
+        amount_cents: (step as i64) + 5000,
+        memo: make_concurrent_edit_memo(edit_memo_bytes, branch, edit),
+        issued_on: "2025-09-15".into(),
+        ..Default::default()
+    };
+    (format!("m_{idx:04}"), med)
+}
+
+/// Shared barrier-synchronized multi-thread runner for both `shared_parent` and
+/// `independent_parent` isolation modes.
+///
+/// - When `independent_parent == false`: builds one shared parent once and drops `parent_flat`
+///   before timing so all workers contend on the shared `Arc` spine.
+/// - When `independent_parent == true`: each worker constructs its own independent parent before
+///   `ready_bar.wait()`, eliminating all cross-thread `Arc` refcount contention during the timed
+///   window (`start_bar` -> `end_bar`).
+fn run_mt_parent_scope<P, B, F>(
+    parent_flat: EhrPatientRecord,
+    threads: usize,
+    total_branches: usize,
+    independent_parent: bool,
+    build_parent: B,
+    run_branch: F,
+) -> MtRunOutcome
+where
+    P: Send + Sync,
+    B: Fn(&EhrPatientRecord) -> P + Sync,
+    F: Fn(&P, usize) -> (P, u64) + Sync,
+{
+    let per_thread = total_branches.div_ceil(threads);
+    let shared_parent = (!independent_parent).then(|| build_parent(&parent_flat));
+    let flat_opt = if independent_parent {
+        Some(parent_flat)
+    } else {
+        drop(parent_flat);
+        None
+    };
+
+    let ready_bar = std::sync::Barrier::new(threads + 1);
+    let start_bar = std::sync::Barrier::new(threads + 1);
+    let end_bar = std::sync::Barrier::new(threads + 1);
+    let mut wall_ns = 0u64;
+    let mut h0 = 0i64;
+
+    let results: Vec<(Vec<P>, Option<P>, u64)> = std::thread::scope(|s| {
+        let flat_ref = &flat_opt;
+        let shared_ref = &shared_parent;
+        let build_ref = &build_parent;
+        let run_ref = &run_branch;
+        let r_ref = &ready_bar;
+        let s_ref = &start_bar;
+        let e_ref = &end_bar;
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let start = tid * per_thread;
+            let end = (start + per_thread).min(total_branches);
+            handles.push(s.spawn(move || {
+                let local_parent = flat_ref.as_ref().map(build_ref);
+                let pref = local_parent
+                    .as_ref()
+                    .or(shared_ref.as_ref())
+                    .expect("either local or shared parent must exist");
+                let mut local = Vec::with_capacity(end.saturating_sub(start));
+                let mut local_delta_bytes = 0u64;
+                r_ref.wait();
+                s_ref.wait();
+                for c in start..end {
+                    let (fork, delta_bytes) = run_ref(pref, c);
+                    local_delta_bytes += delta_bytes;
+                    local.push(fork);
+                }
+                e_ref.wait();
+                (local, local_parent, local_delta_bytes)
+            }));
+        }
+        ready_bar.wait();
+        h0 = live_heap();
+        start_bar.wait();
+        let t0 = Instant::now();
+        end_bar.wait();
+        wall_ns = t0.elapsed().as_nanos() as u64;
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut retained = Vec::with_capacity(threads);
+    let mut local_parents = Vec::with_capacity(threads);
+    let mut total_delta_bytes = 0u64;
+    for (loc, lp, db) in results {
+        retained.push(loc);
+        local_parents.push(lp);
+        total_delta_bytes += db;
+    }
+    let live_heap_delta = (live_heap() - h0).max(0) as u64;
+    let total_kept: usize = retained.iter().map(Vec::len).sum();
+    // Verify clean reclamation: dropping all speculative forks returns live heap to baseline.
+    drop(retained);
+    let reclaimed_delta = (live_heap() - h0).max(0) as u64;
+    drop(local_parents);
+    drop(shared_parent);
+    drop(flat_opt);
+
+    MtRunOutcome {
+        wall_ns,
+        live_heap_delta,
+        total_kept,
+        total_delta_bytes,
+        reclaimed_delta,
+    }
+}
+
 pub fn run_multithread_branch_scaling(
     case_id: &str,
     params: &serde_json::Value,
@@ -823,9 +987,15 @@ pub fn run_multithread_branch_scaling(
     let k = params["k"].as_u64().unwrap_or(16_384) as usize;
     let pad_bytes = params["value_pad_bytes"].as_u64().unwrap_or(6_400) as usize;
     let edits_per_block = params["edits_per_block"].as_u64().unwrap_or(8) as usize;
+    let edit_memo_bytes = params["edit_memo_bytes"].as_u64().map(|v| v as usize);
+    let arc_isolation = params["arc_isolation"].as_str().unwrap_or("shared_parent");
+    assert!(
+        matches!(arc_isolation, "shared_parent" | "independent_parent"),
+        "unknown arc_isolation: {arc_isolation}"
+    );
+    let independent_parent = arc_isolation == "independent_parent";
 
     let parent_flat = build_unique_base(k, pad_bytes);
-    let per_thread = total_branches.div_ceil(threads);
 
     match cfg.profile {
         Profile::FlatPfd1 | Profile::PlainBuffa => {
@@ -835,16 +1005,8 @@ pub fn run_multithread_branch_scaling(
             for c in 0..total_branches {
                 let mut fork = parent_flat.clone();
                 for e in 0..edits_per_block {
-                    let step = c * edits_per_block + e;
-                    let idx = (step.wrapping_mul(2654435761) >> 4) % k;
-                    let med = MedicationLine {
-                        dmd_code: DMD_VOCAB[step % DMD_VOCAB.len()].into(),
-                        amount_cents: (step as i64) + 5000,
-                        memo: b"COMPACT-CONCURRENT-EDIT".to_vec(),
-                        issued_on: "2025-09-15".into(),
-                        ..Default::default()
-                    };
-                    fork.medications.insert(format!("m_{idx:04}"), med);
+                    let (key, med) = make_mt_med(c, e, edits_per_block, k, edit_memo_bytes);
+                    fork.medications.insert(key, med);
                 }
                 let rkey = format!("m_{:04}", (c * 13) % k);
                 black_box(fork.medications.get(&rkey));
@@ -866,6 +1028,8 @@ pub fn run_multithread_branch_scaling(
                 },
                 comportance_ok: total_kept == total_branches,
                 protoarc_version: env!("CARGO_PKG_VERSION"),
+                evidence_kind: "",
+                fixture_kind: "",
                 metrics: BenchMetrics {
                     op_ns: wall_ns / (total_branches as u64),
                     bytes_written: 0,
@@ -878,81 +1042,46 @@ pub fn run_multithread_branch_scaling(
             }
         }
         Profile::VersionedCow => {
-            let parent = EhrPatientRecordPersistent::from_flat(&parent_flat);
-            drop(parent_flat);
-            let h0 = live_heap();
-            let mut wall_ns = 0u64;
-            let start_bar = std::sync::Barrier::new(threads + 1);
-            let end_bar = std::sync::Barrier::new(threads + 1);
-            let retained: Vec<Vec<EhrPatientRecordPersistent>> = std::thread::scope(|s| {
-                let pref = &parent;
-                let s_ref = &start_bar;
-                let e_ref = &end_bar;
-                let mut handles = Vec::with_capacity(threads);
-                for tid in 0..threads {
-                    let start = tid * per_thread;
-                    let end = (start + per_thread).min(total_branches);
-                    handles.push(s.spawn(move || {
-                        let mut local = Vec::with_capacity(end.saturating_sub(start));
-                        s_ref.wait();
-                        for c in start..end {
-                            let mut fork = pref.clone();
-                            for e in 0..edits_per_block {
-                                let step = c * edits_per_block + e;
-                                let idx = (step.wrapping_mul(2654435761) >> 4) % k;
-                                let med = MedicationLine {
-                                    dmd_code: DMD_VOCAB[step % DMD_VOCAB.len()].into(),
-                                    amount_cents: (step as i64) + 5000,
-                                    memo: b"COMPACT-CONCURRENT-EDIT".to_vec(),
-                                    issued_on: "2025-09-15".into(),
-                                    ..Default::default()
-                                };
-                                let _ = fork
-                                    .apply_recording(EhrPatientRecordEdit::UpsertMedications(
-                                        format!("m_{idx:04}"),
-                                        med,
-                                    ))
-                                    .unwrap();
-                            }
-                            // Read an untouched key to exercise shared `Arc` spine reads under contention!
-                            let rkey = format!("m_{:04}", (c * 13) % k);
-                            black_box(fork.medications.get(&rkey));
-                            local.push(fork);
-                        }
-                        e_ref.wait();
-                        local
-                    }));
-                }
-                start_bar.wait();
-                let t0 = Instant::now();
-                end_bar.wait();
-                wall_ns = t0.elapsed().as_nanos() as u64;
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            let hd = (live_heap() - h0).max(0) as u64;
-            let total_kept: usize = retained.iter().map(Vec::len).sum();
-            // Verify clean reclamation: dropping all `total_branches` speculative forks
-            // returns live heap to baseline (no leaked cycle or zombie node retention).
-            drop(retained);
-            let reclaimed_delta = (live_heap() - h0).max(0) as u64;
-            let reclaim_ok = reclaimed_delta <= 65_536;
+            let out = run_mt_parent_scope(
+                parent_flat,
+                threads,
+                total_branches,
+                independent_parent,
+                EhrPatientRecordPersistent::from_flat,
+                |parent, c| {
+                    let mut fork = parent.clone();
+                    for e in 0..edits_per_block {
+                        let (key, med) = make_mt_med(c, e, edits_per_block, k, edit_memo_bytes);
+                        let _ = fork
+                            .apply_recording(EhrPatientRecordEdit::UpsertMedications(key, med))
+                            .unwrap();
+                    }
+                    // Read an untouched key to exercise shared `Arc` spine reads under contention.
+                    let rkey = format!("m_{:04}", (c * 13) % k);
+                    black_box(fork.medications.get(&rkey));
+                    (fork, 0)
+                },
+            );
+            let reclaim_ok = out.reclaimed_delta <= 65_536;
             BenchRecord {
                 case: case_id.to_string(),
                 workload: "multithread_branch_scaling".into(),
                 profile: cfg.label.clone(),
                 is_protoarc: true,
-                outcome: if total_kept == total_branches && reclaim_ok {
+                outcome: if out.total_kept == total_branches && reclaim_ok {
                     "ok".into()
                 } else {
                     "err".into()
                 },
-                comportance_ok: total_kept == total_branches && reclaim_ok,
+                comportance_ok: out.total_kept == total_branches && reclaim_ok,
                 protoarc_version: env!("CARGO_PKG_VERSION"),
+                evidence_kind: "",
+                fixture_kind: "",
                 metrics: BenchMetrics {
                     // Barrier-synchronized wall-clock ns per branch across `threads` concurrent workers.
-                    op_ns: wall_ns / (total_branches as u64),
-                    bytes_written: reclaimed_delta,
-                    live_heap_bytes: hd,
+                    op_ns: out.wall_ns / (total_branches as u64),
+                    bytes_written: out.reclaimed_delta,
+                    live_heap_bytes: out.live_heap_delta,
                     peak_rss_bytes: peak_rss_bytes(),
                     blocks_written: None,
                     store_lookups: None,
@@ -962,76 +1091,59 @@ pub fn run_multithread_branch_scaling(
         }
         _ => {
             // Committed / Witnessable concurrent fork + root computation across `threads` workers.
-            let parent = EhrPatientRecordMerkle::from_flat(&parent_flat);
-            let _ = parent.root().unwrap();
-            let h0 = live_heap();
-            let mut wall_ns = 0u64;
-            let start_bar = std::sync::Barrier::new(threads + 1);
-            let end_bar = std::sync::Barrier::new(threads + 1);
-            let retained: Vec<Vec<EhrPatientRecordMerkle>> = std::thread::scope(|s| {
-                let pref = &parent;
-                let s_ref = &start_bar;
-                let e_ref = &end_bar;
-                let mut handles = Vec::with_capacity(threads);
-                for tid in 0..threads {
-                    let start = tid * per_thread;
-                    let end = (start + per_thread).min(total_branches);
-                    handles.push(s.spawn(move || {
-                        let mut local = Vec::with_capacity(end.saturating_sub(start));
-                        s_ref.wait();
-                        for c in start..end {
-                            let mut fork = pref.clone();
-                            for e in 0..edits_per_block {
-                                let step = c * edits_per_block + e;
-                                let idx = (step.wrapping_mul(2654435761) >> 4) % k;
-                                let med = MedicationLine {
-                                    dmd_code: DMD_VOCAB[step % DMD_VOCAB.len()].into(),
-                                    amount_cents: (step as i64) + 5000,
-                                    memo: b"COMPACT-CONCURRENT-EDIT".to_vec(),
-                                    issued_on: "2025-09-15".into(),
-                                    ..Default::default()
-                                };
-                                let _ = fork
-                                    .apply_recording(EhrPatientRecordEdit::UpsertMedications(
-                                        format!("m_{idx:04}"),
-                                        med,
-                                    ))
-                                    .unwrap();
-                            }
-                            black_box(fork.root().unwrap());
-                            local.push(fork);
-                        }
-                        e_ref.wait();
-                        local
-                    }));
-                }
-                start_bar.wait();
-                let t0 = Instant::now();
-                end_bar.wait();
-                wall_ns = t0.elapsed().as_nanos() as u64;
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            let hd = (live_heap() - h0).max(0) as u64;
-            let total_kept: usize = retained.iter().map(Vec::len).sum();
-            drop(retained);
-            let reclaimed_delta = (live_heap() - h0).max(0) as u64;
-            let reclaim_ok = reclaimed_delta <= 65_536;
+            // Pre-initialize the process-static `DescriptorPool` `OnceLock` outside `h0` so
+            // `reclaimed_delta` measures true per-branch reclamation rather than one-time FDS decode.
+            {
+                let mut warm = EhrPatientRecordMerkle::default();
+                let _ = warm.root();
+                let _ = warm.apply_recording(EhrPatientRecordEdit::UpsertMedications(
+                    "m_warm".into(),
+                    MedicationLine::default(),
+                ));
+            }
+            let out = run_mt_parent_scope(
+                parent_flat,
+                threads,
+                total_branches,
+                independent_parent,
+                |flat| {
+                    let parent = EhrPatientRecordMerkle::from_flat(flat);
+                    let _ = parent.root().unwrap();
+                    parent
+                },
+                |parent, c| {
+                    let mut fork = parent.clone();
+                    let mut delta_bytes = 0u64;
+                    for e in 0..edits_per_block {
+                        let (key, med) = make_mt_med(c, e, edits_per_block, k, edit_memo_bytes);
+                        let d = fork
+                            .apply_recording(EhrPatientRecordEdit::UpsertMedications(key, med))
+                            .unwrap();
+                        delta_bytes += d.encode().len() as u64;
+                    }
+                    black_box(fork.root().unwrap());
+                    (fork, delta_bytes)
+                },
+            );
+            let reclaim_ok = out.reclaimed_delta <= 65_536;
             BenchRecord {
                 case: case_id.to_string(),
                 workload: "multithread_branch_scaling".into(),
                 profile: cfg.label.clone(),
                 is_protoarc: true,
-                outcome: if total_kept == total_branches && reclaim_ok {
+                outcome: if out.total_kept == total_branches && reclaim_ok {
                     "ok".into()
                 } else {
                     "err".into()
                 },
-                comportance_ok: total_kept == total_branches && reclaim_ok,
+                comportance_ok: out.total_kept == total_branches && reclaim_ok,
                 protoarc_version: env!("CARGO_PKG_VERSION"),
+                evidence_kind: "",
+                fixture_kind: "",
                 metrics: BenchMetrics {
-                    op_ns: wall_ns / (total_branches as u64),
-                    bytes_written: 1_075,
-                    live_heap_bytes: hd,
+                    op_ns: out.wall_ns / (total_branches as u64),
+                    bytes_written: out.total_delta_bytes / (total_branches as u64),
+                    live_heap_bytes: out.live_heap_delta,
                     peak_rss_bytes: peak_rss_bytes(),
                     blocks_written: None,
                     store_lookups: None,
@@ -1212,7 +1324,7 @@ pub fn run_cohort_sdc_aggregation(
         .as_str()
         .unwrap_or_else(|| cfg.profile.as_str());
 
-    if arm == "plain_buffa" || cfg.profile == Profile::PlainBuffa {
+    if arm == "plain_buffa" {
         // Full sieved flat cohort projection + rescan per branch.
         let h0 = live_heap();
         let mut results = Vec::with_capacity(branches);
@@ -1259,6 +1371,8 @@ pub fn run_cohort_sdc_aggregation(
             outcome: if ok { "ok".into() } else { "err".into() },
             comportance_ok: ok,
             protoarc_version: env!("CARGO_PKG_VERSION"),
+            evidence_kind: "",
+            fixture_kind: "",
             metrics: BenchMetrics {
                 op_ns: ns,
                 bytes_written: bytes_scanned / (branches as u64),
@@ -1271,7 +1385,111 @@ pub fn run_cohort_sdc_aggregation(
         };
     }
 
-    // ProtoArc incremental cohort maintenance over persistent sieved `cohort_key` + `rx_journal`
+    if arm == "flat_4plane_split" {
+        // Strongest non-ProtoArc manually partitioned 4-plane baseline:
+        // separates `identity`, `context`, `journal` (with NO `memo`), and `restricted` into
+        // 4 flat Rust planes up front. Each branch clones ONLY `journal`, applies mutations,
+        // skips ineligible patients via `context`, and scans `journal` without touching
+        // `identity`, `restricted`, or `memo`.
+        let mut identity: Vec<String> = Vec::with_capacity(n_patients);
+        let mut context: Vec<(i32, i32)> = Vec::with_capacity(n_patients);
+        let mut journal: Vec<BTreeMap<String, (String, String, i64)>> =
+            Vec::with_capacity(n_patients);
+        let mut restricted: Vec<ConfidentialSection> = Vec::with_capacity(n_patients);
+
+        for rec in &cohort_flat {
+            let hdr = rec.patient.as_option().unwrap();
+            identity.push(hdr.mrn.clone());
+            context.push((hdr.age_band, hdr.region_id));
+            let mut jmap = BTreeMap::new();
+            for (k, med) in &rec.medications {
+                jmap.insert(
+                    k.clone(),
+                    (
+                        med.dmd_code.clone(),
+                        med.issued_on.clone(),
+                        med.amount_cents,
+                    ),
+                );
+            }
+            journal.push(jmap);
+            restricted.push(rec.confidential.as_option().unwrap().clone());
+        }
+        black_box((&identity, &restricted));
+
+        let h0 = live_heap();
+        let mut results = Vec::with_capacity(branches);
+        let mut retained_journals = Vec::with_capacity(branches);
+        let mut bytes_scanned = 0u64;
+        let t0 = Instant::now();
+        for muts in &branch_mutations {
+            let mut branch_journal = journal.clone();
+            for (pid, key, med) in muts {
+                branch_journal[*pid].insert(
+                    key.clone(),
+                    (
+                        med.dmd_code.clone(),
+                        med.issued_on.clone(),
+                        med.amount_cents,
+                    ),
+                );
+            }
+            let mut qual_rx = 0u32;
+            let mut qual_patients = 0u32;
+            let mut cells = [0u32; 24];
+            for (pid, &(age_band, region_id)) in context.iter().enumerate() {
+                bytes_scanned += 8;
+                if !((1..=3).contains(&age_band) && (0..=4).contains(&region_id)) {
+                    continue;
+                }
+                let mut c = 0u32;
+                for (k, (dmd_code, issued_on, _amount_cents)) in &branch_journal[pid] {
+                    bytes_scanned += (k.len() + dmd_code.len() + issued_on.len() + 8) as u64;
+                    let code_ok =
+                        matches!(dmd_code.as_str(), "319773006" | "322254008" | "318422000");
+                    let date_ok =
+                        issued_on.as_str() >= "2024-01-01" && issued_on.as_str() <= "2025-12-31";
+                    if code_ok && date_ok {
+                        c += 1;
+                    }
+                }
+                if c > 0 {
+                    qual_rx += c;
+                    qual_patients += 1;
+                    cells[cell_index(age_band, region_id)] += 1;
+                }
+            }
+            results.push((qual_rx, qual_patients, apply_opensafely_sdc(&cells)));
+            retained_journals.push(branch_journal);
+        }
+        let ns = t0.elapsed().as_nanos() as u64 / (branches as u64);
+        let hd = (live_heap() - h0).max(0) as u64;
+        black_box(&retained_journals);
+        let ok = results == oracle_tables;
+        assert!(ok, "flat_4plane_split parity failed for {case_id}");
+        return BenchRecord {
+            case: case_id.to_string(),
+            workload: "cohort_sdc_aggregation".into(),
+            profile: "flat_4plane_split".into(),
+            is_protoarc: false,
+            outcome: if ok { "ok".into() } else { "err".into() },
+            comportance_ok: ok,
+            protoarc_version: env!("CARGO_PKG_VERSION"),
+            evidence_kind: "",
+            fixture_kind: "",
+            metrics: BenchMetrics {
+                op_ns: ns,
+                bytes_written: bytes_scanned / (branches as u64),
+                live_heap_bytes: hd,
+                peak_rss_bytes: peak_rss_bytes(),
+                blocks_written: None,
+                store_lookups: None,
+                l3_bytes_read: None,
+            },
+        };
+    }
+
+    // ProtoArc incremental cohort maintenance over persistent sieved `context` + `journal`
     // state: maintains per-patient qualifying match counts `match_counts[pid]` across COW forks,
     // updating `qual_rx`, `qual_patients`, and `cells` in `O(|dirty_patients|)` with 16/16 parity!
     let base_sieved: Vec<EhrPatientRecordPersistent> = cohort_flat
@@ -1336,7 +1554,282 @@ pub fn run_cohort_sdc_aggregation(
             frozen_patients == oracle_tables[*b].1
         })
         .count();
-    let is_witnessable = cfg.profile == Profile::WitnessableEager;
+    let schema_digest: [u8; 32] = Sha256::digest(CONFORMANCE_FDS_BYTES).into();
+    let cohort_binding = DescriptorBinding {
+        schema_digest,
+        computation_digest: *blake3::hash(b"opensafely:statin_window_2024_2025:sdc_v1").as_bytes(),
+    };
+
+    if arm == "cut_bound_derived_index" {
+        // First-class `CutBoundDerivedIndex` incremental predicate index over the cohort:
+        // maintains COW-shared per-patient `journal` plane, per-patient qualifying match counts,
+        // and real per-plane cryptographic Cut digests (`context` + XOR-homomorphic `journal` Cut)
+        // updated in `O(|dirty_patients|)` with cryptographic descriptor binding and fail-closed
+        // authorization + cold `"PCD1"` round-trip verification.
+        let mut ctx_hasher = Sha256::new();
+        ctx_hasher.update(b"protoarc:cohort:context-cut:v1");
+        let mut base_age_region = Vec::with_capacity(n_patients);
+        let mut base_pat_hashes = Vec::with_capacity(n_patients);
+        let mut base_journal_cut = [0u8; 32];
+        for (pid, rec) in base_sieved.iter().enumerate() {
+            let hdr = rec.patient.as_ref().unwrap();
+            base_age_region.push((hdr.age_band, hdr.region_id));
+            ctx_hasher.update((pid as u32).to_le_bytes());
+            ctx_hasher.update(hdr.age_band.to_le_bytes());
+            ctx_hasher.update(hdr.region_id.to_le_bytes());
+
+            let mut ph = blake3::Hasher::new_derive_key("protoarc:cohort:journal-patient:v1");
+            ph.update(&(pid as u32).to_le_bytes());
+            for (k, m) in rec.medications.iter() {
+                ph.update(&(k.len() as u16).to_le_bytes());
+                ph.update(k.as_bytes());
+                ph.update(m.dmd_code.as_bytes());
+                ph.update(m.issued_on.as_bytes());
+                ph.update(&m.amount_cents.to_le_bytes());
+            }
+            let h = *ph.finalize().as_bytes();
+            for (dst, src) in base_journal_cut.iter_mut().zip(h.iter()) {
+                *dst ^= *src;
+            }
+            base_pat_hashes.push(h);
+        }
+        let context_cut = protoarc_tree::TreeHash::sha256(ctx_hasher.finalize().into());
+        let required_planes =
+            std::collections::BTreeSet::from(["context".to_string(), "journal".to_string()]);
+
+        let shared_patients = protoarc_tree::PersistentVec::from(base_sieved);
+        let shared_counts = protoarc_tree::PersistentVec::from(base_counts);
+        let shared_pat_hashes = protoarc_tree::PersistentVec::from(base_pat_hashes);
+
+        let h0 = live_heap();
+        let mut results = Vec::with_capacity(branches);
+        let mut retained_branches = Vec::with_capacity(branches);
+        let mut delta_bytes_total = 0u64;
+        let t0 = Instant::now();
+        for muts in &branch_mutations {
+            let mut fork_patients = shared_patients.clone();
+            let mut fork_counts = shared_counts.clone();
+            let mut fork_pat_hashes = shared_pat_hashes.clone();
+            let mut qual_rx = base_qual_rx;
+            let mut qual_patients = base_qual_patients;
+            let mut cells = base_cells;
+            let mut journal_cut = base_journal_cut;
+
+            for (pid, key, raw_med) in muts {
+                let mut sieved_med = raw_med.clone();
+                sieved_med.memo.clear();
+
+                let mut pat = fork_patients.get(*pid).unwrap().clone();
+                let prev_c = *fork_counts.get(*pid).unwrap();
+                let old_qual = pat
+                    .medications
+                    .get(key)
+                    .is_some_and(qualifies_statin_window);
+                let new_qual = qualifies_statin_window(&sieved_med);
+
+                let d = pat
+                    .apply_recording(EhrPatientRecordEdit::UpsertMedications(
+                        key.clone(),
+                        sieved_med,
+                    ))
+                    .unwrap();
+                let d_wire = d.encode();
+                delta_bytes_total += d_wire.len() as u64;
+                assert!(fork_patients.set(*pid, pat));
+
+                // Incremental `O(1)` cryptographic patient-plane digest update into `journal_cut`.
+                let old_h = *fork_pat_hashes.get(*pid).unwrap();
+                let mut ph =
+                    blake3::Hasher::new_derive_key("protoarc:cohort:journal-patient-delta:v1");
+                ph.update(&old_h);
+                ph.update(&(*pid as u32).to_le_bytes());
+                ph.update(&d_wire);
+                let new_h = *ph.finalize().as_bytes();
+                for ((dst, o), n) in journal_cut.iter_mut().zip(old_h.iter()).zip(new_h.iter()) {
+                    *dst ^= *o ^ *n;
+                }
+                assert!(fork_pat_hashes.set(*pid, new_h));
+
+                if !base_eligible[*pid] {
+                    continue;
+                }
+                let next_c = prev_c + u32::from(new_qual) - u32::from(old_qual);
+                assert!(fork_counts.set(*pid, next_c));
+                qual_rx = qual_rx + next_c - prev_c;
+
+                let (age_band, region_id) = base_age_region[*pid];
+                let cidx = cell_index(age_band, region_id);
+                if prev_c == 0 && next_c > 0 {
+                    qual_patients += 1;
+                    cells[cidx] += 1;
+                } else if prev_c > 0 && next_c == 0 {
+                    qual_patients -= 1;
+                    cells[cidx] -= 1;
+                }
+            }
+
+            let sdc_table = apply_opensafely_sdc(&cells);
+            let plane_cuts = BTreeMap::from([
+                ("context".to_string(), context_cut),
+                (
+                    "journal".to_string(),
+                    protoarc_tree::TreeHash::sha256(journal_cut),
+                ),
+            ]);
+            let idx = CutBoundDerivedIndex::new(
+                (qual_rx, qual_patients, sdc_table),
+                plane_cuts.clone(),
+                cohort_binding,
+                required_planes.clone(),
+                IndexDependencyBasis {
+                    positive_keys: std::collections::BTreeSet::new(),
+                    searched_ranges: vec![("2024-01-01".into(), "2025-12-31".into())],
+                    negative_ranges: Vec::new(),
+                    coverage_complete: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let delivered = *idx
+                .deliver_authorized(&plane_cuts, cohort_binding, &["context", "journal"])
+                .unwrap()
+                .unwrap();
+            results.push(delivered);
+            retained_branches.push((fork_patients, fork_counts, fork_pat_hashes, plane_cuts, idx));
+        }
+        let ns = t0.elapsed().as_nanos() as u64 / (branches as u64);
+        let hd = (live_heap() - h0).max(0) as u64;
+
+        // Verify fail-closed authorization, disjoint-plane Cut advancement, and `"PCD1"` cold
+        // recovery round-trip outside the timed loop.
+        let mut security_ok = true;
+        if let Some((_, _, _, cuts0, idx0)) = retained_branches.first() {
+            security_ok &= matches!(
+                idx0.deliver_authorized(cuts0, cohort_binding, &["context"]),
+                Err(SieveError::UnauthorizedDelivery(_))
+            );
+            security_ok &= matches!(
+                idx0.deliver_authorized(cuts0, cohort_binding, &[]),
+                Err(SieveError::EmptyAuthorization)
+            );
+            let wrong_binding = DescriptorBinding {
+                schema_digest: cohort_binding.schema_digest,
+                computation_digest: [0xff; 32],
+            };
+            security_ok &= idx0
+                .deliver_authorized(cuts0, wrong_binding, &["context", "journal"])
+                .unwrap()
+                .is_none();
+            let mut stale_cuts = cuts0.clone();
+            stale_cuts.insert(
+                "journal".to_string(),
+                protoarc_tree::TreeHash::sha256([0xee; 32]),
+            );
+            security_ok &= idx0
+                .deliver_authorized(&stale_cuts, cohort_binding, &["context", "journal"])
+                .unwrap()
+                .is_none();
+            let mut idx_adv = idx0.clone();
+            let mut cuts_with_restricted = cuts0.clone();
+            let prev_r = protoarc_tree::TreeHash::sha256([0x01; 32]);
+            let next_r = protoarc_tree::TreeHash::sha256([0x02; 32]);
+            cuts_with_restricted.insert("restricted".to_string(), next_r);
+            // Disjoint `restricted` plane Cut mutation does not invalidate `context|journal` index.
+            security_ok &= !idx_adv.advance_plane_cut_if_disjoint(
+                "journal",
+                cuts0["journal"],
+                protoarc_tree::TreeHash::sha256([0xaa; 32]),
+                &["2024-08-15"],
+                &[],
+            );
+            let mut idx_with_r = CutBoundDerivedIndex::new(
+                results[0],
+                BTreeMap::from([
+                    ("context".to_string(), cuts0["context"]),
+                    ("journal".to_string(), cuts0["journal"]),
+                    ("restricted".to_string(), prev_r),
+                ]),
+                cohort_binding,
+                required_planes,
+                idx0.dependencies().clone(),
+            )
+            .unwrap();
+            security_ok &= idx_with_r.advance_plane_cut_if_disjoint(
+                "restricted",
+                prev_r,
+                next_r,
+                &["notes"],
+                &[],
+            );
+            security_ok &= idx_with_r
+                .deliver_authorized(
+                    &cuts_with_restricted,
+                    cohort_binding,
+                    &["context", "journal"],
+                )
+                .unwrap()
+                == Some(&results[0]);
+
+            // Cold `"PCD1"` envelope round-trip verification.
+            let mut val_bytes = Vec::with_capacity(4 + 4 + 24 * 4);
+            val_bytes.extend_from_slice(&results[0].0.to_le_bytes());
+            val_bytes.extend_from_slice(&results[0].1.to_le_bytes());
+            for c in results[0].2 {
+                val_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+            let cold = idx0.to_cold_bytes(&val_bytes);
+            let recovered = CutBoundDerivedIndex::from_cold_bytes(&cold, |b| {
+                if b.len() != 104 {
+                    return None;
+                }
+                let qr = u32::from_le_bytes(b[0..4].try_into().ok()?);
+                let qp = u32::from_le_bytes(b[4..8].try_into().ok()?);
+                let mut cells_out = [0u32; 24];
+                for (i, slot) in cells_out.iter_mut().enumerate() {
+                    let off = 8 + i * 4;
+                    *slot = u32::from_le_bytes(b[off..off + 4].try_into().ok()?);
+                }
+                Some((qr, qp, cells_out))
+            })
+            .unwrap();
+            security_ok &= recovered
+                .deliver_authorized(cuts0, cohort_binding, &["context", "journal"])
+                .unwrap()
+                == Some(&results[0]);
+        }
+
+        black_box(&retained_branches);
+        let ok = results == oracle_tables
+            && security_ok
+            && frozen_prefilter_valid_branches == 0
+            && static_cohort_valid == 0;
+        assert!(
+            ok,
+            "cut_bound_derived_index parity/security failed for {case_id}"
+        );
+        return BenchRecord {
+            case: case_id.to_string(),
+            workload: "cohort_sdc_aggregation".into(),
+            profile: "cut_bound_derived_index".into(),
+            is_protoarc: true,
+            outcome: if ok { "ok".into() } else { "err".into() },
+            comportance_ok: ok,
+            protoarc_version: env!("CARGO_PKG_VERSION"),
+            evidence_kind: "",
+            fixture_kind: "",
+            metrics: BenchMetrics {
+                op_ns: ns,
+                bytes_written: delta_bytes_total / (branches as u64),
+                live_heap_bytes: hd,
+                peak_rss_bytes: peak_rss_bytes(),
+                blocks_written: None,
+                store_lookups: None,
+                l3_bytes_read: None,
+            },
+        };
+    }
+
+    let is_witnessable = arm == "witnessable_eager" || cfg.profile == Profile::WitnessableEager;
     let shared_patients = protoarc_tree::PersistentVec::from(base_sieved);
     let shared_merkle = if is_witnessable {
         let mv: Vec<EhrPatientRecordMerkle> = cohort_flat
@@ -1350,11 +1843,6 @@ pub fn run_cohort_sdc_aggregation(
         Some(protoarc_tree::PersistentVec::from(mv))
     } else {
         None
-    };
-    let schema_digest: [u8; 32] = Sha256::digest(CONFORMANCE_FDS_BYTES).into();
-    let cohort_binding = DescriptorBinding {
-        schema_digest,
-        computation_digest: *blake3::hash(b"opensafely:statin_window_2024_2025:sdc_v1").as_bytes(),
     };
 
     let h0 = live_heap();
@@ -1474,6 +1962,8 @@ pub fn run_cohort_sdc_aggregation(
         outcome: if ok { "ok".into() } else { "err".into() },
         comportance_ok: ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns: ns,
             bytes_written: delta_bytes_total / (branches as u64),
@@ -1541,6 +2031,8 @@ pub fn run_epoch_salting_and_tee_da(
                     outcome: if ok { "ok".into() } else { "err".into() },
                     comportance_ok: ok,
                     protoarc_version: env!("CARGO_PKG_VERSION"),
+                    evidence_kind: "",
+                    fixture_kind: "",
                     metrics: BenchMetrics {
                         op_ns: ns,
                         bytes_written: proof_bytes / (audiences as u64),
@@ -1600,6 +2092,8 @@ pub fn run_epoch_salting_and_tee_da(
                 outcome: if ok { "ok".into() } else { "err".into() },
                 comportance_ok: ok,
                 protoarc_version: env!("CARGO_PKG_VERSION"),
+                evidence_kind: "",
+                fixture_kind: "",
                 metrics: BenchMetrics {
                     op_ns: ns,
                     bytes_written: total_proof_bytes / (audiences as u64),
@@ -1787,6 +2281,8 @@ pub fn run_epoch_salting_and_tee_da(
                 outcome: "ok".into(),
                 comportance_ok: true,
                 protoarc_version: env!("CARGO_PKG_VERSION"),
+                evidence_kind: "",
+                fixture_kind: "",
                 metrics: BenchMetrics {
                     op_ns: ns,
                     bytes_written: cipher_wr,
@@ -1888,6 +2384,8 @@ pub fn run_epoch_salting_and_tee_da(
                 },
                 comportance_ok: id_blocked && notes_blocked && dec_coh.len() == n_clients,
                 protoarc_version: env!("CARGO_PKG_VERSION"),
+                evidence_kind: "",
+                fixture_kind: "",
                 metrics: BenchMetrics {
                     op_ns: ns,
                     bytes_written: ((total_shares * 512) / n_clients) as u64,
@@ -2348,6 +2846,8 @@ pub fn run_prio_snip_aggregation(
         outcome: if ok { "ok".into() } else { "err".into() },
         comportance_ok: ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns: ns_per_patient,
             bytes_written: share_bytes_total / (active_vectors.len().max(1) as u64),
@@ -2440,7 +2940,7 @@ pub fn run_cross_domain_planar_cuts(
                 }
             }
 
-            // 2. Identity authorized (`identity | context | journal`): named contributor audit.
+            // 2. Identity authorized (`identity | context | journal`): named participant audit.
             let aud = rec.project(&full_audit_mask).unwrap();
             ok &= !aud.identity.as_option().unwrap().speaker_name.is_empty();
             audit_bytes += aud.encode_to_vec().len() as u64;
@@ -2481,6 +2981,8 @@ pub fn run_cross_domain_planar_cuts(
             outcome: if ok { "ok".into() } else { "err".into() },
             comportance_ok: ok,
             protoarc_version: env!("CARGO_PKG_VERSION"),
+            evidence_kind: "",
+            fixture_kind: "",
             metrics: BenchMetrics {
                 op_ns: ns,
                 bytes_written: audit_bytes / (n_records as u64),
@@ -2551,6 +3053,8 @@ pub fn run_cross_domain_planar_cuts(
         outcome: if ok { "ok".into() } else { "err".into() },
         comportance_ok: ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns: ns,
             bytes_written: total_sieved_bytes / (n_records as u64),
@@ -2929,6 +3433,8 @@ pub fn run_derived_hypothesis_branching(
             outcome: if ok { "ok".into() } else { "err".into() },
             comportance_ok: ok,
             protoarc_version: env!("CARGO_PKG_VERSION"),
+            evidence_kind: "",
+            fixture_kind: "",
             metrics: BenchMetrics {
                 op_ns: ns,
                 bytes_written: (n_patients * 5) as u64,
@@ -3068,6 +3574,8 @@ pub fn run_derived_hypothesis_branching(
         outcome: if oracle_ok { "ok".into() } else { "err".into() },
         comportance_ok: oracle_ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns: ns,
             bytes_written: total_index_writes / (hypotheses as u64),
@@ -3518,6 +4026,8 @@ pub fn run_creativetrace_adversarial_lifecycle(
         outcome: if ok { "ok".into() } else { "err".into() },
         comportance_ok: ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns: ns,
             bytes_written: dispute_proof_bytes,
@@ -3530,10 +4040,10 @@ pub fn run_creativetrace_adversarial_lifecycle(
     }
 }
 
-/// Realistic multi-GiB Cold `MmapSealedStore`-backed Multimmit speculative fork benchmark.
+/// Realistic multi-GiB Cold `MmapProtectedSlab`-backed Multimmit speculative fork benchmark.
 ///
 /// Streams `shards * accounts_per_shard * payload_bytes` (e.g., `160 * 1,024 * 64 KiB = 10.0 GiB`)
-/// of unique PRNG account state into OS-enforced read-only `MmapSealedStore` slabs on NVMe,
+/// of unique PRNG account state into OS-enforced read-only `MmapProtectedSlab` slabs on NVMe,
 /// drops all hot shard trees so only `NodeRef::Cold(TreeHash)` remains at the root, then forks
 /// `chains` simultaneous Multimmit candidate chains (`edits_per_block` cross-shard account writes
 /// each) via on-demand `hydrate_path_with` + `fork` + `PARC3 v2` Merkle root computation.
@@ -3564,14 +4074,14 @@ pub fn run_multimmit_cold_mmap(
     }
     let _guard = DirGuard(tmp_dir.clone());
 
-    let sealed = MmapSealedStore::open_with(
+    let sealed = MmapProtectedSlab::open_with(
         &tmp_dir,
-        MmapSealedOptions {
+        MmapProtectedSlabOptions {
             small_slab_capacity: 256 * 1024 * 1024,
             backing: SlabBacking::File,
         },
     )
-    .expect("open MmapSealedStore");
+    .expect("open MmapProtectedSlab");
 
     let mut root_shards = std::collections::BTreeMap::new();
     let mut buf = vec![0u8; payload_bytes];
@@ -3627,7 +4137,7 @@ pub fn run_multimmit_cold_mmap(
             )]);
             fork = fork
                 .hydrate_path_with(&shard_path, &l2, &v2_opts)
-                .expect("hydrate shard from MmapSealedStore");
+                .expect("hydrate shard from MmapProtectedSlab");
             let acct_path = FieldPath::new(vec![
                 PathStep::key(1, MapKey::String(format!("s_{s_idx:03}"))),
                 PathStep::key(1, MapKey::String(format!("a_{a_idx:04}"))),
@@ -3666,6 +4176,8 @@ pub fn run_multimmit_cold_mmap(
         outcome: if ok { "ok".into() } else { "err".into() },
         comportance_ok: ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns: wall_ns / (chains as u64),
             bytes_written: reclaimed_delta,

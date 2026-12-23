@@ -8,20 +8,27 @@
 
 #![cfg_attr(not(feature = "mmap"), forbid(unsafe_code))]
 
+pub mod arena;
 pub mod cache;
 pub mod chunk_view;
+#[cfg(any(feature = "conformance", test))]
+pub mod conformance;
 pub mod diff;
 pub mod diff_codec;
 pub mod digest;
 pub mod draft;
+pub mod mask_tree;
 pub mod merkle_collection;
 pub mod migrate;
+pub mod morton;
 pub mod node;
 pub mod observer;
+pub mod ordered;
 pub mod path;
 pub mod persistent;
 pub mod profile;
 pub mod proof;
+pub mod provider;
 pub mod remote;
 pub mod select;
 pub mod sieve;
@@ -29,11 +36,17 @@ pub mod sieve;
 pub mod slab;
 pub mod store;
 pub mod traits;
+pub mod transfer;
 pub mod typed_cow;
 pub mod v04;
 pub mod value;
 pub mod watch;
 
+pub use arena::{
+    CasArena, CasArenaConfig, CasArenaStats, CasError, CasSlabBacking, DEFAULT_CAS_SLAB_BYTES,
+    EpochDropReport, EpochId, EpochScope, ForkHandle, PromoteReport, PromotionPin, SlotId,
+    VecSlabBacking,
+};
 pub use bytes::Bytes;
 pub use cache::{CacheStats, CachedBlockStore, NodeCache};
 pub use chunk_view::{
@@ -43,19 +56,33 @@ pub use chunk_view::{
 pub use diff::{EditOp, FieldDiff, FieldEdit};
 pub use diff_codec::{DiffCodecError, FIELD_DIFF_MAGIC, FIELD_DIFF_VERSION};
 pub use digest::{
-    AlgorithmId, Blake3Alg, Blake3Hasher, ChunkTreeConfig, HashAlgorithm, HasherAlg, NodeKind,
-    RuleHasher, RuleHasherAlg, Sha256Alg, Sha256Hasher, TreeHash, hash_bytes_leaf,
-    hash_collection_root, hash_string_leaf, provisional_chunk_config,
+    AlgorithmId, Blake3Alg, Blake3Hasher, ChunkTreeConfig, HashAlgorithm, HasherAlg, Keccak256Alg,
+    Keccak256Hasher, NodeKind, RuleHasher, RuleHasherAlg, Sha256Alg, Sha256Hasher, TreeHash,
+    hash_bytes_leaf, hash_collection_root, hash_string_leaf, provisional_chunk_config,
 };
 pub use draft::ProtoDraft;
+pub use mask_tree::{
+    IndexRange as MaskIndexRange, MaskAnnotation, MaskGroup, MaskOverlap, MaskTree, Presence,
+    RegionMask, ZSet,
+};
 pub use merkle_collection::{
     MERKLE_ARITY, MerkleCollection, MerkleMap, build_4ary_merkle_tree, merkle_4ary_path,
 };
 pub use migrate::{MigrateError, migrate_v2_to_v3, migrate_v2_to_v3_profiled};
+pub use morton::{
+    MortonBox, MortonBoxProof, MortonQueryResult, MortonQueryStats, MortonZRange, SpatialIndexView,
+    morton_decode, morton_decode_with_tie, morton_encode, morton_encode_with_tie,
+    morton_signed_coord, morton_unsign_coord, query_morton_box, verify_morton_box_proof,
+};
 pub use node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
 pub use observer::{
     NoopObserver, ObservableTree, ObservedTree, ObserverSnapshot, ProtoArcObserver,
     RecordingObserver,
+};
+pub use ordered::{
+    ColdOrderedView, LayeredOrderedView, OrderedDelta, OrderedIndexView, OrderedKey,
+    OrderedMapView, OrderedProofNode, OrderedProtoMap, OrderedRangeProof, OrderedReader,
+    OrderedWriter, SnapshotOrderedView, next_prefix_bound, verify_ordered_range_proof,
 };
 pub use path::{FieldPath, IndexRange, PathStep, Subscript, SubscriptKind};
 pub use persistent::{PersistentMap, PersistentVec};
@@ -76,6 +103,13 @@ pub use protoarc_rule::{
     RedactionMode, TAG_MAP_RADIX16_V1, TAG_PROFILE_ALGS, TAG_PROFILE_FULL,
     verify_radix16_v1_absence_with, verify_radix16_v1_inclusion_with,
 };
+pub use provider::{
+    BlockReader, BlockStoreBridge, BlockWriter, BorrowedBlock, BorrowedBlockReader,
+    BulkIngestWriter, CachedSnapshot, CommitReceipt, DynBorrowedBlockReader, LocalityHint,
+    MemBlockGuard, MemProvider, MemSnapshot, MemWriteTx, ProviderError, PublishedManifest,
+    ReaderAsBlockStore, ReclaimOptions, ReclaimReport, SnapshotId, SnapshotView, StorageProvider,
+    SyncMode, VerifyMode, VerifyReport, WriteTransaction, dehydrate_into_tx,
+};
 pub use remote::StoreBackedTree;
 pub use select::{FieldKind, FieldKindTable, Mask, MessageId, ScalarKind, Selection, ValueKind};
 pub use sieve::{
@@ -95,6 +129,11 @@ pub use store::{
     decode_node_block_with_config, encode_node_block, encode_node_block_with,
 };
 pub use traits::{ColdTree, ProtoTree, ProvableTree, RootedTree, ValueView, WireCodec};
+pub use transfer::{
+    ProjectedExportReport, ProjectedRootSpec, TransferError, TransferOptions, TransferReport,
+    export_manifests, export_manifests_into_bulk, export_manifests_with_hook,
+    export_projected_manifest,
+};
 pub use typed_cow::{CachedNode, TypedNodeRef};
 pub use v04::{
     CommittedProtoArc, FIELD_DELTA_V1_MAGIC, FIELD_DELTA_V1_VERSION, FieldDeltaError, FieldDeltaOp,
@@ -105,9 +144,38 @@ pub use value::{
 };
 pub use watch::{WatchId, WatchSet};
 
-#[cfg(feature = "mmap-sealed")]
-pub mod sealed;
-#[cfg(feature = "mmap-sealed")]
-pub use sealed::{
-    ChunkLocation, MmapSealedOptions, MmapSealedStore, SealedStoreError, SlabBacking,
+#[cfg(feature = "mmap-protected-slab")]
+pub mod protected_slab;
+#[cfg(feature = "mmap-protected-slab")]
+pub mod protected_slab_provider;
+#[cfg(feature = "mmap-protected-slab")]
+pub use protected_slab::{
+    ChunkLocation, MmapProtectedSlab, MmapProtectedSlabOptions, ProtectedSlabError,
+    ProtectedSlabGuard, SlabBacking, SlabCompactionReport,
 };
+#[cfg(feature = "mmap-protected-slab")]
+pub use protected_slab_provider::{
+    ProtectedSlabProvider, ProtectedSlabSnapshot, ProtectedSlabWriteTx,
+};
+
+#[cfg(feature = "mmap-protected-slab")]
+#[deprecated(note = "renamed to `MmapProtectedSlab`")]
+pub type MmapSealedStore = MmapProtectedSlab;
+#[cfg(feature = "mmap-protected-slab")]
+#[deprecated(note = "renamed to `MmapProtectedSlabOptions`")]
+pub type MmapSealedOptions = MmapProtectedSlabOptions;
+#[cfg(feature = "mmap-protected-slab")]
+#[deprecated(note = "renamed to `ProtectedSlabError`")]
+pub type SealedStoreError = ProtectedSlabError;
+#[cfg(feature = "mmap-protected-slab")]
+#[deprecated(note = "renamed to `ProtectedSlabGuard`")]
+pub type SealedBlockGuard = ProtectedSlabGuard;
+#[cfg(feature = "mmap-protected-slab")]
+#[deprecated(note = "renamed to `ProtectedSlabProvider`")]
+pub type SealedProvider = ProtectedSlabProvider;
+#[cfg(feature = "mmap-protected-slab")]
+#[deprecated(note = "renamed to `ProtectedSlabSnapshot`")]
+pub type SealedSnapshot = ProtectedSlabSnapshot;
+#[cfg(feature = "mmap-protected-slab")]
+#[deprecated(note = "renamed to `ProtectedSlabWriteTx`")]
+pub type SealedWriteTx<'a> = ProtectedSlabWriteTx<'a>;

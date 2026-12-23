@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use protoarc_rule::{
-    AlgorithmId, Blake3Alg, ChunkTreeConfig, FieldProof, HasherAlg, MapFieldAbsenceProof, MapKey,
-    RedactionMode, Sha256Alg, TreeHash, UpdateWitness, WitnessNode,
+    AlgorithmId, Blake3Alg, ChunkTreeConfig, FieldProof, HasherAlg, Keccak256Alg,
+    MapFieldAbsenceProof, MapKey, RedactionMode, Sha256Alg, TreeHash, UpdateWitness, WitnessNode,
 };
 
 use crate::diff::{EditOp, FieldDiff};
@@ -115,9 +115,11 @@ impl<S: BlockStore + ?Sized> StoreBackedTree<S> {
     fn alg_for_root(&self) -> Result<&'static dyn HasherAlg, ArcError> {
         static SHA256: Sha256Alg = Sha256Alg::new();
         static BLAKE3: Blake3Alg = Blake3Alg::new();
+        static KECCAK256: Keccak256Alg = Keccak256Alg::new();
         match self.root.algorithm_id() {
             AlgorithmId::SHA256 => Ok(&SHA256),
             AlgorithmId::BLAKE3 => Ok(&BLAKE3),
+            AlgorithmId::KECCAK256 => Ok(&KECCAK256),
             other => Err(ArcError::MissingAlgorithmHash { algorithm: other }),
         }
     }

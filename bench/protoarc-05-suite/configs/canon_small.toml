@@ -1,0 +1,26 @@
+# ProtoArc 0.5 Canonical Benchmark Configuration — Small (CI / Quick Iteration)
+#
+# Run:
+#   cargo run --release -- --config configs/canon_small.toml
+
+[meta]
+profile = "canon-small"
+schema_version = 1
+seed = 7046029254386353131
+
+[distance]
+grid_side = 64               # 64 x 64 = 4,096 indexed rows (1D + 2D Morton)
+point_reads = 2000
+range_iters = 50
+range_span = 100             # 101 inclusive rows
+morton_box_side = 16         # 16 x 16 = 256 matching 2D points
+sync_write_iters = 40
+batch_size = 20
+batch_count = 5              # 100 writes across 5 synced batches
+payload_bytes = 4096
+
+[branching]
+branches = 1024
+base_records = 128
+memo_bytes = 51609           # exact 50.4 KiB memo payload
+hist_reads = 2000

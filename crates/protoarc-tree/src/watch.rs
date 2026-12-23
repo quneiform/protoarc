@@ -7,15 +7,17 @@
 //! backpressure; [`WatchSet`] answers the deterministic data-plane question *"which registered
 //! watches could have changed under this [`FieldDiff`] or `(before, after)` transition?"*
 //!
-//! Lookup complexity for [`WatchSet::match_diff`] is $O(|\text{diff}| \cdot \text{depth})$
-//! via a path-step trie, independent of the total number of registered watches $K$.
+//! Backed by [`MaskTree<ZSet<WatchId>>`], so ancestor whole-field replacements, wildcard
+//! continuations, index ranges, and root replacements are handled uniformly and [`WatchSet::unwatch`]
+//! retracts and prunes empty subtrees cleanly.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use protoarc_rule::{FieldPath, MapKey, PathStep, Subscript};
+use protoarc_rule::FieldPath;
 
 use crate::diff::FieldDiff;
+use crate::mask_tree::{MaskTree, ZSet};
 use crate::node::{NodeRef, ProtoArc};
 use crate::value::FieldValue;
 
@@ -23,96 +25,11 @@ use crate::value::FieldValue;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WatchId(pub u64);
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum TrieKey {
-    /// Matches any edit touching `field_number` regardless of subscript (whole field or wildcard).
-    Any(u32),
-    /// Matches an edit touching `field_number[index]`.
-    Index(u32, usize),
-    /// Matches an edit touching `field_number[key]`.
-    MapKey(u32, MapKey),
-}
-
-impl TrieKey {
-    fn from_step(step: &PathStep) -> Self {
-        match &step.subscript {
-            None | Some(Subscript::Wildcard) | Some(Subscript::Range(_)) => {
-                TrieKey::Any(step.field_number)
-            }
-            Some(Subscript::Index(i)) => TrieKey::Index(step.field_number, *i),
-            Some(Subscript::Key(k)) => TrieKey::MapKey(step.field_number, k.clone()),
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone)]
-struct TrieNode {
-    /// Watches terminating at this exact path prefix (fired whenever this node or any
-    /// descendant of it is touched).
-    terminal: BTreeSet<WatchId>,
-    /// All watches registered at or below this node (fired if an edit overwrites/removes
-    /// this entire ancestor node).
-    subtree: BTreeSet<WatchId>,
-    children: BTreeMap<TrieKey, TrieNode>,
-}
-
-impl TrieNode {
-    fn insert(&mut self, steps: &[PathStep], id: WatchId) {
-        self.subtree.insert(id);
-        let Some((first, rest)) = steps.split_first() else {
-            self.terminal.insert(id);
-            return;
-        };
-        let key = TrieKey::from_step(first);
-        self.children.entry(key).or_default().insert(rest, id);
-    }
-
-    fn remove(&mut self, steps: &[PathStep], id: WatchId) -> bool {
-        self.subtree.remove(&id);
-        let Some((first, rest)) = steps.split_first() else {
-            return self.terminal.remove(&id);
-        };
-        let key = TrieKey::from_step(first);
-        if let Some(child) = self.children.get_mut(&key) {
-            let removed = child.remove(rest, id);
-            if child.subtree.is_empty() && child.terminal.is_empty() {
-                self.children.remove(&key);
-            }
-            removed
-        } else {
-            false
-        }
-    }
-
-    fn collect_matching(&self, steps: &[PathStep], out: &mut BTreeSet<WatchId>) {
-        // Any watch terminating at this ancestor prefix covers all edits beneath it.
-        out.extend(self.terminal.iter().copied());
-
-        let Some((first, rest)) = steps.split_first() else {
-            // The edit replaces/removes this entire node, so every watch in its subtree fires.
-            out.extend(self.subtree.iter().copied());
-            return;
-        };
-
-        let exact = TrieKey::from_step(first);
-        if let Some(child) = self.children.get(&exact) {
-            child.collect_matching(rest, out);
-        }
-        // If the edit targets a specific subscript, also check watches registered on the
-        // unsubscripted field (wildcard / whole-field watch).
-        if !matches!(exact, TrieKey::Any(_)) {
-            let wild = TrieKey::Any(first.field_number);
-            if let Some(child) = self.children.get(&wild) {
-                child.collect_matching(rest, out);
-            }
-        }
-    }
-}
-
-/// Pure synchronous trie index mapping [`FieldPath`] patterns to [`WatchId`]s.
+/// Pure synchronous watch index mapping [`FieldPath`] patterns to [`WatchId`]s via
+/// [`MaskTree<ZSet<WatchId>>`].
 #[derive(Debug, Default, Clone)]
 pub struct WatchSet {
-    root: TrieNode,
+    index: MaskTree<ZSet<WatchId>>,
     registered: BTreeMap<WatchId, Vec<FieldPath>>,
 }
 
@@ -138,8 +55,9 @@ impl WatchSet {
         if self.registered.contains_key(&id) {
             self.unwatch(id);
         }
+        let unit = ZSet::singleton(id, 1);
         for p in &paths {
-            self.root.insert(p.steps(), id);
+            self.index.insert(p, unit.clone());
         }
         self.registered.insert(id, paths);
     }
@@ -149,18 +67,19 @@ impl WatchSet {
         let Some(paths) = self.registered.remove(&id) else {
             return false;
         };
+        let unit = ZSet::singleton(id, 1);
         for p in &paths {
-            self.root.remove(p.steps(), id);
+            self.index.retract(p, &unit);
         }
         true
     }
 
     /// Return the sorted, deduplicated [`WatchId`]s whose watched paths intersect `diff`.
-    /// Runs in $O(|\text{diff}| \cdot \text{depth})$ independent of total watch count.
     pub fn match_diff(&self, diff: &FieldDiff) -> Vec<WatchId> {
         let mut matched = BTreeSet::new();
         for edit in diff.edits() {
-            self.root.collect_matching(edit.path.steps(), &mut matched);
+            let hits = self.index.collect_intersecting(&edit.path);
+            matched.extend(hits.support().copied());
         }
         matched.into_iter().collect()
     }
@@ -214,7 +133,9 @@ mod tests {
     use crate::diff::FieldEdit;
     use crate::node::ProtoNode;
     use crate::value::Scalar;
-    use protoarc_rule::RedactionMode;
+    use protoarc_rule::{
+        IndexRange as SubscriptIndexRange, MapKey, PathStep, RedactionMode, Subscript,
+    };
 
     fn sample_arc() -> ProtoArc {
         let mut child_a = BTreeMap::new();
@@ -457,5 +378,144 @@ mod tests {
             ws.match_transition(&u_a, &u_b),
             vec![WatchId(11), WatchId(12)]
         );
+    }
+
+    #[test]
+    fn match_diff_ancestor_whole_field_replacement_fires_subscripted_descendants() {
+        let mut ws = WatchSet::new();
+        let p_sec0_sub1 = FieldPath::new(vec![
+            PathStep::key(2, MapKey::String("sec_000".into())),
+            PathStep::field(1),
+        ]);
+        let p_sec1 = FieldPath::new(vec![PathStep::key(2, MapKey::String("sec_001".into()))]);
+        let p_other_list = FieldPath::new(vec![PathStep::index(3, 5)]);
+
+        ws.watch(WatchId(1), vec![p_sec0_sub1]);
+        ws.watch(WatchId(2), vec![p_sec1]);
+        ws.watch(WatchId(3), vec![p_other_list]);
+
+        // Replacing the entire map at field 2 must fire all watches on entries beneath field 2
+        // without false-firing unrelated field 3[5].
+        let diff = FieldDiff::new(vec![FieldEdit::remove(FieldPath::fields(&[2]))]);
+        assert_eq!(ws.match_diff(&diff), vec![WatchId(1), WatchId(2)]);
+    }
+
+    #[test]
+    fn match_diff_wildcard_continuation_matches_matching_map_entries_and_subfields() {
+        let mut ws = WatchSet::new();
+        let p_sec0_sub1 = FieldPath::new(vec![
+            PathStep::key(2, MapKey::String("sec_000".into())),
+            PathStep::field(1),
+        ]);
+        let p_sec0_sub2 = FieldPath::new(vec![
+            PathStep::key(2, MapKey::String("sec_000".into())),
+            PathStep::field(2),
+        ]);
+        let p_sec1 = FieldPath::new(vec![PathStep::key(2, MapKey::String("sec_001".into()))]);
+        let p_other = FieldPath::new(vec![PathStep::index(3, 5)]);
+
+        ws.watch(WatchId(1), vec![p_sec0_sub1]);
+        ws.watch(WatchId(2), vec![p_sec1]);
+        ws.watch(WatchId(3), vec![p_sec0_sub2]);
+        ws.watch(WatchId(4), vec![p_other]);
+
+        let diff = FieldDiff::new(vec![FieldEdit::set(
+            FieldPath::new(vec![PathStep::wildcard(2), PathStep::field(1)]),
+            FieldValue::Scalar(Scalar::Uint64(42)),
+        )]);
+        assert_eq!(ws.match_diff(&diff), vec![WatchId(1), WatchId(2)]);
+    }
+
+    #[test]
+    fn match_diff_range_edit_matches_only_indices_in_half_open_range() {
+        let mut ws = WatchSet::new();
+        ws.watch(
+            WatchId(1),
+            vec![FieldPath::new(vec![
+                PathStep::index(3, 3),
+                PathStep::field(1),
+            ])],
+        );
+        ws.watch(
+            WatchId(2),
+            vec![FieldPath::new(vec![PathStep::index(3, 1)])],
+        );
+        ws.watch(
+            WatchId(3),
+            vec![FieldPath::new(vec![PathStep::index(3, 5)])],
+        );
+
+        let diff = FieldDiff::new(vec![FieldEdit::remove(FieldPath::new(vec![
+            PathStep::range(
+                3,
+                SubscriptIndexRange {
+                    start: Some(2),
+                    end: Some(5),
+                    inclusive: false,
+                },
+            ),
+        ]))]);
+        assert_eq!(ws.match_diff(&diff), vec![WatchId(1)]);
+    }
+
+    #[test]
+    fn match_diff_root_replacement_fires_all_registered_watches() {
+        let mut ws = WatchSet::new();
+        ws.watch(WatchId(1), vec![FieldPath::fields(&[1, 2])]);
+        ws.watch(
+            WatchId(2),
+            vec![FieldPath::new(vec![PathStep::key(
+                2,
+                MapKey::String("sec_000".into()),
+            )])],
+        );
+        ws.watch(
+            WatchId(3),
+            vec![FieldPath::new(vec![PathStep::index(3, 7)])],
+        );
+
+        let root_diff = FieldDiff::new(vec![FieldEdit::remove(FieldPath::new(Vec::new()))]);
+        assert_eq!(
+            ws.match_diff(&root_diff),
+            vec![WatchId(1), WatchId(2), WatchId(3)]
+        );
+    }
+
+    #[test]
+    fn unwatch_prunes_retracted_entries_to_empty_index() {
+        let mut ws = WatchSet::new();
+        let p_map = FieldPath::new(vec![
+            PathStep::key(2, MapKey::String("sec_000".into())),
+            PathStep::field(1),
+        ]);
+        let p_idx = FieldPath::new(vec![PathStep::index(3, 4), PathStep::field(2)]);
+        let p_range = FieldPath::new(vec![PathStep::range(
+            4,
+            SubscriptIndexRange {
+                start: Some(2),
+                end: None,
+                inclusive: false,
+            },
+        )]);
+
+        ws.watch(WatchId(1), vec![p_map.clone(), p_idx.clone()]);
+        ws.watch(WatchId(2), vec![p_map.clone(), p_range]);
+        assert_eq!(ws.len(), 2);
+        assert!(!ws.index.is_empty());
+
+        // Re-watching WatchId(1) replaces prior paths cleanly.
+        ws.watch(WatchId(1), vec![p_idx]);
+        assert!(ws.unwatch(WatchId(1)));
+        assert!(!ws.unwatch(WatchId(1)));
+        assert_eq!(ws.len(), 1);
+        assert!(!ws.index.is_empty());
+
+        assert!(ws.unwatch(WatchId(2)));
+        assert!(ws.is_empty());
+        assert_eq!(ws.len(), 0);
+        assert!(ws.index.is_empty());
+
+        let root_diff = FieldDiff::new(vec![FieldEdit::remove(FieldPath::new(Vec::new()))]);
+        assert!(ws.match_diff(&root_diff).is_empty());
     }
 }

@@ -185,7 +185,50 @@ pub(crate) struct BenchRecord {
     pub(crate) outcome: String,
     pub(crate) comportance_ok: bool,
     pub(crate) protoarc_version: &'static str,
+    pub(crate) evidence_kind: &'static str,
+    pub(crate) fixture_kind: &'static str,
     pub(crate) metrics: BenchMetrics,
+}
+
+pub(crate) fn provenance_for_workload(
+    workload: &str,
+    params: &serde_json::Value,
+) -> (&'static str, &'static str) {
+    match workload {
+        "ehrql_power_scale"
+        | "retained_cuts"
+        | "multi_audience_disclosure"
+        | "memo_content_diversity"
+        | "competitive_baselines"
+        | "cohort_sdc_aggregation"
+        | "derived_hypothesis_branching" => ("direct_measurement", "synthetic_clinical_schema"),
+        "abci_multimmit_chains" | "multithread_branch_scaling" | "multimmit_cold_mmap" => {
+            ("direct_measurement", "synthetic_abci_state")
+        }
+        "cross_domain_planar_cuts" => {
+            let fixture = if params["domain"].as_str() == Some("creativetrace") {
+                "synthetic_protocol_conformance"
+            } else {
+                "synthetic_clinical_schema"
+            };
+            ("direct_measurement", fixture)
+        }
+        "cache_hierarchy_3tier" | "epoch_salting_and_tee_da" | "prio_snip_aggregation" => {
+            ("architectural_simulation", "synthetic_clinical_schema")
+        }
+        "creativetrace_adversarial_lifecycle" => {
+            ("protocol_conformance", "synthetic_protocol_conformance")
+        }
+        other => panic!("unknown workload for provenance classification: {other}"),
+    }
+}
+
+fn finalize_record(rec: &mut BenchRecord, params: &serde_json::Value) {
+    let (evidence_kind, fixture_kind) = provenance_for_workload(&rec.workload, params);
+    rec.evidence_kind = evidence_kind;
+    rec.fixture_kind = fixture_kind;
+    debug_assert!(!rec.evidence_kind.is_empty());
+    debug_assert!(!rec.fixture_kind.is_empty());
 }
 
 #[derive(Debug, Serialize)]
@@ -443,6 +486,8 @@ fn run_ehrql_power_scale(
         outcome: "ok".to_string(),
         comportance_ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns,
             bytes_written,
@@ -690,6 +735,8 @@ fn run_abci_multimmit_chains(
         outcome: "ok".to_string(),
         comportance_ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns,
             bytes_written,
@@ -824,6 +871,8 @@ fn run_retained_cuts(case_id: &str, params: &serde_json::Value, cfg: &RunConfig)
         outcome: "ok".to_string(),
         comportance_ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns,
             bytes_written,
@@ -1242,6 +1291,8 @@ fn run_multi_audience_disclosure(
         outcome: "ok".to_string(),
         comportance_ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns,
             bytes_written,
@@ -2071,6 +2122,8 @@ fn run_cache_hierarchy_3tier(
         outcome: "ok".to_string(),
         comportance_ok: all_ok,
         protoarc_version: env!("CARGO_PKG_VERSION"),
+        evidence_kind: "",
+        fixture_kind: "",
         metrics: BenchMetrics {
             op_ns,
             bytes_written: c1.bytes_written / ops.max(1) as u64,
@@ -2141,6 +2194,7 @@ fn run_case(spec: &CaseSpec, cfg: &RunConfig) -> BenchRecord {
     {
         rec.profile = cfg.label.clone();
     }
+    finalize_record(&mut rec, &spec.parameters);
     rec
 }
 
@@ -2454,6 +2508,125 @@ fn main() {
         println!("{line}");
         if let Some(f) = out_file.as_mut() {
             writeln!(f, "{line}").expect("write jsonl line");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Serialize unit tests that assert on process-global `live_heap()` reclamation deltas.
+    static HEAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn provenance_covers_all_workloads() {
+        let valid_evidence = [
+            "direct_measurement",
+            "analytical_composition",
+            "architectural_simulation",
+            "protocol_conformance",
+        ];
+        let valid_fixture = [
+            "synthetic_clinical_schema",
+            "synthetic_abci_state",
+            "synthetic_protocol_conformance",
+        ];
+        let cases = [
+            ("ehrql_power_scale", serde_json::json!({})),
+            ("abci_multimmit_chains", serde_json::json!({})),
+            ("retained_cuts", serde_json::json!({})),
+            ("multi_audience_disclosure", serde_json::json!({})),
+            ("cache_hierarchy_3tier", serde_json::json!({})),
+            ("memo_content_diversity", serde_json::json!({})),
+            ("competitive_baselines", serde_json::json!({})),
+            ("multithread_branch_scaling", serde_json::json!({})),
+            ("multimmit_cold_mmap", serde_json::json!({})),
+            ("cohort_sdc_aggregation", serde_json::json!({})),
+            ("epoch_salting_and_tee_da", serde_json::json!({})),
+            ("prio_snip_aggregation", serde_json::json!({})),
+            (
+                "cross_domain_planar_cuts",
+                serde_json::json!({"domain": "opensafely"}),
+            ),
+            (
+                "cross_domain_planar_cuts",
+                serde_json::json!({"domain": "creativetrace"}),
+            ),
+            ("derived_hypothesis_branching", serde_json::json!({})),
+            ("creativetrace_adversarial_lifecycle", serde_json::json!({})),
+        ];
+        for (wl, params) in cases {
+            let (ev, fx) = provenance_for_workload(wl, &params);
+            assert!(
+                valid_evidence.contains(&ev),
+                "unexpected evidence_kind {ev} for {wl}"
+            );
+            assert!(
+                valid_fixture.contains(&fx),
+                "unexpected fixture_kind {fx} for {wl}"
+            );
+        }
+    }
+
+    #[test]
+    fn cohort_sdc_all_five_arms_parity() {
+        let _guard = HEAP_TEST_LOCK.lock().unwrap();
+        let cfg = run_config_from_profile("versioned_cow").unwrap();
+        for (arm, expected_protoarc) in [
+            ("plain_buffa", false),
+            ("flat_4plane_split", false),
+            ("versioned_cow", true),
+            ("witnessable_eager", true),
+            ("cut_bound_derived_index", true),
+        ] {
+            let spec = CaseSpec {
+                id: format!("unit_cohort_{arm}"),
+                profiles: None,
+                parameters: serde_json::json!({
+                    "workload": "cohort_sdc_aggregation",
+                    "arm": arm,
+                    "patients": 128,
+                    "branches": 4,
+                    "updates_per_branch": 16
+                }),
+            };
+            let rec = run_case(&spec, &cfg);
+            assert!(rec.comportance_ok, "arm {arm} failed comportance");
+            assert_eq!(rec.is_protoarc, expected_protoarc);
+            assert_eq!(rec.evidence_kind, "direct_measurement");
+            assert_eq!(rec.fixture_kind, "synthetic_clinical_schema");
+        }
+    }
+
+    #[test]
+    fn multithread_scaling_memo_size_and_arc_isolation() {
+        let _guard = HEAP_TEST_LOCK.lock().unwrap();
+        for profile in ["versioned_cow", "witnessable_eager"] {
+            let cfg = run_config_from_profile(profile).unwrap();
+            for iso in ["shared_parent", "independent_parent"] {
+                let spec = CaseSpec {
+                    id: format!("unit_mt_{profile}_{iso}"),
+                    profiles: None,
+                    parameters: serde_json::json!({
+                        "workload": "multithread_branch_scaling",
+                        "threads": 2,
+                        "chains": 8,
+                        "k": 32,
+                        "value_pad_bytes": 128,
+                        "edits_per_block": 2,
+                        "edit_memo_bytes": 256,
+                        "arc_isolation": iso
+                    }),
+                };
+                let rec = run_case(&spec, &cfg);
+                assert!(
+                    rec.comportance_ok,
+                    "profile={profile} arc_isolation={iso} failed"
+                );
+                assert_eq!(rec.evidence_kind, "direct_measurement");
+                assert_eq!(rec.fixture_kind, "synthetic_abci_state");
+            }
         }
     }
 }

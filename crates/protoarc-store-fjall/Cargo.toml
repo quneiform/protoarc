@@ -1,0 +1,19 @@
+[package]
+name = "protoarc-store-fjall"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.90"
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust LSM-tree StorageProvider for ProtoArc backed by fjall"
+
+[dependencies]
+bytes.workspace = true
+fjall.workspace = true
+protoarc-rule.workspace = true
+protoarc-tree.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+protoarc-tree = { path = "../protoarc-tree", features = ["conformance"] }

@@ -1181,7 +1181,9 @@ fn encode_proto_field(
             let entries: &BTreeMap<MapKey, FieldValue> = match value {
                 FieldValue::Map(entries) => entries.as_ref(),
                 FieldValue::MerkleMap(mm) => {
-                    owned_entries = mm.collect_entries();
+                    owned_entries = mm.collect_entries_checked().map_err(|_| {
+                        SchemeError::Unsupported("cannot encode cold map without hydration".into())
+                    })?;
                     &owned_entries
                 }
                 _ => {

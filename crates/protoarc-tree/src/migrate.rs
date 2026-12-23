@@ -8,7 +8,7 @@
 //! a destination store, returning the old-root → new-root map a consumer uses to rewrite the
 //! tree hashes it keeps. The destination may be the source store itself (v3 blocks have other
 //! hashes and magics than v2 blocks, so both live side by side); a sealed slab directory opened
-//! with `MmapSealedStore::open` is migrated in place that way.
+//! with `MmapProtectedSlab::open` is migrated in place that way.
 //!
 //! The format v2 reader is the private `v2` module below and nothing else in protoarc reads
 //! format v2: every other reader refuses a v2 block by its magic. It goes when no supported

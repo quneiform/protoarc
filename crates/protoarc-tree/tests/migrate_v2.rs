@@ -9,10 +9,10 @@
 //! and run with
 //!
 //! ```text
-//! cargo test -p protoarc-tree --features mmap-sealed --test write_v2_fixture
+//! cargo test -p protoarc-tree --features mmap-protected-slab --test write_v2_fixture
 //! ```
 //!
-//! It holds the `MmapSealedStore` slab directory (`store/slabs`), the same blocks as a flat dump
+//! It holds the `MmapProtectedSlab` slab directory (`store/slabs`), the same blocks as a flat dump
 //! (`blocks.bin`: repeated `[algorithm u8][hash 32][len u64 LE][block]`) and `roots.txt`
 //! (`name algorithm inline_threshold chunk_size arity v2_root`).
 //!
@@ -753,12 +753,12 @@ fn migrate_v2_to_v3_profiled_populates_all_profile_algorithms_and_verifies_refus
     );
 }
 
-#[cfg(feature = "mmap-sealed")]
+#[cfg(feature = "mmap-protected-slab")]
 mod sealed {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use protoarc_tree::MmapSealedStore;
+    use protoarc_tree::MmapProtectedSlab;
 
     use super::*;
 
@@ -800,7 +800,7 @@ mod sealed {
     #[test]
     fn the_sealed_slab_directory_holds_every_v2_root() {
         let dir = Copy::new();
-        let store = MmapSealedStore::open(dir.path()).unwrap();
+        let store = MmapProtectedSlab::open(dir.path()).unwrap();
         for r in roots() {
             assert!(store.contains(&r.v2).unwrap(), "{}", r.name);
         }
@@ -810,7 +810,7 @@ mod sealed {
     fn a_sealed_v2_directory_migrates_in_place_to_the_direct_v3_roots() {
         let dir = Copy::new();
         let map = {
-            let store = MmapSealedStore::open(dir.path()).unwrap();
+            let store = MmapProtectedSlab::open(dir.path()).unwrap();
             let map = migrate_all(&store, &store);
             assert_eq!(map.len(), roots().len());
             assert_matches_direct_v3(&map, &store);
@@ -818,14 +818,14 @@ mod sealed {
             map
         };
         // The v3 blocks persisted: the directory opened again still holds them.
-        let store = MmapSealedStore::open(dir.path()).unwrap();
+        let store = MmapProtectedSlab::open(dir.path()).unwrap();
         assert_matches_direct_v3(&map, &store);
     }
 
     #[test]
     fn a_sealed_v2_directory_migrates_into_a_separate_store() {
         let dir = Copy::new();
-        let src = MmapSealedStore::open(dir.path()).unwrap();
+        let src = MmapProtectedSlab::open(dir.path()).unwrap();
         let dst = MemStore::new();
         let map = migrate_all(&src, &dst);
         assert_matches_direct_v3(&map, &dst);

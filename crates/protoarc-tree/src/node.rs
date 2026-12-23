@@ -1105,7 +1105,10 @@ impl ProtoNode {
             .and_then(|d| d.get(&field_number).copied())
     }
 
-    fn cached_leaf_digests_for(&self, alg_id: AlgorithmId) -> Option<Arc<BTreeMap<u32, TreeHash>>> {
+    pub(crate) fn cached_leaf_digests_for(
+        &self,
+        alg_id: AlgorithmId,
+    ) -> Option<Arc<BTreeMap<u32, TreeHash>>> {
         if alg_id == AlgorithmId::SHA256 {
             return self
                 .cache
@@ -1710,7 +1713,7 @@ impl ProtoArc {
             draft.apply(edit.path.steps(), &edit.op)?;
         }
         Ok(Self {
-            root: draft.finalize(),
+            root: draft.finalize()?,
         })
     }
 
@@ -2292,7 +2295,7 @@ fn get_in_node<'a>(
                 Some(v) => v,
                 None => return Ok(None),
             },
-            FieldValue::MerkleMap(mm) => match mm.get(k) {
+            FieldValue::MerkleMap(mm) => match mm.get_checked(k)? {
                 Some(v) => v,
                 None => return Ok(None),
             },
@@ -2357,21 +2360,22 @@ impl ValueDraft {
         self,
         map_scheme: protoarc_rule::MapScheme,
         chunk_config: ChunkTreeConfig,
-    ) -> FieldValue {
+    ) -> Result<FieldValue, ArcError> {
         match self {
-            Self::Ready(v) => v,
-            Self::Message(draft) => FieldValue::Message(NodeRef::Hot(draft.finalize())),
-            Self::Repeated(items) => FieldValue::repeated(
-                items
-                    .into_iter()
-                    .map(|item| item.into_field_value(map_scheme, chunk_config))
-                    .collect(),
-            ),
+            Self::Ready(v) => Ok(v),
+            Self::Message(draft) => Ok(FieldValue::Message(NodeRef::Hot(draft.finalize()?))),
+            Self::Repeated(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(item.into_field_value(map_scheme, chunk_config)?);
+                }
+                Ok(FieldValue::repeated(out))
+            }
             Self::Map(entries) => {
-                let collected: BTreeMap<MapKey, FieldValue> = entries
-                    .into_iter()
-                    .map(|(k, v)| (k, v.into_field_value(map_scheme, chunk_config)))
-                    .collect();
+                let mut collected = BTreeMap::new();
+                for (k, v) in entries {
+                    collected.insert(k, v.into_field_value(map_scheme, chunk_config)?);
+                }
                 if let protoarc_rule::MapScheme::Radix16V1 { threshold } = map_scheme
                     && collected.len() > threshold as usize
                     && let Ok(mm) =
@@ -2380,26 +2384,30 @@ impl ValueDraft {
                             chunk_config,
                         )
                 {
-                    return FieldValue::MerkleMap(Arc::new(mm));
+                    return Ok(FieldValue::MerkleMap(Arc::new(mm)));
                 }
-                FieldValue::map(collected)
+                Ok(FieldValue::map(collected))
             }
             Self::MerkleMap { base, overlay } => {
-                let edits: Vec<(MapKey, Option<FieldValue>)> = overlay
-                    .into_iter()
-                    .map(|(k, v)| (k, v.map(|vd| vd.into_field_value(map_scheme, chunk_config))))
-                    .collect();
-                let next = base
-                    .fork_batch(&edits)
-                    .expect("validated map values in NodeDraft");
+                let mut edits = Vec::with_capacity(overlay.len());
+                for (k, v) in overlay {
+                    let val = match v {
+                        Some(vd) => Some(vd.into_field_value(map_scheme, chunk_config)?),
+                        None => None,
+                    };
+                    edits.push((k, val));
+                }
+                let next = base.fork_batch(&edits)?;
                 match map_scheme {
-                    protoarc_rule::MapScheme::Inline => FieldValue::map(next.collect_entries()),
+                    protoarc_rule::MapScheme::Inline => {
+                        Ok(FieldValue::map(next.collect_entries_checked()?))
+                    }
                     protoarc_rule::MapScheme::Radix16V1 { threshold }
                         if next.len() <= threshold as usize =>
                     {
-                        FieldValue::map(next.collect_entries())
+                        Ok(FieldValue::map(next.collect_entries_checked()?))
                     }
-                    _ => FieldValue::MerkleMap(Arc::new(next)),
+                    _ => Ok(FieldValue::MerkleMap(Arc::new(next))),
                 }
             }
         }
@@ -2550,7 +2558,7 @@ fn rewrite_value_for_map_scheme(
             Ok(FieldValue::map(rewritten))
         }
         FieldValue::MerkleMap(mm) => {
-            let entries = mm.collect_entries();
+            let entries = mm.collect_entries_checked()?;
             let mut rewritten = BTreeMap::new();
             for (k, v) in entries {
                 rewritten.insert(
@@ -2691,7 +2699,7 @@ impl NodeDraft {
                             let existed = match overlay.get(k) {
                                 Some(Some(_)) => true,
                                 Some(None) => false,
-                                None => base.get(k).is_some(),
+                                None => base.get_checked(k)?.is_some(),
                             };
                             if existed {
                                 overlay.insert(k.clone(), None);
@@ -2791,7 +2799,7 @@ impl NodeDraft {
                 }
                 if let ValueDraft::MerkleMap { base, overlay } = entry {
                     if !overlay.contains_key(k) {
-                        if let Some(existing) = base.get(k) {
+                        if let Some(existing) = base.get_checked(k)? {
                             overlay.insert(k.clone(), Some(ValueDraft::Ready(existing.clone())));
                         } else {
                             if matches!(op, EditOp::Remove) {
@@ -2833,27 +2841,22 @@ impl NodeDraft {
         Ok(())
     }
 
-    fn finalize(self) -> Arc<ProtoNode> {
+    fn finalize(self) -> Result<Arc<ProtoNode>, ArcError> {
         if !self.dirty
             && let Some(orig) = self.original
         {
-            return orig;
+            return Ok(orig);
         }
         let map_scheme = self.map_scheme;
         let chunk_config = self.chunk_config;
-        let fields: BTreeMap<u32, FieldValue> = self
-            .fields
-            .into_iter()
-            .filter_map(|(k, v)| {
-                let was_merkle_map = matches!(v, ValueDraft::MerkleMap { .. });
-                let fv = v.into_field_value(map_scheme, chunk_config);
-                if was_merkle_map && is_empty_collection(&fv) {
-                    None
-                } else {
-                    Some((k, fv))
-                }
-            })
-            .collect();
+        let mut fields = BTreeMap::new();
+        for (k, v) in self.fields {
+            let was_merkle_map = matches!(v, ValueDraft::MerkleMap { .. });
+            let fv = v.into_field_value(map_scheme, chunk_config)?;
+            if !(was_merkle_map && is_empty_collection(&fv)) {
+                fields.insert(k, fv);
+            }
+        }
         let node = match self.original {
             Some(orig) => ProtoNode::new_reusing_cache(
                 self.kind,
@@ -2872,8 +2875,117 @@ impl NodeDraft {
                 cache: NodeHashCache::default(),
             },
         };
-        Arc::new(node)
+        Ok(Arc::new(node))
     }
+}
+
+pub(crate) fn hydrate_map_key_structure(
+    node: &Arc<ProtoNode>,
+    steps: &[PathStep],
+    for_remove: bool,
+    alg: &dyn HasherAlg,
+    store: &(impl BlockStore + ?Sized),
+    opts: &DecodeOptions,
+    chunk_config: ChunkTreeConfig,
+) -> Result<Arc<ProtoNode>, ArcError> {
+    let (head, tail) = steps.split_first().ok_or(ArcError::EmptyPath)?;
+    let Some(val) = node.fields.get(&head.field_number) else {
+        return Ok(Arc::clone(node));
+    };
+
+    let mut fields = node.fields.clone();
+    if tail.is_empty() {
+        if let (Some(Subscript::Key(k)), FieldValue::MerkleMap(mm)) = (&head.subscript, val) {
+            let hydrated_mm = if for_remove {
+                mm.hydrate_remove_path(k, alg, store, opts)?
+            } else {
+                mm.hydrate_key_path(k, alg, store, opts)?
+            };
+            fields.insert(
+                head.field_number,
+                FieldValue::MerkleMap(Arc::new(hydrated_mm)),
+            );
+            return Ok(rebuilt_after_hydration(
+                node,
+                fields,
+                Vec::new(),
+                alg,
+                chunk_config,
+            ));
+        }
+        return Ok(Arc::clone(node));
+    }
+
+    match (&head.subscript, val) {
+        (None, FieldValue::Message(NodeRef::Hot(child))) => {
+            let updated =
+                hydrate_map_key_structure(child, tail, for_remove, alg, store, opts, chunk_config)?;
+            fields.insert(
+                head.field_number,
+                FieldValue::Message(NodeRef::Hot(updated)),
+            );
+        }
+        (Some(Subscript::Index(idx)), FieldValue::Repeated(items)) => {
+            if let Some(FieldValue::Message(NodeRef::Hot(child))) = items.get(*idx) {
+                let updated = hydrate_map_key_structure(
+                    child,
+                    tail,
+                    for_remove,
+                    alg,
+                    store,
+                    opts,
+                    chunk_config,
+                )?;
+                let mut vec = items.to_vec();
+                vec[*idx] = FieldValue::Message(NodeRef::Hot(updated));
+                fields.insert(head.field_number, FieldValue::repeated(vec));
+            }
+        }
+        (Some(Subscript::Key(k)), FieldValue::Map(entries)) => {
+            if let Some(FieldValue::Message(NodeRef::Hot(child))) = entries.get(k) {
+                let updated = hydrate_map_key_structure(
+                    child,
+                    tail,
+                    for_remove,
+                    alg,
+                    store,
+                    opts,
+                    chunk_config,
+                )?;
+                let mut map = entries.as_ref().clone();
+                map.insert(k.clone(), FieldValue::Message(NodeRef::Hot(updated)));
+                fields.insert(head.field_number, FieldValue::map(map));
+            }
+        }
+        (Some(Subscript::Key(k)), FieldValue::MerkleMap(mm)) => {
+            if let Some(FieldValue::Message(NodeRef::Hot(child))) = mm.get_checked(k)? {
+                let updated = hydrate_map_key_structure(
+                    child,
+                    tail,
+                    for_remove,
+                    alg,
+                    store,
+                    opts,
+                    chunk_config,
+                )?;
+                let updated_mm =
+                    mm.insert(k.clone(), FieldValue::Message(NodeRef::Hot(updated)))?;
+                fields.insert(
+                    head.field_number,
+                    FieldValue::MerkleMap(Arc::new(updated_mm)),
+                );
+            }
+        }
+        _ => return Ok(Arc::clone(node)),
+    }
+
+    Ok(rebuilt_after_hydration(
+        node,
+        fields,
+        Vec::new(),
+        alg,
+        chunk_config,
+    ))
 }
 
 fn hydrate_node_path(
@@ -2983,25 +3095,36 @@ pub(crate) fn hydrate_node_path_with_cache(
                 fields.insert(head.field_number, FieldValue::map(map));
             }
             FieldValue::MerkleMap(mm) => {
-                let Some(item) = mm.get(k) else {
-                    return Ok(Arc::clone(node));
+                let hydrated_mm = mm.hydrate_key_path(k, alg, store, opts)?;
+                let final_mm = if let Some(item) = hydrated_mm.get_checked(k)? {
+                    let needs_value_hydrate = !tail.is_empty()
+                        || matches!(
+                            item,
+                            FieldValue::Message(NodeRef::Cold(_))
+                                | FieldValue::ColdBytes(_)
+                                | FieldValue::ColdString(_)
+                                | FieldValue::ColdRepeated(_)
+                        );
+                    if needs_value_hydrate {
+                        let (hydrated_item, _) = hydrate_value(
+                            item,
+                            head.field_number,
+                            tail,
+                            alg,
+                            store,
+                            opts,
+                            chunk_config,
+                            node.mode,
+                            node_cache,
+                        )?;
+                        hydrated_mm.insert(k.clone(), hydrated_item)?
+                    } else {
+                        hydrated_mm
+                    }
+                } else {
+                    hydrated_mm
                 };
-                let (hydrated_item, _) = hydrate_value(
-                    item,
-                    head.field_number,
-                    tail,
-                    alg,
-                    store,
-                    opts,
-                    chunk_config,
-                    node.mode,
-                    node_cache,
-                )?;
-                let updated_mm = mm.insert(k.clone(), hydrated_item)?;
-                fields.insert(
-                    head.field_number,
-                    FieldValue::MerkleMap(Arc::new(updated_mm)),
-                );
+                fields.insert(head.field_number, FieldValue::MerkleMap(Arc::new(final_mm)));
             }
             _ => {
                 return Err(ArcError::NotAMap {
@@ -3162,6 +3285,13 @@ fn hydrate_value(
             }
             let (items, levels) = hydrate_list(cold, alg, store, opts, mode)?;
             Ok((FieldValue::Repeated(items), Some(levels)))
+        }
+        FieldValue::MerkleMap(mm) => {
+            if !tail.is_empty() {
+                return Err(ArcError::NotAMessage { field_number });
+            }
+            let hydrated = mm.hydrate_all(alg, store, opts)?;
+            Ok((FieldValue::MerkleMap(Arc::new(hydrated)), None))
         }
         other => {
             if tail.is_empty() {

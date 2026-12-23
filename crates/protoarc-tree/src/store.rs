@@ -597,6 +597,7 @@ pub(crate) fn dehydrate_node_into<S: BlockStore + ?Sized>(
     }
 
     let cfg = node.chunk_config();
+    let cached_leaves = node.cached_leaf_digests_for(alg.algorithm_id());
     for (&field_number, value) in node.fields() {
         if let FieldValue::Repeated(items) = value
             && items.len() > COLLECTION_THRESHOLD
@@ -605,6 +606,19 @@ pub(crate) fn dehydrate_node_into<S: BlockStore + ?Sized>(
                 .list_levels(alg, field_number)?
                 .expect("a hot list above the threshold has list levels");
             dehydrate_list_into(node, items, &levels, alg, batch)?;
+        }
+        let is_chunked_leaf = matches!(
+            value,
+            FieldValue::Bytes(b) if b.len() > cfg.inline_bytes_threshold
+        ) || matches!(
+            value,
+            FieldValue::String(s) if s.len() > cfg.inline_bytes_threshold
+        );
+        if is_chunked_leaf
+            && let Some(&leaf_root) = cached_leaves.as_deref().and_then(|m| m.get(&field_number))
+            && batch.contains(&leaf_root)?
+        {
+            continue;
         }
         dehydrate_value_into(value, cfg, alg, batch)?;
     }
@@ -877,7 +891,7 @@ pub(crate) fn load_node_and_len_with_alg_and_config(
     let decoded = rule_decode_node_block_for_profile(&bytes, opts.max_depth, opts.map_scheme)
         .map_err(decode_error)?;
     Ok((
-        node_from_decoded_with_store(decoded, hash, chunk_config, alg, store, opts)?,
+        node_from_decoded(decoded, hash, chunk_config, alg, opts)?,
         len,
     ))
 }
@@ -1291,12 +1305,11 @@ pub fn decode_node_block_with_config(
     )
 }
 
-fn node_from_decoded_with_store(
+fn node_from_decoded(
     decoded: DecodedNode,
     verified_hash: TreeHash,
     chunk_config: ChunkTreeConfig,
     alg: &dyn HasherAlg,
-    store: &(impl BlockStore + ?Sized),
     opts: &DecodeOptions,
 ) -> Result<ProtoNode, ArcError> {
     let alg_id = verified_hash.algorithm_id();
@@ -1312,12 +1325,10 @@ fn node_from_decoded_with_store(
         let fv = match v {
             DecodedValue::MapCollection { len, digest } => {
                 let target = TreeHash::with_algorithm_id(alg_id, digest);
-                let mm = crate::merkle_collection::MerkleMap::hydrate_from_store(
+                let mm = crate::merkle_collection::MerkleMap::from_cold_root(
                     target,
                     len,
                     alg,
-                    store,
-                    opts,
                     chunk_config,
                 )?;
                 FieldValue::MerkleMap(Arc::new(mm))

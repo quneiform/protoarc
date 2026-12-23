@@ -11,7 +11,7 @@ use crate::codec::{
 };
 use crate::collection::{COLLECTION_ARITY, CollectionShape, LeafKind};
 use crate::error::RuleError;
-use crate::hasher::{Blake3Hasher, HasherSink, RuleHasher, Sha256Hasher};
+use crate::hasher::{Blake3Hasher, HasherSink, Keccak256Hasher, RuleHasher, Sha256Hasher};
 use crate::types::{
     AlgorithmId, FieldKindTag, FieldPath, MapKey, NodeKind, PathStep, RedactionMode, Scalar,
     Subscript, TreeHash, UnknownField,
@@ -643,6 +643,8 @@ pub fn verify_proof(
         verify_proof_with::<Sha256Hasher>(root_bytes, &converted, cfg, mode)
     } else if alg == AlgorithmId::BLAKE3 {
         verify_proof_with::<Blake3Hasher>(root_bytes, &converted, cfg, mode)
+    } else if alg == AlgorithmId::KECCAK256 {
+        verify_proof_with::<Keccak256Hasher>(root_bytes, &converted, cfg, mode)
     } else {
         false
     }
