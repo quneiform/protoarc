@@ -3,80 +3,78 @@
 </p>
 
 <p align="center">
-  <strong>Descriptor-compiled, verifiable, structurally shared Protocol Buffers in Rust: PFD1 field deltas, COW trees, PARC3 v2 Radix-16 commitments, and selective disclosure.</strong>
+  <strong>Descriptor-compiled, verifiable, structurally shared Protocol Buffers in Rust: PFD1 field deltas, COW trees, PARC3 v2 commitments, pluggable storage providers, and open MaskTree algebras.</strong>
 </p>
 
 <p align="center">
-  <a href="crates/protoarc-rule/SPEC.md">PARC3 Grammar &amp; Vectors</a> &middot;
-  <a href="SPEC.md">Architecture Spec</a> &middot;
+  <a href="docs/README.md">Docs Index</a> &middot;
+  <a href="docs/protoarc-06-mask-algebra.md">0.6 Mask Algebra Spec</a> &middot;
+  <a href="docs/protoarc-06-guide.md">0.6 Developer Guide</a> &middot;
   <a href="docs/protoarc-05-guide.md">0.5 Developer Guide</a> &middot;
+  <a href="crates/protoarc-rule/SPEC.md">PARC3 Grammar</a> &middot;
   <a href="CHANGELOG.md">Changelog</a> &middot;
-  <a href="proofs/ProtoArcDisclosure.lean">Lean 4 Proofs</a> &middot;
-  <a href="CONTRIBUTING.md">Contributing</a> &middot;
-  <a href="SECURITY.md">Security</a> &middot;
+  <a href="proofs/ProtoArcDisclosure.lean">Lean 4</a> &middot;
+  <a href="proofs/tla/README.md">TLA+</a> &middot;
   <a href="LICENSE">MIT / Apache-2.0</a>
 </p>
 
 ---
 
-**`protoarc` v0.5.1** is a descriptor-driven Rust *information* compiler (`protoarc-codegen`) and structural-sharing runtime built alongside [`buffa`](https://github.com/anthropics/buffa) (`no_std`-clean core; zero `prost` or prover dependencies in core).
+**`protoarc` `0.6.0-dev`** *(latest stable release: `v0.5.1`)* is a descriptor-driven Rust *information* compiler (`protoarc-codegen`), structural-sharing runtime (`protoarc-tree`), pluggable storage layer (`Redb`, `SQLite`, `Fjall`, `ProtectedSlabProvider`), and algebraic mask engine built alongside [`buffa`](https://github.com/anthropics/buffa) (`#![no_std]`-clean `protoarc-rule`; zero `prost` or prover dependencies in core).
 
-Its design follows a single thesis: **the cost of maintaining, selectively disclosing, and proving computations over structured data is governed by how explicitly the representation exposes unchanged substructure.** Rather than locking every workload into stateless flat buffers or mandatory per-write Merkle trees, `protoarc` decouples four orthogonal principles—*version everything; propagate what changes; share what makes sense and is permitted; prove what matters*:
-
-- **Edit-Aware Field Deltas (`PFD1`):** Generated types implement `apply_recording(edit)` alongside snapshot `diff()`, emitting bounded, transactionally decoded `FieldDeltaV1` (`PFD1`) frames in $O(1)$ per known map-key update (`59 B` on `389 KiB` longitudinal records).
-- **Persistent Structural Sharing (COW) Without Hashing:** Divergent historical cuts and speculative branches share unchanged subtrees in memory via `Hot` (`Arc<ProtoNode>`) pointers or dehydrated 32-byte `Cold(TreeHash)` digests without paying cryptographic hashing on unauthenticated hot paths.
-- **`PARC3 v2` (`Radix16V1`) Commitments & Borrowed `Dehydrator<'store, S>` Sessions:** Maps promote automatically above 16 entries to a canonical 16-way persistent radix trie (`0x12 || varint(len) || root[32]`) with $O(\log_{16} K)$ dirty-path rehashing (`SHA-256`, `BLAKE3`), content-addressed `ChunkTreeConfig` blob deduplication, and session-scoped `Dehydrator` persistence that keeps immutable nodes oblivious to store residency.
-- **Extensible Planar Cuts, Cut-Bound Derived Indexes & Epoch Salting:** Schemas declare policy-agnostic physical planes via `.proto` field annotations (`[(protoarc.sieve) = { use_classes: [...] }]`), failing closed on empty authorization and separating computational projections ($P_c$) from narrower disclosure projections ($P_d \subsetneq P_c$). `CutBoundDerivedIndex` tracks independent per-plane source cuts, `computation_digest` bindings, positive keys, searched intervals, and negative-result intervals (`"PCD1"` cold recovery with BLAKE3 integrity tags), while `EpochSaltKey` rotates external leaf commitments (`"PFS1"` proofs) across releases.
-- **Homomorphic Incremental Disclosure & Formal Spec:** Generated recursive projection applies authorization masks to both states and `PFD1` deltas ($P(S \oplus \Delta) = P(S) \oplus \Delta_P$), pairing with `#![no_std]` Merkle inclusion proofs (`PFV1` wire framing in the benchmark suite) and optional RISC-V zkVM proving (evaluated across Lattice Jolt Akita, Lattice Jolt Whiteout at `~90-bit` est. PQ+ZK, and Open Magnetar `provable-120` standard-hash RV64I PQ). The algebraic disclosure specification and `Radix16V1` path-binding model are checked in Lean 4 ([`proofs/ProtoArcDisclosure.lean`](proofs/ProtoArcDisclosure.lean), `0 sorry`, `0 warnings`).
-
-### Orthogonal Operational Profiles
-
-| Profile | `PFD1` Deltas | COW Sharing | Commitment | Evidence / Proofs | Target Boundary |
-|---|:---:|:---:|---|---|---|
-| **Plain `buffa`** | — | — | Full-buffer SHA-256 | — | Stateless single-read wire parsing |
-| **`Flat PFD1`** | ✓ | — | None | — | Single-head incremental replication |
-| **`Versioned COW`** | ✓ | ✓ | None | — | High-density speculative branching & local history |
-| **`Committed`** | ✓ | ✓ | Lazy / Winner `PARC3 v2` | — | Speculative consensus & periodic checkpoints |
-| **`Witnessable`** | ✓ | ✓ | Eager `PARC3 v2` | Merkle inclusion / absence (`PFV1`) | Multi-audience selective disclosure & cold hydration |
-| **`Provable / Blinded`** | ✓ | ✓ | Eager `PARC3 v2` | Jolt Akita (PQ) / Whiteout (PQ+ZK) | Untrusted / confidential policy compliance |
-
-*(Note: `protoarc` distinguishes producer capabilities—`Committed`, `Witnessable`, `Provable`—from `Verified`, which is reserved strictly for an independent verifier's recorded acceptance of evidence.)*
-
-## Core Capabilities
-
-- **$O(\text{depth})$ Copy-on-Write Forking & Automatic Collection Promotion:** `ProtoArc::fork(&FieldDiff)` applies batched `FieldPath` edits in a single bottom-up pass while sharing untouched subtrees. Repeated lists above `COLLECTION_THRESHOLD` (`16`) promote automatically to 4-ary Merkle list trees; large `bytes`/`string` payloads split into balanced chunk trees; and under `PARC3` v2 (`MapScheme::Radix16V1`), `map<K, V>` fields above `16` entries promote automatically to a compact `u16`-bitmap 16-way persistent radix `MerkleMap` (and canonically demote on deletion) while decoupling SHA-256 nibble routing from active commitment hashes (`SHA-256`, `BLAKE3`).
-- **`Hot` $\leftrightarrow$ `Cold` Digest Invariance & Selective Hydration:** Child sub-messages, chunk trees, and promoted collections enter parent node bodies (`PA3*` / `PH3*`) solely through bare 32-byte digests. `ProtoArc::from_cold` and `select_hydrating` fetch and verify only the blocks along authorized `FieldPath` prefixes, leaving unselected siblings cold on disk or in remote block stores.
-- **Two Explicit Selective-Disclosure Modes:**
-  - `RedactionMode::None` (`PA3M`): physically omits withheld subtrees and computes a projected `Selection` root whose `TreeHash` remains invariant across hidden mutations—eliminating $O(K)$ cache and pub/sub invalidation storms.
-  - `RedactionMode::PlainHash` (`PH3M`): replaces withheld fields, list items, map values, or unhydrated chunks in place with typed `(stub_tag, kind_tag, value_digest)` stubs normalizing to the **exact unredacted canonical `TreeHash`** while concealing inline sibling scalars in `FieldProof` witnesses.
-- **Deferred Speculative Hashing:** Speculative candidate branches share structure immediately and defer cryptographic hashing until a winning candidate is committed, persisted, or proven.
-- **Pluggable Wire Schemes (`buffa` & `.proto` descriptors):** Interoperates at the wire level with `buffa` (`CanonicalScheme`, `ExactScheme`, `CosmosAdr027Scheme`, `DeclaredScheme`, `ImplementationScheme`) and supports one-pass streaming wire hashing (`root_from_wire`).
+Its design follows a single thesis: **the cost of maintaining, storing, selectively disclosing, and proving computations over structured data is governed by how explicitly the representation exposes unchanged substructure.** Rather than locking every workload into stateless flat buffers or mandatory per-write Merkle trees, `protoarc` decouples four orthogonal principles — *version everything; propagate what changes; share what makes sense and is permitted; prove what matters*.
 
 ---
 
-## Performance & Capacity At Scale
+## What's New in 0.6 (`feat/protoarc-06-mask-algebra`, In Progress)
 
-Measured on Apple M4 Max (`rustc --release`, IEC binary units; CPU conditions aggregated over `n=10` independent process replicates, single-entry prover runs over `n=3` quiet replicates; synthetic longitudinal OpenSAFELY-inspired clinical prescription schema and ABCI-inspired speculative state branching):
+ProtoArc 0.5 (`v0.5.1`) shipped pluggable `StorageProvider`s, Hold-based retention and closed-index reclamation, `CasArena` + `EpochScope`, lazy `MerkleMap`, cached-leaf dehydration, 1D ordered & 2D–4D Morton maps, Open Magnetar `provable-120` zkVM support, and the verified Rust `MaskTree<A>` + Möbius `RegionMask` engine.
 
-| Workload | Flat Baseline (`Plain Buffa` / `Flat PFD1`) | `protoarc` v0.4 | Takeaway |
+**ProtoArc 0.6** promotes `MaskTree` into an **open, committed, schema-driven algebraic primitive** (`proto/protoarc/mask_algebra.proto`) that indexes both data state and the history of demand, authority, and exposure:
+
+- **Four Fixed Algebraic Classes, Open Operations:** ProtoArc implements the tree mechanics for `CommutativeMonoid`, `JoinSemilattice`, `Lattice`, and `AbelianGroup` while leaving concrete annotation types and pure combiners completely open:
+  - **Tier 1 (Declarative `.proto` Product Algebras, Native Speed):** Annotate fields of any `edition = "2023"` Protobuf message with `[(protoarc.algebra).builtin = ADD_I64 | MIN_U64 | MAX_U64 | SET_UNION | BITSET_OR | ZSET_BYTES | ...]` (extension `50402`), automatically routing group fields through Möbius `-1` exclusions and semilattice fields through descriptor positive-expansion.
+  - **Tier 2 (Open Digest-Pinned Computations):** Register custom lattices (HyperLogLog, security DAGs, non-linear privacy accountants) via `CustomAlgebraSpec` with schema-driven `(a, b, c)` law verification and canonical deterministic fold order for consensus safety.
+- **First-Class `CommittedMaskTree` & Dense Fast Path (`0.6.0`):** Store any `MaskTree` itself as a content-addressed, structurally shared `ProtoArc` with a deterministic `TreeHash`, plus a dense `u64`/`u128` `FieldSlot` bitmask fast path for shallow messages.
+- **Demand-Driven Hydration & Regional Holds (`0.6.2`):** `HydrationDemand` (`MaskTree<i64>`) computes exact delta fetches (`req \ support(demand)`) and demand-zero evictions (`prev \ next`); regional Holds retain only the reachable block closure under `(Cut, RegionMask)`.
+- **Three-Level Exposure Provenance & Qune Admission Integration (`0.6.2`):** Unifies **Path** (`MaskTree<A>`), **Value** (`TreeHash` novelty pruning), and **Version** (`diff_mask(Cut₁, Cut₂) ∩ input_mask` cross-cut differencing suppression) — plus $O(E)$ Qune admission overlap (`[i..∞)` list-shift ranges) and mask-driven partial Thing unpacking (`write_mask ∪ rule_read_masks`).
+
+See [`docs/protoarc-06-mask-algebra.md`](docs/protoarc-06-mask-algebra.md) and [`docs/protoarc-06-guide.md`](docs/protoarc-06-guide.md) for the full design and recipes.
+
+---
+
+## Core Capabilities (Shipped in `v0.5.1`)
+
+| Profile / Layer | Mechanism | Target Boundary |
+|---|---|---|
+| **Plain `buffa`** | Flat Protobuf encode/decode | One-shot stateless read-and-discard (use `buffa` directly!) |
+| **`Flat PFD1`** | `FieldDeltaV1` (`PFD1`) field patches | Single-head incremental replication (`59 B` deltas on `389 KiB` records) |
+| **`Versioned COW`** | `ProtoArc` `Arc` structural sharing, zero hashing | High-density speculative branching & local history |
+| **`Committed` / `CasArena`** | Lazy / winner `PARC3 v2` (`Radix16V1`) + `EpochScope` | Consensus forks, search rollouts, $O(\text{slabs})$ round teardown |
+| **`Witnessable` + `StorageProvider`** | Eager `PARC3 v2`, `Redb` / `SQLite` / `Fjall` / `ProtectedSlabProvider`, `Hold`s, lazy `MerkleMap`, 1D ordered & 2D–4D Morton proofs | Multi-audience selective disclosure, durable Hosts, verifiable range/spatial queries |
+| **`Provable` (3 PQ zkVMs)** | `#![no_std]` `protoarc-rule` on **Lattice Jolt Akita**, **Lattice Jolt Whiteout** (PQ+ZK hiding), and **Open Magnetar** (`provable-120` standard-hash RV64I) | Verifiable integrity & confidential compliance |
+
+---
+
+## Verified `v0.5.1` Performance & Trade-Offs (macOS & Linux)
+
+Direct release measurements on Apple M4 Max (`Darwin 27.2.0` APFS `F_FULLFSYNC` and `Linux 7.0.14` aarch64 container-local overlay/ext4 `fsync`; zero analytical extrapolations; 100% output parity verified across all arms):
+
+| Workload | Baseline | `protoarc` `v0.5.1` | Takeaway & Trade-Off |
 |---|---|---|---|
-| **Single-key update (`K = 4,096`, `380.3 KiB` record)** | `330.2 µs` · `389,445 B` (`Plain Buffa` encode + SHA-256) | **`3.33 µs` · `59 B`** (`Versioned COW`)<br>**`19.25 µs` · `1,794 B`** (`Witnessable`) | **`6,601×` smaller** incremental wire payload; **`17.2×` faster** authenticated updates. |
-| **`101.4 MiB` synthetic branching (`P = 16`, size-preserving `50.4 KiB` [`51,597 B`] delta/br, zero hashing)** | `12.94 ms`/br · `108.2 MiB`/br (`Flat PFD1`) | **`19.97 µs`/br · `55.3 KiB`/br** (`Versioned COW`; `21.8 MiB` measured across `P = 4,096` scalar-edit branches) | **`648×` faster** branching and **`2,003×` lower per-branch heap** across measured forks (zero analytical extrapolations). |
-| **`101.4 MiB` Merkle-committed branching (`P = 16`, `PARC3 v2`)** | `57.69 ms`/br · `108.2 MiB`/br (`Plain Buffa`) | **`97.83 µs`/br · `125.6 KiB`/br** (`Committed` winner/16)<br>**`160.2 µs`/br · `136.4 KiB`/br** (`Witnessable`; `21.9 MiB` across `P = 1,024` at `259 MiB`) | **`360×`–`590×` faster** than `Plain Buffa`, with direct measured residency up to `259 MiB × P = 1,024` and `10.0 GiB` Cold `MmapProtectedSlab`. |
-| **Branch count scaling to `P = 4,096` (`K = 64`)** | `12.60 µs`/br · `135.10 MiB` inc. heap (`Plain Buffa`) | **`4.15 µs`/br · `10.64 MiB`** (`Versioned COW`)<br>**`44.50 µs`/br · `78.40 MiB`** (`Witnessable`) | **`12.7×` lower retained heap** (`Versioned COW`) at `4,096` concurrent branches. |
-| **Retaining `C = 256` historical cuts (`K = 256`)** | `25.21 µs`/cut · `33.69 MiB` inc. heap (`Flat PFD1`) | **`0.87 µs`/cut · `0.16 MiB` inc. heap** (`Versioned COW`) | **`29.0×` faster** cut retention and **`210×` less incremental heap** at identical `59 B` deltas. |
-| **32-audience selective disclosure (`K = 256`, 32 distinct masks)** | `67.69 µs` · `8,201 B`/audience (`Plain Buffa`) | **`6.83 µs` · `26 B`** (`Flat PFD1`)<br>**`34.55 µs` · `206 B`** (`Witnessable` incl. `180 B` `PFV1` proof) | **`315×` smaller** unauthenticated deltas; **`39.8×` smaller** verifiable disclosures. |
-| **Simulated 3-tier TRE shard (`16,384` patients, equalized `192 B` L1)** | `8.45 µs` · `1,307 B/op` wr · `5.51 MiB` L3 rd (`Plain Buffa`)<br>`6.93 µs` · `1,563 B/op` wr · `2.80 MiB` L3 rd (`Flat PFD1`) | **`51.72 µs` · `127 B/op` wr · `1.15 MiB` L3 rd** (`Committed`)<br>**`56.43 µs` · `424 B/op` wr · `1.15 MiB` L3 rd** (`Witnessable`) | **`4.80×` lower L3 cold reads** (`2.44×` vs. projected flat) and **`10.29×` lower L3 write bytes/op** vs. `Plain Buffa`. |
-| **Single-entry zkVM disclosure (`K = 4,096`, Lattice Jolt Whiteout PQ+ZK, `~90-bit` est. PQ)** | `3,704 ms` prove · `10.23M` cycles · `200.5 KiB` witness (flat wire scan) | **`523.7 ms` prove · `206,195` cycles · `1,438 B` witness** (`Radix16V1`; `607.9 ms` salted; `768.1 ms` full-record `K=16`) | **`49.6×` fewer cycles**, **`139.5×` smaller witness**, and **`7.07×` faster proving** (`4.27×` warm E2E). |
-| **`10,000`-hypothesis speculative analysis (`16,384` records, Cut-bound derived index)** | `14.71 µs`/hyp · `782.7 MiB` live heap (`Plain Buffa` flat vector copy) | **`4.65 µs`/hyp · `161.4 MiB` live heap** (`Versioned COW` derived index; `16.5 KiB`/hyp) | **`4.85×` denser** and **`3.17×` faster** than flat index copies (`>4,000×` faster than full record rescans). |
-
-*(Note: Full evaluation details appear in the companion `ProtoArc` working preprint, currently circulating privately for peer review prior to public archiving. When you only need one-shot stateless decode-and-discard with no history, branching, or redaction, use plain **`buffa`** directly.)*
+| **4,096 live branches (`nested-scalar-edit`, `50.4 KiB` records, mac / Lin)** | `Flat Clone`: `368 / 1,444 µs` · `12,925 KiB/br`<br>`Bare HAMT (rpds)`: `2.4 / 4.6 µs` · `51.2 KiB/br` | **`PA 0.5 COW`**: **`0.7 / 0.8 µs`** · **`2.48 / 2.45 KiB/br`**<br>**`CasArena+Epoch`**: `9.1 / 13.7 µs` · **`1.12 KiB/br`** | **`20.6×–45.7×` less heap** than `Bare HAMT (rpds)` via sub-record sharing. *(On full-random replacement, matches `rpds` at `52–53 KiB/br`.)* |
+| **Fixed-RAM `1.3 GiB` ABCI parallel forks (`2 GiB` RAM cap, 80% overlap)** | `buffa-flat`: `301` cap (`5,919 KiB/br`)<br>`Opaque IAVL+`: `2,152` cap (`816 KiB/br`)<br>`Opaque QMDB`: `4,336` cap (`376 KiB/br`) | **`qune-dd-parc3-v2-sealed`**: **`16,384+` live forks** at `1,808 MiB` RSS (**`36.1 KiB/br`** heap, `767 µs` p50) | **`54×`** `buffa-flat`, **`7.6×`** `IAVL+`, **`≥3.8×`** `QMDB` via sublinear CAS sharing. *(QMDB uses less total RAM below `~1,800` forks due to lower base RSS.)* |
+| **Write-amp & CPU crossover (`64 KiB` record, 8 B edit, mac / Lin)** | `Opaque Merkle KV`: `66,793 B` · `36.9 / 44.8 µs` | **`PA 0.5`**: **`1,442 B`** · **`9.1 / 10.0 µs`** | **`46.3×` fewer bytes** and **`4.05×–4.49×` faster CPU** at `64 KiB`. *(Bytes cross over at `~512 B`, CPU crosses over at `~12 KiB`; below `4 KiB`, opaque KV is faster on CPU.)* |
+| **Backend-grouped storage (`16,384 × 4 KiB`, mac / Lin)** | `Redb` / `SQLite` / `Fjall` Raw DB | **`PA 0.5 Provable (PA3B + OrderedReader)`**: `160 / 909 / 265 ns` pt rd; `10–22 µs` 1D range; `43–74 µs` 2D Morton; `1.0–1.6 ms` Linux sync wr (`75–98 µs` batch-20) | Near-raw-DB reads & `Batch20` with canonical Merkle proofs. *(`MmapProtectedSlab` cold reads are `5.4–12.8 µs` without a native B-tree.)* |
+| **16,384-patient cohort SDC (`16` branches, mac / Lin)** | `Plain Buffa`: `68.8 / 78.5 ms`<br>`Flat 4-Plane Split`: `13.75 / 48.30 ms` (`656 MiB` heap) | **`Witnessable`**: **`0.52 / 0.67 ms`** (`6.0 MiB` heap)<br>**`CutBoundDerivedIndex`**: **`0.10 / 0.14 ms`** (`2.4 MiB` heap) | **`26×–73×`** (`Witnessable`) and **`137×–355×`** (`CutBoundDerivedIndex`) faster than manual `Flat 4-Plane Split`. |
+| **Single-entry PQ zkVM (`K = 4,096`, `200.5 KiB` flat → `1.4 KiB` `Radix16V1`)** | Jolt Akita: `3,457 ms`<br>Jolt Whiteout (ZK): `3,704 ms`<br>Open Magnetar (`provable-120`): `45,230 ms` (`25.7 GiB` RSS) | **Jolt Akita**: **`374 ms`** (`9.24×`)<br>**Jolt Whiteout (ZK)**: **`524 ms`** (`7.07×`)<br>**Open Magnetar**: **`766 ms`** (**`59.1×`**, `1.00 GiB` RSS) | Precompile-free RV64I (`Open Magnetar`) amplifies structural gains from `7×` to **`59×` prove / `25.6×` RSS**. *(Magnetar v1 is non-hiding; use Whiteout for confidential witnesses.)* |
+| **Federated cohort PQ zkVM (`K = 256` → Prio shares)** | Flat `2A`: `2,557 ms` (Whiteout) / `43,559 ms` (Magnetar)<br>`Flat 4-Plane`: `632 ms` (Whiteout) / `1,984 ms` (Magnetar) | **Whiteout**: `461 ms` inel / `552 ms` pos / `2,859 ms` excl<br>**Magnetar**: **`380 ms`** inel (`115×` / `5.2×`) / **`688 ms`** pos (`63×` / `2.9×`; `SHA-384`: `1,212 ms`) / **`18.6 s`** excl (`2.34×` vs flat) | Beats manual `Flat 4-Plane Split` on $O(1)$ and $O(\log_{16} K)$ strata on both provers; under uniform worst-case padding without a derived index, $\Omega(K)$ exclusion (`2B-excl`) is slower than `Flat 4-Plane Split`. |
 
 ---
 
 ## Quick Start
 
-### 1. Forking, Cold Dehydration, Selective Hydration, and Merkle Proofs
+### 1. Forking, Cold Dehydration, Selective Hydration & Merkle Proofs
 
 ```rust
 use std::collections::BTreeMap;
@@ -86,7 +84,6 @@ use protoarc::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Build a 2-child structured message tree (field 1 = order id, field 2 = shipping, field 3 = billing).
     let mut shipping = BTreeMap::new();
     shipping.insert(1, FieldValue::string("123 Main St"));
     shipping.insert(2, FieldValue::Scalar(Scalar::Uint32(94107)));
@@ -101,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let v1 = ProtoArc::new(RedactionMode::None, root_fields, vec![]);
 
-    // O(depth) copy-on-write fork: mutates shipping.zip (path [2, 2]) while sharing `billing` by Arc.
+    // O(depth) copy-on-write fork: mutates shipping.zip ([2, 2]) while sharing `billing` by Arc.
     let zip_path = FieldPath::fields(&[2, 2]);
     let diff = FieldDiff::new(vec![FieldEdit {
         path: zip_path.clone(),
@@ -114,28 +111,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proof = v2.prove(&zip_path)?;
     assert!(verify_proof(v2.tree_hash(), &proof, RedactionMode::None));
 
-    // Dehydrate v2 into a content-addressed BlockStore, then hydrate ONLY path [2, 2] from cold storage.
+    // Dehydrate v2 into a content-addressed store, then hydrate ONLY path [2, 2] from cold storage.
     let store = MemStore::new();
     let committed_root = v2.dehydrate(&store)?;
     let cold = ProtoArc::from_cold(committed_root, &store, RedactionMode::None)?;
     let partial = cold.hydrate_path(&zip_path, &store)?;
-
-    // Hot <-> Cold digest invariance: `billing` (field 3) is still Cold, yet root TreeHash is identical.
     assert_eq!(partial.tree_hash(), committed_root);
     Ok(())
 }
 ```
 
-### 2. Selective Disclosure (`select`, `drop`, and `apply`)
+### 2. Canonical `RegionMask` & `MaskTree<A>` Algebra
 
-`ProtoArc::select(paths)`, `drop(paths)`, and `apply(&Mask { select, drop })` project an arc to an arc in the same `RedactionMode`, compose cleanly, and accept wildcards (`[*]`) and index ranges. `apply` executes in one pass: `select` retains reachable paths (an empty `select` retains the whole message), and `drop` removes paths inside that selection. List indices refer to original positions; under `NONE`, chain operations on the returned `Selection`, which tracks shortened list lengths and positional placeholders. Because `ProtoNode` is schema-free, projection verbs accept a `FieldKindTable` (`protoarc_wire::field_kinds` builds one from a `buffa` descriptor). Any selected `Cold` subtree is hydrated on demand via `*_hydrating` against a `BlockStore`.
+```rust
+use protoarc_tree::{FieldPath, MaskTree, RegionMask, ZSet};
 
-| Mode | Withheld value becomes | Resulting root | Lists | Empty selection (`Selection::nothing_set()`) |
-|---|---|---|---|---|
-| `NONE` (`PA3M`) | Physically omitted | Projected `Selection` root (invariant across hidden edits) | Original indices with default placeholders before last kept item | Empty message |
-| `PLAIN_HASH` (`PH3M`) | Typed digest stub (`0x11 \|\| kind \|\| value_digest`); wholly hidden list chunks use `PH3H` | **Unchanged canonical root** | Original length preserved; stubs at hidden indices | Every field replaced by a stub |
+let patient = RegionMask::from_path(&FieldPath::fields(&[1]));
+let address = RegionMask::from_path(&FieldPath::fields(&[1, 4]));
 
-> **Security & Unknown-Field Notes:** Under `PLAIN_HASH`, preserved unknown wire fields remain verbatim in the trailing unknown-field section rather than converting to stubs, so masks that would hide a kept node's unknown fields are refused. Materializing a `PLAIN_HASH` tree back to standard protobuf wire bytes (`protoarc-wire`) omits stubs and re-indexes lists from `0`. Where withheld fields have low-entropy scalar domains, verify projections via authority-signed `NONE` projection statements or high-entropy/salted preimages to prevent offline dictionary guessing against raw value digests.
+// Canonical Mobius difference: `patient \ patient.address`
+let disclosable = patient.difference(&address);
+assert!(disclosable.contains(&FieldPath::fields(&[1, 2])));
+assert!(!disclosable.contains(&FieldPath::fields(&[1, 4])));
+
+// Abelian-group weighted MaskTree restricted to a RegionMask
+let mut demand: MaskTree<ZSet<u64>> = MaskTree::new();
+demand.insert(&FieldPath::fields(&[1]), ZSet::singleton(42, 1));
+let restricted = demand.intersect(&disclosable);
+assert_eq!(restricted.effective_at(&FieldPath::fields(&[1, 2])).weight(&42), 1);
+assert_eq!(restricted.effective_at(&FieldPath::fields(&[1, 4])).weight(&42), 0);
+```
+
+### 3. Selective Disclosure (`select`, `drop`, and `apply`)
+
+`ProtoArc::select(paths)`, `drop(paths)`, and `apply(&Mask { select, drop })` project an arc in one pass across wildcards (`[*]`) and index ranges (`[lo..hi)`), hydrating `Cold` subtrees on demand via `*_hydrating`:
+
+| Mode | Withheld value becomes | Resulting root | Lists |
+|---|---|---|---|
+| `NONE` (`PA3M`) | Physically omitted | Projected `Selection` root (invariant across hidden edits) | Original indices with placeholders before last kept item |
+| `PLAIN_HASH` (`PH3M`) | Typed digest stub (`0x11 \|\| kind \|\| value_digest`) | **Unchanged canonical root** | Original length preserved; stubs at hidden indices |
+| `SALTED_HASH` (`PHS3`) | Per-leaf salted stub (`EpochSaltKey`) | Root-preserving & hiding against low-entropy guessing | Original length preserved; salted stubs |
 
 ---
 
@@ -145,61 +160,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Crate / Path | Role |
 |---|---|
-| **`protoarc`** (root) | Lightweight facade re-exporting `protoarc-rule`, `protoarc-tree`, and `protoarc-wire`. |
-| **`crates/protoarc-rule`** | `#![no_std]` (`alloc` optional; `sha2` + `blake3` only). `NodeView<D>`, format v3 `PA3*`/`PH3*` codecs, `PARC3` v1/v2 `ProtoArcProfile` & `TreeDesc`, exact-bit floats, `ChunkTreeConfig`, `#![no_std]` proof/absence/update-witness verifiers, and normative [`SPEC.md`](crates/protoarc-rule/SPEC.md) + test vectors. |
-| **`crates/protoarc-tree`** | Zero-`buffa` immutable COW `ProtoNode` / `ProtoArc`, `FieldDeltaV1` (`PFD1`), `BlockStore` / `MemStore` / `ShardedBlockStore` / `CachedBlockStore`, borrowed `Dehydrator<'store, S>`, 4-ary `MerkleCollection`, compact `u16`-bitmap 16-way `MerkleMap`, `PARC3` v2 `MapScheme::Radix16V1`, `WatchSet`, `ProtoArcObserver`, and optional `mmap` `SlabBuilder` / `SlabPin`. |
-| **`crates/protoarc-wire`** | `buffa 0.9.2` wire interop: `CompiledSchema`, descriptor-guided `from_wire` / `to_wire_compiled`, single-pass streaming `root_from_wire`, pluggable `EncodingScheme`s (`CanonicalScheme`, `ExactScheme`, `CosmosAdr027Scheme`, `DeclaredScheme`, `ImplementationScheme`), `BuffaTree`, `CanonicalFieldPath`, and `google.protobuf.Any`. |
-| **`crates/protoarc-codegen`** | Descriptor-driven v0.4 compiler emitting typed edits, `PFD1` `apply_recording` / `apply_delta`, recursive state & delta projection, persistent COW wrappers, and `PARC3 v2` Merkle wrappers alongside `buffa` types (plus differential conformance suite in `conformance/`). |
+| **`protoarc`** (root) | Facade re-exporting `protoarc-rule`, `protoarc-tree`, and `protoarc-wire`. |
+| **`crates/protoarc-rule`** | `#![no_std]` (`alloc` optional; `sha2`, `sha3`, `blake3`). `NodeView<D>`, `PA3*`/`PH3*` codecs, `PARC3` v1/v2, `AlgorithmId::{SHA256, BLAKE3, KECCAK256}`, `#![no_std]` Merkle/range/Morton verifiers, normative [`SPEC.md`](crates/protoarc-rule/SPEC.md). |
+| **`crates/protoarc-tree`** | Zero-`buffa` COW `ProtoArc`, `FieldDeltaV1`, lazy `MerkleMap` (`Radix16V1`), `StorageProvider` + `MemProvider` + `ProtectedSlabProvider` (`MmapProtectedSlab` v2 WAL/PASG/compaction), `CasArena` / `EpochScope`, `OrderedProtoMap` + 2D–4D Morton maps + transitive views, `MaskTree<A>` / `RegionMask` / `WatchSet`, and `transfer`. |
+| **`crates/protoarc-store-redb`** | `#![forbid(unsafe_code)]` single-file ACID B-tree `StorageProvider` + native `OrderedReader` / `OrderedWriter` + `BulkIngestWriter`. |
+| **`crates/protoarc-store-sqlite`** | `#![forbid(unsafe_code)]` bundled SQLite WAL `StorageProvider` + MVCC snapshots + native `OrderedReader` / `OrderedWriter`. |
+| **`crates/protoarc-store-fjall`** | `#![forbid(unsafe_code)]` pure-Rust LSM `StorageProvider` + MVCC snapshots + native `OrderedReader` / `OrderedWriter`. |
+| **`crates/protoarc-wire`** | `buffa 0.9.2` wire interop (`CompiledSchema`, `EncodingScheme`s, `root_from_wire`, `protoarc.FieldPath` / `Mask`). |
+| **`crates/protoarc-codegen`** | Descriptor-driven v0.5 compiler emitting `PFD1`, persistent COW, and direct `Radix16V1` Merkle wrappers over `buffa`. |
 | **`crates/protoarc-sim`** | Deterministic simulation canaries and randomized differential state-machine checks. |
-| **`proofs/ProtoArcDisclosure.lean`** | Lean 4.37.1 machine-checked algebraic disclosure specification and `Radix16V1` path-binding model (`0 sorry`, `0 warnings`). |
-| **`bench/protoarc-paper-bench`** | Standalone zero-external-harness benchmark suite covering all 15 paper CPU cases (including the equalized-L1 simulated 3-tier TRE shard) and orthogonal configuration checks. |
+| **`proto/protoarc/`** | Owned `edition = "2023"` schemas: `path.proto` (`FieldSieveOptions = 50401`) and `0.6` draft `mask_algebra.proto` (`FieldAlgebraOptions = 50402`, `CommittedMaskTree`). |
+| **`proofs/`** | Lean 4 disclosure proof ([`ProtoArcDisclosure.lean`](proofs/ProtoArcDisclosure.lean)) and 4 TLC-verified TLA+ safety models ([`proofs/tla/`](proofs/tla/README.md)). |
+| **`bench/`** | Unified 0.5 benchmark & conformance suite (`protoarc-05-suite`) and standalone paper suite (`protoarc-paper-bench`). |
 
 ---
 
-## Running Benchmarks & Proofs
-
-### 1. Standalone v0.4 Paper Benchmark Suite (`bench/protoarc-paper-bench`)
+## Running Tests, Benchmarks & Proofs
 
 ```bash
-# Fast 2-case smoke check
-cargo run --release --manifest-path bench/protoarc-paper-bench/Cargo.toml
+# Full workspace checks & tests (all features, MSRV 1.90)
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 
-# Full 75 CPU conditions (15 cases x 5 profiles x n=10 isolated processes)
+# Unified 0.5 benchmark & compatibility suite (compat + 5-engine storage + 4,096 branches + crossover)
+cargo run --release --manifest-path bench/protoarc-05-suite/Cargo.toml -- \
+  --config bench/protoarc-05-suite/configs/canon_medium.toml --track all
+
+# Paper reviewer ablation suite (16k cohort vs Flat 4-Plane, T=1..16 Arc contention, 100 MiB x 4,096)
 cargo run --release --manifest-path bench/protoarc-paper-bench/Cargo.toml -- \
-  --cases bench/protoarc-paper-bench/cases/all_15_cases.json \
-  --profile all --reps 10 --jsonl cpu_all75_p10.jsonl
+  --cases bench/protoarc-paper-bench/cases/r6_review_cases.json
 
-# Simulated 3-tier TRE shard cache hierarchy (n=10 isolated processes)
-cargo run --release --manifest-path bench/protoarc-paper-bench/Cargo.toml -- \
-  --cases bench/protoarc-paper-bench/cases/cache_3tier_case.json \
-  --profile all --reps 10 --jsonl tre_3tier_p10.jsonl
-
-# Expanded r5 diversity, competitive KV baselines, 1..16 thread scaling, planar cuts & Prio SNIP suite
-cargo run --release --manifest-path bench/protoarc-paper-bench/Cargo.toml -- \
-  --cases bench/protoarc-paper-bench/cases/r5_new_cases.json \
-  --reps 10 --jsonl r5_new_p10.jsonl
-```
-
-### 2. Compiled v0.4 Incremental & Power-Scale Examples (`protoarc-codegen-conformance`)
-
-```bash
-cargo run --release -p protoarc-codegen-conformance --example bench_e4_opensafely
-cargo run --release -p protoarc-codegen-conformance --example bench_e5_power_scale
-```
-
-### 3. Lean 4 Formal Specification Check
-
-```bash
+# Lean 4 formal disclosure check
 lean proofs/ProtoArcDisclosure.lean
 ```
-
----
-
-## Documentation & Specifications
-
-- **[`crates/protoarc-rule/SPEC.md`](crates/protoarc-rule/SPEC.md)** — Normative byte-level `protoarc:v3` block/commitment grammar (`PA3*`, `PH3*`, `PARC3` v1/v2, `PATD` v2/v3) and deterministic test vectors.
-- **[`SPEC.md`](SPEC.md)** — Workspace architecture, `PFD1`/`PARC3 v2` format summary, encoding schemes, and open items.
-- **[`bench/protoarc-paper-bench/README.md`](bench/protoarc-paper-bench/README.md)** — Standalone paper benchmark suite guide.
 
 ## License
 

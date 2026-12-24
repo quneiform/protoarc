@@ -21,6 +21,23 @@ pub struct SuiteConfig {
     pub branching: BranchingConfig,
     #[serde(default)]
     pub crossover: CrossoverConfig,
+    #[serde(default)]
+    pub algebra: AlgebraConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AlgebraConfig {
+    pub fast_path_iters: usize,
+    pub overlap_edit_counts: Vec<usize>,
+}
+
+impl Default for AlgebraConfig {
+    fn default() -> Self {
+        Self {
+            fast_path_iters: 50_000,
+            overlap_edit_counts: vec![8, 32, 128, 512, 2048],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -75,6 +75,8 @@ const PASG_MAGIC: &[u8; 4] = b"PASG";
 const PASG_VERSION: u32 = 1;
 const WAL_MAGIC: &[u8; 4] = b"PAWL";
 const WAL_VERSION: u32 = 1;
+/// Reserved `alg_id` byte in `active.wal` framing incremental provider metadata commits.
+const WAL_META_TAG: u8 = 0xFE;
 const GLOBAL_IDX_FILE: &str = "global.idx";
 const GLOBAL_IDX_TMP_FILE: &str = "global.idx.tmp";
 const ACTIVE_WAL_FILE: &str = "active.wal";
@@ -202,6 +204,8 @@ struct Located {
     slab: Arc<SlabPin>,
     slab_id: u64,
     leaf: LeafRef,
+    /// Commit generation at which this chunk became visible (0 for chunks loaded from disk).
+    born_seq: u64,
 }
 
 struct SlabMeta {
@@ -220,8 +224,8 @@ struct Active {
     entries: Vec<(TreeHash, usize, usize)>,
     /// Number of leading entries in `entries` already synced to `active.wal`.
     wal_synced_count: usize,
-    /// `hash -> (offset, len)` of the chunks written so far.
-    pending: HashMap<TreeHash, (usize, usize)>,
+    /// `hash -> (offset, len, born_seq)` of the chunks written so far.
+    pending: HashMap<TreeHash, (usize, usize, u64)>,
 }
 
 impl Active {
@@ -229,11 +233,11 @@ impl Active {
         self.cursor.next_multiple_of(ALIGNMENT) + len <= self.map.len()
     }
 
-    fn write(&mut self, hash: TreeHash, bytes: &[u8]) {
+    fn write(&mut self, hash: TreeHash, bytes: &[u8], born_seq: u64) {
         let offset = self.cursor.next_multiple_of(ALIGNMENT);
         self.map[offset..offset + bytes.len()].copy_from_slice(bytes);
         self.cursor = offset + bytes.len();
-        self.pending.insert(hash, (offset, bytes.len()));
+        self.pending.insert(hash, (offset, bytes.len(), born_seq));
         self.entries.push((hash, offset, bytes.len()));
     }
 }
@@ -248,6 +252,13 @@ struct Writer {
     next_id: u64,
     active: Option<Active>,
     failed: Option<SealFailure>,
+    /// Cached append handle for `active.wal` so synced commits avoid per-commit open/stat.
+    wal_file: Option<File>,
+    /// Whether `active.wal` holds uncheckpointed provider metadata frames (forbids auto-unlinking
+    /// `active.wal` during `seal_small` until the provider checkpoints `manifests.bin`).
+    wal_has_meta: bool,
+    /// Provider metadata frames recovered from `active.wal` during `open_with`.
+    replayed_meta_frames: Vec<Vec<u8>>,
 }
 
 impl Writer {
@@ -373,6 +384,9 @@ impl MmapProtectedSlab {
                 next_id,
                 active: None,
                 failed: None,
+                wal_file: None,
+                wal_has_meta: false,
+                replayed_meta_frames: Vec::new(),
             }),
             _lock: lock,
         };
@@ -418,6 +432,17 @@ impl MmapProtectedSlab {
     /// Commit `bytes` under `hash`. A chunk of at least one page is sealed before this returns;
     /// a smaller one is sealed with its slab.
     pub fn commit(&self, hash: TreeHash, bytes: &[u8]) -> Result<(), ProtectedSlabError> {
+        self.commit_at_seq(hash, bytes, 0)
+    }
+
+    /// Commit `bytes` under `hash`, tagging a newly stored entry with `born_seq` for MVCC snapshot
+    /// visibility without duplicating the full key set in the provider.
+    pub(crate) fn commit_at_seq(
+        &self,
+        hash: TreeHash,
+        bytes: &[u8],
+        born_seq: u64,
+    ) -> Result<(), ProtectedSlabError> {
         if self.index_read()?.contains_key(&hash) {
             return Ok(());
         }
@@ -436,8 +461,8 @@ impl MmapProtectedSlab {
         if bytes.len() >= self.page_size {
             let id = take_id(&mut w);
             let mut slab = self.new_slab(id, bytes.len().next_multiple_of(self.page_size))?;
-            slab.write(hash, bytes);
-            return self.seal(slab);
+            slab.write(hash, bytes, born_seq);
+            return self.seal_inner(slab, false, false);
         }
         if !w.active.as_ref().is_some_and(|a| a.fits(bytes.len())) {
             if let Some(full) = w.active.take() {
@@ -449,8 +474,80 @@ impl MmapProtectedSlab {
         w.active
             .as_mut()
             .expect("active slab was just ensured")
-            .write(hash, bytes);
+            .write(hash, bytes, born_seq);
         Ok(())
+    }
+
+    /// Returns whether `hash` exists in this store with `born_seq <= max_seq`.
+    pub(crate) fn contains_at_seq(
+        &self,
+        hash: &TreeHash,
+        max_seq: u64,
+    ) -> Result<bool, ProtectedSlabError> {
+        if let Some(loc) = self.index_read()?.get(hash) {
+            return Ok(loc.born_seq <= max_seq);
+        }
+        let w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        if let Some(loc) = self.index_read()?.get(hash) {
+            return Ok(loc.born_seq <= max_seq);
+        }
+        w.refuse_lost(hash)?;
+        Ok(w.active
+            .as_ref()
+            .and_then(|a| a.pending.get(hash))
+            .is_some_and(|&(_, _, born_seq)| born_seq <= max_seq))
+    }
+
+    /// Update `born_seq` for a previously reclaimed hash that is being re-inserted.
+    pub(crate) fn mark_reclaimed_reborn(
+        &self,
+        hash: TreeHash,
+        born_seq: u64,
+    ) -> Result<(), ProtectedSlabError> {
+        {
+            let mut idx = self
+                .index
+                .write()
+                .map_err(|_| ProtectedSlabError::Poisoned)?;
+            if let Some(loc) = idx.get_mut(&hash) {
+                loc.born_seq = born_seq;
+                return Ok(());
+            }
+        }
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        if let Some(active) = w.active.as_mut()
+            && let Some(entry) = active.pending.get_mut(&hash)
+        {
+            entry.2 = born_seq;
+        }
+        Ok(())
+    }
+
+    /// Return and drain provider metadata WAL frames recovered on open.
+    pub(crate) fn take_replayed_meta_frames(&self) -> Result<Vec<Vec<u8>>, ProtectedSlabError> {
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        Ok(std::mem::take(&mut w.replayed_meta_frames))
+    }
+
+    /// Remove `active.wal` and drop the cached WAL file handle strictly AFTER the provider has
+    /// durably checkpointed `manifests.bin` and flushed the active slab.
+    pub(crate) fn clear_wal_after_checkpoint(&self) -> Result<(), ProtectedSlabError> {
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        w.wal_file = None;
+        w.wal_has_meta = false;
+        remove_wal_if_exists(&self.dir)
     }
 
     /// Seal the active slab, making every committed chunk readable and durable.
@@ -466,6 +563,27 @@ impl MmapProtectedSlab {
         }
     }
 
+    fn ensure_wal_file<'a>(&self, w: &'a mut Writer) -> Result<&'a mut File, ProtectedSlabError> {
+        if w.wal_file.is_none() {
+            let wal_path = self.dir.join(ACTIVE_WAL_FILE);
+            let need_header =
+                !wal_path.exists() || fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) == 0;
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&wal_path)
+                .map_err(io_at(&wal_path))?;
+            if need_header {
+                let mut hdr = [0u8; 8];
+                hdr[..4].copy_from_slice(WAL_MAGIC);
+                hdr[4..8].copy_from_slice(&WAL_VERSION.to_le_bytes());
+                file.write_all(&hdr).map_err(io_at(&wal_path))?;
+            }
+            w.wal_file = Some(file);
+        }
+        Ok(w.wal_file.as_mut().expect("wal_file just opened"))
+    }
+
     /// Persist all uncommitted small chunks in the active slab to `active.wal` and `sync_all`
     /// WITHOUT sealing a full slab. Returns the number of newly WAL-synced chunks.
     pub fn sync_active(&self) -> Result<usize, ProtectedSlabError> {
@@ -474,37 +592,67 @@ impl MmapProtectedSlab {
             .lock()
             .map_err(|_| ProtectedSlabError::Poisoned)?;
         w.refuse_writes()?;
-        let Some(active) = w.active.as_mut() else {
-            return Ok(0);
-        };
-        if active.wal_synced_count >= active.entries.len() {
+        let has_unsynced = w
+            .active
+            .as_ref()
+            .is_some_and(|a| a.wal_synced_count < a.entries.len());
+        if !has_unsynced {
             return Ok(0);
         }
+
+        let mut buf = Vec::new();
+        let synced;
+        {
+            let active = w.active.as_ref().expect("active checked above");
+            synced = active.entries.len() - active.wal_synced_count;
+            for &(hash, offset, len) in &active.entries[active.wal_synced_count..] {
+                let payload = &active.map[offset..offset + len];
+                encode_wal_record_into(&mut buf, hash, payload);
+            }
+        }
+        let wal_path = self.dir.join(ACTIVE_WAL_FILE);
+        let file = self.ensure_wal_file(&mut w)?;
+        file.write_all(&buf).map_err(io_at(&wal_path))?;
+        file.sync_all().map_err(io_at(&wal_path))?;
+        if let Some(active) = w.active.as_mut() {
+            active.wal_synced_count = active.entries.len();
+        }
+        Ok(synced)
+    }
+
+    /// Persist all uncommitted active-slab chunks AND one incremental provider metadata commit
+    /// frame into `active.wal` in a single `write_all` + `sync_all` barrier.
+    pub(crate) fn sync_active_with_meta(
+        &self,
+        meta_payload: &[u8],
+    ) -> Result<usize, ProtectedSlabError> {
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        w.refuse_writes()?;
+
+        let mut buf = Vec::with_capacity(meta_payload.len() + 64);
+        let synced = if let Some(active) = w.active.as_ref() {
+            let count = active.entries.len().saturating_sub(active.wal_synced_count);
+            for &(hash, offset, len) in &active.entries[active.wal_synced_count..] {
+                let payload = &active.map[offset..offset + len];
+                encode_wal_record_into(&mut buf, hash, payload);
+            }
+            count
+        } else {
+            0
+        };
+        encode_wal_meta_record_into(&mut buf, meta_payload);
 
         let wal_path = self.dir.join(ACTIVE_WAL_FILE);
-        let need_header =
-            !wal_path.exists() || fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) == 0;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&wal_path)
-            .map_err(io_at(&wal_path))?;
-        if need_header {
-            let mut hdr = [0u8; 8];
-            hdr[..4].copy_from_slice(WAL_MAGIC);
-            hdr[4..8].copy_from_slice(&WAL_VERSION.to_le_bytes());
-            file.write_all(&hdr).map_err(io_at(&wal_path))?;
-        }
-
-        let mut synced = 0usize;
-        for &(hash, offset, len) in &active.entries[active.wal_synced_count..] {
-            let payload = &active.map[offset..offset + len];
-            let rec = encode_wal_record(hash, payload);
-            file.write_all(&rec).map_err(io_at(&wal_path))?;
-            synced += 1;
-        }
+        let file = self.ensure_wal_file(&mut w)?;
+        file.write_all(&buf).map_err(io_at(&wal_path))?;
         file.sync_all().map_err(io_at(&wal_path))?;
-        active.wal_synced_count = active.entries.len();
+        w.wal_has_meta = true;
+        if let Some(active) = w.active.as_mut() {
+            active.wal_synced_count = active.entries.len();
+        }
         Ok(synced)
     }
 
@@ -539,25 +687,30 @@ impl MmapProtectedSlab {
             let mut live_active = Vec::new();
             for &(h, offset, len) in &active.entries {
                 if live_set.contains(&h) {
-                    live_active.push((h, active.map[offset..offset + len].to_vec()));
+                    let born_seq = active.pending.get(&h).map(|&(_, _, seq)| seq).unwrap_or(0);
+                    live_active.push((h, active.map[offset..offset + len].to_vec(), born_seq));
                 }
             }
             drop(active);
-            remove_wal_if_exists(&self.dir)?;
+            let clear_wal = !w.wal_has_meta;
+            if clear_wal {
+                w.wal_file = None;
+                remove_wal_if_exists(&self.dir)?;
+            }
             if !live_active.is_empty() {
                 let id = take_id(&mut w);
                 let total_bytes: usize = live_active
                     .iter()
-                    .map(|(_, b)| b.len().next_multiple_of(ALIGNMENT))
+                    .map(|(_, b, _)| b.len().next_multiple_of(ALIGNMENT))
                     .sum();
                 let cap = total_bytes
                     .max(self.small_capacity)
                     .next_multiple_of(self.page_size);
                 let mut slab = self.new_slab(id, cap)?;
-                for (h, bytes) in live_active {
-                    slab.write(h, &bytes);
+                for (h, bytes, born_seq) in live_active {
+                    slab.write(h, &bytes, born_seq);
                 }
-                self.seal(slab)?;
+                self.seal_inner(slab, false, clear_wal)?;
             }
         }
 
@@ -601,7 +754,7 @@ impl MmapProtectedSlab {
 
         for (victim_id, live_hashes, dead_hashes) in victims {
             // 1. Copy live chunks into a fresh monotonic target slab and seal+sync FIRST!
-            let mut copied: Vec<(TreeHash, Vec<u8>)> = Vec::with_capacity(live_hashes.len());
+            let mut copied: Vec<(TreeHash, Vec<u8>, u64)> = Vec::with_capacity(live_hashes.len());
             {
                 let idx = self.index_read()?;
                 for &h in &live_hashes {
@@ -609,7 +762,7 @@ impl MmapProtectedSlab {
                         && loc.slab_id == victim_id
                     {
                         let leaf = loc.slab.leaf(loc.leaf)?;
-                        copied.push((h, leaf.as_bytes().to_vec()));
+                        copied.push((h, leaf.as_bytes().to_vec(), loc.born_seq));
                     }
                 }
             }
@@ -618,13 +771,13 @@ impl MmapProtectedSlab {
                 let target_id = take_id(&mut w);
                 let needed: usize = copied
                     .iter()
-                    .map(|(_, b)| b.len().next_multiple_of(ALIGNMENT))
+                    .map(|(_, b, _)| b.len().next_multiple_of(ALIGNMENT))
                     .sum::<usize>()
                     .max(self.page_size);
                 let cap = needed.next_multiple_of(self.page_size);
                 let mut target = self.new_slab(target_id, cap)?;
-                for (h, bytes) in &copied {
-                    target.write(*h, bytes);
+                for (h, bytes, born_seq) in &copied {
+                    target.write(*h, bytes, *born_seq);
                 }
                 self.seal_overwrite(target)?;
                 report.slabs_created += 1;
@@ -709,12 +862,31 @@ impl MmapProtectedSlab {
             return Ok(());
         }
         let raw = fs::read(&wal_path).map_err(io_at(&wal_path))?;
-        let records = decode_wal_records(&raw);
+        let (records, meta_frames) = decode_wal_records_ex(&raw);
+        let has_meta = !meta_frames.is_empty();
+        // Hold `wal_has_meta = true` throughout replay so an intermediate slab seal cannot unlink
+        // `active.wal` before replay finishes or before the provider checkpoints replayed metadata.
+        {
+            let mut w = self
+                .writer
+                .lock()
+                .map_err(|_| ProtectedSlabError::Poisoned)?;
+            w.wal_has_meta = true;
+        }
         for (hash, payload) in records {
             if !self.index_read()?.contains_key(&hash) {
                 self.commit(hash, &payload)?;
             }
         }
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        if let Some(active) = w.active.as_mut() {
+            active.wal_synced_count = active.entries.len();
+        }
+        w.wal_has_meta = has_meta;
+        w.replayed_meta_frames = meta_frames;
         Ok(())
     }
 
@@ -764,7 +936,7 @@ impl MmapProtectedSlab {
         Ok(w.active.as_ref().and_then(|a| {
             a.pending
                 .get(hash)
-                .map(|&(offset, len)| Arc::from(&a.map[offset..offset + len]))
+                .map(|&(offset, len, _)| Arc::from(&a.map[offset..offset + len]))
         }))
     }
 
@@ -848,7 +1020,11 @@ impl MmapProtectedSlab {
     /// refuses further writes and reports the failure on reads of those chunks.
     fn seal_small(&self, w: &mut Writer, active: Active) -> Result<(), ProtectedSlabError> {
         let lost: HashSet<TreeHash> = active.pending.keys().copied().collect();
-        self.seal(active).inspect_err(|e| {
+        let clear_wal = !w.wal_has_meta;
+        if clear_wal {
+            w.wal_file = None;
+        }
+        self.seal_inner(active, false, clear_wal).inspect_err(|e| {
             w.failed = Some(SealFailure {
                 reason: e.to_string(),
                 lost,
@@ -856,24 +1032,25 @@ impl MmapProtectedSlab {
         })
     }
 
-    /// Seal `active` read-only, commit it to disk, then publish its chunks to readers.
-    fn seal(&self, active: Active) -> Result<(), ProtectedSlabError> {
-        self.seal_inner(active, false)
-    }
-
     /// Seal `active` for compaction, atomically overwriting existing `index` locations for copied
     /// chunks so they point to the new compacted slab.
     fn seal_overwrite(&self, active: Active) -> Result<(), ProtectedSlabError> {
-        self.seal_inner(active, true)
+        self.seal_inner(active, true, false)
     }
 
-    fn seal_inner(&self, active: Active, overwrite_index: bool) -> Result<(), ProtectedSlabError> {
+    fn seal_inner(
+        &self,
+        active: Active,
+        overwrite_index: bool,
+        clear_wal: bool,
+    ) -> Result<(), ProtectedSlabError> {
         let Active {
             id,
             map,
             fd,
             cursor,
             entries,
+            pending,
             ..
         } = active;
         let bin = self.bin_path(id);
@@ -942,6 +1119,7 @@ impl MmapProtectedSlab {
                 .write()
                 .map_err(|_| ProtectedSlabError::Poisoned)?;
             for (hash, offset, len) in entries {
+                let born_seq = pending.get(&hash).map(|&(_, _, s)| s).unwrap_or(0);
                 let loc = Located {
                     slab: Arc::clone(&slab),
                     slab_id: id,
@@ -950,6 +1128,7 @@ impl MmapProtectedSlab {
                         len,
                         tree_hash: hash,
                     },
+                    born_seq,
                 };
                 if overwrite_index {
                     index.insert(hash, loc);
@@ -972,8 +1151,9 @@ impl MmapProtectedSlab {
                 },
             );
         }
-        if !overwrite_index {
-            // Safe to clear active.wal strictly AFTER <id>.idx has been atomically committed.
+        if clear_wal {
+            // Safe to clear active.wal strictly AFTER <id>.idx has been atomically committed
+            // and only when no uncheckpointed provider metadata frames live in active.wal.
             remove_wal_if_exists(&self.dir)?;
         }
         Ok(())
@@ -1332,6 +1512,7 @@ fn load_slab(
                         slab: Arc::clone(&slab),
                         slab_id: id,
                         leaf,
+                        born_seq: 0,
                     },
                 );
             }
@@ -1505,6 +1686,7 @@ fn try_load_pasg(
                 slab: Arc::clone(&sm.slab),
                 slab_id: sid,
                 leaf,
+                born_seq: 0,
             },
         );
     }
@@ -1523,8 +1705,8 @@ fn wal_tag(alg_id: u8, hash: &[u8; 32], payload: &[u8]) -> [u8; 8] {
     out.as_bytes()[..8].try_into().expect("8 bytes")
 }
 
-fn encode_wal_record(hash: TreeHash, payload: &[u8]) -> Vec<u8> {
-    let mut rec = Vec::with_capacity(1 + 32 + 4 + payload.len() + 8);
+fn encode_wal_record_into(rec: &mut Vec<u8>, hash: TreeHash, payload: &[u8]) {
+    rec.reserve(1 + 32 + 4 + payload.len() + 8);
     rec.push(hash.algorithm_id().as_u8());
     rec.extend_from_slice(hash.as_bytes());
     rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -1534,25 +1716,35 @@ fn encode_wal_record(hash: TreeHash, payload: &[u8]) -> Vec<u8> {
         hash.as_bytes(),
         payload,
     ));
-    rec
 }
 
-/// Decode all intact framed WAL records, stopping cleanly on any torn tail record.
-fn decode_wal_records(raw: &[u8]) -> Vec<(TreeHash, Vec<u8>)> {
-    let mut out = Vec::new();
+fn encode_wal_meta_record_into(rec: &mut Vec<u8>, payload: &[u8]) {
+    let zero_hash = [0u8; 32];
+    rec.reserve(1 + 32 + 4 + payload.len() + 8);
+    rec.push(WAL_META_TAG);
+    rec.extend_from_slice(&zero_hash);
+    rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    rec.extend_from_slice(payload);
+    rec.extend_from_slice(&wal_tag(WAL_META_TAG, &zero_hash, payload));
+}
+
+type DecodedWal = (Vec<(TreeHash, Vec<u8>)>, Vec<Vec<u8>>);
+
+/// Decode all intact framed WAL chunk records and provider metadata frames, stopping cleanly on
+/// any torn tail record.
+fn decode_wal_records_ex(raw: &[u8]) -> DecodedWal {
+    let mut chunks = Vec::new();
+    let mut meta_frames = Vec::new();
     if raw.len() < 8 || &raw[..4] != WAL_MAGIC {
-        return out;
+        return (chunks, meta_frames);
     }
     let version = u32::from_le_bytes(raw[4..8].try_into().expect("4B"));
     if version != WAL_VERSION {
-        return out;
+        return (chunks, meta_frames);
     }
     let mut cur = &raw[8..];
     while cur.len() >= 1 + 32 + 4 + 8 {
         let alg_byte = cur[0];
-        let Ok(alg) = AlgorithmId::from_u8(alg_byte) else {
-            break;
-        };
         let hash_bytes: [u8; 32] = cur[1..33].try_into().expect("32B");
         let len = u32::from_le_bytes(cur[33..37].try_into().expect("4B")) as usize;
         let rec_len = match (37usize).checked_add(len).and_then(|n| n.checked_add(8)) {
@@ -1564,13 +1756,19 @@ fn decode_wal_records(raw: &[u8]) -> Vec<(TreeHash, Vec<u8>)> {
         if wal_tag(alg_byte, &hash_bytes, payload) != tag {
             break; // corrupt / torn tail record
         }
-        out.push((
-            TreeHash::with_algorithm_id(alg, hash_bytes),
-            payload.to_vec(),
-        ));
+        if alg_byte == WAL_META_TAG {
+            meta_frames.push(payload.to_vec());
+        } else if let Ok(alg) = AlgorithmId::from_u8(alg_byte) {
+            chunks.push((
+                TreeHash::with_algorithm_id(alg, hash_bytes),
+                payload.to_vec(),
+            ));
+        } else {
+            break;
+        }
         cur = &cur[rec_len..];
     }
-    out
+    (chunks, meta_frames)
 }
 
 fn remove_wal_if_exists(dir: &Path) -> Result<(), ProtectedSlabError> {

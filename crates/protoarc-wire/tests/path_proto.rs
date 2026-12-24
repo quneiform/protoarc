@@ -333,19 +333,21 @@ fn unknown_fields_are_refused_by_the_rust_conversion() {
 #[test]
 fn bundled_path_proto_matches_workspace_root() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let local = manifest_dir.join("proto/protoarc/path.proto");
-    let root = manifest_dir.join("../../proto/protoarc/path.proto");
-    assert!(
-        local.exists(),
-        "bundled proto missing at {}",
-        local.display()
-    );
-    if root.exists() {
-        let local_bytes = std::fs::read(&local).expect("read bundled path.proto");
-        let root_bytes = std::fs::read(&root).expect("read root path.proto");
-        assert_eq!(
-            local_bytes, root_bytes,
-            "crates/protoarc-wire/proto/protoarc/path.proto drifted from proto/protoarc/path.proto"
+    for rel in ["protoarc/path.proto", "protoarc/mask_algebra.proto"] {
+        let local = manifest_dir.join("proto").join(rel);
+        let root = manifest_dir.join("../../proto").join(rel);
+        assert!(
+            local.exists(),
+            "bundled proto missing at {}",
+            local.display()
         );
+        if root.exists() {
+            let local_bytes = std::fs::read(&local).expect("read bundled proto");
+            let root_bytes = std::fs::read(&root).expect("read root proto");
+            assert_eq!(
+                local_bytes, root_bytes,
+                "crates/protoarc-wire/proto/{rel} drifted from proto/{rel}"
+            );
+        }
     }
 }

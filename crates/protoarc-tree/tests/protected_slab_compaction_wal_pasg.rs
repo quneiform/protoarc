@@ -315,3 +315,125 @@ fn online_slab_compaction_defers_read_guard_unlink_and_reclaims_disk_under_churn
     assert!(!final_snap.contains(&roots[0]).expect("gen 1 gone"));
     assert!(!final_snap.contains(&root5).expect("gen 5 gone"));
 }
+
+#[test]
+fn provider_single_fsync_wal_meta_survives_crash_with_torn_tail_and_mvcc_isolation() {
+    use protoarc_tree::SnapshotView;
+
+    let dir = TempDir::new("wal-meta-live");
+    let crash_dir = TempDir::new("wal-meta-crash");
+    let sha = Sha256Alg::new();
+    let opts = MmapProtectedSlabOptions {
+        small_slab_capacity: 64 * 1024,
+        backing: SlabBacking::File,
+    };
+
+    let provider =
+        ProtectedSlabProvider::open_with(&dir.0, opts, VerifyMode::TrustedMetadata).expect("open");
+
+    // 1. Synced commit 1: stays in active.wal (no manifests.bin written yet!).
+    let arc1 = build_sample_arc(101, 2_000);
+    let s0 = provider.snapshot().expect("s0");
+    let mut tx1 = provider.begin_write().expect("tx1");
+    let root1 = dehydrate_into_tx(&arc1, &sha, &s0, &mut tx1).expect("dehydrate1");
+    drop(s0);
+    tx1.publish_manifest(
+        "head",
+        &PublishedManifest::new(1, "v1", vec![root1], b"p1".as_slice()),
+    )
+    .expect("pub1");
+    tx1.commit(SyncMode::Synced).expect("commit1");
+    assert!(
+        !dir.0.join("manifests.bin").exists(),
+        "single-fsync WAL commit must not rewrite manifests.bin on every commit"
+    );
+    assert!(dir.0.join("active.wal").exists());
+
+    // Take MVCC snapshot s1 at seq=1.
+    let s1 = provider.snapshot().expect("s1");
+    assert!(s1.contains(&root1).expect("s1 sees root1"));
+
+    // 2. Synced commit 2: adds root2 and delivery_roots, still in active.wal.
+    let arc2 = build_sample_arc(202, 2_000);
+    let mut tx2 = provider.begin_write().expect("tx2");
+    let root2 = dehydrate_into_tx(&arc2, &sha, &s1, &mut tx2).expect("dehydrate2");
+    tx2.publish_manifest(
+        "head",
+        &PublishedManifest::new(2, "v2", vec![root2], b"p2".as_slice())
+            .with_delivery_roots(vec![root1]),
+    )
+    .expect("pub2");
+    tx2.commit(SyncMode::Synced).expect("commit2");
+
+    // MVCC isolation check: s1 must NOT see root2 committed at seq=2!
+    assert!(
+        !s1.contains(&root2).expect("s1 must not see root2"),
+        "MVCC snapshot must isolate blocks committed after snap_seq"
+    );
+    let s2 = provider.snapshot().expect("s2");
+    assert!(s2.contains(&root1).expect("s2 sees root1"));
+    assert!(s2.contains(&root2).expect("s2 sees root2"));
+
+    // 3. Unsynced buffered commit 3: must NOT survive simulated crash.
+    let arc3 = build_sample_arc(303, 2_000);
+    let mut tx3 = provider.begin_write().expect("tx3");
+    let root3 = dehydrate_into_tx(&arc3, &sha, &s2, &mut tx3).expect("dehydrate3");
+    tx3.publish_manifest(
+        "head",
+        &PublishedManifest::new(3, "v3-buf", vec![root3], b"p3".as_slice()),
+    )
+    .expect("pub3");
+    tx3.commit(SyncMode::Buffered).expect("commit3");
+
+    // Simulate abrupt crash while provider is still open (no Drop checkpoint!) + torn WAL tail!
+    copy_dir_recursive(&dir.0, &crash_dir.0);
+    let mut wal = OpenOptions::new()
+        .append(true)
+        .open(crash_dir.0.join("active.wal"))
+        .expect("open crash wal");
+    wal.write_all(b"\xfe\x10\x00\x00\x00truncated-meta-frame")
+        .expect("append torn meta frame");
+    wal.sync_all().expect("sync");
+    drop(wal);
+
+    // Reopen crashed copy -> commits 1 & 2 (including delivery_roots) survive; buffered commit 3
+    // and torn tail are cleanly discarded!
+    let recovered = ProtectedSlabProvider::open_with(&crash_dir.0, opts, VerifyMode::FullScan)
+        .expect("reopen crashed provider");
+    let rsnap = recovered.snapshot().expect("rsnap");
+    let head = rsnap
+        .get_manifest("head")
+        .expect("get_manifest")
+        .expect("head recovered from WAL");
+    assert_eq!(head.generation, 2);
+    assert_eq!(head.pinned_roots, vec![root2]);
+    assert_eq!(head.delivery_roots, vec![root1]);
+    assert!(rsnap.contains(&root1).expect("root1 survived"));
+    assert!(rsnap.contains(&root2).expect("root2 survived"));
+    assert!(!rsnap.contains(&root3).expect("buffered root3 discarded"));
+    drop(rsnap);
+
+    // Explicit sync checkpoints manifests.bin and cleans up active.wal.
+    recovered.sync().expect("sync checkpoint");
+    assert!(crash_dir.0.join("manifests.bin").exists());
+    assert!(!crash_dir.0.join("active.wal").exists());
+    drop(recovered);
+
+    // Clean drop of live provider with unsynced buffered commit 3 must ALSO preserve durable gen 2
+    // without promoting buffered gen 3!
+    drop(s1);
+    drop(s2);
+    drop(provider);
+    let after_drop = ProtectedSlabProvider::open_with(&dir.0, opts, VerifyMode::FullScan)
+        .expect("reopen after drop with buffered");
+    let head_after_drop = after_drop
+        .snapshot()
+        .expect("snap")
+        .get_manifest("head")
+        .expect("get_manifest")
+        .expect("head preserved");
+    assert_eq!(
+        head_after_drop.generation, 2,
+        "Drop must not promote unsynced SyncMode::Buffered commits"
+    );
+}

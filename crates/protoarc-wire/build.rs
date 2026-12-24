@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROTO_FILES: &[&str] = &["protoarc/path.proto"];
+const PROTO_FILES: &[&str] = &["protoarc/path.proto", "protoarc/mask_algebra.proto"];
 
 fn main() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

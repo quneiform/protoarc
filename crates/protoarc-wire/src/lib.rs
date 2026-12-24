@@ -13,6 +13,7 @@ pub mod compiled_schema;
 pub mod descriptor_path;
 pub mod lazy;
 pub mod mask;
+pub mod mask_algebra;
 pub mod scheme;
 pub mod sieve;
 pub mod wire;
@@ -38,6 +39,13 @@ pub use lazy::LazyProtoArc;
 pub use mask::{
     ProjectedBundle, field_kinds, mask_from_named_paths, mask_from_proto, project_arc_for_paths,
     project_arc_for_paths_hydrating, project_root_for_paths,
+};
+pub use mask_algebra::{
+    ALGEBRA_FIELD_OPTION_TAG, AlgebraClass, BinaryCombinerFn, BuiltinFieldAlgebra,
+    CustomAlgebraRegistry, ExpandedRegion, FieldAlgebraRule, LawVerificationReceipt, LawViolation,
+    MaskAlgebraError, ProductAlgebraEngine, ProductAlgebraPlan, RegisteredCustomAlgebra,
+    UnaryNegateFn, expand_positive_region, extract_field_algebra_options,
+    extract_message_algebra_plan, fold_canonical, verify_algebra_laws,
 };
 
 pub use any::{
