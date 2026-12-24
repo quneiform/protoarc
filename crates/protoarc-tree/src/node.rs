@@ -431,6 +431,117 @@ pub struct ProtoNode {
 }
 
 impl ProtoNode {
+    /// Return every [`AlgorithmId`] currently cached on this node.
+    pub fn cached_algorithms(&self) -> Vec<AlgorithmId> {
+        let mut out = Vec::new();
+        if self.cache.sha256.get().is_some() {
+            out.push(AlgorithmId::SHA256);
+        }
+        let extra = self
+            .cache
+            .extra
+            .read()
+            .expect("NodeHashCache lock poisoned");
+        for &alg_id in extra.keys() {
+            if alg_id != AlgorithmId::SHA256 {
+                out.push(alg_id);
+            }
+        }
+        out
+    }
+
+    /// Evict a cached non-SHA256 algorithm in-place from this node's digest and list caches.
+    /// Returns `true` if any cached entry for `alg_id` was removed.
+    pub fn evict_cached_algorithm(&self, alg_id: AlgorithmId) -> bool {
+        let mut removed = false;
+        if alg_id != AlgorithmId::SHA256 {
+            let mut extra = self
+                .cache
+                .extra
+                .write()
+                .expect("NodeHashCache lock poisoned");
+            if extra.remove(&alg_id).is_some() {
+                removed = true;
+            }
+        }
+        let mut lists = self
+            .cache
+            .lists
+            .write()
+            .expect("NodeHashCache lock poisoned");
+        let before = lists.len();
+        lists.retain(|&(a, _), _| a != alg_id);
+        if lists.len() != before {
+            removed = true;
+        }
+        removed
+    }
+
+    /// Return a cloned `ProtoNode` with all cached entries for `alg_id` removed (including
+    /// `AlgorithmId::SHA256` and seeded leaf digests), or `None` if `alg_id` was not cached.
+    pub fn without_cached_algorithm(&self, alg_id: AlgorithmId) -> Option<Self> {
+        let has_sha = alg_id == AlgorithmId::SHA256 && self.cache.sha256.get().is_some();
+        let has_extra = alg_id != AlgorithmId::SHA256
+            && self
+                .cache
+                .extra
+                .read()
+                .expect("NodeHashCache lock poisoned")
+                .contains_key(&alg_id);
+        let has_seed = self.cache.seed_leaf_digests.contains_key(&alg_id);
+        let has_list = self
+            .cache
+            .lists
+            .read()
+            .expect("NodeHashCache lock poisoned")
+            .keys()
+            .any(|&(a, _)| a == alg_id);
+        if !has_sha && !has_extra && !has_seed && !has_list {
+            return None;
+        }
+        let sha256 = OnceLock::new();
+        if alg_id != AlgorithmId::SHA256
+            && let Some(entry) = self.cache.sha256.get()
+        {
+            let _ = sha256.set(entry.clone());
+        }
+        let mut extra_map = self
+            .cache
+            .extra
+            .read()
+            .expect("NodeHashCache lock poisoned")
+            .clone();
+        extra_map.remove(&alg_id);
+        let mut seed_leaf_digests = self.cache.seed_leaf_digests.clone();
+        seed_leaf_digests.remove(&alg_id);
+        let mut lists = self
+            .cache
+            .lists
+            .read()
+            .expect("NodeHashCache lock poisoned")
+            .clone();
+        lists.retain(|&(a, _), _| a != alg_id);
+        let mut seed_lists = self.cache.seed_lists.clone();
+        for (_, by_alg) in seed_lists.values_mut() {
+            by_alg.remove(&alg_id);
+        }
+        Some(Self {
+            kind: self.kind,
+            mode: self.mode,
+            chunk_config: self.chunk_config,
+            map_scheme: self.map_scheme,
+            fields: self.fields.clone(),
+            unknown: self.unknown.clone(),
+            cache: NodeHashCache {
+                sha256,
+                extra: RwLock::new(extra_map),
+                seed_leaf_digests,
+                lists: RwLock::new(lists),
+                seed_lists,
+            },
+        })
+    }
+
     pub fn empty(mode: RedactionMode) -> Self {
         Self::new(mode, BTreeMap::new(), Vec::new())
     }
