@@ -213,7 +213,10 @@ fn mmap_sealed_store_refuses_prot_write() {
         let dir = TempDir::new("prot-write");
         let store = MmapProtectedSlab::open_with(dir.path(), options(backing)).expect("open");
         let page = store.page_size();
-        let large = commit(&store, &chunk_bytes(3, page * 2));
+        let large = commit(
+            &store,
+            &chunk_bytes(3, store.large_chunk_threshold().max(page * 2)),
+        );
         let small = commit(&store, &chunk_bytes(4, 128));
         store.flush().expect("flush");
         for hash in [large, small] {
@@ -512,7 +515,7 @@ fn mmap_sealed_store_seal_failure_refuses_writes() {
         let dir = TempDir::new("seal-failure");
         let store = MmapProtectedSlab::open_with(dir.path(), options(backing)).expect("open");
         let page = store.page_size();
-        let large = chunk_bytes(5, page * 2);
+        let large = chunk_bytes(5, store.large_chunk_threshold().max(page * 2));
         let large_hash = commit(&store, &large);
         assert_eq!(store.location(&large_hash).unwrap().unwrap().slab_id, 0);
         let small_hash = commit(&store, &chunk_bytes(6, 128));

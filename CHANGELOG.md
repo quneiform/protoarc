@@ -2,6 +2,22 @@
 
 All notable changes to `protoarc` are documented in this file.
 
+## [0.6.2] - 2026-12-24
+
+### `MmapProtectedSlab` Zero-Heap `PASG` v2 Index & Linux 4 KiB Slab-Pack Fix
+- **Zero-heap `PROT_READ` mmapped `PASG` v2 (`global.idx`) (`protoarc-tree::protected_slab`):**
+  Replaced the eager in-heap global hash table with a `PROT_READ` memory-mapped sorted `PASG` v2
+  index featuring an adaptive prefix directory and $O(|\text{delta}|)$ streaming 2-way merge on
+  compaction — cutting `1.30 GiB` live anonymous heap by `98.4%` (`584 MiB` → `9.5 MiB`), cold
+  reopen latency from `733 ms` → `3.55 ms`, and the zero-swap RAM floor from `768 MiB` → `64 MiB`.
+- **Linux 4 KiB page-size large-chunk isolation threshold (`protoarc-tree::protected_slab`):**
+  Fixed large-chunk slab isolation to `(small_capacity / 4).min(64 KiB).max(page_size)`, preventing
+  slab and VMA explosion on Linux 4 KiB kernels (`49,155` → `6` slabs).
+- **Index cleanup, transparent upgrade & observability (`protoarc-tree::protected_slab`):**
+  Removed eager `SlabMeta::hashes` heap duplication; added transparent in-place upgrade from legacy
+  `PASG` v1 `global.idx` files to v2; exposed `large_chunk_threshold()`, `delta_index_len()`, and
+  `mmapped_index_len()`.
+
 ## [0.6.1] - 2026-12-23
 
 ### Dynamic Multi-Algorithm Hash Demand & Regional Materialization

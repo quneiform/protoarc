@@ -437,3 +437,206 @@ fn provider_single_fsync_wal_meta_survives_crash_with_torn_tail_and_mvcc_isolati
         "Drop must not promote unsynced SyncMode::Buffered commits"
     );
 }
+
+#[test]
+fn pasg_v2_mmapped_zero_heap_cold_reopen_delta_extend_and_compaction() {
+    let dir = TempDir::new("pasg-v2-zero-heap");
+    let sha = Sha256Alg::new();
+    let opts = MmapProtectedSlabOptions {
+        small_slab_capacity: 256 * 1024,
+        backing: SlabBacking::File,
+    };
+
+    const INITIAL_CHUNKS: usize = 3_500;
+    const ADDED_CHUNKS: usize = 400;
+
+    let mut initial = Vec::with_capacity(INITIAL_CHUNKS);
+    {
+        let store = MmapProtectedSlab::open_with(&dir.0, opts).expect("open");
+        assert!(
+            store.large_chunk_threshold() >= 64 * 1024,
+            "256 KiB+ slab capacity must pack chunks up to 64 KiB (got {})",
+            store.large_chunk_threshold()
+        );
+        for i in 0..INITIAL_CHUNKS {
+            // Mix small (64 B) and medium (~5 KiB) chunks to exercise slab packing too.
+            let payload = if i % 40 == 0 {
+                let mut v = vec![(i & 0xff) as u8; 5_000];
+                v[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                v
+            } else {
+                format!("pasg-v2-block-{i:06}-payload-bytes").into_bytes()
+            };
+            let h = sha.hash_parts(&[&payload]);
+            store.commit(h, &payload).expect("commit");
+            initial.push((h, payload));
+        }
+        store.flush().expect("flush");
+        store.write_global_index().expect("write PASG v2");
+        assert_eq!(
+            store.delta_index_len(),
+            0,
+            "write_global_index must swap onto mmapped PASG v2 and clear delta_index"
+        );
+        assert_eq!(store.mmapped_index_len(), INITIAL_CHUNKS);
+    }
+
+    // 1. Cold reopen: zero heap delta_index population, every chunk readable via mmapped PASG v2!
+    let mut added = Vec::with_capacity(ADDED_CHUNKS);
+    {
+        let reopened = MmapProtectedSlab::open_with(&dir.0, opts).expect("cold reopen");
+        assert!(reopened.loaded_from_global_index());
+        assert_eq!(
+            reopened.delta_index_len(),
+            0,
+            "cold PASG v2 reopen must keep delta_index empty (zero heap HashMap population)"
+        );
+        assert_eq!(reopened.mmapped_index_len(), INITIAL_CHUNKS);
+        assert_eq!(reopened.len().expect("len"), INITIAL_CHUNKS);
+
+        for (h, expected) in &initial {
+            assert!(BlockStore::contains(&reopened, h).expect("contains"));
+            let leaf = reopened.chunk(h).expect("chunk").expect("present");
+            assert_eq!(leaf.as_bytes(), expected.as_slice());
+        }
+        // Lookups must never populate delta_index!
+        assert_eq!(reopened.delta_index_len(), 0);
+
+        // 2. Newly committed blocks extend the mmapped index via small delta_index.
+        for j in 0..ADDED_CHUNKS {
+            let payload = format!("pasg-v2-delta-extension-{j:06}").into_bytes();
+            let h = sha.hash_parts(&[&payload]);
+            reopened.commit(h, &payload).expect("commit delta");
+            added.push((h, payload));
+        }
+        reopened.flush().expect("flush delta");
+        assert_eq!(reopened.delta_index_len(), ADDED_CHUNKS);
+        assert_eq!(reopened.mmapped_index_len(), INITIAL_CHUNKS);
+        assert_eq!(reopened.len().expect("len"), INITIAL_CHUNKS + ADDED_CHUNKS);
+
+        for (h, expected) in &added {
+            let leaf = reopened.chunk(h).expect("chunk delta").expect("present");
+            assert_eq!(leaf.as_bytes(), expected.as_slice());
+        }
+        // Merge delta into PASG v2 and verify delta clears cleanly.
+        reopened.write_global_index().expect("merge PASG v2");
+        assert_eq!(reopened.delta_index_len(), 0);
+        assert_eq!(reopened.mmapped_index_len(), INITIAL_CHUNKS + ADDED_CHUNKS);
+    }
+
+    // 3. Second cold reopen verifies merged blocks survive and tests compaction directly over
+    //    mmapped PASG v2 (with zero eager SlabMeta::hashes in memory!).
+    {
+        let reopened2 = MmapProtectedSlab::open_with(&dir.0, opts).expect("reopen 2");
+        assert!(reopened2.loaded_from_global_index());
+        assert_eq!(reopened2.delta_index_len(), 0);
+        assert_eq!(reopened2.mmapped_index_len(), INITIAL_CHUNKS + ADDED_CHUNKS);
+
+        // Keep only every 4th initial chunk plus all added chunks, then compact!
+        let mut live_set = std::collections::HashSet::new();
+        for (i, (h, _)) in initial.iter().enumerate() {
+            if i % 4 == 0 {
+                live_set.insert(*h);
+            }
+        }
+        for (h, _) in &added {
+            live_set.insert(*h);
+        }
+
+        let report = reopened2
+            .compact_slabs(&live_set, 0.5)
+            .expect("compact over mmapped PASG v2");
+        assert!(report.slabs_retired >= 1);
+        assert!(report.chunks_reclaimed > INITIAL_CHUNKS / 2);
+        assert_eq!(report.slabs_deferred, 0);
+        assert_eq!(reopened2.delta_index_len(), 0);
+        assert_eq!(reopened2.len().expect("len after compact"), live_set.len());
+
+        for (i, (h, expected)) in initial.iter().enumerate() {
+            let got = BlockStore::get(&reopened2, h).expect("get");
+            if i % 4 == 0 {
+                assert_eq!(got.as_deref(), Some(expected.as_slice()));
+            } else {
+                assert!(got.is_none(), "reclaimed chunk {i} must be gone");
+            }
+        }
+        for (h, expected) in &added {
+            let got = BlockStore::get(&reopened2, h).expect("get added");
+            assert_eq!(got.as_deref(), Some(expected.as_slice()));
+        }
+    }
+
+    // 4. Third cold reopen after compaction!
+    {
+        let reopened3 = MmapProtectedSlab::open_with(&dir.0, opts).expect("reopen 3");
+        assert!(reopened3.loaded_from_global_index());
+        assert_eq!(reopened3.delta_index_len(), 0);
+        for (h, expected) in &added {
+            let leaf = reopened3.chunk(h).expect("chunk").expect("present");
+            assert_eq!(leaf.as_bytes(), expected.as_slice());
+        }
+    }
+}
+
+#[test]
+fn pasg_v1_backward_compat_upgrades_transparently_to_v2() {
+    let dir = TempDir::new("pasg-v1-compat");
+    let sha = Sha256Alg::new();
+    let opts = MmapProtectedSlabOptions {
+        small_slab_capacity: 64 * 1024,
+        backing: SlabBacking::File,
+    };
+
+    let mut entries = Vec::new();
+    let slab_data_len: u64;
+    let slab_id: u64;
+    {
+        let store = MmapProtectedSlab::open_with(&dir.0, opts).expect("open");
+        for i in 0..64u32 {
+            let payload = format!("legacy-pasg-v1-item-{i}").into_bytes();
+            let h = sha.hash_parts(&[&payload]);
+            store.commit(h, &payload).expect("commit");
+            entries.push((h, payload));
+        }
+        store.flush().expect("flush");
+        let first_loc = store.location(&entries[0].0).expect("loc").expect("sealed");
+        slab_id = first_loc.slab_id;
+        // Read data_len from PASI header of the single slab.
+        let idx_raw =
+            fs::read(dir.0.join("slabs").join(format!("{slab_id:016x}.idx"))).expect("read idx");
+        slab_data_len = u64::from_le_bytes(idx_raw[8..16].try_into().unwrap());
+
+        // Synthesize a legacy PASG v1 global.idx on disk!
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(b"PASG");
+        v1.extend_from_slice(&1u32.to_le_bytes()); // version = 1
+        v1.extend_from_slice(&1u32.to_le_bytes()); // slab_count = 1
+        v1.extend_from_slice(&slab_id.to_le_bytes());
+        v1.extend_from_slice(&slab_data_len.to_le_bytes());
+        v1.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        v1.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (h, _) in &entries {
+            let loc = store.location(h).expect("loc").expect("present");
+            v1.extend_from_slice(&loc.slab_id.to_le_bytes());
+            v1.push(h.algorithm_id().as_u8());
+            v1.extend_from_slice(h.as_bytes());
+            v1.extend_from_slice(&(loc.offset as u64).to_le_bytes());
+            v1.extend_from_slice(&(loc.len as u64).to_le_bytes());
+        }
+        fs::write(dir.0.join("global.idx"), &v1).expect("write legacy PASG v1");
+    }
+
+    // Reopen must transparently upgrade PASG v1 -> PASG v2 with delta_index empty!
+    let reopened = MmapProtectedSlab::open_with(&dir.0, opts).expect("reopen v1");
+    assert!(reopened.loaded_from_global_index());
+    assert_eq!(reopened.delta_index_len(), 0);
+    assert_eq!(reopened.mmapped_index_len(), entries.len());
+    for (h, expected) in &entries {
+        let leaf = reopened.chunk(h).expect("chunk").expect("present");
+        assert_eq!(leaf.as_bytes(), expected.as_slice());
+    }
+    // Verify global.idx on disk is now version 2!
+    let hdr = fs::read(dir.0.join("global.idx")).expect("read upgraded global.idx");
+    assert_eq!(&hdr[..4], b"PASG");
+    assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 2);
+}
