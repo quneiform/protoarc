@@ -68,8 +68,9 @@ pub use exposure::{
     check_cross_cut_differencing, diff_region_between_cuts, novel_region_for_value,
 };
 pub use hydration::{
-    HydrationDemand, RegionalHoldProjection, dehydrate_region, hydrate_region, project_held_hashes,
-    project_regional_hold,
+    HashDemand, HydrationDemand, RegionalHoldProjection, dehydrate_region, evict_alg_region,
+    hydrate_region, hydrate_region_with, materialize_alg_region, project_held_hashes,
+    project_regional_hold, project_regional_hold_with,
 };
 pub use mask_tree::{
     AddI64Vec, BitsetOr, CappedAddU64, CommittedMaskTreeMeta, GuardedMaskTree,
@@ -168,6 +169,39 @@ pub use protected_slab::{
 pub use protected_slab_provider::{
     ProtectedSlabProvider, ProtectedSlabSnapshot, ProtectedSlabWriteTx,
 };
+
+#[cfg(feature = "mmap-protected-slab")]
+#[deprecated(note = "renamed to `protected_slab`")]
+pub mod sealed {
+    pub use crate::protected_slab::{
+        ChunkLocation, MmapProtectedSlab, MmapProtectedSlabOptions, ProtectedSlabError,
+        ProtectedSlabGuard, SlabBacking, SlabCompactionReport, page_size,
+    };
+
+    #[deprecated(note = "renamed to `MmapProtectedSlab`")]
+    pub type MmapSealedStore = MmapProtectedSlab;
+    #[deprecated(note = "renamed to `MmapProtectedSlabOptions`")]
+    pub type MmapSealedOptions = MmapProtectedSlabOptions;
+    #[deprecated(note = "renamed to `ProtectedSlabError`")]
+    pub type SealedStoreError = ProtectedSlabError;
+    #[deprecated(note = "renamed to `ProtectedSlabGuard`")]
+    pub type SealedBlockGuard = ProtectedSlabGuard;
+}
+
+#[cfg(feature = "mmap-protected-slab")]
+#[deprecated(note = "renamed to `protected_slab_provider`")]
+pub mod sealed_provider {
+    pub use crate::protected_slab_provider::{
+        ProtectedSlabProvider, ProtectedSlabSnapshot, ProtectedSlabWriteTx,
+    };
+
+    #[deprecated(note = "renamed to `ProtectedSlabProvider`")]
+    pub type SealedProvider = ProtectedSlabProvider;
+    #[deprecated(note = "renamed to `ProtectedSlabSnapshot`")]
+    pub type SealedSnapshot = ProtectedSlabSnapshot;
+    #[deprecated(note = "renamed to `ProtectedSlabWriteTx`")]
+    pub type SealedWriteTx<'a> = ProtectedSlabWriteTx<'a>;
+}
 
 #[cfg(feature = "mmap-protected-slab")]
 #[deprecated(note = "renamed to `MmapProtectedSlab`")]

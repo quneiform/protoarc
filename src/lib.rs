@@ -11,6 +11,14 @@ pub use protoarc_wire as wire_codec;
 
 #[cfg(feature = "conformance")]
 pub use protoarc_tree::conformance;
+#[cfg(feature = "mmap-protected-slab")]
+#[deprecated(note = "renamed to `protected_slab`")]
+#[allow(deprecated)]
+pub use protoarc_tree::sealed;
+#[cfg(feature = "mmap-protected-slab")]
+#[deprecated(note = "renamed to `protected_slab_provider`")]
+#[allow(deprecated)]
+pub use protoarc_tree::sealed_provider;
 #[cfg(feature = "mmap")]
 pub use protoarc_tree::slab;
 pub use protoarc_tree::{
@@ -18,6 +26,8 @@ pub use protoarc_tree::{
     observer, ordered, path, profile, proof, provider, remote, sieve, store, traits, transfer,
     typed_cow, value, watch,
 };
+#[cfg(feature = "mmap-protected-slab")]
+pub use protoarc_tree::{protected_slab, protected_slab_provider};
 pub use protoarc_wire::{
     buffa_backend, compiled_schema, lazy, mask_algebra, scheme, sieve as wire_sieve, wire,
 };
@@ -36,10 +46,10 @@ pub use protoarc_tree::{
     DecodeOptions, DescriptorBinding, DisclosureStats, DynBorrowedBlockReader, EditOp,
     EncryptedTeeBlockStore, EpochDaCutHeader, EpochDropReport, EpochId, EpochSaltKey, EpochScope,
     ExposureTracker, FieldDiff, FieldEdit, FieldKind, FieldKindTable, FieldKindTag, FieldPath,
-    FieldProof, FieldValue, ForkHandle, GuardedMaskTree, HashAlgorithm, HasherAlg, HydrationDemand,
-    IndexDependencyBasis, IndexRange, JoinSemilattice, Keccak256Alg, Keccak256Hasher,
-    KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
-    KeyedMapUpdateWitness, Lattice, LayeredOrderedView, LeafKind, LocalityHint,
+    FieldProof, FieldValue, ForkHandle, GuardedMaskTree, HashAlgorithm, HashDemand, HasherAlg,
+    HydrationDemand, IndexDependencyBasis, IndexRange, JoinSemilattice, Keccak256Alg,
+    Keccak256Hasher, KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof,
+    KeyedMapStep, KeyedMapUpdateWitness, Lattice, LayeredOrderedView, LeafKind, LocalityHint,
     MAP_COLLECTION_THRESHOLD, MAX_PROFILE_ALGORITHMS, MERKLE_ARITY, MapFieldAbsenceProof, MapKey,
     MapKeyRef, MapScheme, Mask, MaskAnnotation, MaskCodecError, MaskGroup, MaskIndexRange,
     MaskOverlap, MaskTree, MaxU64, MemBlockGuard, MemProvider, MemSnapshot, MemStore, MemWriteTx,
@@ -64,18 +74,20 @@ pub use protoarc_tree::{
     WriteTransaction, ZSet, build_4ary_merkle_tree, celestia_v0_namespace,
     check_cross_cut_differencing, decode_node_block, decode_node_block_with,
     decode_node_block_with_config, dehydrate_into_tx, dehydrate_region, diff_region_between_cuts,
-    encode_node_block, encode_node_block_with, export_manifests, export_manifests_into_bulk,
-    export_manifests_with_hook, export_projected_manifest, has_path_overlap, hash_bytes_leaf,
-    hash_collection_root, hash_string_leaf, hydrate_region, merkle_4ary_path,
-    migrate_v2_to_v3_profiled, morton_decode, morton_decode_with_tie, morton_encode,
-    morton_encode_with_tie, morton_signed_coord, morton_unsign_coord, next_prefix_bound,
-    novel_region_for_value, project_held_hashes, project_regional_hold, provisional_chunk_config,
-    query_morton_box, shred_entries_by_witness_budget, unwrap_key_in_attested_tee,
-    verify_and_update_batch, verify_and_update_keyed_map, verify_and_update_root,
-    verify_collection_proof, verify_keyed_map_absence, verify_keyed_map_inclusion,
-    verify_map_field_absence, verify_morton_box_proof, verify_ordered_range_proof, verify_proof,
-    verify_radix16_v1_absence_with, verify_radix16_v1_inclusion_with, verify_salted_leaf_proof,
-    verify_shredded_rollup, wrap_key_for_attested_tee,
+    encode_node_block, encode_node_block_with, evict_alg_region, export_manifests,
+    export_manifests_into_bulk, export_manifests_with_hook, export_projected_manifest,
+    has_path_overlap, hash_bytes_leaf, hash_collection_root, hash_string_leaf, hydrate_region,
+    hydrate_region_with, materialize_alg_region, merkle_4ary_path, migrate_v2_to_v3_profiled,
+    morton_decode, morton_decode_with_tie, morton_encode, morton_encode_with_tie,
+    morton_signed_coord, morton_unsign_coord, next_prefix_bound, novel_region_for_value,
+    project_held_hashes, project_regional_hold, project_regional_hold_with,
+    provisional_chunk_config, query_morton_box, shred_entries_by_witness_budget,
+    unwrap_key_in_attested_tee, verify_and_update_batch, verify_and_update_keyed_map,
+    verify_and_update_root, verify_collection_proof, verify_keyed_map_absence,
+    verify_keyed_map_inclusion, verify_map_field_absence, verify_morton_box_proof,
+    verify_ordered_range_proof, verify_proof, verify_radix16_v1_absence_with,
+    verify_radix16_v1_inclusion_with, verify_salted_leaf_proof, verify_shredded_rollup,
+    wrap_key_for_attested_tee,
 };
 #[cfg(feature = "mmap-protected-slab")]
 pub use protoarc_tree::{

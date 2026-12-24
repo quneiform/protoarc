@@ -2,6 +2,29 @@
 
 All notable changes to `protoarc` are documented in this file.
 
+## [0.6.1] - 2026-12-23
+
+### Dynamic Multi-Algorithm Hash Demand & Regional Materialization
+- **`HashDemand` (`protoarc-tree::hydration`):** Added `MaskTree<ZSet<AlgorithmId>>`-backed
+  reference-counted per-region hash algorithm registration and release, paired with
+  `materialize_alg_region` and `evict_alg_region`.
+- **Per-Node Cached Algorithm Management (`protoarc-tree::node`):** Added
+  `ProtoNode::cached_algorithms`, `evict_cached_algorithm`, and `without_cached_algorithm` for
+  selective multi-algorithm digest caching and eviction without mutating structural content.
+- **Algorithm-Generic Hydration & Regional Holds (`protoarc-tree::hydration`):** Added
+  `hydrate_region_with(&alg)` and `project_regional_hold_with(&alg)`, removing the hardcoded
+  `Sha256Alg` assumption inside `project_held_rec`.
+
+### Cold Hydration & Compatibility Fixes
+- **Cold-to-hot `MerkleMap` hydration (`protoarc-tree::hydration`):** Fixed newly inserted keys
+  being dropped during cold-to-hot hydration by comparing `MerkleMap` pointers with
+  `!next_mm.ptr_eq(&cur_mm)` instead of value equality.
+- **Nested `Radix16V1` `MerkleMap` cold decoding (`protoarc-tree::hydration`):** Extended
+  `decode_cold_child` to decode nested `Radix16V1` `MerkleMap` collections (`0x12 MapCollection`)
+  inside child `Message` nodes.
+- **Deprecated module path compatibility (`protoarc-tree`, `protoarc`):** Restored deprecated
+  `sealed` and `sealed_provider` module re-exports under `mmap-protected-slab` / `mmap-sealed`.
+
 ## [0.6.0] - 2026-12-23
 
 ProtoArc 0.6 introduces the Open 4-Class Mask Algebra Engine, content-addressed `CommittedMaskTree`

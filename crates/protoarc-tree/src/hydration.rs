@@ -20,10 +20,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use protoarc_rule::{
-    FieldPath, HasherAlg, MAP_COLLECTION_THRESHOLD, MapScheme, Sha256Alg, TreeHash,
+    AlgorithmId, FieldPath, HasherAlg, MAP_COLLECTION_THRESHOLD, MapScheme, Sha256Alg, TreeHash,
 };
 
-use crate::mask_tree::{MaskTree, RegionMask};
+use crate::mask_tree::{MaskTree, RegionMask, ZSet};
 use crate::node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
 use crate::provider::{BlockReader, compute_reachable_closure};
 use crate::store::{BlockStore, DecodeOptions, StoreError, decode_node_block};
@@ -89,24 +89,395 @@ impl HydrationDemand {
     }
 }
 
+/// Reference-counted per-region hash-algorithm demand tracker backed by
+/// `MaskTree<ZSet<AlgorithmId>>`.
+///
+/// Consumers can dynamically attach and detach any combination of hashing algorithms
+/// (`SHA-256`, `SHA-384`, `BLAKE3`, `Keccak-256`, custom `HasherAlg`) over arbitrary
+/// [`RegionMask`]s — including exclusions such as `patient \ {patient.ssn}` — so each
+/// region only computes and retains the algorithms currently demanded by its consumers.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HashDemand {
+    demand: MaskTree<ZSet<AlgorithmId>>,
+    known_algs: BTreeSet<AlgorithmId>,
+}
+
+impl HashDemand {
+    /// Create an empty hash-demand tracker with zero active algorithms.
+    pub fn new() -> Self {
+        Self {
+            demand: MaskTree::new(),
+            known_algs: BTreeSet::new(),
+        }
+    }
+
+    /// Borrow the underlying signed multi-set demand tree.
+    pub fn as_mask_tree(&self) -> &MaskTree<ZSet<AlgorithmId>> {
+        &self.demand
+    }
+
+    /// Exact set of [`AlgorithmId`]s with positive demand at `path`.
+    pub fn active_algs_at(&self, path: &FieldPath) -> BTreeSet<AlgorithmId> {
+        self.demand.effective_at(path).support().copied().collect()
+    }
+
+    /// Exact canonical [`RegionMask`] of every path demanding `alg` (`weight > 0`).
+    pub fn region_for_alg(&self, alg: AlgorithmId) -> RegionMask {
+        self.demand.support_region(|z| z.weight(&alg) > 0)
+    }
+
+    /// Return every [`AlgorithmId`] that currently has positive demand anywhere in the tree.
+    pub fn active_algs(&self) -> BTreeSet<AlgorithmId> {
+        self.known_algs
+            .iter()
+            .copied()
+            .filter(|&alg| !self.region_for_alg(alg).is_empty())
+            .collect()
+    }
+
+    /// Returns `true` when no algorithm has positive demand anywhere.
+    pub fn is_empty(&self) -> bool {
+        self.active_algs().is_empty()
+    }
+
+    /// Register a consumer demanding `alg` over `region`.
+    ///
+    /// Returns strictly the delta [`RegionMask`] where `alg`'s demand transitioned `0 -> 1`
+    /// and therefore needs materialization.
+    pub fn register(&mut self, region: &RegionMask, alg: AlgorithmId) -> RegionMask {
+        let prev = self.region_for_alg(alg);
+        let to_materialize = region.difference(&prev);
+        let delta = ZSet::singleton(alg, 1);
+        self.demand.add_region(region, &delta);
+        if !region.is_empty() {
+            self.known_algs.insert(alg);
+        }
+        to_materialize
+    }
+
+    /// Release a previously registered consumer's demand for `alg` over `region`.
+    ///
+    /// Returns strictly the sub-region where `alg`'s demand dropped `1 -> 0` and may be
+    /// evicted from cached digests.
+    pub fn release(&mut self, region: &RegionMask, alg: AlgorithmId) -> RegionMask {
+        let prev = self.region_for_alg(alg);
+        let delta = ZSet::singleton(alg, 1);
+        self.demand.retract_region(region, &delta);
+        let next = self.region_for_alg(alg);
+        if next.is_empty() {
+            self.known_algs.remove(&alg);
+        }
+        prev.difference(&next)
+    }
+}
+
+/// Materialize and cache digests under `alg` strictly for hot subtrees inside `region`,
+/// leaving siblings outside `region` untouched.
+///
+/// Returns the number of matching message subtrees whose `alg` digest was materialized.
+pub fn materialize_alg_region(
+    arc: &ProtoArc,
+    region: &RegionMask,
+    alg: &dyn HasherAlg,
+) -> Result<usize, ArcError> {
+    if region.is_empty() {
+        return Ok(0);
+    }
+    if region.is_all() {
+        let _ = arc.root_hash(alg)?;
+        return Ok(1);
+    }
+    materialize_node_alg_region(arc.root(), region, alg)
+}
+
+fn materialize_node_alg_region(
+    node: &Arc<ProtoNode>,
+    region: &RegionMask,
+    alg: &dyn HasherAlg,
+) -> Result<usize, ArcError> {
+    if region.is_empty() {
+        return Ok(0);
+    }
+    if region.is_all() {
+        let _ = node.hash_for(alg)?;
+        return Ok(1);
+    }
+    let mut count = 0usize;
+    for (&field_num, fv) in node.fields() {
+        if !region.intersects_field(field_num) {
+            continue;
+        }
+        match fv {
+            FieldValue::Message(NodeRef::Hot(child)) => {
+                let sub = region.project_field_whole(field_num);
+                count += materialize_node_alg_region(child, &sub, alg)?;
+            }
+            FieldValue::Repeated(list) => {
+                if let Some(indices) = region.explicit_indices(field_num) {
+                    for idx in indices {
+                        if let Some(FieldValue::Message(NodeRef::Hot(child))) = list.get(idx) {
+                            let sub = region.project_index(field_num, idx);
+                            count += materialize_node_alg_region(child, &sub, alg)?;
+                        }
+                    }
+                } else {
+                    for (idx, item) in list.iter().enumerate() {
+                        if let FieldValue::Message(NodeRef::Hot(child)) = item {
+                            let sub = region.project_index(field_num, idx);
+                            count += materialize_node_alg_region(child, &sub, alg)?;
+                        }
+                    }
+                }
+            }
+            FieldValue::Map(map) => {
+                if let Some(keys) = region.explicit_map_keys(field_num) {
+                    for k in keys {
+                        if let Some(FieldValue::Message(NodeRef::Hot(child))) = map.get(&k) {
+                            let sub = region.project_key(field_num, &k);
+                            count += materialize_node_alg_region(child, &sub, alg)?;
+                        }
+                    }
+                } else {
+                    for (k, mv) in map.iter() {
+                        if let FieldValue::Message(NodeRef::Hot(child)) = mv {
+                            let sub = region.project_key(field_num, k);
+                            count += materialize_node_alg_region(child, &sub, alg)?;
+                        }
+                    }
+                }
+            }
+            FieldValue::MerkleMap(mm) => {
+                if let Some(keys) = region.explicit_map_keys(field_num) {
+                    for k in keys {
+                        if let Some(FieldValue::Message(NodeRef::Hot(child))) = mm.get(&k) {
+                            let sub = region.project_key(field_num, &k);
+                            count += materialize_node_alg_region(child, &sub, alg)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(count)
+}
+
+/// Evict cached digests for `alg_id` strictly inside `region`, leaving all other cached
+/// algorithms and all siblings outside `region` intact.
+pub fn evict_alg_region(arc: &ProtoArc, region: &RegionMask, alg_id: AlgorithmId) -> ProtoArc {
+    if region.is_empty() {
+        return arc.clone();
+    }
+    let next_root = evict_node_alg_region(arc.root(), region, alg_id);
+    ProtoArc::from_node(next_root)
+}
+
+fn evict_node_alg_region(
+    node: &Arc<ProtoNode>,
+    region: &RegionMask,
+    alg_id: AlgorithmId,
+) -> Arc<ProtoNode> {
+    if region.is_empty() {
+        return Arc::clone(node);
+    }
+    let evict_here = region.is_all();
+    let mut changed = false;
+    let mut new_fields = node.fields().clone();
+
+    for (&field_num, fv) in node.fields() {
+        if !evict_here && !region.intersects_field(field_num) {
+            continue;
+        }
+        let updated = match fv {
+            FieldValue::Message(NodeRef::Hot(child)) => {
+                let sub = if evict_here {
+                    RegionMask::all()
+                } else {
+                    region.project_field_whole(field_num)
+                };
+                if sub.is_empty() {
+                    continue;
+                }
+                let next = evict_node_alg_region(child, &sub, alg_id);
+                if Arc::ptr_eq(&next, child) {
+                    continue;
+                }
+                changed = true;
+                FieldValue::Message(NodeRef::Hot(next))
+            }
+            FieldValue::Repeated(list) => {
+                let mut list_changed = false;
+                let mut next_list = Vec::with_capacity(list.len());
+                for (idx, item) in list.iter().enumerate() {
+                    let sub = if evict_here {
+                        RegionMask::all()
+                    } else {
+                        region.project_index(field_num, idx)
+                    };
+                    if sub.is_empty() {
+                        next_list.push(item.clone());
+                        continue;
+                    }
+                    if let FieldValue::Message(NodeRef::Hot(child)) = item {
+                        let next = evict_node_alg_region(child, &sub, alg_id);
+                        if !Arc::ptr_eq(&next, child) {
+                            list_changed = true;
+                        }
+                        next_list.push(FieldValue::Message(NodeRef::Hot(next)));
+                    } else {
+                        next_list.push(item.clone());
+                    }
+                }
+                if !list_changed {
+                    continue;
+                }
+                changed = true;
+                FieldValue::Repeated(Arc::from(next_list))
+            }
+            FieldValue::Map(map) => {
+                let mut next_map: Option<std::collections::BTreeMap<_, _>> = None;
+                for (k, mv) in map.iter() {
+                    let sub = if evict_here {
+                        RegionMask::all()
+                    } else {
+                        region.project_key(field_num, k)
+                    };
+                    if sub.is_empty() {
+                        continue;
+                    }
+                    if let FieldValue::Message(NodeRef::Hot(child)) = mv {
+                        let next = evict_node_alg_region(child, &sub, alg_id);
+                        if !Arc::ptr_eq(&next, child) {
+                            let m = next_map.get_or_insert_with(|| (**map).clone());
+                            m.insert(k.clone(), FieldValue::Message(NodeRef::Hot(next)));
+                        }
+                    }
+                }
+                let Some(updated_map) = next_map else {
+                    continue;
+                };
+                changed = true;
+                FieldValue::Map(Arc::new(updated_map))
+            }
+            FieldValue::MerkleMap(mm) => {
+                let keys_to_visit: Vec<_> = if evict_here {
+                    mm.collect_entries_checked()
+                        .unwrap_or_default()
+                        .into_keys()
+                        .collect()
+                } else {
+                    region.explicit_map_keys(field_num).unwrap_or_default()
+                };
+                let mut edits = Vec::new();
+                for k in keys_to_visit {
+                    let sub = if evict_here {
+                        RegionMask::all()
+                    } else {
+                        region.project_key(field_num, &k)
+                    };
+                    if sub.is_empty() {
+                        continue;
+                    }
+                    if let Some(FieldValue::Message(NodeRef::Hot(child))) = mm.get(&k) {
+                        let next = evict_node_alg_region(child, &sub, alg_id);
+                        if !Arc::ptr_eq(&next, child) {
+                            edits.push((k, Some(FieldValue::Message(NodeRef::Hot(next)))));
+                        }
+                    }
+                }
+                if edits.is_empty() {
+                    continue;
+                }
+                if let Ok(updated_mm) = mm.fork_batch(&edits) {
+                    changed = true;
+                    FieldValue::MerkleMap(Arc::new(updated_mm))
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        new_fields.insert(field_num, updated);
+    }
+
+    if !changed {
+        if evict_here {
+            if alg_id != AlgorithmId::SHA256 {
+                let _ = node.evict_cached_algorithm(alg_id);
+                return Arc::clone(node);
+            }
+            if let Some(stripped) = node.without_cached_algorithm(alg_id) {
+                return Arc::new(stripped);
+            }
+        }
+        return Arc::clone(node);
+    }
+
+    let rebuilt = ProtoNode::new_with_map_scheme(
+        node.mode(),
+        node.map_scheme(),
+        new_fields,
+        node.unknown().to_vec(),
+    );
+    Arc::new(rebuilt)
+}
+
 /// Hydrate all cold message subtrees of `arc` intersecting `region` from `store`, without
-/// reading any block outside `region`.
+/// reading any block outside `region` (defaults to `Sha256Alg` for `Radix16V1` key routing;
+/// use [`hydrate_region_with`] for any custom or non-SHA256 [`HasherAlg`]).
 pub fn hydrate_region(
     arc: &ProtoArc,
     region: &RegionMask,
     store: &(impl BlockStore + ?Sized),
 ) -> Result<ProtoArc, ArcError> {
+    hydrate_region_with(arc, region, store, &Sha256Alg::new())
+}
+
+/// Algorithm-generic version of [`hydrate_region`] parameterized by any [`HasherAlg`].
+pub fn hydrate_region_with(
+    arc: &ProtoArc,
+    region: &RegionMask,
+    store: &(impl BlockStore + ?Sized),
+    alg: &dyn HasherAlg,
+) -> Result<ProtoArc, ArcError> {
     if region.is_empty() {
         return Ok(arc.clone());
     }
-    let new_root = hydrate_node_region(arc.root(), region, store)?;
+    let new_root = hydrate_node_region(arc.root(), region, store, alg)?;
     Ok(ProtoArc::from_node(new_root))
+}
+
+fn decode_cold_child(
+    cref: &ColdRef,
+    alg: &dyn HasherAlg,
+    store: &(impl BlockStore + ?Sized),
+    mode: protoarc_rule::RedactionMode,
+) -> Result<Arc<ProtoNode>, ArcError> {
+    let hash = cref
+        .get(alg.algorithm_id())
+        .unwrap_or_else(|| cref.primary());
+    let raw = store
+        .get(&hash)
+        .map_err(|e| ArcError::Store(e.to_string()))?
+        .ok_or(ArcError::MissingBlock(hash))?;
+    let v2_opts = DecodeOptions::default().with_map_scheme(MapScheme::Radix16V1 {
+        threshold: MAP_COLLECTION_THRESHOLD,
+    });
+    let single = SingleBlockStore {
+        hash,
+        raw: Arc::clone(&raw),
+    };
+    if let Ok(arc) = ProtoArc::from_cold_with_alg(hash, alg, &single, &v2_opts, mode) {
+        return Ok(Arc::clone(arc.root()));
+    }
+    Ok(Arc::new(decode_node_block(&raw)?))
 }
 
 fn hydrate_node_region(
     node: &Arc<ProtoNode>,
     region: &RegionMask,
     store: &(impl BlockStore + ?Sized),
+    alg: &dyn HasherAlg,
 ) -> Result<Arc<ProtoNode>, ArcError> {
     if region.is_empty() {
         return Ok(Arc::clone(node));
@@ -127,17 +498,11 @@ fn hydrate_node_region(
                 let hot_child = match nr {
                     NodeRef::Hot(child) => Arc::clone(child),
                     NodeRef::Cold(cref) => {
-                        let hash = cref.primary();
-                        let raw = store
-                            .get(&hash)
-                            .map_err(|e| ArcError::Store(e.to_string()))?
-                            .ok_or(ArcError::MissingBlock(hash))?;
-                        let decoded = decode_node_block(&raw)?;
                         changed = true;
-                        Arc::new(decoded)
+                        decode_cold_child(cref, alg, store, node.mode())?
                     }
                 };
-                let hydrated = hydrate_node_region(&hot_child, &sub, store)?;
+                let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
                 if !Arc::ptr_eq(&hydrated, &hot_child) {
                     changed = true;
                 }
@@ -158,15 +523,10 @@ fn hydrate_node_region(
                             let (hot_child, decoded_cold) = match nr {
                                 NodeRef::Hot(c) => (Arc::clone(c), false),
                                 NodeRef::Cold(cref) => {
-                                    let hash = cref.primary();
-                                    let raw = store
-                                        .get(&hash)
-                                        .map_err(|e| ArcError::Store(e.to_string()))?
-                                        .ok_or(ArcError::MissingBlock(hash))?;
-                                    (Arc::new(decode_node_block(&raw)?), true)
+                                    (decode_cold_child(cref, alg, store, node.mode())?, true)
                                 }
                             };
-                            let hydrated = hydrate_node_region(&hot_child, &sub, store)?;
+                            let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
                             if decoded_cold || !Arc::ptr_eq(&hydrated, &hot_child) {
                                 let buf = next_list.get_or_insert_with(|| list.to_vec());
                                 buf[idx] = FieldValue::Message(NodeRef::Hot(hydrated));
@@ -192,16 +552,11 @@ fn hydrate_node_region(
                                 let hot_child = match nr {
                                     NodeRef::Hot(c) => Arc::clone(c),
                                     NodeRef::Cold(cref) => {
-                                        let hash = cref.primary();
-                                        let raw = store
-                                            .get(&hash)
-                                            .map_err(|e| ArcError::Store(e.to_string()))?
-                                            .ok_or(ArcError::MissingBlock(hash))?;
                                         list_changed = true;
-                                        Arc::new(decode_node_block(&raw)?)
+                                        decode_cold_child(cref, alg, store, node.mode())?
                                     }
                                 };
-                                let hydrated = hydrate_node_region(&hot_child, &sub, store)?;
+                                let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
                                 if !Arc::ptr_eq(&hydrated, &hot_child) {
                                     list_changed = true;
                                 }
@@ -234,15 +589,10 @@ fn hydrate_node_region(
                             let (hot_child, decoded_cold) = match nr {
                                 NodeRef::Hot(c) => (Arc::clone(c), false),
                                 NodeRef::Cold(cref) => {
-                                    let hash = cref.primary();
-                                    let raw = store
-                                        .get(&hash)
-                                        .map_err(|e| ArcError::Store(e.to_string()))?
-                                        .ok_or(ArcError::MissingBlock(hash))?;
-                                    (Arc::new(decode_node_block(&raw)?), true)
+                                    (decode_cold_child(cref, alg, store, node.mode())?, true)
                                 }
                             };
-                            let hydrated = hydrate_node_region(&hot_child, &sub, store)?;
+                            let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
                             if decoded_cold || !Arc::ptr_eq(&hydrated, &hot_child) {
                                 let m = next_map.get_or_insert_with(|| (**map).clone());
                                 m.insert(k, FieldValue::Message(NodeRef::Hot(hydrated)));
@@ -266,16 +616,11 @@ fn hydrate_node_region(
                             let hot_child = match nr {
                                 NodeRef::Hot(c) => Arc::clone(c),
                                 NodeRef::Cold(cref) => {
-                                    let hash = cref.primary();
-                                    let raw = store
-                                        .get(&hash)
-                                        .map_err(|e| ArcError::Store(e.to_string()))?
-                                        .ok_or(ArcError::MissingBlock(hash))?;
                                     map_changed = true;
-                                    Arc::new(decode_node_block(&raw)?)
+                                    decode_cold_child(cref, alg, store, node.mode())?
                                 }
                             };
-                            let hydrated = hydrate_node_region(&hot_child, &sub, store)?;
+                            let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
                             if !Arc::ptr_eq(&hydrated, &hot_child) {
                                 map_changed = true;
                             }
@@ -292,8 +637,9 @@ fn hydrate_node_region(
             FieldValue::MerkleMap(mm) => {
                 // True O(k log_16 N) structural hydration on Radix16V1 MerkleMap with ZERO O(N)
                 // full-map clone!
-                let sha = Sha256Alg::new();
-                let opts = DecodeOptions::default().with_map_scheme(node.map_scheme());
+                let opts = DecodeOptions::default().with_map_scheme(MapScheme::Radix16V1 {
+                    threshold: MAP_COLLECTION_THRESHOLD,
+                });
                 let mut cur_mm = (**mm).clone();
                 let mut mm_changed = false;
                 if let Some(keys) = region.explicit_map_keys(field_num) {
@@ -302,8 +648,8 @@ fn hydrate_node_region(
                         if sub.is_empty() {
                             continue;
                         }
-                        let next_mm = cur_mm.hydrate_key_path(&k, &sha, store, &opts)?;
-                        if next_mm != cur_mm {
+                        let next_mm = cur_mm.hydrate_key_path(&k, alg, store, &opts)?;
+                        if !next_mm.ptr_eq(&cur_mm) {
                             mm_changed = true;
                         }
                         cur_mm = next_mm;
@@ -311,15 +657,10 @@ fn hydrate_node_region(
                             let (hot_child, decoded_cold) = match nr {
                                 NodeRef::Hot(c) => (c, false),
                                 NodeRef::Cold(cref) => {
-                                    let hash = cref.primary();
-                                    let raw = store
-                                        .get(&hash)
-                                        .map_err(|e| ArcError::Store(e.to_string()))?
-                                        .ok_or(ArcError::MissingBlock(hash))?;
-                                    (Arc::new(decode_node_block(&raw)?), true)
+                                    (decode_cold_child(&cref, alg, store, node.mode())?, true)
                                 }
                             };
-                            let hydrated = hydrate_node_region(&hot_child, &sub, store)?;
+                            let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
                             if decoded_cold || !Arc::ptr_eq(&hydrated, &hot_child) {
                                 cur_mm = cur_mm
                                     .insert(k, FieldValue::Message(NodeRef::Hot(hydrated)))?;
@@ -328,7 +669,7 @@ fn hydrate_node_region(
                         }
                     }
                 } else {
-                    let all_mm = cur_mm.hydrate_all(&sha, store, &opts)?;
+                    let all_mm = cur_mm.hydrate_all(alg, store, &opts)?;
                     let entries = all_mm.collect_entries_checked()?;
                     cur_mm = all_mm;
                     mm_changed = true;
@@ -341,15 +682,10 @@ fn hydrate_node_region(
                             let (hot_child, decoded_cold) = match nr {
                                 NodeRef::Hot(c) => (c, false),
                                 NodeRef::Cold(cref) => {
-                                    let hash = cref.primary();
-                                    let raw = store
-                                        .get(&hash)
-                                        .map_err(|e| ArcError::Store(e.to_string()))?
-                                        .ok_or(ArcError::MissingBlock(hash))?;
-                                    (Arc::new(decode_node_block(&raw)?), true)
+                                    (decode_cold_child(&cref, alg, store, node.mode())?, true)
                                 }
                             };
-                            let hydrated = hydrate_node_region(&hot_child, &sub, store)?;
+                            let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
                             if decoded_cold || !Arc::ptr_eq(&hydrated, &hot_child) {
                                 cur_mm = cur_mm
                                     .insert(k, FieldValue::Message(NodeRef::Hot(hydrated)))?;
@@ -545,11 +881,21 @@ pub fn project_regional_hold(
     region: &RegionMask,
     reader: &(impl BlockReader + ?Sized),
 ) -> Result<RegionalHoldProjection, StoreError> {
+    project_regional_hold_with(root, region, reader, &Sha256Alg::new())
+}
+
+/// Algorithm-generic version of [`project_regional_hold`] parameterized by any [`HasherAlg`].
+pub fn project_regional_hold_with(
+    root: TreeHash,
+    region: &RegionMask,
+    reader: &(impl BlockReader + ?Sized),
+    alg: &dyn HasherAlg,
+) -> Result<RegionalHoldProjection, StoreError> {
     let mut out = RegionalHoldProjection::default();
     if region.is_empty() {
         return Ok(out);
     }
-    project_held_rec(root, region, reader, &mut out)?;
+    project_held_rec(root, region, reader, alg, &mut out)?;
     Ok(out)
 }
 
@@ -557,6 +903,7 @@ fn project_held_rec(
     hash: TreeHash,
     region: &RegionMask,
     reader: &(impl BlockReader + ?Sized),
+    alg: &dyn HasherAlg,
     out: &mut RegionalHoldProjection,
 ) -> Result<(), StoreError> {
     if region.is_empty() {
@@ -584,16 +931,22 @@ fn project_held_rec(
         hash,
         raw: Arc::clone(&raw),
     };
-    let node_arc = if let Ok(arc) =
-        ProtoArc::from_cold_with(hash, &single, &v2_opts, protoarc_rule::RedactionMode::None)
-            .or_else(|_| {
-                ProtoArc::from_cold_with(
-                    hash,
-                    &single,
-                    &v2_opts,
-                    protoarc_rule::RedactionMode::PlainHash,
-                )
-            }) {
+    let node_arc = if let Ok(arc) = ProtoArc::from_cold_with_alg(
+        hash,
+        alg,
+        &single,
+        &v2_opts,
+        protoarc_rule::RedactionMode::None,
+    )
+    .or_else(|_| {
+        ProtoArc::from_cold_with_alg(
+            hash,
+            alg,
+            &single,
+            &v2_opts,
+            protoarc_rule::RedactionMode::PlainHash,
+        )
+    }) {
         Arc::clone(arc.root())
     } else if let Ok(n) = decode_node_block(&raw) {
         Arc::new(n)
@@ -612,19 +965,19 @@ fn project_held_rec(
             FieldValue::Message(NodeRef::Cold(cref)) => {
                 let sub = region.project_field_whole(field_num);
                 if !sub.is_empty() {
-                    project_held_rec(cref.primary(), &sub, reader, out)?;
+                    project_held_rec(cref.primary(), &sub, reader, alg, out)?;
                 }
             }
             FieldValue::ColdBytes(cref) | FieldValue::ColdString(cref) => {
                 let sub = region.project_field_whole(field_num);
                 if !sub.is_empty() {
-                    project_held_rec(cref.primary(), &RegionMask::all(), reader, out)?;
+                    project_held_rec(cref.primary(), &RegionMask::all(), reader, alg, out)?;
                 }
             }
             FieldValue::ColdRepeated(cc) => {
                 let sub = region.project_field_whole(field_num);
                 if !sub.is_empty() || region.field_has_subscripts(field_num) {
-                    project_held_rec(cc.root().primary(), &RegionMask::all(), reader, out)?;
+                    project_held_rec(cc.root().primary(), &RegionMask::all(), reader, alg, out)?;
                 }
             }
             FieldValue::Repeated(list) => {
@@ -633,7 +986,7 @@ fn project_held_rec(
                     if sub.is_empty() {
                         continue;
                     }
-                    collect_value_held(item, &sub, reader, out)?;
+                    collect_value_held(item, &sub, reader, alg, out)?;
                 }
             }
             FieldValue::Map(map) => {
@@ -642,7 +995,7 @@ fn project_held_rec(
                         let Some(mv) = map.get(&k) else { continue };
                         let sub = region.project_key(field_num, &k);
                         if !sub.is_empty() {
-                            collect_value_held(mv, &sub, reader, out)?;
+                            collect_value_held(mv, &sub, reader, alg, out)?;
                         }
                     }
                 } else {
@@ -651,13 +1004,12 @@ fn project_held_rec(
                         if sub.is_empty() {
                             continue;
                         }
-                        collect_value_held(mv, &sub, reader, out)?;
+                        collect_value_held(mv, &sub, reader, alg, out)?;
                     }
                 }
             }
             FieldValue::MerkleMap(mm) => {
                 if let Some(keys) = region.explicit_map_keys(field_num) {
-                    let sha = Sha256Alg::new();
                     let opts = DecodeOptions::default().with_map_scheme(node.map_scheme());
                     let recorder = RecordingBlockReader::new(reader);
                     let mut cur_mm = (**mm).clone();
@@ -666,10 +1018,10 @@ fn project_held_rec(
                         if sub.is_empty() {
                             continue;
                         }
-                        if let Ok(next_mm) = cur_mm.hydrate_key_path(&k, &sha, &recorder, &opts) {
+                        if let Ok(next_mm) = cur_mm.hydrate_key_path(&k, alg, &recorder, &opts) {
                             cur_mm = next_mm;
                             if let Some(mv) = cur_mm.get(&k) {
-                                collect_value_held(mv, &sub, reader, out)?;
+                                collect_value_held(mv, &sub, reader, alg, out)?;
                             }
                         }
                     }
@@ -678,7 +1030,7 @@ fn project_held_rec(
                         out.all_hashes.insert(h);
                     }
                 } else if let Some(root_h) = mm.cold_root_hash() {
-                    project_held_rec(root_h, &RegionMask::all(), reader, out)?;
+                    project_held_rec(root_h, &RegionMask::all(), reader, alg, out)?;
                 }
             }
             _ => {}
@@ -691,17 +1043,18 @@ fn collect_value_held(
     fv: &FieldValue,
     sub: &RegionMask,
     reader: &(impl BlockReader + ?Sized),
+    alg: &dyn HasherAlg,
     out: &mut RegionalHoldProjection,
 ) -> Result<(), StoreError> {
     match fv {
         FieldValue::Message(NodeRef::Cold(cref)) => {
-            project_held_rec(cref.primary(), sub, reader, out)?;
+            project_held_rec(cref.primary(), sub, reader, alg, out)?;
         }
         FieldValue::ColdBytes(cref) | FieldValue::ColdString(cref) => {
-            project_held_rec(cref.primary(), &RegionMask::all(), reader, out)?;
+            project_held_rec(cref.primary(), &RegionMask::all(), reader, alg, out)?;
         }
         FieldValue::ColdRepeated(cc) => {
-            project_held_rec(cc.root().primary(), &RegionMask::all(), reader, out)?;
+            project_held_rec(cc.root().primary(), &RegionMask::all(), reader, alg, out)?;
         }
         _ => {}
     }

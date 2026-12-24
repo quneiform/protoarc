@@ -13,16 +13,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use protoarc_rule::{FieldPath, MapKey, PathStep, RedactionMode, Scalar};
+use protoarc_rule::{AlgorithmId, FieldPath, MapKey, PathStep, RedactionMode, Scalar};
 use protoarc_tree::{
-    AddI64Vec, BitsetOr, BlockReader, CappedAddU64, CommittedMaskTreeMeta, CountingBlockStore,
-    DecodeOptions, ExposureTracker, FieldValue, GuardedMaskTree, HydrationDemand, JoinSemilattice,
-    Lattice, MAP_COLLECTION_THRESHOLD, MapScheme, MaskAnnotation, MaskGroup, MaskIndexRange,
-    MaskTree, MaxU64, MemProvider, MemStore, MinU64, NodeRef, ProtoArc, ProtoNode,
-    PublishedManifest, ReclaimOptions, RegionMask, Sha256Alg, StorageProvider, SyncMode,
-    WriteTransaction, check_cross_cut_differencing, dehydrate_into_tx, dehydrate_region,
-    diff_region_between_cuts, has_path_overlap, hydrate_region, novel_region_for_value,
-    project_regional_hold,
+    AddI64Vec, BitsetOr, Blake3Alg, BlockReader, CappedAddU64, CommittedMaskTreeMeta,
+    CountingBlockStore, DecodeOptions, ExposureTracker, FieldValue, GuardedMaskTree, HashDemand,
+    HydrationDemand, JoinSemilattice, Keccak256Alg, Lattice, MAP_COLLECTION_THRESHOLD, MapScheme,
+    MaskAnnotation, MaskGroup, MaskIndexRange, MaskTree, MaxU64, MemProvider, MemStore, MinU64,
+    NodeRef, ProtoArc, ProtoNode, PublishedManifest, ReclaimOptions, RegionMask, Sha256Alg,
+    StorageProvider, SyncMode, WriteTransaction, check_cross_cut_differencing, dehydrate_into_tx,
+    dehydrate_region, diff_region_between_cuts, evict_alg_region, has_path_overlap, hydrate_region,
+    hydrate_region_with, materialize_alg_region, novel_region_for_value, project_regional_hold,
+    project_regional_hold_with,
 };
 
 fn p(fields: &[u32]) -> FieldPath {
@@ -564,4 +565,121 @@ fn hybrid_has_path_overlap_and_merkle_map_o_k_log_n_partial_hydration() {
         "regional Hold on 1 of 128 Radix16V1 pages should pin O(log_16 N) blocks (4..=10), got {}",
         hold.all_hashes.len()
     );
+}
+
+#[test]
+fn hash_demand_dynamic_algorithms_materialize_and_evict_per_region() {
+    let sub_a = msg(vec![(1, FieldValue::Scalar(Scalar::Uint64(10)))]);
+    let sub_b = msg(vec![(1, FieldValue::Scalar(Scalar::Uint64(20)))]);
+    let sub_c = msg(vec![(1, FieldValue::Scalar(Scalar::Uint64(30)))]);
+    let arc = msg(vec![(1, hot(sub_a)), (2, hot(sub_b)), (3, hot(sub_c))]);
+
+    let reg_ab = RegionMask::from_path(&p(&[1])).union(&RegionMask::from_path(&p(&[2])));
+    let reg_b = RegionMask::from_path(&p(&[2]));
+    let reg_c = RegionMask::from_path(&p(&[3]));
+
+    let mut hd = HashDemand::new();
+    assert!(hd.is_empty());
+
+    // Consumer 1 wants BLAKE3 over {1, 2}; Consumer 2 wants Keccak-256 over {2}.
+    let delta_b3 = hd.register(&reg_ab, AlgorithmId::BLAKE3);
+    assert_eq!(delta_b3, reg_ab);
+    let delta_k = hd.register(&reg_b, AlgorithmId::KECCAK256);
+    assert_eq!(delta_k, reg_b);
+    assert_eq!(
+        hd.active_algs_at(&p(&[1])),
+        BTreeSet::from([AlgorithmId::BLAKE3])
+    );
+    assert_eq!(
+        hd.active_algs_at(&p(&[2])),
+        BTreeSet::from([AlgorithmId::BLAKE3, AlgorithmId::KECCAK256])
+    );
+    assert!(hd.active_algs_at(&p(&[3])).is_empty());
+
+    // Materialize strictly the demanded delta regions.
+    assert_eq!(
+        materialize_alg_region(&arc, &delta_b3, &Blake3Alg::new()).unwrap(),
+        2
+    );
+    assert_eq!(
+        materialize_alg_region(&arc, &delta_k, &Keccak256Alg::new()).unwrap(),
+        1
+    );
+
+    // Verify per-region cached algorithms: field 1 has only BLAKE3, field 2 has BLAKE3+Keccak,
+    // field 3 has ZERO cached hashes (untouched!).
+    let node_of = |a: &ProtoArc, f: u32| -> Arc<ProtoNode> {
+        match a.root().get_field(f) {
+            Some(FieldValue::Message(NodeRef::Hot(n))) => Arc::clone(n),
+            _ => panic!("missing hot child {f}"),
+        }
+    };
+    assert_eq!(
+        node_of(&arc, 1).cached_algorithms(),
+        vec![AlgorithmId::BLAKE3]
+    );
+    assert_eq!(
+        node_of(&arc, 2).cached_algorithms(),
+        vec![AlgorithmId::BLAKE3, AlgorithmId::KECCAK256]
+    );
+    assert!(node_of(&arc, 3).cached_algorithms().is_empty());
+
+    // Consumer 3 attaches overlapping BLAKE3 over {2} -> zero new materialization needed.
+    assert!(hd.register(&reg_b, AlgorithmId::BLAKE3).is_empty());
+
+    // Consumer 1 releases BLAKE3 over {1, 2} -> ONLY {1} drops to 0; {2} stays live for Consumer 3!
+    let evict_b3 = hd.release(&reg_ab, AlgorithmId::BLAKE3);
+    assert_eq!(evict_b3, RegionMask::from_path(&p(&[1])));
+    let arc = evict_alg_region(&arc, &evict_b3, AlgorithmId::BLAKE3);
+    assert!(node_of(&arc, 1).cached_algorithms().is_empty());
+    assert_eq!(
+        node_of(&arc, 2).cached_algorithms(),
+        vec![AlgorithmId::BLAKE3, AlgorithmId::KECCAK256]
+    );
+
+    // Consumer 4 demands SHA-256 on {3}, then releases & evicts SHA-256 cleanly too!
+    let delta_sha = hd.register(&reg_c, AlgorithmId::SHA256);
+    assert_eq!(
+        materialize_alg_region(&arc, &delta_sha, &Sha256Alg::new()).unwrap(),
+        1
+    );
+    assert_eq!(
+        node_of(&arc, 3).cached_algorithms(),
+        vec![AlgorithmId::SHA256]
+    );
+    let evict_sha = hd.release(&reg_c, AlgorithmId::SHA256);
+    let arc = evict_alg_region(&arc, &evict_sha, AlgorithmId::SHA256);
+    assert!(node_of(&arc, 3).cached_algorithms().is_empty());
+
+    // Any CommittedMaskTree itself commits cleanly under any HasherAlg (e.g., BLAKE3 & Keccak-256).
+    let meta = CommittedMaskTreeMeta {
+        target_schema: "test.Patient".into(),
+        ..Default::default()
+    };
+    let h_b3 = reg_ab.root_hash(&meta, &Blake3Alg::new()).unwrap();
+    let h_k = reg_ab.root_hash(&meta, &Keccak256Alg::new()).unwrap();
+    assert_eq!(h_b3.algorithm_id(), AlgorithmId::BLAKE3);
+    assert_eq!(h_k.algorithm_id(), AlgorithmId::KECCAK256);
+    assert_ne!(h_b3.as_bytes(), h_k.as_bytes());
+
+    // Algorithm-generic hydrate_region_with + project_regional_hold_with using Blake3Alg.
+    let b3 = Blake3Alg::new();
+    let store = MemStore::new();
+    let roots_b3 = arc.dehydrate_with(&[&b3], &store).unwrap();
+    let root_b3 = roots_b3[&AlgorithmId::BLAKE3];
+    let cold_b3 = ProtoArc::from_cold_with_alg(
+        root_b3,
+        &b3,
+        &store,
+        &DecodeOptions::untrusted(),
+        RedactionMode::PlainHash,
+    )
+    .unwrap();
+    let hyd_b3 = hydrate_region_with(&cold_b3, &reg_b, &store, &b3).unwrap();
+    assert!(matches!(
+        hyd_b3.root().get_field(2),
+        Some(FieldValue::Message(NodeRef::Hot(_)))
+    ));
+    let hold_b3 = project_regional_hold_with(root_b3, &reg_b, &store, &b3).unwrap();
+    assert_eq!(hold_b3.held_subtree_roots.len(), 1);
 }
