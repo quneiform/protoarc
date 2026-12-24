@@ -6,7 +6,8 @@
 //!
 //! # Sealing
 //!
-//! - A chunk of at least one page gets a dedicated page-aligned slab, sealed when it is committed.
+//! - A chunk of at least [`MmapProtectedSlab::large_chunk_threshold`] gets a dedicated
+//!   page-aligned slab, sealed when it is committed.
 //! - Smaller chunks pack, 8-byte aligned, into one active slab. They become readable without a
 //!   copy only once that slab is sealed: when the next chunk does not fit, or on
 //!   [`MmapProtectedSlab::flush`]. Until then [`MmapProtectedSlab::chunk`] refuses them with
@@ -53,7 +54,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -72,7 +73,12 @@ const IDX_VERSION: u32 = 1;
 const IDX_HEADER_LEN: usize = 24;
 const IDX_ENTRY_LEN: usize = 56;
 const PASG_MAGIC: &[u8; 4] = b"PASG";
-const PASG_VERSION: u32 = 1;
+const PASG_VERSION_V1: u32 = 1;
+const PASG_VERSION_V2: u32 = 2;
+const PASG_V2_HEADER_LEN: usize = 24;
+const PASG_V2_SLAB_ENTRY_LEN: usize = 24;
+const PASG_V2_ENTRY_LEN: usize = 56;
+const PASG_V2_MAX_PREFIX_BITS: u8 = 20;
 const WAL_MAGIC: &[u8; 4] = b"PAWL";
 const WAL_VERSION: u32 = 1;
 /// Reserved `alg_id` byte in `active.wal` framing incremental provider metadata commits.
@@ -81,6 +87,18 @@ const GLOBAL_IDX_FILE: &str = "global.idx";
 const GLOBAL_IDX_TMP_FILE: &str = "global.idx.tmp";
 const ACTIVE_WAL_FILE: &str = "active.wal";
 const DEFAULT_SMALL_SLAB_CAPACITY: usize = 1 << 20;
+const MAX_SMALL_CHUNK_PACK_THRESHOLD: usize = 64 << 10;
+/// Automatic merge threshold for the post-open `delta` overlay into the mmapped `PASG` v2 table.
+const DELTA_MERGE_THRESHOLD: usize = 65_536;
+
+/// Compute the byte length at or above which a chunk receives a dedicated page-aligned slab rather
+/// than packing into the active small-chunk slab.
+#[inline]
+pub(crate) fn compute_large_chunk_threshold(small_capacity: usize, page_size: usize) -> usize {
+    (small_capacity / 4)
+        .min(MAX_SMALL_CHUNK_PACK_THRESHOLD)
+        .max(page_size)
+}
 
 /// Errors from opening, writing, or reading a [`MmapProtectedSlab`].
 #[non_exhaustive]
@@ -203,15 +221,281 @@ pub struct SlabCompactionReport {
 struct Located {
     slab: Arc<SlabPin>,
     slab_id: u64,
-    leaf: LeafRef,
-    /// Commit generation at which this chunk became visible (0 for chunks loaded from disk).
-    born_seq: u64,
+    offset: usize,
+    len: usize,
+}
+
+impl Located {
+    #[inline]
+    fn leaf(&self, hash: TreeHash) -> Result<FrozenLeaf, SlabError> {
+        self.slab.leaf(LeafRef {
+            offset: self.offset,
+            len: self.len,
+            tree_hash: hash,
+        })
+    }
 }
 
 struct SlabMeta {
     slab: Arc<SlabPin>,
     data_len: usize,
-    hashes: Vec<TreeHash>,
+    entry_count: usize,
+}
+
+#[inline]
+fn choose_prefix_bits(entry_count: usize) -> u8 {
+    if entry_count < 64 {
+        return 0;
+    }
+    ((entry_count / 32).max(1).ilog2() as u8).clamp(1, PASG_V2_MAX_PREFIX_BITS)
+}
+
+#[inline]
+fn hash_prefix(hash: &[u8; 32], prefix_bits: u8) -> usize {
+    if prefix_bits == 0 {
+        return 0;
+    }
+    let top32 = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]);
+    (top32 >> (32 - prefix_bits)) as usize
+}
+
+/// Zero-heap `PROT_READ` mmapped `PASG` v2 (`global.idx`) lookup table.
+///
+/// Entries are stored sorted by `(hash_bytes, alg_id)` and indexed by a small adaptive prefix
+/// directory so each lookup binary-searches a single ~32–64 entry bucket (~1 OS page) directly in
+/// OS page-cache memory with zero heap allocations.
+struct PasgIndex {
+    mmap: Mmap,
+    /// `slab_slot -> (slab_id, Arc<SlabPin>)` aligned to the header's monotonic slab stamp table.
+    slabs: Vec<(u64, Arc<SlabPin>)>,
+    prefix_bits: u8,
+    prefix_table_offset: usize,
+    entries_offset: usize,
+    entry_count: usize,
+}
+
+impl PasgIndex {
+    #[inline]
+    fn entry_slice(&self, idx: usize) -> &[u8] {
+        let start = self.entries_offset + idx * PASG_V2_ENTRY_LEN;
+        &self.mmap[start..start + PASG_V2_ENTRY_LEN]
+    }
+
+    #[inline]
+    fn prefix_offset(&self, bucket: usize) -> usize {
+        let at = self.prefix_table_offset + bucket * 4;
+        u32::from_le_bytes(self.mmap[at..at + 4].try_into().expect("4B")) as usize
+    }
+
+    fn find_index(&self, hash: &TreeHash) -> Option<usize> {
+        if self.entry_count == 0 {
+            return None;
+        }
+        let target_bytes = hash.as_bytes();
+        let target_alg = hash.algorithm_id().as_u8();
+        let bucket = hash_prefix(target_bytes, self.prefix_bits);
+        let mut lo = self.prefix_offset(bucket);
+        let mut hi = self.prefix_offset(bucket + 1);
+        if lo > hi || hi > self.entry_count {
+            return None;
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let e = self.entry_slice(mid);
+            let ord = e[..32]
+                .cmp(target_bytes.as_slice())
+                .then_with(|| e[32].cmp(&target_alg));
+            match ord {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
+    }
+
+    fn decode_entry_at(&self, idx: usize) -> Option<(TreeHash, u64, usize, usize)> {
+        let e = self.entry_slice(idx);
+        let bytes: [u8; 32] = e[..32].try_into().expect("32B");
+        let alg = AlgorithmId::from_u8(e[32]).ok()?;
+        let slab_slot = u32::from_le_bytes(e[36..40].try_into().expect("4B")) as usize;
+        let offset = usize::try_from(u64::from_le_bytes(e[40..48].try_into().expect("8B"))).ok()?;
+        let len = usize::try_from(u64::from_le_bytes(e[48..56].try_into().expect("8B"))).ok()?;
+        let &(slab_id, _) = self.slabs.get(slab_slot)?;
+        Some((
+            TreeHash::with_algorithm_id(alg, bytes),
+            slab_id,
+            offset,
+            len,
+        ))
+    }
+
+    fn lookup(&self, hash: &TreeHash) -> Option<Located> {
+        let idx = self.find_index(hash)?;
+        let e = self.entry_slice(idx);
+        let slab_slot = u32::from_le_bytes(e[36..40].try_into().expect("4B")) as usize;
+        let offset = usize::try_from(u64::from_le_bytes(e[40..48].try_into().expect("8B"))).ok()?;
+        let len = usize::try_from(u64::from_le_bytes(e[48..56].try_into().expect("8B"))).ok()?;
+        let (slab_id, slab) = self.slabs.get(slab_slot)?;
+        Some(Located {
+            slab: Arc::clone(slab),
+            slab_id: *slab_id,
+            offset,
+            len,
+        })
+    }
+
+    fn location(&self, hash: &TreeHash) -> Option<ChunkLocation> {
+        let idx = self.find_index(hash)?;
+        let e = self.entry_slice(idx);
+        let slab_slot = u32::from_le_bytes(e[36..40].try_into().expect("4B")) as usize;
+        let offset = usize::try_from(u64::from_le_bytes(e[40..48].try_into().expect("8B"))).ok()?;
+        let len = usize::try_from(u64::from_le_bytes(e[48..56].try_into().expect("8B"))).ok()?;
+        let &(slab_id, _) = self.slabs.get(slab_slot)?;
+        Some(ChunkLocation {
+            slab_id,
+            offset,
+            len,
+        })
+    }
+
+    fn contains(&self, hash: &TreeHash) -> bool {
+        self.find_index(hash).is_some()
+    }
+
+    fn matches_slabs(&self, slabs_meta: &BTreeMap<u64, SlabMeta>) -> bool {
+        self.slabs.len() == slabs_meta.len()
+            && self
+                .slabs
+                .iter()
+                .zip(slabs_meta.keys())
+                .all(|((a, _), b)| a == b)
+    }
+}
+
+/// Sealed chunk index: immutable `PROT_READ` mmapped `PASG` v2 base plus a small in-memory delta
+/// overlay for chunks committed after `open_with` (merged back into `PASG` v2 on checkpoint,
+/// compaction, or when `delta` exceeds `DELTA_MERGE_THRESHOLD`).
+struct IndexState {
+    pasg: Option<Arc<PasgIndex>>,
+    delta: HashMap<TreeHash, Located>,
+    removed: HashSet<TreeHash>,
+    /// MVCC `born_seq` overrides (> 0) for chunks committed or reborn during this session.
+    born_seq_overrides: HashMap<TreeHash, u64>,
+    /// Exact count of distinct live sealed chunks across `pasg + delta - removed`.
+    sealed_count: usize,
+}
+
+impl IndexState {
+    fn from_pasg(pasg: Arc<PasgIndex>) -> Self {
+        let sealed_count = pasg.entry_count;
+        Self {
+            pasg: Some(pasg),
+            delta: HashMap::new(),
+            removed: HashSet::new(),
+            born_seq_overrides: HashMap::new(),
+            sealed_count,
+        }
+    }
+
+    fn from_delta(delta: HashMap<TreeHash, Located>) -> Self {
+        let sealed_count = delta.len();
+        Self {
+            pasg: None,
+            delta,
+            removed: HashSet::new(),
+            born_seq_overrides: HashMap::new(),
+            sealed_count,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.sealed_count
+    }
+
+    fn contains(&self, hash: &TreeHash) -> bool {
+        if self.delta.contains_key(hash) {
+            return true;
+        }
+        if !self.removed.is_empty() && self.removed.contains(hash) {
+            return false;
+        }
+        self.pasg.as_ref().is_some_and(|p| p.contains(hash))
+    }
+
+    fn get(&self, hash: &TreeHash) -> Option<Located> {
+        if let Some(loc) = self.delta.get(hash) {
+            return Some(loc.clone());
+        }
+        if !self.removed.is_empty() && self.removed.contains(hash) {
+            return None;
+        }
+        self.pasg.as_ref().and_then(|p| p.lookup(hash))
+    }
+
+    fn location(&self, hash: &TreeHash) -> Option<ChunkLocation> {
+        if let Some(loc) = self.delta.get(hash) {
+            return Some(ChunkLocation {
+                slab_id: loc.slab_id,
+                offset: loc.offset,
+                len: loc.len,
+            });
+        }
+        if !self.removed.is_empty() && self.removed.contains(hash) {
+            return None;
+        }
+        self.pasg.as_ref().and_then(|p| p.location(hash))
+    }
+
+    #[inline]
+    fn born_seq(&self, hash: &TreeHash) -> u64 {
+        self.born_seq_overrides.get(hash).copied().unwrap_or(0)
+    }
+
+    fn insert(&mut self, hash: TreeHash, loc: Located, born_seq: u64, overwrite: bool) {
+        let was_removed = !self.removed.is_empty() && self.removed.remove(&hash);
+        let in_pasg = !was_removed && self.pasg.as_ref().is_some_and(|p| p.contains(&hash));
+        let in_delta = self.delta.contains_key(&hash);
+        let already_present = in_delta || in_pasg;
+        if !already_present {
+            self.sealed_count += 1;
+        }
+        if overwrite || !already_present {
+            self.delta.insert(hash, loc);
+            if born_seq > 0 {
+                self.born_seq_overrides.insert(hash, born_seq);
+            } else if overwrite {
+                self.born_seq_overrides.remove(&hash);
+            }
+        }
+    }
+
+    fn remove_if_slab(&mut self, hash: &TreeHash, victim_id: u64) -> bool {
+        if let Some(loc) = self.delta.get(hash) {
+            if loc.slab_id != victim_id {
+                return false;
+            }
+            self.delta.remove(hash);
+            if self.pasg.as_ref().is_some_and(|p| p.contains(hash)) {
+                self.removed.insert(*hash);
+            }
+            self.born_seq_overrides.remove(hash);
+            self.sealed_count -= 1;
+            return true;
+        }
+        if !self.removed.contains(hash)
+            && let Some(pasg) = &self.pasg
+            && let Some(loc) = pasg.location(hash)
+            && loc.slab_id == victim_id
+        {
+            self.removed.insert(*hash);
+            self.born_seq_overrides.remove(hash);
+            self.sealed_count -= 1;
+            return true;
+        }
+        false
+    }
 }
 
 /// The slab being filled. Nothing in it is readable until it is sealed.
@@ -293,7 +577,7 @@ pub struct MmapProtectedSlab {
     page_size: usize,
     small_capacity: usize,
     backing: SlabBacking,
-    index: RwLock<HashMap<TreeHash, Located>>,
+    index: RwLock<IndexState>,
     slabs_meta: RwLock<BTreeMap<u64, SlabMeta>>,
     retired_slabs: Mutex<Vec<(u64, Arc<SlabPin>)>>,
     loaded_from_pasg: bool,
@@ -410,9 +694,29 @@ impl MmapProtectedSlab {
         self.retired_slabs.lock().map(|r| r.len()).unwrap_or(0)
     }
 
-    /// The page size slabs are aligned to; chunks of at least this length get their own slab.
+    /// Number of entries currently resident in the post-open heap delta overlay (0 immediately
+    /// after a clean `PASG` v2 cold reopen).
+    pub fn delta_index_len(&self) -> usize {
+        self.index.read().map(|i| i.delta.len()).unwrap_or(0)
+    }
+
+    /// Number of entries indexed by the immutable `PROT_READ` mmapped `PASG` v2 table.
+    pub fn mmapped_index_len(&self) -> usize {
+        self.index
+            .read()
+            .map(|i| i.pasg.as_ref().map_or(0, |p| p.entry_count))
+            .unwrap_or(0)
+    }
+
+    /// The OS page size slabs are aligned to.
     pub fn page_size(&self) -> usize {
         self.page_size
+    }
+
+    /// Minimum chunk byte length that receives a dedicated page-aligned slab rather than packing
+    /// into the active small-chunk slab (`min(small_slab_capacity / 4, 64 KiB).max(page_size)`).
+    pub fn large_chunk_threshold(&self) -> usize {
+        compute_large_chunk_threshold(self.small_capacity, self.page_size)
     }
 
     pub fn backing(&self) -> SlabBacking {
@@ -429,8 +733,8 @@ impl MmapProtectedSlab {
         Ok(self.len()? == 0)
     }
 
-    /// Commit `bytes` under `hash`. A chunk of at least one page is sealed before this returns;
-    /// a smaller one is sealed with its slab.
+    /// Commit `bytes` under `hash`. A chunk of at least [`Self::large_chunk_threshold`] is sealed
+    /// before this returns; a smaller one is sealed with its slab.
     pub fn commit(&self, hash: TreeHash, bytes: &[u8]) -> Result<(), ProtectedSlabError> {
         self.commit_at_seq(hash, bytes, 0)
     }
@@ -443,7 +747,7 @@ impl MmapProtectedSlab {
         bytes: &[u8],
         born_seq: u64,
     ) -> Result<(), ProtectedSlabError> {
-        if self.index_read()?.contains_key(&hash) {
+        if self.index_read()?.contains(&hash) {
             return Ok(());
         }
         let mut w = self
@@ -451,14 +755,15 @@ impl MmapProtectedSlab {
             .lock()
             .map_err(|_| ProtectedSlabError::Poisoned)?;
         w.refuse_writes()?;
-        if self.index_read()?.contains_key(&hash)
+        if self.index_read()?.contains(&hash)
             || w.active
                 .as_ref()
                 .is_some_and(|a| a.pending.contains_key(&hash))
         {
             return Ok(());
         }
-        if bytes.len() >= self.page_size {
+        let large_chunk_threshold = self.large_chunk_threshold();
+        if bytes.len() >= large_chunk_threshold {
             let id = take_id(&mut w);
             let mut slab = self.new_slab(id, bytes.len().next_multiple_of(self.page_size))?;
             slab.write(hash, bytes, born_seq);
@@ -484,15 +789,21 @@ impl MmapProtectedSlab {
         hash: &TreeHash,
         max_seq: u64,
     ) -> Result<bool, ProtectedSlabError> {
-        if let Some(loc) = self.index_read()?.get(hash) {
-            return Ok(loc.born_seq <= max_seq);
+        {
+            let idx = self.index_read()?;
+            if idx.contains(hash) {
+                return Ok(idx.born_seq(hash) <= max_seq);
+            }
         }
         let w = self
             .writer
             .lock()
             .map_err(|_| ProtectedSlabError::Poisoned)?;
-        if let Some(loc) = self.index_read()?.get(hash) {
-            return Ok(loc.born_seq <= max_seq);
+        {
+            let idx = self.index_read()?;
+            if idx.contains(hash) {
+                return Ok(idx.born_seq(hash) <= max_seq);
+            }
         }
         w.refuse_lost(hash)?;
         Ok(w.active
@@ -512,8 +823,12 @@ impl MmapProtectedSlab {
                 .index
                 .write()
                 .map_err(|_| ProtectedSlabError::Poisoned)?;
-            if let Some(loc) = idx.get_mut(&hash) {
-                loc.born_seq = born_seq;
+            if idx.contains(&hash) {
+                if born_seq > 0 {
+                    idx.born_seq_overrides.insert(hash, born_seq);
+                } else {
+                    idx.born_seq_overrides.remove(&hash);
+                }
                 return Ok(());
             }
         }
@@ -656,15 +971,43 @@ impl MmapProtectedSlab {
         Ok(synced)
     }
 
-    /// Atomically write the `PASG` (`global.idx`) fast-reopen index stamped with every live
-    /// committed slab's `(slab_id, data_len, entry_count)`.
+    /// Atomically write the `PASG` v2 (`global.idx`) fast-reopen index stamped with every live
+    /// committed slab's `(slab_id, data_len, entry_count)` and swap the store's index onto the
+    /// newly `PROT_READ`-mmapped table, clearing the in-memory `delta` overlay.
     pub fn write_global_index(&self) -> Result<(), ProtectedSlabError> {
-        let idx = self.index_read()?;
-        let meta = self
-            .slabs_meta
-            .read()
+        let _w = self
+            .writer
+            .lock()
             .map_err(|_| ProtectedSlabError::Poisoned)?;
-        write_pasg(&self.dir, &meta, &idx)
+        self.write_global_index_locked()
+    }
+
+    fn write_global_index_locked(&self) -> Result<(), ProtectedSlabError> {
+        let new_pasg = {
+            let idx = self.index_read()?;
+            let meta = self
+                .slabs_meta
+                .read()
+                .map_err(|_| ProtectedSlabError::Poisoned)?;
+            if idx.delta.is_empty()
+                && idx.removed.is_empty()
+                && idx.pasg.as_ref().is_some_and(|p| p.matches_slabs(&meta))
+            {
+                return Ok(());
+            }
+            write_pasg_v2_streaming(&self.dir, &meta, &idx)?
+        };
+        let mut idx = self
+            .index
+            .write()
+            .map_err(|_| ProtectedSlabError::Poisoned)?;
+        idx.sealed_count = new_pasg.entry_count;
+        idx.pasg = Some(new_pasg);
+        idx.delta.clear();
+        idx.delta.shrink_to_fit();
+        idx.removed.clear();
+        idx.removed.shrink_to_fit();
+        Ok(())
     }
 
     /// Physically compact sealed slabs whose dead-chunk fraction (`dead / total`) is at least
@@ -714,39 +1057,45 @@ impl MmapProtectedSlab {
             }
         }
 
-        // Identify victim slabs exceeding `min_dead_ratio`.
-        let victims: Vec<(u64, Vec<TreeHash>, Vec<TreeHash>)> = {
+        // Identify victim slabs exceeding `min_dead_ratio` by lazily reading per-slab `.idx`
+        // files (no `Vec<TreeHash>` kept resident on `SlabMeta`).
+        let candidate_slabs: Vec<(u64, usize)> = {
             let meta = self
                 .slabs_meta
                 .read()
                 .map_err(|_| ProtectedSlabError::Poisoned)?;
-            let mut out = Vec::new();
-            for (&slab_id, sm) in meta.iter() {
-                if sm.hashes.is_empty() {
-                    continue;
-                }
-                let mut live = Vec::new();
-                let mut dead = Vec::new();
-                for &h in &sm.hashes {
-                    if live_set.contains(&h) {
-                        live.push(h);
-                    } else {
-                        dead.push(h);
-                    }
-                }
-                if dead.is_empty() {
-                    continue;
-                }
-                let ratio = (dead.len() as f64) / (sm.hashes.len() as f64);
-                if ratio >= min_dead_ratio {
-                    out.push((slab_id, live, dead));
+            meta.iter().map(|(&id, sm)| (id, sm.entry_count)).collect()
+        };
+        let mut victims: Vec<(u64, Vec<TreeHash>, Vec<TreeHash>)> = Vec::new();
+        for (slab_id, entry_count) in candidate_slabs {
+            if entry_count == 0 {
+                continue;
+            }
+            let hashes = read_slab_idx_hashes(&self.slabs, slab_id)?;
+            if hashes.is_empty() {
+                continue;
+            }
+            let mut live = Vec::new();
+            let mut dead = Vec::new();
+            for h in hashes {
+                if live_set.contains(&h) {
+                    live.push(h);
+                } else {
+                    dead.push(h);
                 }
             }
-            out
-        };
+            if dead.is_empty() {
+                continue;
+            }
+            let ratio = (dead.len() as f64) / ((live.len() + dead.len()) as f64);
+            if ratio >= min_dead_ratio {
+                victims.push((slab_id, live, dead));
+            }
+        }
 
         let mut report = SlabCompactionReport::default();
         if victims.is_empty() {
+            drop(w);
             report.slabs_unlinked = self.sweep_retired_slabs()?;
             report.slabs_deferred = self.retired_slab_count();
             return Ok(report);
@@ -761,8 +1110,8 @@ impl MmapProtectedSlab {
                     if let Some(loc) = idx.get(&h)
                         && loc.slab_id == victim_id
                     {
-                        let leaf = loc.slab.leaf(loc.leaf)?;
-                        copied.push((h, leaf.as_bytes().to_vec(), loc.born_seq));
+                        let leaf = loc.leaf(h)?;
+                        copied.push((h, leaf.as_bytes().to_vec(), idx.born_seq(&h)));
                     }
                 }
             }
@@ -791,8 +1140,7 @@ impl MmapProtectedSlab {
                     .write()
                     .map_err(|_| ProtectedSlabError::Poisoned)?;
                 for &h in &dead_hashes {
-                    if idx.get(&h).is_some_and(|loc| loc.slab_id == victim_id) {
-                        idx.remove(&h);
+                    if idx.remove_if_slab(&h, victim_id) {
                         report.chunks_reclaimed += 1;
                     }
                 }
@@ -814,10 +1162,13 @@ impl MmapProtectedSlab {
             }
         }
 
+        // Rebuild and swap `PASG` v2 BEFORE sweeping retired slabs so the previous `PasgIndex`
+        // drops its `Arc<SlabPin>` references to retired victims (leaving only external
+        // `FrozenLeaf` / `ReadGuard` holders to defer physical unlink).
+        self.write_global_index_locked()?;
         drop(w);
         report.slabs_unlinked = self.sweep_retired_slabs()?;
         report.slabs_deferred = self.retired_slab_count();
-        self.write_global_index()?;
         Ok(report)
     }
 
@@ -874,7 +1225,7 @@ impl MmapProtectedSlab {
             w.wal_has_meta = true;
         }
         for (hash, payload) in records {
-            if !self.index_read()?.contains_key(&hash) {
+            if !self.index_read()?.contains(&hash) {
                 self.commit(hash, &payload)?;
             }
         }
@@ -895,15 +1246,15 @@ impl MmapProtectedSlab {
     /// A chunk still in the active slab is refused with [`ProtectedSlabError::Pending`]: it has no
     /// read-only page to borrow until its slab is sealed. [`BlockStore::get`] copies it instead.
     pub fn chunk(&self, hash: &TreeHash) -> Result<Option<FrozenLeaf>, ProtectedSlabError> {
-        if let Some(found) = self.index_read()?.get(hash).cloned() {
-            return Ok(Some(found.slab.leaf(found.leaf)?));
+        if let Some(found) = self.index_read()?.get(hash) {
+            return Ok(Some(found.leaf(*hash)?));
         }
         let w = self
             .writer
             .lock()
             .map_err(|_| ProtectedSlabError::Poisoned)?;
-        if let Some(found) = self.index_read()?.get(hash).cloned() {
-            return Ok(Some(found.slab.leaf(found.leaf)?));
+        if let Some(found) = self.index_read()?.get(hash) {
+            return Ok(Some(found.leaf(*hash)?));
         }
         w.refuse_lost(hash)?;
         if w.active
@@ -918,16 +1269,16 @@ impl MmapProtectedSlab {
     /// Copy the chunk under `hash`, sealed or still in the active slab. Never seals a slab.
     fn copy_chunk(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, ProtectedSlabError> {
         let copy = |found: Located| -> Result<Arc<[u8]>, ProtectedSlabError> {
-            Ok(Arc::from(found.slab.leaf(found.leaf)?.as_bytes()))
+            Ok(Arc::from(found.leaf(*hash)?.as_bytes()))
         };
-        if let Some(found) = self.index_read()?.get(hash).cloned() {
+        if let Some(found) = self.index_read()?.get(hash) {
             return copy(found).map(Some);
         }
         let w = self
             .writer
             .lock()
             .map_err(|_| ProtectedSlabError::Poisoned)?;
-        if let Some(found) = self.index_read()?.get(hash).cloned() {
+        if let Some(found) = self.index_read()?.get(hash) {
             return copy(found).map(Some);
         }
         w.refuse_lost(hash)?;
@@ -942,11 +1293,7 @@ impl MmapProtectedSlab {
 
     /// Where the sealed chunk under `hash` lives, without sealing the active slab.
     pub fn location(&self, hash: &TreeHash) -> Result<Option<ChunkLocation>, ProtectedSlabError> {
-        Ok(self.index_read()?.get(hash).map(|found| ChunkLocation {
-            slab_id: found.slab_id,
-            offset: found.leaf.offset,
-            len: found.leaf.len,
-        }))
+        Ok(self.index_read()?.location(hash))
     }
 
     /// Return all hashes currently stored in sealed slabs and the active unsealed slab.
@@ -956,10 +1303,21 @@ impl MmapProtectedSlab {
             .lock()
             .map_err(|_| ProtectedSlabError::Poisoned)?;
         let idx = self.index_read()?;
-        let mut out: Vec<TreeHash> = idx.keys().copied().collect();
+        let mut out = Vec::with_capacity(idx.len());
+        if let Some(pasg) = &idx.pasg {
+            for i in 0..pasg.entry_count {
+                if let Some((hash, _, _, _)) = pasg.decode_entry_at(i)
+                    && !idx.removed.contains(&hash)
+                    && !idx.delta.contains_key(&hash)
+                {
+                    out.push(hash);
+                }
+            }
+        }
+        out.extend(idx.delta.keys().copied());
         if let Some(active) = &w.active {
             for &h in active.pending.keys() {
-                if !idx.contains_key(&h) {
+                if !idx.contains(&h) {
                     out.push(h);
                 }
             }
@@ -967,10 +1325,7 @@ impl MmapProtectedSlab {
         Ok(out)
     }
 
-    fn index_read(
-        &self,
-    ) -> Result<std::sync::RwLockReadGuard<'_, HashMap<TreeHash, Located>>, ProtectedSlabError>
-    {
+    fn index_read(&self) -> Result<std::sync::RwLockReadGuard<'_, IndexState>, ProtectedSlabError> {
         self.index.read().map_err(|_| ProtectedSlabError::Poisoned)
     }
 
@@ -1112,8 +1467,8 @@ impl MmapProtectedSlab {
         write_index(&self.slabs, id, cursor, &entries)?;
 
         let slab = SlabPin::from_sealed_map(sealed, cursor);
-        let hashes: Vec<TreeHash> = entries.iter().map(|(h, _, _)| *h).collect();
-        {
+        let entry_count = entries.len();
+        let should_merge_pasg = {
             let mut index = self
                 .index
                 .write()
@@ -1123,20 +1478,13 @@ impl MmapProtectedSlab {
                 let loc = Located {
                     slab: Arc::clone(&slab),
                     slab_id: id,
-                    leaf: LeafRef {
-                        offset,
-                        len,
-                        tree_hash: hash,
-                    },
-                    born_seq,
+                    offset,
+                    len,
                 };
-                if overwrite_index {
-                    index.insert(hash, loc);
-                } else {
-                    index.entry(hash).or_insert(loc);
-                }
+                index.insert(hash, loc, born_seq, overwrite_index);
             }
-        }
+            !overwrite_index && index.delta.len() >= DELTA_MERGE_THRESHOLD
+        };
         {
             let mut meta = self
                 .slabs_meta
@@ -1147,7 +1495,7 @@ impl MmapProtectedSlab {
                 SlabMeta {
                     slab,
                     data_len: cursor,
-                    hashes,
+                    entry_count,
                 },
             );
         }
@@ -1155,6 +1503,10 @@ impl MmapProtectedSlab {
             // Safe to clear active.wal strictly AFTER <id>.idx has been atomically committed
             // and only when no uncheckpointed provider metadata frames live in active.wal.
             remove_wal_if_exists(&self.dir)?;
+        }
+        if should_merge_pasg {
+            // Keep resident delta heap strictly bounded by flushing into mmapped `PASG` v2.
+            self.write_global_index_locked()?;
         }
         Ok(())
     }
@@ -1193,14 +1545,14 @@ impl BlockStore for MmapProtectedSlab {
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
-        if self.index_read()?.contains_key(hash) {
+        if self.index_read()?.contains(hash) {
             return Ok(true);
         }
         let w = self
             .writer
             .lock()
             .map_err(|_| ProtectedSlabError::Poisoned)?;
-        if self.index_read()?.contains_key(hash) {
+        if self.index_read()?.contains(hash) {
             return Ok(true);
         }
         w.refuse_lost(hash)?;
@@ -1356,16 +1708,11 @@ fn parse_name(name: &str) -> Option<SlabFile> {
     u64::from_str_radix(stem, 16).ok().map(kind)
 }
 
-type Loaded = (
-    HashMap<TreeHash, Located>,
-    BTreeMap<u64, SlabMeta>,
-    u64,
-    bool,
-);
+type Loaded = (IndexState, BTreeMap<u64, SlabMeta>, u64, bool);
 
-/// Map every committed slab under `slabs` (using `PASG` `global.idx` fast-path if its monotonic
-/// slab stamp matches disk, else rebuilding from per-slab `.idx` files) and remove uncommitted
-/// slab leftovers.
+/// Map every committed slab under `slabs` (using zero-heap `PROT_READ` mmapped `PASG` `global.idx`
+/// fast-path if its monotonic slab stamp matches disk, else rebuilding from per-slab `.idx` files)
+/// and remove uncommitted slab leftovers.
 fn load(dir: &Path, slabs: &Path) -> Result<Loaded, ProtectedSlabError> {
     let mut bins = Vec::new();
     let mut idxs = std::collections::BTreeSet::new();
@@ -1419,18 +1766,59 @@ fn load(dir: &Path, slabs: &Path) -> Result<Loaded, ProtectedSlabError> {
         let _ = fs::remove_file(&tmp_pasg);
     }
 
-    // Fast path: load `PASG` (`global.idx`) if its monotonic slab-ID stamp matches disk!
-    if let Some((index, slabs_meta)) = try_load_pasg(dir, slabs, &committed_ids)? {
-        return Ok((index, slabs_meta, next_id, true));
+    // Fast path: zero-heap `PROT_READ` mmap of `PASG` (`global.idx`) if its monotonic slab-ID
+    // stamp matches disk (transparently upgrading legacy v1 `PASG` to v2).
+    if let Some((pasg, slabs_meta)) = try_load_pasg(dir, slabs, &committed_ids)? {
+        return Ok((IndexState::from_pasg(pasg), slabs_meta, next_id, true));
     }
 
-    let mut index = HashMap::new();
+    let mut delta = HashMap::new();
     let mut slabs_meta = BTreeMap::new();
     for id in committed_ids {
         let bin = slabs.join(format!("{id:016x}.bin"));
-        load_slab(slabs, id, &bin, &mut index, &mut slabs_meta)?;
+        load_slab(slabs, id, &bin, &mut delta, &mut slabs_meta)?;
     }
-    Ok((index, slabs_meta, next_id, false))
+    Ok((IndexState::from_delta(delta), slabs_meta, next_id, false))
+}
+
+/// Lazily read the chunk hashes recorded in `slabs/<id>.idx` (used only by compaction).
+fn read_slab_idx_hashes(slabs: &Path, id: u64) -> Result<Vec<TreeHash>, ProtectedSlabError> {
+    let idx = slabs.join(format!("{id:016x}.idx"));
+    let corrupt = |reason: String| ProtectedSlabError::Corrupt {
+        path: idx.clone(),
+        reason,
+    };
+    let mut buf = Vec::new();
+    File::open(&idx)
+        .and_then(|mut f| f.read_to_end(&mut buf))
+        .map_err(io_at(&idx))?;
+    if buf.len() < IDX_HEADER_LEN || &buf[..4] != IDX_MAGIC {
+        return Err(corrupt("missing PASI header".into()));
+    }
+    let u64_at = |at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().expect("8 bytes"));
+    let version = u32::from_le_bytes(buf[4..8].try_into().expect("4 bytes"));
+    if version != IDX_VERSION {
+        return Err(corrupt(format!("unknown index version {version}")));
+    }
+    let count = usize::try_from(u64_at(16)).map_err(|e| corrupt(e.to_string()))?;
+    if count
+        .checked_mul(IDX_ENTRY_LEN)
+        .and_then(|n| n.checked_add(IDX_HEADER_LEN))
+        != Some(buf.len())
+    {
+        return Err(corrupt(format!(
+            "{} bytes do not hold {count} entries",
+            buf.len()
+        )));
+    }
+    let mut hashes = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = IDX_HEADER_LEN + i * IDX_ENTRY_LEN;
+        let alg = AlgorithmId::from_u8(buf[at]).map_err(|e| corrupt(e.to_string()))?;
+        let bytes: [u8; 32] = buf[at + 1..at + 33].try_into().expect("32 bytes");
+        hashes.push(TreeHash::with_algorithm_id(alg, bytes));
+    }
+    Ok(hashes)
 }
 
 fn load_slab(
@@ -1481,7 +1869,6 @@ fn load_slab(
     let map = unsafe { MmapOptions::new().map(&file) }.map_err(io_at(bin))?;
     let slab = SlabPin::from_sealed_map(map, data_len);
 
-    let mut hashes = Vec::with_capacity(count);
     for i in 0..count {
         let at = IDX_HEADER_LEN + i * IDX_ENTRY_LEN;
         let alg = AlgorithmId::from_u8(buf[at]).map_err(|e| corrupt(e.to_string()))?;
@@ -1495,12 +1882,11 @@ fn load_slab(
             tree_hash: hash,
         };
         slab.leaf(leaf)?;
-        hashes.push(hash);
         match index.get(&hash) {
-            Some(found) if found.leaf.len != len => {
+            Some(found) if found.len != len => {
                 return Err(ProtectedSlabError::LengthConflict {
                     hash,
-                    first: found.leaf.len,
+                    first: found.len,
                     second: len,
                 });
             }
@@ -1511,8 +1897,8 @@ fn load_slab(
                     Located {
                         slab: Arc::clone(&slab),
                         slab_id: id,
-                        leaf,
-                        born_seq: 0,
+                        offset,
+                        len,
                     },
                 );
             }
@@ -1523,54 +1909,231 @@ fn load_slab(
         SlabMeta {
             slab,
             data_len,
-            hashes,
+            entry_count: count,
         },
     );
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// PASG (`global.idx`) Fast-Reopen Index & Active WAL (`active.wal`)
+// PASG v2 (`global.idx`) Zero-Heap Mmapped Index & Active WAL (`active.wal`)
 // ---------------------------------------------------------------------------
 
-fn write_pasg(
+type SortedPasgEntry = ([u8; 32], u8, u32, u64, u64);
+
+#[inline]
+fn write_pasg_v2_entry(
+    w: &mut BufWriter<File>,
+    path: &Path,
+    entry: SortedPasgEntry,
+) -> Result<(), ProtectedSlabError> {
+    let (hash_bytes, alg_id, slab_slot, offset, len) = entry;
+    let mut rec = [0u8; PASG_V2_ENTRY_LEN];
+    rec[..32].copy_from_slice(&hash_bytes);
+    rec[32] = alg_id;
+    rec[36..40].copy_from_slice(&slab_slot.to_le_bytes());
+    rec[40..48].copy_from_slice(&offset.to_le_bytes());
+    rec[48..56].copy_from_slice(&len.to_le_bytes());
+    w.write_all(&rec).map_err(io_at(path))
+}
+
+/// Atomically write a sorted, prefix-indexed `PASG` v2 `global.idx` using an O(|delta|) streaming
+/// 2-way merge over the existing mmapped `PasgIndex` (if any) and `index.delta`, then map the
+/// newly renamed file `PROT_READ` so callers swap onto zero-heap lookup immediately.
+fn write_pasg_v2_streaming(
     dir: &Path,
     slabs_meta: &BTreeMap<u64, SlabMeta>,
-    index: &HashMap<TreeHash, Located>,
-) -> Result<(), ProtectedSlabError> {
-    let mut buf = Vec::with_capacity(16 + slabs_meta.len() * 24 + index.len() * 57);
-    buf.extend_from_slice(PASG_MAGIC);
-    buf.extend_from_slice(&PASG_VERSION.to_le_bytes());
-    buf.extend_from_slice(&(slabs_meta.len() as u32).to_le_bytes());
-    for (&slab_id, sm) in slabs_meta {
-        buf.extend_from_slice(&slab_id.to_le_bytes());
-        buf.extend_from_slice(&(sm.data_len as u64).to_le_bytes());
-        buf.extend_from_slice(&(sm.hashes.len() as u64).to_le_bytes());
+    index: &IndexState,
+) -> Result<Arc<PasgIndex>, ProtectedSlabError> {
+    let slab_slots: HashMap<u64, u32> = slabs_meta
+        .keys()
+        .enumerate()
+        .map(|(i, &id)| (id, i as u32))
+        .collect();
+    let pasg_slabs: Vec<(u64, Arc<SlabPin>)> = slabs_meta
+        .iter()
+        .map(|(&id, sm)| (id, Arc::clone(&sm.slab)))
+        .collect();
+
+    // Sort only the small post-open delta overlay in memory.
+    let mut delta_sorted: Vec<SortedPasgEntry> = Vec::with_capacity(index.delta.len());
+    for (hash, loc) in &index.delta {
+        if let Some(&slot) = slab_slots.get(&loc.slab_id) {
+            delta_sorted.push((
+                *hash.as_bytes(),
+                hash.algorithm_id().as_u8(),
+                slot,
+                loc.offset as u64,
+                loc.len as u64,
+            ));
+        }
     }
-    buf.extend_from_slice(&(index.len() as u64).to_le_bytes());
-    for (hash, loc) in index {
-        buf.extend_from_slice(&loc.slab_id.to_le_bytes());
-        buf.push(hash.algorithm_id().as_u8());
-        buf.extend_from_slice(hash.as_bytes());
-        buf.extend_from_slice(&(loc.leaf.offset as u64).to_le_bytes());
-        buf.extend_from_slice(&(loc.leaf.len as u64).to_le_bytes());
-    }
+    delta_sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let estimated_total = index.sealed_count;
+    let prefix_bits = choose_prefix_bits(estimated_total);
+    let num_buckets = 1usize << prefix_bits;
+    let prefix_table_offset = PASG_V2_HEADER_LEN + slabs_meta.len() * PASG_V2_SLAB_ENTRY_LEN;
+    let prefix_dir_bytes = (num_buckets + 1) * 4;
+    let entries_offset = (prefix_table_offset + prefix_dir_bytes).next_multiple_of(8);
+    let pad_bytes = entries_offset - (prefix_table_offset + prefix_dir_bytes);
 
     let tmp = dir.join(GLOBAL_IDX_TMP_FILE);
     let final_path = dir.join(GLOBAL_IDX_FILE);
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(true)
         .open(&tmp)
         .map_err(io_at(&tmp))?;
-    file.write_all(&buf).map_err(io_at(&tmp))?;
+    let mut writer = BufWriter::with_capacity(256 << 10, file);
+
+    // Header (24 bytes): magic(4) | version(4) | slab_count(4) | prefix_bits(1) | rsv(3) | entry_count(8)
+    let mut header = [0u8; PASG_V2_HEADER_LEN];
+    header[..4].copy_from_slice(PASG_MAGIC);
+    header[4..8].copy_from_slice(&PASG_VERSION_V2.to_le_bytes());
+    header[8..12].copy_from_slice(&(slabs_meta.len() as u32).to_le_bytes());
+    header[12] = prefix_bits;
+    header[16..24].copy_from_slice(&(estimated_total as u64).to_le_bytes());
+    writer.write_all(&header).map_err(io_at(&tmp))?;
+
+    // Slab stamp table (slab_count * 24 bytes)
+    for (&slab_id, sm) in slabs_meta {
+        let mut stamp = [0u8; PASG_V2_SLAB_ENTRY_LEN];
+        stamp[..8].copy_from_slice(&slab_id.to_le_bytes());
+        stamp[8..16].copy_from_slice(&(sm.data_len as u64).to_le_bytes());
+        stamp[16..24].copy_from_slice(&(sm.entry_count as u64).to_le_bytes());
+        writer.write_all(&stamp).map_err(io_at(&tmp))?;
+    }
+
+    // Reserve placeholder prefix directory + optional 4-byte alignment padding.
+    let zeros = vec![0u8; prefix_dir_bytes + pad_bytes];
+    writer.write_all(&zeros).map_err(io_at(&tmp))?;
+
+    // Streaming 2-way merge of existing sorted `pasg` + `delta_sorted` into `writer`.
+    let mut prefix_counts = vec![0u32; num_buckets];
+    let mut written_entries = 0usize;
+
+    let old_pasg = index.pasg.as_deref();
+    let old_len = old_pasg.map_or(0, |p| p.entry_count);
+    let mut pi = 0usize;
+    let mut di = 0usize;
+
+    let next_live_pasg = |pi: &mut usize| -> Option<SortedPasgEntry> {
+        let p = old_pasg?;
+        while *pi < old_len {
+            let idx_cur = *pi;
+            *pi += 1;
+            let e = p.entry_slice(idx_cur);
+            let hash_bytes: [u8; 32] = e[..32].try_into().expect("32B");
+            let alg_byte = e[32];
+            let old_slot = u32::from_le_bytes(e[36..40].try_into().expect("4B")) as usize;
+            let Some(&(old_slab_id, _)) = p.slabs.get(old_slot) else {
+                continue;
+            };
+            let Some(&new_slot) = slab_slots.get(&old_slab_id) else {
+                continue;
+            };
+            if !index.removed.is_empty()
+                && let Ok(alg) = AlgorithmId::from_u8(alg_byte)
+                && index
+                    .removed
+                    .contains(&TreeHash::with_algorithm_id(alg, hash_bytes))
+            {
+                continue;
+            }
+            let offset = u64::from_le_bytes(e[40..48].try_into().expect("8B"));
+            let len = u64::from_le_bytes(e[48..56].try_into().expect("8B"));
+            return Some((hash_bytes, alg_byte, new_slot, offset, len));
+        }
+        None
+    };
+
+    let mut cur_p = next_live_pasg(&mut pi);
+    loop {
+        let emitted = match (cur_p, delta_sorted.get(di).copied()) {
+            (Some(pe), Some(de)) => {
+                match pe.0.cmp(&de.0).then_with(|| pe.1.cmp(&de.1)) {
+                    std::cmp::Ordering::Less => {
+                        cur_p = next_live_pasg(&mut pi);
+                        pe
+                    }
+                    std::cmp::Ordering::Greater => {
+                        di += 1;
+                        de
+                    }
+                    std::cmp::Ordering::Equal => {
+                        // Delta shadows existing PASG entry.
+                        cur_p = next_live_pasg(&mut pi);
+                        di += 1;
+                        de
+                    }
+                }
+            }
+            (Some(pe), None) => {
+                cur_p = next_live_pasg(&mut pi);
+                pe
+            }
+            (None, Some(de)) => {
+                di += 1;
+                de
+            }
+            (None, None) => break,
+        };
+        write_pasg_v2_entry(&mut writer, &tmp, emitted)?;
+        prefix_counts[hash_prefix(&emitted.0, prefix_bits)] += 1;
+        written_entries += 1;
+    }
+
+    if u32::try_from(written_entries).is_err() {
+        return Err(ProtectedSlabError::Corrupt {
+            path: tmp,
+            reason: format!("PASG entry count {written_entries} exceeds u32::MAX"),
+        });
+    }
+
+    let mut file = writer
+        .into_inner()
+        .map_err(|e| io_at(&tmp)(e.into_error()))?;
+    // Back-patch exact entry_count in header if it differed from estimate.
+    if written_entries != estimated_total {
+        file.seek(SeekFrom::Start(16)).map_err(io_at(&tmp))?;
+        file.write_all(&(written_entries as u64).to_le_bytes())
+            .map_err(io_at(&tmp))?;
+    }
+
+    // Back-patch cumulative prefix directory offsets.
+    let mut prefix_dir_buf = Vec::with_capacity(prefix_dir_bytes);
+    let mut acc = 0u32;
+    for count in prefix_counts {
+        prefix_dir_buf.extend_from_slice(&acc.to_le_bytes());
+        acc += count;
+    }
+    prefix_dir_buf.extend_from_slice(&acc.to_le_bytes());
+    file.seek(SeekFrom::Start(prefix_table_offset as u64))
+        .map_err(io_at(&tmp))?;
+    file.write_all(&prefix_dir_buf).map_err(io_at(&tmp))?;
     file.sync_all().map_err(io_at(&tmp))?;
     drop(file);
+
     fs::rename(&tmp, &final_path).map_err(io_at(&final_path))?;
     File::open(dir)
         .and_then(|d| d.sync_all())
-        .map_err(io_at(dir))
+        .map_err(io_at(dir))?;
+
+    let ro = File::open(&final_path).map_err(io_at(&final_path))?;
+    // SAFETY: `global.idx` is only replaced via atomic rename under the store directory lock; the
+    // mapped inode is never mutated in place.
+    let mmap = unsafe { MmapOptions::new().map(&ro) }.map_err(io_at(&final_path))?;
+    Ok(Arc::new(PasgIndex {
+        mmap,
+        slabs: pasg_slabs,
+        prefix_bits,
+        prefix_table_offset,
+        entries_offset,
+        entry_count: written_entries,
+    }))
 }
 
 #[allow(clippy::type_complexity)]
@@ -1578,61 +2141,181 @@ fn try_load_pasg(
     dir: &Path,
     slabs: &Path,
     committed_ids: &[u64],
-) -> Result<Option<(HashMap<TreeHash, Located>, BTreeMap<u64, SlabMeta>)>, ProtectedSlabError> {
+) -> Result<Option<(Arc<PasgIndex>, BTreeMap<u64, SlabMeta>)>, ProtectedSlabError> {
     let path = dir.join(GLOBAL_IDX_FILE);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let Ok(buf) = fs::read(&path) else {
+    let Ok(file) = File::open(&path) else {
         return Ok(None);
     };
-    if buf.len() < 12 || &buf[..4] != PASG_MAGIC {
+    let Ok(meta) = file.metadata() else {
+        return Ok(None);
+    };
+    if meta.len() < 12 {
         return Ok(None);
     }
-    let version = u32::from_le_bytes(buf[4..8].try_into().expect("4B"));
-    if version != PASG_VERSION {
+    // SAFETY: `global.idx` is only replaced via atomic rename under the directory flock; this
+    // inode is never mutated in place.
+    let Ok(mmap) = (unsafe { MmapOptions::new().map(&file) }) else {
+        return Ok(None);
+    };
+    if mmap.len() < 12 || &mmap[..4] != PASG_MAGIC {
         return Ok(None);
     }
-    let slab_count = u32::from_le_bytes(buf[8..12].try_into().expect("4B")) as usize;
+    let version = u32::from_le_bytes(mmap[4..8].try_into().expect("4B"));
+    match version {
+        PASG_VERSION_V2 => try_load_pasg_v2(mmap, slabs, committed_ids),
+        PASG_VERSION_V1 => try_upgrade_pasg_v1(dir, slabs, committed_ids, mmap),
+        _ => Ok(None),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn try_load_pasg_v2(
+    mmap: Mmap,
+    slabs: &Path,
+    committed_ids: &[u64],
+) -> Result<Option<(Arc<PasgIndex>, BTreeMap<u64, SlabMeta>)>, ProtectedSlabError> {
+    if mmap.len() < PASG_V2_HEADER_LEN {
+        return Ok(None);
+    }
+    let slab_count = u32::from_le_bytes(mmap[8..12].try_into().expect("4B")) as usize;
+    if slab_count != committed_ids.len() {
+        return Ok(None);
+    }
+    let prefix_bits = mmap[12];
+    if prefix_bits > PASG_V2_MAX_PREFIX_BITS {
+        return Ok(None);
+    }
+    let entry_count = usize::try_from(u64::from_le_bytes(mmap[16..24].try_into().expect("8B")))
+        .unwrap_or(usize::MAX);
+    let Some(slab_table_bytes) = slab_count.checked_mul(PASG_V2_SLAB_ENTRY_LEN) else {
+        return Ok(None);
+    };
+    let Some(prefix_table_offset) = PASG_V2_HEADER_LEN.checked_add(slab_table_bytes) else {
+        return Ok(None);
+    };
+    let num_buckets = 1usize << prefix_bits;
+    let Some(prefix_dir_bytes) = (num_buckets + 1).checked_mul(4) else {
+        return Ok(None);
+    };
+    let Some(raw_entries_offset) = prefix_table_offset.checked_add(prefix_dir_bytes) else {
+        return Ok(None);
+    };
+    let entries_offset = raw_entries_offset.next_multiple_of(8);
+    let Some(entries_bytes) = entry_count.checked_mul(PASG_V2_ENTRY_LEN) else {
+        return Ok(None);
+    };
+    if entries_offset.checked_add(entries_bytes) != Some(mmap.len()) {
+        return Ok(None);
+    }
+
+    // Validate prefix directory endpoints in O(1) without faulting the whole file.
+    let first_off = u32::from_le_bytes(
+        mmap[prefix_table_offset..prefix_table_offset + 4]
+            .try_into()
+            .expect("4B"),
+    ) as usize;
+    let last_at = prefix_table_offset + num_buckets * 4;
+    let last_off = u32::from_le_bytes(mmap[last_at..last_at + 4].try_into().expect("4B")) as usize;
+    if first_off != 0 || last_off != entry_count {
+        return Ok(None);
+    }
+
+    // Validate monotonic slab stamps and map every committed `.bin` PROT_READ.
+    let mut slabs_meta: BTreeMap<u64, SlabMeta> = BTreeMap::new();
+    let mut pasg_slabs: Vec<(u64, Arc<SlabPin>)> = Vec::with_capacity(slab_count);
+    for (i, &expected_sid) in committed_ids.iter().enumerate() {
+        let at = PASG_V2_HEADER_LEN + i * PASG_V2_SLAB_ENTRY_LEN;
+        let sid = u64::from_le_bytes(mmap[at..at + 8].try_into().expect("8B"));
+        let data_len = usize::try_from(u64::from_le_bytes(
+            mmap[at + 8..at + 16].try_into().expect("8B"),
+        ))
+        .unwrap_or(usize::MAX);
+        let slab_entry_count = usize::try_from(u64::from_le_bytes(
+            mmap[at + 16..at + 24].try_into().expect("8B"),
+        ))
+        .unwrap_or(usize::MAX);
+        if sid != expected_sid {
+            return Ok(None);
+        }
+        let bin = slabs.join(format!("{sid:016x}.bin"));
+        let file = File::open(&bin).map_err(io_at(&bin))?;
+        if file.metadata().map_err(io_at(&bin))?.len() < data_len as u64 {
+            return Ok(None);
+        }
+        // SAFETY: committed 0444 slab files are immutable.
+        let map = unsafe { MmapOptions::new().map(&file) }.map_err(io_at(&bin))?;
+        let slab = SlabPin::from_sealed_map(map, data_len);
+        pasg_slabs.push((sid, Arc::clone(&slab)));
+        slabs_meta.insert(
+            sid,
+            SlabMeta {
+                slab,
+                data_len,
+                entry_count: slab_entry_count,
+            },
+        );
+    }
+
+    Ok(Some((
+        Arc::new(PasgIndex {
+            mmap,
+            slabs: pasg_slabs,
+            prefix_bits,
+            prefix_table_offset,
+            entries_offset,
+            entry_count,
+        }),
+        slabs_meta,
+    )))
+}
+
+/// Backward-compatibility upgrade path: transparently converts an older `PASG` v1 `global.idx`
+/// into a zero-heap `PROT_READ` mmapped `PASG` v2 `global.idx` on open.
+#[allow(clippy::type_complexity)]
+fn try_upgrade_pasg_v1(
+    dir: &Path,
+    slabs: &Path,
+    committed_ids: &[u64],
+    mmap: Mmap,
+) -> Result<Option<(Arc<PasgIndex>, BTreeMap<u64, SlabMeta>)>, ProtectedSlabError> {
+    let slab_count = u32::from_le_bytes(mmap[8..12].try_into().expect("4B")) as usize;
     if slab_count != committed_ids.len() {
         return Ok(None);
     }
     let header_end = 12 + slab_count * 24;
-    if buf.len() < header_end + 8 {
+    if mmap.len() < header_end + 8 {
         return Ok(None);
     }
 
-    let mut pasg_slabs: Vec<(u64, usize, usize)> = Vec::with_capacity(slab_count);
+    let mut pasg_slabs_info: Vec<(u64, usize, usize)> = Vec::with_capacity(slab_count);
     for (i, &expected_sid) in committed_ids.iter().enumerate() {
         let at = 12 + i * 24;
-        let sid = u64::from_le_bytes(buf[at..at + 8].try_into().expect("8B"));
+        let sid = u64::from_le_bytes(mmap[at..at + 8].try_into().expect("8B"));
         let data_len = usize::try_from(u64::from_le_bytes(
-            buf[at + 8..at + 16].try_into().expect("8B"),
+            mmap[at + 8..at + 16].try_into().expect("8B"),
         ))
         .unwrap_or(usize::MAX);
         let entry_count = usize::try_from(u64::from_le_bytes(
-            buf[at + 16..at + 24].try_into().expect("8B"),
+            mmap[at + 16..at + 24].try_into().expect("8B"),
         ))
         .unwrap_or(usize::MAX);
-        // Strictly validate exact monotonic slab-ID set against disk!
         if sid != expected_sid {
             return Ok(None);
         }
-        pasg_slabs.push((sid, data_len, entry_count));
+        pasg_slabs_info.push((sid, data_len, entry_count));
     }
 
     let total_entries = usize::try_from(u64::from_le_bytes(
-        buf[header_end..header_end + 8].try_into().expect("8B"),
+        mmap[header_end..header_end + 8].try_into().expect("8B"),
     ))
     .unwrap_or(usize::MAX);
     let expected_len = header_end + 8 + total_entries.saturating_mul(57);
-    if buf.len() != expected_len {
+    if mmap.len() != expected_len {
         return Ok(None);
     }
 
-    // Map all committed slabs PROT_READ and verify lengths.
     let mut slabs_meta: BTreeMap<u64, SlabMeta> = BTreeMap::new();
-    for (sid, data_len, entry_count) in pasg_slabs {
+    for (sid, data_len, entry_count) in pasg_slabs_info {
         let bin = slabs.join(format!("{sid:016x}.bin"));
         let file = File::open(&bin).map_err(io_at(&bin))?;
         if file.metadata().map_err(io_at(&bin))?.len() < data_len as u64 {
@@ -1646,29 +2329,29 @@ fn try_load_pasg(
             SlabMeta {
                 slab,
                 data_len,
-                hashes: Vec::with_capacity(entry_count.min(4096)),
+                entry_count,
             },
         );
     }
 
-    let mut index = HashMap::with_capacity(total_entries);
+    let mut delta = HashMap::with_capacity(total_entries);
     for i in 0..total_entries {
         let at = header_end + 8 + i * 57;
-        let sid = u64::from_le_bytes(buf[at..at + 8].try_into().expect("8B"));
-        let Ok(alg) = AlgorithmId::from_u8(buf[at + 8]) else {
+        let sid = u64::from_le_bytes(mmap[at..at + 8].try_into().expect("8B"));
+        let Ok(alg) = AlgorithmId::from_u8(mmap[at + 8]) else {
             return Ok(None);
         };
-        let bytes: [u8; 32] = buf[at + 9..at + 41].try_into().expect("32B");
+        let bytes: [u8; 32] = mmap[at + 9..at + 41].try_into().expect("32B");
         let hash = TreeHash::with_algorithm_id(alg, bytes);
         let offset = usize::try_from(u64::from_le_bytes(
-            buf[at + 41..at + 49].try_into().expect("8B"),
+            mmap[at + 41..at + 49].try_into().expect("8B"),
         ))
         .unwrap_or(usize::MAX);
         let len = usize::try_from(u64::from_le_bytes(
-            buf[at + 49..at + 57].try_into().expect("8B"),
+            mmap[at + 49..at + 57].try_into().expect("8B"),
         ))
         .unwrap_or(usize::MAX);
-        let Some(sm) = slabs_meta.get_mut(&sid) else {
+        let Some(sm) = slabs_meta.get(&sid) else {
             return Ok(None);
         };
         let leaf = LeafRef {
@@ -1679,19 +2362,24 @@ fn try_load_pasg(
         if sm.slab.leaf(leaf).is_err() {
             return Ok(None);
         }
-        sm.hashes.push(hash);
-        index.insert(
+        delta.insert(
             hash,
             Located {
                 slab: Arc::clone(&sm.slab),
                 slab_id: sid,
-                leaf,
-                born_seq: 0,
+                offset,
+                len,
             },
         );
     }
+    drop(mmap);
 
-    Ok(Some((index, slabs_meta)))
+    // Upgrade in-place to zero-heap `PASG` v2 and release the temporary heap map!
+    let temp_state = IndexState::from_delta(delta);
+    match write_pasg_v2_streaming(dir, &slabs_meta, &temp_state) {
+        Ok(pasg) => Ok(Some((pasg, slabs_meta))),
+        Err(_) => Ok(None),
+    }
 }
 
 fn wal_tag(alg_id: u8, hash: &[u8; 32], payload: &[u8]) -> [u8; 8] {
@@ -1777,4 +2465,24 @@ fn remove_wal_if_exists(dir: &Path) -> Result<(), ProtectedSlabError> {
         fs::remove_file(&wal_path).map_err(io_at(&wal_path))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_4k_page_large_chunk_threshold_packs_up_to_64kib() {
+        // Linux 4 KiB kernel with 64 MiB small-slab capacity must pack 4-64 KiB chunks into
+        // contiguous small slabs rather than spawning 1-chunk slabs per 4 KiB record.
+        assert_eq!(compute_large_chunk_threshold(64 << 20, 4096), 64 << 10);
+        // Default 1 MiB small-slab capacity on Linux 4 KiB also gives 64 KiB threshold.
+        assert_eq!(compute_large_chunk_threshold(1 << 20, 4096), 64 << 10);
+        // Smaller test slab capacity (64 KiB) scales cleanly to capacity / 4 = 16 KiB.
+        assert_eq!(compute_large_chunk_threshold(64 << 10, 4096), 16 << 10);
+        // macOS 16 KiB page with 64 MiB small-slab capacity also gives 64 KiB.
+        assert_eq!(compute_large_chunk_threshold(64 << 20, 16_384), 64 << 10);
+        // 64 KiB page kernel clamps up to page_size.
+        assert_eq!(compute_large_chunk_threshold(64 << 10, 65_536), 65_536);
+    }
 }
