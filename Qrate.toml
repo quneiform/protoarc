@@ -1,6 +1,6 @@
 [module]
 name = "protoarc"
-version = "0.4.3"
+version = "0.6.2"
 description = "Verifiable, structurally shared, copy-on-write Protocol Buffer trees"
 
 [requires]
@@ -15,11 +15,12 @@ inputs = ["crates/protoarc-rule/SPEC.md", "crates/protoarc-rule/src/**/*", "crat
 [build.protoarc-rule.manifest]
 directory = "crates/protoarc-rule"
 lib = { path = "src/lib.rs" }
-package = { description = "no_std structural tree-hash rules, proof/witness verification, and spec vectors for protoarc", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-rule", rust-version = "1.88" }
+package = { description = "no_std structural tree-hash rules, proof/witness verification, and spec vectors for protoarc", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-rule", rust-version = "1.90" }
 
 [build.protoarc-rule.manifest.dependencies]
 blake3 = { default-features = false, version = "1.8" }
 sha2 = { default-features = false, version = "0.11" }
+sha3 = { default-features = false, version = "0.11" }
 
 [build.protoarc-rule.manifest.features]
 alloc = []
@@ -35,8 +36,15 @@ requires = ["protoarc-rule"]
 
 [build.protoarc-tree.manifest]
 directory = "crates/protoarc-tree"
+# Cargo enables conformance via a self dev-dependency. qm selects it
+# explicitly in the two tree suites, outside of normal library builds.
+test = [
+  { name = "cas_arena", required-features = ["conformance"] },
+  { name = "provider_conformance", required-features = ["conformance"] },
+  { name = "protected_slab_compaction_wal_pasg", required-features = ["conformance", "mmap-protected-slab"] },
+]
 lib = { path = "src/lib.rs" }
-package = { description = "Immutable copy-on-write protobuf trees, BlockStore, MerkleCollection, MerkleMap, and mmap slabs", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-tree", rust-version = "1.88" }
+package = { description = "Immutable copy-on-write protobuf trees, BlockStore, MerkleCollection, MerkleMap, and mmap slabs", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-tree", rust-version = "1.90" }
 
 [build.protoarc-tree.manifest.dependencies]
 blake3 = { default-features = false, version = "1.8" }
@@ -53,19 +61,90 @@ sha2 = { version = "0.11" }
 [build.protoarc-tree.manifest.features]
 default = []
 mmap = ["dep:memmap2"]
-mmap-sealed = ["mmap", "dep:libc"]
+conformance = []
+mmap-protected-slab = ["mmap", "dep:libc"]
+mmap-sealed = ["mmap-protected-slab"]
+
+[build.protoarc-store-redb]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-store-redb/src/**/*", "crates/protoarc-store-redb/tests/**/*"]
+requires = ["protoarc-rule", "protoarc-tree"]
+
+[build.protoarc-store-redb.manifest]
+directory = "crates/protoarc-store-redb"
+lib = { path = "src/lib.rs" }
+package = { description = "Single-file ACID B-tree StorageProvider for ProtoArc backed by redb", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-store-redb", rust-version = "1.90" }
+
+[build.protoarc-store-redb.manifest.dependencies]
+bytes = { version = "1" }
+redb = { version = "4.3" }
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-tree = { unit = "protoarc-tree" }
+thiserror = { version = "2" }
+
+[build.protoarc-store-redb.manifest.dev-dependencies]
+bytes = { version = "1" }
+protoarc-tree = { features = ["conformance", "mmap-protected-slab"], unit = "protoarc-tree" }
+
+[build.protoarc-store-sqlite]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-store-sqlite/src/**/*", "crates/protoarc-store-sqlite/tests/**/*"]
+requires = ["protoarc-rule", "protoarc-tree"]
+
+[build.protoarc-store-sqlite.manifest]
+directory = "crates/protoarc-store-sqlite"
+lib = { path = "src/lib.rs" }
+package = { description = "Single-file WAL B-tree StorageProvider for ProtoArc backed by SQLite (rusqlite)", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-store-sqlite", rust-version = "1.89" }
+
+[build.protoarc-store-sqlite.manifest.dependencies]
+bytes = { version = "1" }
+rusqlite = { features = ["bundled"], version = "0.44" }
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-tree = { unit = "protoarc-tree" }
+thiserror = { version = "2" }
+
+[build.protoarc-store-sqlite.manifest.dev-dependencies]
+bytes = { version = "1" }
+protoarc-tree = { features = ["conformance"], unit = "protoarc-tree" }
+
+[build.protoarc-store-fjall]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-store-fjall/src/**/*", "crates/protoarc-store-fjall/tests/**/*"]
+requires = ["protoarc-rule", "protoarc-tree"]
+
+[build.protoarc-store-fjall.manifest]
+directory = "crates/protoarc-store-fjall"
+lib = { path = "src/lib.rs" }
+package = { description = "Pure-Rust LSM-tree StorageProvider for ProtoArc backed by fjall", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-store-fjall", rust-version = "1.90" }
+
+[build.protoarc-store-fjall.manifest.dependencies]
+bytes = { version = "1" }
+fjall = { version = "3.1" }
+protoarc-rule = { unit = "protoarc-rule" }
+protoarc-tree = { unit = "protoarc-tree" }
+thiserror = { version = "2" }
+
+[build.protoarc-store-fjall.manifest.dev-dependencies]
+bytes = { version = "1" }
+protoarc-tree = { features = ["conformance"], unit = "protoarc-tree" }
 
 [build.protoarc-wire]
 provider = "qn.build.cargo"
 schema = 2
 toolchain = "rust"
-inputs = ["crates/protoarc-wire/build.rs", "crates/protoarc-wire/src/**/*", "crates/protoarc-wire/tests/**/*", "proto/**/*"]
+inputs = ["crates/protoarc-wire/build.rs", "crates/protoarc-wire/proto/**/*", "crates/protoarc-wire/src/**/*", "crates/protoarc-wire/tests/**/*", "proto/**/*"]
 requires = ["protoarc-rule", "protoarc-tree"]
 
 [build.protoarc-wire.manifest]
 directory = "crates/protoarc-wire"
 lib = { path = "src/lib.rs" }
-package = { build = "build.rs", description = "Descriptor-guided protobuf wire decoding, encoding schemes, and one-pass ProtoArc v2 rooting", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-wire", rust-version = "1.88" }
+package = { build = "build.rs", description = "Descriptor-guided protobuf wire decoding, encoding schemes, and one-pass ProtoArc v2 rooting", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-wire", rust-version = "1.90" }
 
 [build.protoarc-wire.manifest.dependencies]
 buffa = { default-features = false, version = "0.9.2" }
@@ -99,7 +178,7 @@ requires = ["protoarc-rule", "protoarc-tree", "protoarc-wire"]
 [build.protoarc-codegen.manifest]
 directory = "crates/protoarc-codegen"
 lib = { path = "src/lib.rs" }
-package = { description = "Descriptor-driven ProtoArc v0.4 compiler emitting specialized Flat, Persistent, and Committed Protobuf implementations over Buffa types", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-codegen", rust-version = "1.88" }
+package = { description = "Descriptor-driven ProtoArc compiler emitting specialized Flat, Persistent, and Committed Protobuf implementations over Buffa types", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-codegen", rust-version = "1.90" }
 
 [build.protoarc-codegen.manifest.dependencies]
 buffa = { default-features = false, version = "0.9.2" }
@@ -125,7 +204,7 @@ requires = ["protoarc-rule", "protoarc-tree", "protoarc-wire"]
 [build.protoarc.manifest]
 directory = "."
 lib = { path = "src/lib.rs" }
-package = { description = "Verifiable, structurally shared, copy-on-write Protocol Buffer trees", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc", rust-version = "1.88" }
+package = { description = "Verifiable, structurally shared, copy-on-write Protocol Buffer trees", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc", rust-version = "1.90" }
 
 [build.protoarc.manifest.dependencies]
 bytes = { version = "1" }
@@ -140,17 +219,25 @@ sha2 = { version = "0.11" }
 
 [build.protoarc.manifest.features]
 default = []
+conformance = ["protoarc-tree/conformance"]
 mmap = ["protoarc-tree/mmap", "protoarc-wire/mmap"]
+mmap-protected-slab = ["mmap", "protoarc-tree/mmap-protected-slab"]
+mmap-sealed = ["mmap-protected-slab"]
 
-[test.suites.tree-mmap-sealed]
+[test.suites.tree-conformance]
 unit = "protoarc-tree"
-features = ["mmap-sealed"]
-description = "protoarc-tree with MmapSealedStore (mmap-sealed)"
+features = ["conformance"]
+description = "Exercise the shared storage suite with the memory provider"
 
-[check.suites.tree-mmap-sealed]
+[test.suites.tree-mmap-protected-slab]
 unit = "protoarc-tree"
-features = ["mmap-sealed"]
-description = "protoarc-tree with MmapSealedStore (mmap-sealed)"
+features = ["conformance", "mmap-protected-slab"]
+description = "protoarc-tree with MmapProtectedSlab and storage conformance"
+
+[check.suites.tree-mmap-protected-slab]
+unit = "protoarc-tree"
+features = ["conformance", "mmap-protected-slab"]
+description = "protoarc-tree with MmapProtectedSlab and storage conformance"
 
 [test.suites.protoarc-mmap]
 unit = "protoarc"
@@ -161,3 +248,18 @@ description = "protoarc root tests with the mmap feature (tests/mmap_slab.rs)"
 unit = "protoarc"
 features = ["mmap"]
 description = "protoarc root tests with the mmap feature (tests/mmap_slab.rs)"
+
+[test.suites.redb-conformance]
+unit = "protoarc-store-redb"
+target = "conformance"
+description = "Check redb against the shared storage suite"
+
+[test.suites.sqlite-conformance]
+unit = "protoarc-store-sqlite"
+target = "conformance"
+description = "Check sqlite against the shared storage suite"
+
+[test.suites.fjall-conformance]
+unit = "protoarc-store-fjall"
+target = "conformance"
+description = "Check fjall against the shared storage suite"
