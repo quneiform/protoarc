@@ -26,7 +26,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
@@ -34,9 +34,9 @@ repository = "https://github.com/quneiform/protoarc"
 
 [workspace.dependencies]
 blake3 = { version = "1.8", default-features = false }
-protoarc-rule = { version = "0.5.1", path = "crates/protoarc-rule" }
-protoarc-tree = { version = "0.5.1", path = "crates/protoarc-tree" }
-protoarc-wire = { version = "0.5.1", path = "crates/protoarc-wire" }
+protoarc-rule = { version = "0.6.0", path = "crates/protoarc-rule" }
+protoarc-tree = { version = "0.6.0", path = "crates/protoarc-tree" }
+protoarc-wire = { version = "0.6.0", path = "crates/protoarc-wire" }
 buffa = { version = "0.9.2", default-features = false }
 buffa-descriptor = { version = "0.9.2", features = ["reflect"] }
 buffa-types = "0.9.2"
@@ -88,9 +88,9 @@ bytes.workspace = true
 [dev-dependencies]
 buffa.workspace = true
 buffa-descriptor = { version = "0.9.2", features = ["reflect", "views"] }
-protoarc-store-fjall = { version = "0.5.1", path = "crates/protoarc-store-fjall" }
-protoarc-store-redb = { version = "0.5.1", path = "crates/protoarc-store-redb" }
-protoarc-store-sqlite = { version = "0.5.1", path = "crates/protoarc-store-sqlite" }
+protoarc-store-fjall = { version = "0.6.0", path = "crates/protoarc-store-fjall" }
+protoarc-store-redb = { version = "0.6.0", path = "crates/protoarc-store-redb" }
+protoarc-store-sqlite = { version = "0.6.0", path = "crates/protoarc-store-sqlite" }
 sha2 = "0.11"
 
 [[example]]

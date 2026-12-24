@@ -2,17 +2,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Durable [`StorageProvider`] backed by [`MmapProtectedSlab`] (`PROT_READ` sealed `mmap` slabs)
-//! plus an atomic `manifests.bin` metadata log.
+//! plus a single-`fsync` WAL metadata commit log and periodic `manifests.bin` checkpoints.
 //!
 //! # Crash-Recovery & Durability Semantics
 //!
 //! - [`SyncMode::Buffered`] commits update in-memory manifests and stage blocks in a memory buffer
-//!   without touching sealed slabs or `manifests.bin`. A crash recovers strictly the last
-//!   [`SyncMode::Synced`] state.
+//!   without touching sealed slabs, `active.wal`, or `manifests.bin`. A crash recovers strictly
+//!   the last [`SyncMode::Synced`] state.
 //! - [`SyncMode::Synced`] commits buffered and newly staged blocks to `MmapProtectedSlab` and
-//!   persists small chunks via `active.wal` (`MmapProtectedSlab::sync_active`, 1 WAL fsync; slabs
-//!   auto-seal when `small_slab_capacity` fills or on [`ProtectedSlabProvider::sync`] / clean `Drop`),
-//!   then atomically writes and renames `manifests.bin` with `sync_all`.
+//!   appends both the newly staged small chunks and a `PMWD` incremental metadata delta frame to
+//!   `active.wal` in a single `write_all` + `sync_all` barrier (1 `fsync`, $O(\Delta)$ work).
+//!   Periodic checkpoints (every `WAL_CHECKPOINT_THRESHOLD` synced commits, on
+//!   [`ProtectedSlabProvider::sync`], on GC, or on clean `Drop` without unsynced buffered commits)
+//!   seal active slabs, write `PASG` `global.idx` + `manifests.bin`, and only then clear
+//!   `active.wal`.
 //! - [`StorageProvider::reclaim_unreachable`] enforces closed-index reclamation by persisting
 //!   unreachable hashes in `manifests.bin` so unreachable parents and children disappear together
 //!   and never resurrect as zombies after reopen.
@@ -31,27 +34,41 @@ use crate::protected_slab::{
 };
 use crate::provider::{
     BlockReader, BorrowedBlock, BorrowedBlockReader, CommitReceipt, DynBorrowedBlockReader,
-    PersistedProviderMeta, ProviderError, PublishedManifest, ReclaimOptions, ReclaimReport,
-    SnapshotId, SnapshotView, StorageProvider, SyncMode, VerifyMode, VerifyReport,
+    PersistedMetaWalDelta, PersistedProviderMeta, ProviderError, PublishedManifest, ReclaimOptions,
+    ReclaimReport, SnapshotId, SnapshotView, StorageProvider, SyncMode, VerifyMode, VerifyReport,
     WriteTransaction, compute_reachable_closure, verify_block_digest,
 };
 use crate::store::{BlockStore, StoreError};
 
 const MANIFEST_FILE: &str = "manifests.bin";
 const MANIFEST_TMP_FILE: &str = "manifests.bin.tmp";
+/// Number of WAL-only synced commits before compacting `active.wal` into a full `manifests.bin`
+/// + `PASG` checkpoint.
+const WAL_CHECKPOINT_THRESHOLD: usize = 1024;
 
 #[derive(Clone, Debug)]
 struct SealedMeta {
     commit_seq: u64,
     manifests: BTreeMap<String, PublishedManifest>,
     /// Closed-index tombstones of logically reclaimed blocks (persisted in `manifests.bin`).
-    reclaimed: BTreeSet<TreeHash>,
+    /// Shared via `Arc` with snapshots so snapshot creation is $O(1)$ without cloning a full
+    /// live-block `HashSet`.
+    reclaimed: Arc<BTreeSet<TreeHash>>,
     /// Explicit child edges for non-ProtoArc opaque blocks.
     edges: BTreeMap<TreeHash, Vec<TreeHash>>,
-    /// Live blocks resident in `MmapProtectedSlab` (sealed on disk) minus `reclaimed`.
-    live_synced: Arc<HashSet<TreeHash>>,
     /// Blocks committed via `SyncMode::Buffered` not yet flushed to `MmapProtectedSlab`.
     buffered_blocks: Arc<HashMap<TreeHash, Arc<[u8]>>>,
+    /// Manifest updates committed via `SyncMode::Buffered` not yet persisted to WAL/`manifests.bin`.
+    pending_manifests: BTreeMap<String, Option<PublishedManifest>>,
+    /// Tombstones cleared via `SyncMode::Buffered` not yet persisted to WAL/`manifests.bin`.
+    pending_unreclaimed: BTreeSet<TreeHash>,
+    /// Opaque child edges added via `SyncMode::Buffered` not yet persisted to WAL/`manifests.bin`.
+    pending_edges: BTreeMap<TreeHash, Vec<TreeHash>>,
+    /// Number of uncheckpointed `PMWD` frames currently live in `active.wal`.
+    wal_meta_frames: usize,
+    /// Set when a buffered GC or compaction updated `reclaimed` in a way that requires a full
+    /// `manifests.bin` checkpoint on the next `SyncMode::Synced` commit.
+    needs_full_checkpoint: bool,
 }
 
 struct SealedShared {
@@ -66,13 +83,29 @@ struct SealedShared {
 
 impl Drop for SealedShared {
     fn drop(&mut self) {
+        if let Ok(mut meta) = self.meta.write() {
+            let has_unsynced_buffered = !meta.buffered_blocks.is_empty()
+                || !meta.pending_manifests.is_empty()
+                || !meta.pending_unreclaimed.is_empty()
+                || !meta.pending_edges.is_empty()
+                || meta.needs_full_checkpoint;
+            if meta.wal_meta_frames > 0 && !has_unsynced_buffered {
+                let _ = flush_and_persist_meta(self, &mut meta);
+                return;
+            }
+        }
+        // When unsynced buffered commits exist (or there are no WAL metadata frames), flush sealed
+        // slabs without promoting buffered manifests to `manifests.bin`; if `wal_has_meta` is true,
+        // `MmapProtectedSlab::seal_small` keeps `active.wal` intact so durable synced commits
+        // replay cleanly on reopen while unsynced buffered state is discarded.
         let _ = self.store.flush();
         let _ = self.store.write_global_index();
     }
 }
 
 /// Durable [`StorageProvider`] backed by [`MmapProtectedSlab`] with zero-copy `PROT_READ` slab
-/// reads, atomic manifest publication, durable `delivery_roots` holds, and closed-index GC.
+/// reads, single-`fsync` WAL atomic manifest publication, durable `delivery_roots` holds, and
+/// closed-index GC.
 pub struct ProtectedSlabProvider {
     shared: Arc<SealedShared>,
 }
@@ -114,17 +147,36 @@ impl ProtectedSlabProvider {
         }
 
         let manifest_path = dir.join(MANIFEST_FILE);
-        let persisted = if manifest_path.exists() {
+        let mut persisted = if manifest_path.exists() {
             let raw = fs::read(&manifest_path)?;
             PersistedProviderMeta::decode(&raw)?
         } else {
             PersistedProviderMeta::default()
         };
 
-        let mut live_synced = HashSet::new();
-        for hash in store.hashes()? {
-            if !persisted.reclaimed.contains(&hash) {
-                live_synced.insert(hash);
+        // Replay any durable `PMWD` incremental metadata frames recovered from `active.wal`.
+        let replayed_frames = store.take_replayed_meta_frames()?;
+        let wal_meta_frames = replayed_frames.len();
+        for raw_frame in replayed_frames {
+            let delta = PersistedMetaWalDelta::decode(&raw_frame)?;
+            if delta.commit_seq > persisted.commit_seq {
+                persisted.commit_seq = delta.commit_seq;
+                for (name, opt) in delta.manifests {
+                    match opt {
+                        Some(m) => {
+                            persisted.manifests.insert(name, m);
+                        }
+                        None => {
+                            persisted.manifests.remove(&name);
+                        }
+                    }
+                }
+                for h in delta.unreclaimed {
+                    persisted.reclaimed.remove(&h);
+                }
+                for (parent, children) in delta.added_edges {
+                    persisted.edges.insert(parent, children);
+                }
             }
         }
 
@@ -138,10 +190,14 @@ impl ProtectedSlabProvider {
                 meta: RwLock::new(SealedMeta {
                     commit_seq: persisted.commit_seq,
                     manifests: persisted.manifests,
-                    reclaimed: persisted.reclaimed,
+                    reclaimed: Arc::new(persisted.reclaimed),
                     edges: persisted.edges,
-                    live_synced: Arc::new(live_synced),
                     buffered_blocks: Arc::new(HashMap::new()),
+                    pending_manifests: BTreeMap::new(),
+                    pending_unreclaimed: BTreeSet::new(),
+                    pending_edges: BTreeMap::new(),
+                    wal_meta_frames,
+                    needs_full_checkpoint: false,
                 }),
                 active_snapshots: Mutex::new(HashMap::new()),
             }),
@@ -198,15 +254,39 @@ impl ProtectedSlabProvider {
             .meta
             .write()
             .map_err(|_| ProviderError::Poisoned)?;
-        let live_copy: HashSet<TreeHash> = meta.live_synced.iter().copied().collect();
+        if !meta.buffered_blocks.is_empty() {
+            let commit_seq = meta.commit_seq;
+            let buffered_items: Vec<(TreeHash, Arc<[u8]>)> =
+                Arc::make_mut(&mut meta.buffered_blocks).drain().collect();
+            for (hash, bytes) in buffered_items {
+                self.shared.store.commit_at_seq(hash, &bytes, commit_seq)?;
+                if Arc::make_mut(&mut meta.reclaimed).remove(&hash) {
+                    self.shared.store.mark_reclaimed_reborn(hash, commit_seq)?;
+                }
+            }
+        }
+        let live_copy: HashSet<TreeHash> = self
+            .shared
+            .store
+            .hashes()?
+            .into_iter()
+            .filter(|h| !meta.reclaimed.contains(h))
+            .collect();
         let report = self
             .shared
             .store
             .compact_slabs(&live_copy, min_dead_ratio)?;
         // Prune tombstones for hashes physically removed from all slabs.
         let present: HashSet<TreeHash> = self.shared.store.hashes()?.into_iter().collect();
-        meta.reclaimed.retain(|h| present.contains(h));
+        Arc::make_mut(&mut meta.reclaimed).retain(|h| present.contains(h));
+        self.shared.store.write_global_index()?;
         write_manifest_file(&self.shared.dir, &meta)?;
+        self.shared.store.clear_wal_after_checkpoint()?;
+        meta.pending_manifests.clear();
+        meta.pending_unreclaimed.clear();
+        meta.pending_edges.clear();
+        meta.wal_meta_frames = 0;
+        meta.needs_full_checkpoint = false;
         Ok(report)
     }
 
@@ -218,24 +298,34 @@ impl ProtectedSlabProvider {
 
 fn flush_and_persist_meta(shared: &SealedShared, meta: &mut SealedMeta) -> Result<(), StoreError> {
     if !meta.buffered_blocks.is_empty() {
-        let buffered = Arc::make_mut(&mut meta.buffered_blocks);
-        let live = Arc::make_mut(&mut meta.live_synced);
-        for (hash, bytes) in buffered.drain() {
-            shared.store.commit(hash, &bytes)?;
-            meta.reclaimed.remove(&hash);
-            live.insert(hash);
+        let commit_seq = meta.commit_seq;
+        let buffered_items: Vec<(TreeHash, Arc<[u8]>)> =
+            Arc::make_mut(&mut meta.buffered_blocks).drain().collect();
+        for (hash, bytes) in buffered_items {
+            shared.store.commit_at_seq(hash, &bytes, commit_seq)?;
+            if Arc::make_mut(&mut meta.reclaimed).remove(&hash) {
+                shared.store.mark_reclaimed_reborn(hash, commit_seq)?;
+            }
         }
     }
     shared.store.flush()?;
     shared.store.write_global_index()?;
-    write_manifest_file(&shared.dir, meta)
+    write_manifest_file(&shared.dir, meta)?;
+    // Strictly AFTER `manifests.bin` is atomically durable, unlink `active.wal`.
+    shared.store.clear_wal_after_checkpoint()?;
+    meta.pending_manifests.clear();
+    meta.pending_unreclaimed.clear();
+    meta.pending_edges.clear();
+    meta.wal_meta_frames = 0;
+    meta.needs_full_checkpoint = false;
+    Ok(())
 }
 
 fn write_manifest_file(dir: &Path, meta: &SealedMeta) -> Result<(), StoreError> {
     let encoded = PersistedProviderMeta {
         commit_seq: meta.commit_seq,
         manifests: meta.manifests.clone(),
-        reclaimed: meta.reclaimed.clone(),
+        reclaimed: (*meta.reclaimed).clone(),
         edges: meta.edges.clone(),
     }
     .encode();
@@ -262,8 +352,9 @@ fn write_manifest_file(dir: &Path, meta: &SealedMeta) -> Result<(), StoreError> 
 pub struct ProtectedSlabSnapshot {
     id: SnapshotId,
     shared: Arc<SealedShared>,
+    snap_seq: u64,
     manifests: BTreeMap<String, PublishedManifest>,
-    live_synced: Arc<HashSet<TreeHash>>,
+    reclaimed: Arc<BTreeSet<TreeHash>>,
     buffered_blocks: Arc<HashMap<TreeHash, Arc<[u8]>>>,
 }
 
@@ -271,6 +362,7 @@ impl std::fmt::Debug for ProtectedSlabSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProtectedSlabSnapshot")
             .field("id", &self.id)
+            .field("snap_seq", &self.snap_seq)
             .field("manifests", &self.manifests.len())
             .finish_non_exhaustive()
     }
@@ -288,7 +380,9 @@ impl ProtectedSlabSnapshot {
     fn load_guard(&self, hash: &TreeHash) -> Result<Option<ProtectedSlabGuard>, StoreError> {
         let guard = if let Some(buf) = self.buffered_blocks.get(hash) {
             ProtectedSlabGuard::Buffered(Arc::clone(buf))
-        } else if self.live_synced.contains(hash) {
+        } else if !self.reclaimed.contains(hash)
+            && self.shared.store.contains_at_seq(hash, self.snap_seq)?
+        {
             match BorrowedBlockReader::get_borrowed(self.shared.store.as_ref(), hash)? {
                 Some(g) => g,
                 None => return Ok(None),
@@ -313,7 +407,13 @@ impl BlockReader for ProtectedSlabSnapshot {
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
-        Ok(self.buffered_blocks.contains_key(hash) || self.live_synced.contains(hash))
+        if self.buffered_blocks.contains_key(hash) {
+            return Ok(true);
+        }
+        if self.reclaimed.contains(hash) {
+            return Ok(false);
+        }
+        Ok(self.shared.store.contains_at_seq(hash, self.snap_seq)?)
     }
 }
 
@@ -415,20 +515,33 @@ impl WriteTransaction for ProtectedSlabWriteTx<'_> {
         let meta = &mut *meta_guard;
         let blocks_written = self.staged_blocks.len();
         let manifests_changed = self.staged_manifests.len();
+        let next_seq = meta.commit_seq + 1;
 
         match sync {
             SyncMode::Buffered => {
                 let buffered = Arc::make_mut(&mut meta.buffered_blocks);
                 for (hash, bytes, children) in self.staged_blocks {
-                    if !meta.live_synced.contains(&hash) {
+                    let was_reclaimed = meta.reclaimed.contains(&hash);
+                    if was_reclaimed
+                        || !self
+                            .provider
+                            .shared
+                            .store
+                            .contains_at_seq(&hash, meta.commit_seq)?
+                    {
                         buffered.entry(hash).or_insert(bytes);
                     }
-                    meta.reclaimed.remove(&hash);
+                    if was_reclaimed {
+                        Arc::make_mut(&mut meta.reclaimed).remove(&hash);
+                        meta.pending_unreclaimed.insert(hash);
+                    }
                     if !children.is_empty() {
+                        meta.pending_edges.insert(hash, children.clone());
                         meta.edges.insert(hash, children);
                     }
                 }
                 for (name, opt) in self.staged_manifests {
+                    meta.pending_manifests.insert(name.clone(), opt.clone());
                     match opt {
                         Some(m) => {
                             meta.manifests.insert(name, m);
@@ -438,49 +551,138 @@ impl WriteTransaction for ProtectedSlabWriteTx<'_> {
                         }
                     }
                 }
-                meta.commit_seq += 1;
+                meta.commit_seq = next_seq;
             }
             SyncMode::Synced => {
-                // Persist any previously buffered blocks plus newly staged blocks into the active
-                // slab + `active.wal` (1 WAL fsync; slabs auto-seal when full or on `sync()`),
-                // avoiding forced per-commit slab sealing and `global.idx` rewrites on small cuts.
-                let mut newly_synced =
-                    Vec::with_capacity(meta.buffered_blocks.len() + self.staged_blocks.len());
+                // Single-fsync WAL commit path:
+                // 1. Commit any previously buffered blocks plus newly staged blocks into
+                //    `MmapProtectedSlab` tagged with `born_seq = next_seq`.
+                // 2. Append all unsynced small chunks + a compact `PMWD` incremental metadata
+                //    delta frame to `active.wal` in ONE `write_all` + `sync_all` barrier
+                //    (zero `meta.clone()`, zero `manifests.bin` rewrite).
+                let mut unreclaimed: Vec<TreeHash> =
+                    meta.pending_unreclaimed.iter().copied().collect();
+                for &hash in &unreclaimed {
+                    self.provider
+                        .shared
+                        .store
+                        .mark_reclaimed_reborn(hash, next_seq)?;
+                }
                 for (&hash, bytes) in meta.buffered_blocks.iter() {
-                    self.provider.shared.store.commit(hash, bytes)?;
-                    newly_synced.push(hash);
+                    self.provider
+                        .shared
+                        .store
+                        .commit_at_seq(hash, bytes, next_seq)?;
+                    if meta.reclaimed.contains(&hash) {
+                        self.provider
+                            .shared
+                            .store
+                            .mark_reclaimed_reborn(hash, next_seq)?;
+                        unreclaimed.push(hash);
+                    }
                 }
                 for (hash, bytes, _) in &self.staged_blocks {
-                    self.provider.shared.store.commit(*hash, bytes)?;
-                    newly_synced.push(*hash);
+                    self.provider
+                        .shared
+                        .store
+                        .commit_at_seq(*hash, bytes, next_seq)?;
+                    if meta.reclaimed.contains(hash) {
+                        self.provider
+                            .shared
+                            .store
+                            .mark_reclaimed_reborn(*hash, next_seq)?;
+                        unreclaimed.push(*hash);
+                    }
                 }
-                self.provider.shared.store.sync_active()?;
 
-                let mut next_meta = meta.clone();
-                Arc::make_mut(&mut next_meta.buffered_blocks).clear();
-                let live = Arc::make_mut(&mut next_meta.live_synced);
-                for hash in newly_synced {
-                    next_meta.reclaimed.remove(&hash);
-                    live.insert(hash);
+                // Merge any pending buffered manifest/edge updates with this tx's staged updates
+                // so the WAL frame is self-contained with respect to the last durable state.
+                let mut delta_manifests = meta.pending_manifests.clone();
+                for (name, opt) in &self.staged_manifests {
+                    delta_manifests.insert(name.clone(), opt.clone());
                 }
-                for (hash, _, children) in self.staged_blocks {
+                let mut delta_edges = meta.pending_edges.clone();
+                for (hash, _, children) in &self.staged_blocks {
                     if !children.is_empty() {
-                        next_meta.edges.insert(hash, children);
+                        delta_edges.insert(*hash, children.clone());
                     }
                 }
-                for (name, opt) in self.staged_manifests {
-                    match opt {
-                        Some(m) => {
-                            next_meta.manifests.insert(name, m);
-                        }
-                        None => {
-                            next_meta.manifests.remove(&name);
+
+                if meta.needs_full_checkpoint {
+                    // Apply in-memory updates then perform a full `manifests.bin` checkpoint.
+                    if !meta.buffered_blocks.is_empty() {
+                        Arc::make_mut(&mut meta.buffered_blocks).clear();
+                    }
+                    if !unreclaimed.is_empty() {
+                        let rec = Arc::make_mut(&mut meta.reclaimed);
+                        for h in &unreclaimed {
+                            rec.remove(h);
                         }
                     }
+                    for (hash, _, children) in self.staged_blocks {
+                        if !children.is_empty() {
+                            meta.edges.insert(hash, children);
+                        }
+                    }
+                    for (name, opt) in self.staged_manifests {
+                        match opt {
+                            Some(m) => {
+                                meta.manifests.insert(name, m);
+                            }
+                            None => {
+                                meta.manifests.remove(&name);
+                            }
+                        }
+                    }
+                    meta.commit_seq = next_seq;
+                    flush_and_persist_meta(&self.provider.shared, meta)?;
+                } else {
+                    let delta = PersistedMetaWalDelta {
+                        commit_seq: next_seq,
+                        manifests: delta_manifests.into_iter().collect(),
+                        unreclaimed: unreclaimed.clone(),
+                        added_edges: delta_edges.into_iter().collect(),
+                    };
+                    self.provider
+                        .shared
+                        .store
+                        .sync_active_with_meta(&delta.encode())?;
+
+                    // Durable on disk — now update in-memory `meta` in place.
+                    if !meta.buffered_blocks.is_empty() {
+                        Arc::make_mut(&mut meta.buffered_blocks).clear();
+                    }
+                    if !unreclaimed.is_empty() {
+                        let rec = Arc::make_mut(&mut meta.reclaimed);
+                        for h in unreclaimed {
+                            rec.remove(&h);
+                        }
+                    }
+                    for (hash, _, children) in self.staged_blocks {
+                        if !children.is_empty() {
+                            meta.edges.insert(hash, children);
+                        }
+                    }
+                    for (name, opt) in self.staged_manifests {
+                        match opt {
+                            Some(m) => {
+                                meta.manifests.insert(name, m);
+                            }
+                            None => {
+                                meta.manifests.remove(&name);
+                            }
+                        }
+                    }
+                    meta.pending_manifests.clear();
+                    meta.pending_unreclaimed.clear();
+                    meta.pending_edges.clear();
+                    meta.commit_seq = next_seq;
+                    meta.wal_meta_frames += 1;
+
+                    if meta.wal_meta_frames >= WAL_CHECKPOINT_THRESHOLD {
+                        flush_and_persist_meta(&self.provider.shared, meta)?;
+                    }
                 }
-                next_meta.commit_seq += 1;
-                write_manifest_file(&self.provider.shared.dir, &next_meta)?;
-                *meta = next_meta;
             }
         }
 
@@ -504,8 +706,9 @@ impl StorageProvider for ProtectedSlabProvider {
             .read()
             .map_err(|_| ProviderError::Poisoned)?;
         let id = SnapshotId(self.shared.next_snap_id.fetch_add(1, Ordering::Relaxed));
+        let snap_seq = meta.commit_seq;
         let manifests = meta.manifests.clone();
-        let live_synced = Arc::clone(&meta.live_synced);
+        let reclaimed = Arc::clone(&meta.reclaimed);
         let buffered_blocks = Arc::clone(&meta.buffered_blocks);
         drop(meta);
 
@@ -519,8 +722,9 @@ impl StorageProvider for ProtectedSlabProvider {
         Ok(ProtectedSlabSnapshot {
             id,
             shared: Arc::clone(&self.shared),
+            snap_seq,
             manifests,
-            live_synced,
+            reclaimed,
             buffered_blocks,
         })
     }
@@ -578,14 +782,14 @@ impl StorageProvider for ProtectedSlabProvider {
         let edges_map: HashMap<TreeHash, Vec<TreeHash>> =
             meta.edges.iter().map(|(k, v)| (*k, v.clone())).collect();
         let store = Arc::clone(&self.shared.store);
-        let live_snapshot = Arc::clone(&meta.live_synced);
+        let reclaimed_snapshot = Arc::clone(&meta.reclaimed);
         let buffered_snapshot = Arc::clone(&meta.buffered_blocks);
 
         let reachable = compute_reachable_closure(roots, &edges_map, |h| {
             if let Some(buf) = buffered_snapshot.get(h) {
                 return Ok(Some(Arc::clone(buf)));
             }
-            if live_snapshot.contains(h) {
+            if !reclaimed_snapshot.contains(h) {
                 return BlockStore::get(store.as_ref(), h);
             }
             Ok(None)
@@ -607,27 +811,38 @@ impl StorageProvider for ProtectedSlabProvider {
         });
 
         // Closed-index GC on synced sealed blocks: mark unreachable hashes reclaimed atomically
+        let all_store_hashes = self.shared.store.hashes()?;
         let mut newly_reclaimed = Vec::new();
-        for &h in meta.live_synced.iter() {
+        let mut live_synced_remaining = 0usize;
+        for h in all_store_hashes {
+            if meta.reclaimed.contains(&h) {
+                continue;
+            }
             if !reachable.contains(&h) {
                 if let Some(loc) = self.shared.store.location(&h)? {
                     bytes_reclaimed += loc.len as u64;
                 }
                 newly_reclaimed.push(h);
                 blocks_reclaimed += 1;
+            } else {
+                live_synced_remaining += 1;
             }
         }
-        let live = Arc::make_mut(&mut meta.live_synced);
-        for h in newly_reclaimed {
-            live.remove(&h);
-            meta.reclaimed.insert(h);
+        if !newly_reclaimed.is_empty() {
+            let rec = Arc::make_mut(&mut meta.reclaimed);
+            for h in newly_reclaimed {
+                rec.insert(h);
+                meta.pending_unreclaimed.remove(&h);
+            }
         }
         meta.edges.retain(|h, _| reachable.contains(h));
 
-        let blocks_retained = meta.live_synced.len() + meta.buffered_blocks.len();
+        let blocks_retained = live_synced_remaining + meta.buffered_blocks.len();
 
         if options.sync.unwrap_or(SyncMode::Synced) == SyncMode::Synced {
             flush_and_persist_meta(&self.shared, meta)?;
+        } else {
+            meta.needs_full_checkpoint = true;
         }
 
         Ok(ReclaimReport {
@@ -650,7 +865,10 @@ impl StorageProvider for ProtectedSlabProvider {
                 verify_block_digest(hash, bytes)?;
                 blocks_checked += 1;
             }
-            for &hash in meta.live_synced.iter() {
+            for hash in self.shared.store.hashes()? {
+                if meta.reclaimed.contains(&hash) {
+                    continue;
+                }
                 let guard = BorrowedBlockReader::get_borrowed(self.shared.store.as_ref(), &hash)?
                     .ok_or_else(|| ProviderError::CorruptBlock {
                     hash,

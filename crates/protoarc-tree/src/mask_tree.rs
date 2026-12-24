@@ -50,6 +50,229 @@ pub trait MaskGroup: MaskAnnotation {
     }
 }
 
+/// Join-semilattice annotation (`MaskAnnotation` + idempotence: `a.join(a) == a`).
+///
+/// Induces the canonical partial order `a <= b` iff `a.join(b) == b`.
+pub trait JoinSemilattice: MaskAnnotation {
+    /// Least upper bound (`a ∨ b`). Defaults to [`MaskAnnotation::combine`].
+    fn join(&self, other: &Self) -> Self {
+        self.combine(other)
+    }
+
+    /// Partial-order check (`self <= other` iff `self.join(other) == *other`).
+    fn leq(&self, other: &Self) -> bool {
+        self.join(other) == *other
+    }
+}
+
+/// Bounded lattice annotation supporting both least upper bound (`join`) and greatest lower
+/// bound (`meet`), satisfying absorption (`a ∨ (a ∧ b) == a` and `a ∧ (a ∨ b) == a`).
+pub trait Lattice: JoinSemilattice {
+    /// Greatest lower bound (`a ∧ b`).
+    fn meet(&self, other: &Self) -> Self;
+}
+
+impl JoinSemilattice for Presence {}
+
+impl Lattice for Presence {
+    fn meet(&self, other: &Self) -> Self {
+        Self(self.0 && other.0)
+    }
+}
+
+impl<T: Ord + Clone> JoinSemilattice for BTreeSet<T> {}
+
+impl<T: Ord + Clone> Lattice for BTreeSet<T> {
+    fn meet(&self, other: &Self) -> Self {
+        self.intersection(other).cloned().collect()
+    }
+}
+
+/// Tier 1 `MIN_U64` lattice (`None` = `+∞` bottom/identity; `join = min`; `meet = max`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MinU64(pub Option<u64>);
+
+impl MaskAnnotation for MinU64 {
+    fn zero() -> Self {
+        Self(None)
+    }
+
+    fn is_zero(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn combine(&self, other: &Self) -> Self {
+        match (self.0, other.0) {
+            (None, b) => Self(b),
+            (a, None) => Self(a),
+            (Some(a), Some(b)) => Self(Some(a.min(b))),
+        }
+    }
+}
+
+impl JoinSemilattice for MinU64 {}
+
+impl Lattice for MinU64 {
+    fn meet(&self, other: &Self) -> Self {
+        match (self.0, other.0) {
+            (Some(a), Some(b)) => Self(Some(a.max(b))),
+            _ => Self(None),
+        }
+    }
+}
+
+/// Tier 1 `MAX_U64` lattice (`0` = bottom/identity; `join = max`; `meet = min`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MaxU64(pub u64);
+
+impl MaskAnnotation for MaxU64 {
+    fn zero() -> Self {
+        Self(0)
+    }
+
+    fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
+
+    fn combine(&self, other: &Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+}
+
+impl JoinSemilattice for MaxU64 {}
+
+impl Lattice for MaxU64 {
+    fn meet(&self, other: &Self) -> Self {
+        Self(self.0.min(other.0))
+    }
+}
+
+/// Tier 1 `BITSET_OR` lattice over canonically trailing-zero-trimmed byte vectors.
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BitsetOr(Vec<u8>);
+
+impl BitsetOr {
+    /// Create a canonically trimmed bitset from raw bytes.
+    pub fn from_bytes(mut bytes: Vec<u8>) -> Self {
+        while bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+        Self(bytes)
+    }
+
+    /// Borrow the canonical byte representation.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl MaskAnnotation for BitsetOr {
+    fn zero() -> Self {
+        Self(Vec::new())
+    }
+
+    fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn combine(&self, other: &Self) -> Self {
+        let len = self.0.len().max(other.0.len());
+        let mut out = vec![0u8; len];
+        for (i, &b) in self.0.iter().enumerate() {
+            out[i] |= b;
+        }
+        for (i, &b) in other.0.iter().enumerate() {
+            out[i] |= b;
+        }
+        Self::from_bytes(out)
+    }
+}
+
+impl JoinSemilattice for BitsetOr {}
+
+impl Lattice for BitsetOr {
+    fn meet(&self, other: &Self) -> Self {
+        let len = self.0.len().min(other.0.len());
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(self.0[i] & other.0[i]);
+        }
+        Self::from_bytes(out)
+    }
+}
+
+/// Tier 1 `SATURATING_ADD_U64` commutative monoid with a compile-time saturation cap.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CappedAddU64<const CAP: u64>(pub u64);
+
+impl<const CAP: u64> CappedAddU64<CAP> {
+    pub const fn new(v: u64) -> Self {
+        Self(if v > CAP { CAP } else { v })
+    }
+}
+
+impl<const CAP: u64> MaskAnnotation for CappedAddU64<CAP> {
+    fn zero() -> Self {
+        Self(0)
+    }
+
+    fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
+
+    fn combine(&self, other: &Self) -> Self {
+        Self(self.0.saturating_add(other.0).min(CAP))
+    }
+}
+
+/// Tier 1 `ADD_I64_VEC` abelian group (element-wise signed integer vector addition, e.g. RDP
+/// privacy moments), canonically trimmed of trailing zeros.
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AddI64Vec(Vec<i64>);
+
+impl AddI64Vec {
+    /// Construct a canonically trimmed signed integer vector.
+    pub fn new(mut values: Vec<i64>) -> Self {
+        while values.last() == Some(&0) {
+            values.pop();
+        }
+        Self(values)
+    }
+
+    /// Borrow the canonical slice (no trailing zeros).
+    pub fn as_slice(&self) -> &[i64] {
+        &self.0
+    }
+}
+
+impl MaskAnnotation for AddI64Vec {
+    fn zero() -> Self {
+        Self(Vec::new())
+    }
+
+    fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn combine(&self, other: &Self) -> Self {
+        let len = self.0.len().max(other.0.len());
+        let mut out = vec![0i64; len];
+        for (i, &v) in self.0.iter().enumerate() {
+            out[i] = out[i].wrapping_add(v);
+        }
+        for (i, &v) in other.0.iter().enumerate() {
+            out[i] = out[i].wrapping_add(v);
+        }
+        Self::new(out)
+    }
+}
+
+impl MaskGroup for AddI64Vec {
+    fn negate(&self) -> Self {
+        Self::new(self.0.iter().map(|&v| v.wrapping_neg()).collect())
+    }
+}
+
 /// Boolean presence annotation (`OR` monoid).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Presence(pub bool);
@@ -2102,7 +2325,8 @@ impl<A: MaskGroup> MaskTree<A> {
 // ── Canonical Boolean Region Algebra via Möbius Inversion (`RegionMask`) ────
 
 /// Canonical boolean region over the protobuf [`FieldPath`] poset backed by signed
-/// Möbius-inversion indicator weights (`MaskTree<i8>`).
+/// Möbius-inversion indicator weights (`MaskTree<i8>`), with a `u128` bitmask fast path for
+/// shallow whole-field masks covering field numbers `1..=128`.
 ///
 /// For every path `p`, the effective indicator is the sum of weights along all covering
 /// ancestors: `f(p) = Σ_{q ⪯ p} w(q) ∈ {0, 1}`. Because every boolean operation computes
@@ -2112,16 +2336,80 @@ impl<A: MaskGroup> MaskTree<A> {
 /// [`symmetric_difference`](Self::symmetric_difference), [`complement`](Self::complement),
 /// and [`is_subset`](Self::is_subset) with **zero schema enumeration**, and structurally
 /// equal regions always compare equal via `==`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionMask {
     tree: MaskTree<i8>,
+    /// Derived fast-path bitmask: `Some(bits)` iff `tree` is purely top-level whole fields in
+    /// `1..=128` with weight `1` (no root weight, no subscripts, no child fields).
+    dense_bits: Option<u128>,
+}
+
+impl Default for RegionMask {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+fn compute_dense_bits(root: &MaskNode<i8>) -> Option<u128> {
+    if root.local != 0 {
+        return None;
+    }
+    let mut bits = 0u128;
+    for (&field_num, slot) in &root.fields {
+        if !(1..=128).contains(&field_num) {
+            return None;
+        }
+        if !slot.indices.is_empty() || !slot.index_ranges.is_empty() || !slot.keys.is_empty() {
+            return None;
+        }
+        let w = slot.whole.as_deref()?;
+        if w.local != 1 || !w.fields.is_empty() {
+            return None;
+        }
+        bits |= 1u128 << (field_num - 1);
+    }
+    Some(bits)
+}
+
+fn region_from_dense_bits(bits: u128) -> RegionMask {
+    let mut fields = BTreeMap::new();
+    let mut rem = bits;
+    while rem != 0 {
+        let tz = rem.trailing_zeros();
+        let field_num = tz + 1;
+        fields.insert(
+            field_num,
+            FieldSlot {
+                whole: Some(Box::new(MaskNode::with_local(1))),
+                indices: BTreeMap::new(),
+                index_ranges: Vec::new(),
+                keys: BTreeMap::new(),
+            },
+        );
+        rem &= rem - 1;
+    }
+    RegionMask {
+        tree: MaskTree {
+            root: MaskNode { local: 0, fields },
+        },
+        dense_bits: Some(bits),
+    }
 }
 
 impl RegionMask {
+    fn from_root(root: MaskNode<i8>) -> Self {
+        let dense_bits = compute_dense_bits(&root);
+        Self {
+            tree: MaskTree { root },
+            dense_bits,
+        }
+    }
+
     /// The empty region (`∅`).
     pub fn empty() -> Self {
         Self {
             tree: MaskTree::new(),
+            dense_bits: Some(0),
         }
     }
 
@@ -2129,26 +2417,54 @@ impl RegionMask {
     pub fn all() -> Self {
         Self {
             tree: MaskTree::singleton(&FieldPath::new(Vec::new()), 1),
+            dense_bits: None,
         }
     }
 
     /// Returns `true` when this region is empty (`∅`).
     pub fn is_empty(&self) -> bool {
+        if let Some(bits) = self.dense_bits {
+            return bits == 0;
+        }
         self.tree.is_empty()
+    }
+
+    /// Returns `true` when this region is the universal root region (`⊤`).
+    pub fn is_all(&self) -> bool {
+        self.tree.root.local == 1 && self.tree.root.fields.is_empty()
+    }
+
+    /// Returns `true` when the root message itself is included (`f([]) == 1`).
+    pub fn covers_root(&self) -> bool {
+        self.tree.root.local != 0
+    }
+
+    /// Returns the dense `u128` field bitmask when this region is purely shallow whole fields
+    /// in `1..=128` (bit `f - 1` corresponds to field number `f`).
+    pub fn dense_field_bits(&self) -> Option<u128> {
+        self.dense_bits
     }
 
     /// Construct a region covering `path` and all of its descendants.
     pub fn from_path(path: &FieldPath) -> Self {
-        Self {
-            tree: MaskTree::singleton(path, 1),
+        let steps = path.steps();
+        if steps.len() == 1
+            && (1..=128).contains(&steps[0].field_number)
+            && matches!(steps[0].subscript, None | Some(Subscript::Wildcard))
+        {
+            return region_from_dense_bits(1u128 << (steps[0].field_number - 1));
         }
+        let tree = MaskTree::singleton(path, 1);
+        let dense_bits = compute_dense_bits(&tree.root);
+        Self { tree, dense_bits }
     }
 
     /// Construct a region covering an [`IndexRange`] on `field_number` under `parent`.
     pub fn from_index_range(parent: &FieldPath, field_number: u32, range: IndexRange) -> Self {
         let mut tree = MaskTree::new();
         tree.insert_index_range(parent, field_number, range, 1);
-        Self { tree }
+        let dense_bits = compute_dense_bits(&tree.root);
+        Self { tree, dense_bits }
     }
 
     /// Construct a canonical [`RegionMask`] from a [`crate::Mask`] (`select \ drop`).
@@ -2178,26 +2494,48 @@ impl RegionMask {
 
     /// Returns `true` when `path` is included in this region (`f(path) == 1`).
     pub fn contains(&self, path: &FieldPath) -> bool {
+        if let Some(bits) = self.dense_bits {
+            if path_has_empty_range(path) {
+                return false;
+            }
+            let Some(first) = path.steps().first() else {
+                return false;
+            };
+            return (1..=128).contains(&first.field_number)
+                && ((bits >> (first.field_number - 1)) & 1) != 0;
+        }
         self.tree.effective_at(path) != 0
     }
 
     /// Boolean union `self ∪ other`.
     pub fn union(&self, other: &Self) -> Self {
+        if let (Some(a), Some(b)) = (self.dense_bits, other.dense_bits) {
+            return region_from_dense_bits(a | b);
+        }
         self.pointwise(other, |a, b| a | b)
     }
 
     /// Boolean intersection `self ∩ other`.
     pub fn intersect(&self, other: &Self) -> Self {
+        if let (Some(a), Some(b)) = (self.dense_bits, other.dense_bits) {
+            return region_from_dense_bits(a & b);
+        }
         self.pointwise(other, |a, b| a & b)
     }
 
     /// Geometric region difference `self \ other` (everything in `self` not in `other`).
     pub fn difference(&self, other: &Self) -> Self {
+        if let (Some(a), Some(b)) = (self.dense_bits, other.dense_bits) {
+            return region_from_dense_bits(a & !b);
+        }
         self.pointwise(other, |a, b| a & !b)
     }
 
     /// Symmetric difference `self △ other`.
     pub fn symmetric_difference(&self, other: &Self) -> Self {
+        if let (Some(a), Some(b)) = (self.dense_bits, other.dense_bits) {
+            return region_from_dense_bits(a ^ b);
+        }
         self.pointwise(other, |a, b| a ^ b)
     }
 
@@ -2208,19 +2546,23 @@ impl RegionMask {
 
     /// Returns `true` when `self ⊆ other` (`(self \ other).is_empty()`).
     pub fn is_subset(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.dense_bits, other.dense_bits) {
+            return (a & !b) == 0;
+        }
         self.difference(other).is_empty()
     }
 
     /// Returns `true` when `self ∩ other == ∅`.
     pub fn is_disjoint(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.dense_bits, other.dense_bits) {
+            return (a & b) == 0;
+        }
         self.intersect(other).is_empty()
     }
 
     fn pointwise(&self, other: &Self, op: impl Fn(bool, bool) -> bool + Copy) -> Self {
         let root = mobius_pointwise(&[&self.tree.root], &[&other.tree.root], &[], 0, 0, 0, op);
-        Self {
-            tree: MaskTree { root },
-        }
+        Self::from_root(root)
     }
 }
 
@@ -2616,4 +2958,1474 @@ fn mobius_restrict<A: MaskGroup>(
     }
 
     MaskNode { local, fields }
+}
+
+// ── ProtoArc 0.6: Support Regions, Lattices, Top-Down Projection & CommittedMaskTree ──
+
+impl<A: MaskAnnotation> MaskTree<A> {
+    /// Extract the exact canonical [`RegionMask`] of all paths `p` where `pred(&self.effective_at(p))`
+    /// holds, computed in a single top-down Möbius pass with zero schema enumeration.
+    pub fn support_region(&self, pred: impl Fn(&A) -> bool + Copy) -> RegionMask {
+        let zero = A::zero();
+        let root = support_region_node(&[&self.root], &[], &zero, 0, pred);
+        RegionMask::from_root(root)
+    }
+}
+
+fn support_region_node<A: MaskAnnotation>(
+    a_nodes: &[&MaskNode<A>],
+    out_ancestors: &[&MaskNode<i8>],
+    fa_inherited: &A,
+    out_inherited: i8,
+    pred: impl Fn(&A) -> bool + Copy,
+) -> MaskNode<i8> {
+    let mut fa_sum = fa_inherited.clone();
+    fa_sum.combine_assign(&sum_local(a_nodes));
+
+    let inherited_out = out_inherited.wrapping_add(sum_local_i8(out_ancestors));
+    let target = i8::from(pred(&fa_sum));
+    let local = target.wrapping_sub(inherited_out);
+    let next_out = target;
+
+    let mut all_fields = BTreeSet::new();
+    collect_field_numbers(a_nodes, &mut all_fields);
+    collect_field_numbers(out_ancestors, &mut all_fields);
+
+    let mut fields: BTreeMap<u32, FieldSlot<i8>> = BTreeMap::new();
+    for field_num in all_fields {
+        let a_whole = collect_whole(a_nodes, field_num);
+        let anc_whole = collect_whole(out_ancestors, field_num);
+
+        let whole_node = support_region_node(&a_whole, &anc_whole, &fa_sum, next_out, pred);
+        let mut slot = FieldSlot::default();
+        if !whole_node.is_empty() {
+            slot.whole = Some(Box::new(whole_node));
+        }
+
+        let mut sub_out_anc = anc_whole;
+        if let Some(w) = &slot.whole {
+            sub_out_anc.push(w.as_ref());
+        }
+
+        let mut keys = BTreeSet::new();
+        collect_map_keys(a_nodes, field_num, &mut keys);
+        collect_map_keys(out_ancestors, field_num, &mut keys);
+        for key in keys {
+            let ak = collect_key_nodes(a_nodes, field_num, &key);
+            let mut ok = sub_out_anc.clone();
+            for n in out_ancestors {
+                if let Some(s) = n.fields.get(&field_num)
+                    && let Some(kn) = s.keys.get(&key)
+                {
+                    ok.push(kn);
+                }
+            }
+            let knode = support_region_node(&ak, &ok, &fa_sum, next_out, pred);
+            if !knode.is_empty() {
+                slot.keys.insert(key, knode);
+            }
+        }
+
+        let mut pts = BTreeSet::new();
+        let mut has_unbounded = false;
+        collect_index_breakpoints(a_nodes, field_num, &mut pts, &mut has_unbounded);
+        collect_index_breakpoints(out_ancestors, field_num, &mut pts, &mut has_unbounded);
+
+        if !pts.is_empty() {
+            let pt_vec: Vec<usize> = pts.into_iter().collect();
+            let mut elementary: Vec<IndexRange> = Vec::with_capacity(pt_vec.len());
+            for pair in pt_vec.windows(2) {
+                if pair[0] < pair[1] {
+                    elementary.push(IndexRange::new(pair[0], Some(pair[1])));
+                }
+            }
+            if has_unbounded && let Some(&last) = pt_vec.last() {
+                elementary.push(IndexRange::from(last));
+            }
+            let mut coalesced: Vec<(IndexRange, MaskNode<i8>)> = Vec::new();
+            for elem in elementary {
+                let ai = collect_interval_nodes(a_nodes, field_num, elem);
+                let mut oi = sub_out_anc.clone();
+                for n in out_ancestors {
+                    if let Some(s) = n.fields.get(&field_num) {
+                        if let Some(idx) = elem.as_single_index()
+                            && let Some(inode) = s.indices.get(&idx)
+                        {
+                            oi.push(inode);
+                        }
+                        for (r, rnode) in &s.index_ranges {
+                            if r.covers(elem) {
+                                oi.push(rnode);
+                            }
+                        }
+                    }
+                }
+                let rnode = support_region_node(&ai, &oi, &fa_sum, next_out, pred);
+                if rnode.is_empty() {
+                    continue;
+                }
+                if let Some((prev_r, prev_n)) = coalesced.last_mut()
+                    && prev_r.end == Some(elem.start)
+                    && *prev_n == rnode
+                {
+                    prev_r.end = elem.end;
+                } else {
+                    coalesced.push((elem, rnode));
+                }
+            }
+            for (r, node) in coalesced {
+                if let Some(idx) = r.as_single_index() {
+                    slot.indices.insert(idx, node);
+                } else {
+                    slot.index_ranges.push((r, node));
+                }
+            }
+        }
+
+        if !slot.is_empty() {
+            fields.insert(field_num, slot);
+        }
+    }
+
+    MaskNode { local, fields }
+}
+
+impl<A: MaskGroup> MaskTree<A> {
+    /// Add `ann` across every path included in `region` (supporting arbitrary exclusions,
+    /// index ranges, and map keys via `region`'s Möbius weights with zero schema enumeration).
+    pub fn add_region(&mut self, region: &RegionMask, ann: &A) {
+        if ann.is_zero() || region.is_empty() {
+            return;
+        }
+        let scaled = scale_node_by_i8(&region.tree.root, ann);
+        self.root.add_assign(&scaled);
+    }
+
+    /// Retract `ann` across every path included in `region`.
+    pub fn retract_region(&mut self, region: &RegionMask, ann: &A) {
+        self.add_region(region, &ann.negate());
+    }
+}
+
+fn scale_group_by_i8<A: MaskGroup>(ann: &A, weight: i8) -> A {
+    if weight == 0 || ann.is_zero() {
+        return A::zero();
+    }
+    if weight == 1 {
+        return ann.clone();
+    }
+    if weight == -1 {
+        return ann.negate();
+    }
+    let neg = weight < 0;
+    let base = if neg { ann.negate() } else { ann.clone() };
+    let count = weight.unsigned_abs();
+    let mut acc = A::zero();
+    for _ in 0..count {
+        acc.combine_assign(&base);
+    }
+    acc
+}
+
+fn scale_node_by_i8<A: MaskGroup>(node: &MaskNode<i8>, ann: &A) -> MaskNode<A> {
+    let local = scale_group_by_i8(ann, node.local);
+    let mut fields = BTreeMap::new();
+    for (&field_num, slot) in &node.fields {
+        let mut out_slot = FieldSlot::default();
+        if let Some(w) = &slot.whole {
+            let sw = scale_node_by_i8(w, ann);
+            if !sw.is_empty() {
+                out_slot.whole = Some(Box::new(sw));
+            }
+        }
+        for (&idx, child) in &slot.indices {
+            let sc = scale_node_by_i8(child, ann);
+            if !sc.is_empty() {
+                out_slot.indices.insert(idx, sc);
+            }
+        }
+        for (r, child) in &slot.index_ranges {
+            let sc = scale_node_by_i8(child, ann);
+            if !sc.is_empty() {
+                out_slot.index_ranges.push((*r, sc));
+            }
+        }
+        for (k, child) in &slot.keys {
+            let sc = scale_node_by_i8(child, ann);
+            if !sc.is_empty() {
+                out_slot.keys.insert(k.clone(), sc);
+            }
+        }
+        if !out_slot.is_empty() {
+            fields.insert(field_num, out_slot);
+        }
+    }
+    MaskNode { local, fields }
+}
+
+impl<A: JoinSemilattice> MaskTree<A> {
+    /// Pointwise least upper bound (`self ∨ other`).
+    pub fn join(&self, other: &Self) -> Self {
+        self.add(other)
+    }
+
+    /// Pointwise partial-order check (`∀p, self.effective_at(p) <= other.effective_at(p)`).
+    pub fn leq(&self, other: &Self) -> bool {
+        let zero = A::zero();
+        lattice_leq_nodes(&[&self.root], &[&other.root], &zero, &zero)
+    }
+}
+
+fn lattice_leq_nodes<A: JoinSemilattice>(
+    a_nodes: &[&MaskNode<A>],
+    b_nodes: &[&MaskNode<A>],
+    fa_inherited: &A,
+    fb_inherited: &A,
+) -> bool {
+    let mut fa = fa_inherited.clone();
+    fa.combine_assign(&sum_local(a_nodes));
+    let mut fb = fb_inherited.clone();
+    fb.combine_assign(&sum_local(b_nodes));
+    if !fa.leq(&fb) {
+        return false;
+    }
+
+    let mut all_fields = BTreeSet::new();
+    collect_field_numbers(a_nodes, &mut all_fields);
+    collect_field_numbers(b_nodes, &mut all_fields);
+
+    for field_num in all_fields {
+        let aw = collect_whole(a_nodes, field_num);
+        let bw = collect_whole(b_nodes, field_num);
+        if !lattice_leq_nodes(&aw, &bw, &fa, &fb) {
+            return false;
+        }
+        let mut keys = BTreeSet::new();
+        collect_map_keys(a_nodes, field_num, &mut keys);
+        collect_map_keys(b_nodes, field_num, &mut keys);
+        for key in keys {
+            let ak = collect_key_nodes(a_nodes, field_num, &key);
+            let bk = collect_key_nodes(b_nodes, field_num, &key);
+            if !lattice_leq_nodes(&ak, &bk, &fa, &fb) {
+                return false;
+            }
+        }
+        let mut pts = BTreeSet::new();
+        let mut has_unbounded = false;
+        collect_index_breakpoints(a_nodes, field_num, &mut pts, &mut has_unbounded);
+        collect_index_breakpoints(b_nodes, field_num, &mut pts, &mut has_unbounded);
+        if !pts.is_empty() {
+            let pt_vec: Vec<usize> = pts.into_iter().collect();
+            for pair in pt_vec.windows(2) {
+                if pair[0] < pair[1] {
+                    let elem = IndexRange::new(pair[0], Some(pair[1]));
+                    let ai = collect_interval_nodes(a_nodes, field_num, elem);
+                    let bi = collect_interval_nodes(b_nodes, field_num, elem);
+                    if !lattice_leq_nodes(&ai, &bi, &fa, &fb) {
+                        return false;
+                    }
+                }
+            }
+            if has_unbounded && let Some(&last) = pt_vec.last() {
+                let elem = IndexRange::from(last);
+                let ai = collect_interval_nodes(a_nodes, field_num, elem);
+                let bi = collect_interval_nodes(b_nodes, field_num, elem);
+                if !lattice_leq_nodes(&ai, &bi, &fa, &fb) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+impl<A: Lattice> MaskTree<A> {
+    /// Pointwise greatest lower bound (`self ∧ other`) without requiring additive inversion.
+    ///
+    /// For every path `p`, `out.effective_at(p) == self.effective_at(p).meet(&other.effective_at(p))`.
+    pub fn meet(&self, other: &Self) -> Self {
+        let zero = A::zero();
+        let root = lattice_meet_nodes(&[&self.root], &[&other.root], &[], &zero, &zero, &zero);
+        Self { root }
+    }
+}
+
+fn lattice_meet_nodes<A: Lattice>(
+    a_nodes: &[&MaskNode<A>],
+    b_nodes: &[&MaskNode<A>],
+    out_ancestors: &[&MaskNode<A>],
+    fa_inherited: &A,
+    fb_inherited: &A,
+    out_inherited: &A,
+) -> MaskNode<A> {
+    let mut fa = fa_inherited.clone();
+    fa.combine_assign(&sum_local(a_nodes));
+    let mut fb = fb_inherited.clone();
+    fb.combine_assign(&sum_local(b_nodes));
+
+    let mut inherited_out = out_inherited.clone();
+    inherited_out.combine_assign(&sum_local(out_ancestors));
+
+    let target = fa.meet(&fb);
+    let local = if target == inherited_out {
+        A::zero()
+    } else {
+        target.clone()
+    };
+    let next_out = target;
+
+    let mut all_fields = BTreeSet::new();
+    collect_field_numbers(a_nodes, &mut all_fields);
+    collect_field_numbers(b_nodes, &mut all_fields);
+    collect_field_numbers(out_ancestors, &mut all_fields);
+
+    let mut fields: BTreeMap<u32, FieldSlot<A>> = BTreeMap::new();
+    for field_num in all_fields {
+        let aw = collect_whole(a_nodes, field_num);
+        let bw = collect_whole(b_nodes, field_num);
+        let ow = collect_whole(out_ancestors, field_num);
+
+        let whole_node = lattice_meet_nodes(&aw, &bw, &ow, &fa, &fb, &next_out);
+        let mut slot = FieldSlot::default();
+        if !whole_node.is_empty() {
+            slot.whole = Some(Box::new(whole_node));
+        }
+
+        let mut sub_out_anc = ow;
+        if let Some(w) = &slot.whole {
+            sub_out_anc.push(w.as_ref());
+        }
+
+        let mut keys = BTreeSet::new();
+        collect_map_keys(a_nodes, field_num, &mut keys);
+        collect_map_keys(b_nodes, field_num, &mut keys);
+        collect_map_keys(out_ancestors, field_num, &mut keys);
+        for key in keys {
+            let ak = collect_key_nodes(a_nodes, field_num, &key);
+            let bk = collect_key_nodes(b_nodes, field_num, &key);
+            let mut ok = sub_out_anc.clone();
+            for n in out_ancestors {
+                if let Some(s) = n.fields.get(&field_num)
+                    && let Some(kn) = s.keys.get(&key)
+                {
+                    ok.push(kn);
+                }
+            }
+            let knode = lattice_meet_nodes(&ak, &bk, &ok, &fa, &fb, &next_out);
+            if !knode.is_empty() {
+                slot.keys.insert(key, knode);
+            }
+        }
+
+        let mut pts = BTreeSet::new();
+        let mut has_unbounded = false;
+        collect_index_breakpoints(a_nodes, field_num, &mut pts, &mut has_unbounded);
+        collect_index_breakpoints(b_nodes, field_num, &mut pts, &mut has_unbounded);
+        collect_index_breakpoints(out_ancestors, field_num, &mut pts, &mut has_unbounded);
+
+        if !pts.is_empty() {
+            let pt_vec: Vec<usize> = pts.into_iter().collect();
+            let mut elementary: Vec<IndexRange> = Vec::with_capacity(pt_vec.len());
+            for pair in pt_vec.windows(2) {
+                if pair[0] < pair[1] {
+                    elementary.push(IndexRange::new(pair[0], Some(pair[1])));
+                }
+            }
+            if has_unbounded && let Some(&last) = pt_vec.last() {
+                elementary.push(IndexRange::from(last));
+            }
+            let mut coalesced: Vec<(IndexRange, MaskNode<A>)> = Vec::new();
+            for elem in elementary {
+                let ai = collect_interval_nodes(a_nodes, field_num, elem);
+                let bi = collect_interval_nodes(b_nodes, field_num, elem);
+                let mut oi = sub_out_anc.clone();
+                for n in out_ancestors {
+                    if let Some(s) = n.fields.get(&field_num) {
+                        if let Some(idx) = elem.as_single_index()
+                            && let Some(inode) = s.indices.get(&idx)
+                        {
+                            oi.push(inode);
+                        }
+                        for (r, rnode) in &s.index_ranges {
+                            if r.covers(elem) {
+                                oi.push(rnode);
+                            }
+                        }
+                    }
+                }
+                let rnode = lattice_meet_nodes(&ai, &bi, &oi, &fa, &fb, &next_out);
+                if rnode.is_empty() {
+                    continue;
+                }
+                if let Some((prev_r, prev_n)) = coalesced.last_mut()
+                    && prev_r.end == Some(elem.start)
+                    && *prev_n == rnode
+                {
+                    prev_r.end = elem.end;
+                } else {
+                    coalesced.push((elem, rnode));
+                }
+            }
+            for (r, node) in coalesced {
+                if let Some(idx) = r.as_single_index() {
+                    slot.indices.insert(idx, node);
+                } else {
+                    slot.index_ranges.push((r, node));
+                }
+            }
+        }
+
+        if !slot.is_empty() {
+            fields.insert(field_num, slot);
+        }
+    }
+
+    MaskNode { local, fields }
+}
+
+/// Non-group [`MaskTree`] extended with exclusion-guarded [`RegionMask`] entries for open
+/// collections (maps/lists) whose complement cannot be finitely enumerated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardedMaskTree<A> {
+    pub base: MaskTree<A>,
+    pub guarded: Vec<(RegionMask, A)>,
+}
+
+impl<A: MaskAnnotation> Default for GuardedMaskTree<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: MaskAnnotation> GuardedMaskTree<A> {
+    pub fn new() -> Self {
+        Self {
+            base: MaskTree::new(),
+            guarded: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.base.is_empty() && self.guarded.is_empty()
+    }
+
+    /// Insert an annotation over a positive path directly into the trie.
+    pub fn insert_path(&mut self, path: &FieldPath, ann: A) {
+        self.base.insert(path, ann);
+    }
+
+    /// Insert an annotation over an arbitrary [`RegionMask`] (including open-collection
+    /// exclusions such as `accounts \ {accounts["alice"]}`).
+    pub fn insert_region(&mut self, region: RegionMask, ann: A) {
+        if region.is_empty() || ann.is_zero() {
+            return;
+        }
+        if let Some((_, existing)) = self.guarded.iter_mut().find(|(r, _)| *r == region) {
+            existing.combine_assign(&ann);
+        } else {
+            self.guarded.push((region, ann));
+        }
+    }
+
+    /// Evaluate the exact combined annotation at `path` across both the base trie and all
+    /// guarded entries whose [`RegionMask`] contains `path`.
+    pub fn effective_at(&self, path: &FieldPath) -> A {
+        let mut acc = self.base.effective_at(path);
+        for (region, ann) in &self.guarded {
+            if region.contains(path) {
+                acc.combine_assign(ann);
+            }
+        }
+        acc
+    }
+
+    /// Combine two guarded trees.
+    pub fn add(&self, other: &Self) -> Self {
+        let mut out = self.clone();
+        out.add_assign(other);
+        out
+    }
+
+    /// In-place combination of two guarded trees.
+    pub fn add_assign(&mut self, other: &Self) {
+        self.base.add_assign(&other.base);
+        for (r, a) in &other.guarded {
+            self.insert_region(r.clone(), a.clone());
+        }
+    }
+}
+
+// ── RegionMask Top-Down Projection & Wrapping Helpers ───────────────────────
+
+impl RegionMask {
+    /// Returns `true` if any node in the underlying Möbius trie carries a negative weight.
+    pub fn has_exclusions(&self) -> bool {
+        node_has_negative_weight(&self.tree.root)
+    }
+
+    /// Top-level field numbers explicitly mentioned in the root node of this region.
+    pub fn referenced_fields(&self) -> BTreeSet<u32> {
+        self.tree.root.fields.keys().copied().collect()
+    }
+
+    /// Returns `true` if the root slot for `field_number` carries any concrete indices,
+    /// index ranges, or map keys.
+    pub fn field_has_subscripts(&self, field_number: u32) -> bool {
+        self.tree.root.fields.get(&field_number).is_some_and(|s| {
+            !s.indices.is_empty() || !s.index_ranges.is_empty() || !s.keys.is_empty()
+        })
+    }
+
+    /// When this region targets ONLY an explicit finite set of map keys under `field_number`
+    /// (no root coverage and no whole-field wildcard coverage on `field_number`), returns those
+    /// exact keys so callers can do $O(k \log N)$ lookups instead of scanning all $N$ entries.
+    pub fn explicit_map_keys(&self, field_number: u32) -> Option<Vec<MapKey>> {
+        if self.tree.root.local != 0 {
+            return None;
+        }
+        let Some(slot) = self.tree.root.fields.get(&field_number) else {
+            return Some(Vec::new());
+        };
+        if slot.whole.is_some() {
+            return None;
+        }
+        Some(slot.keys.keys().cloned().collect())
+    }
+
+    /// When this region targets ONLY an explicit finite set of repeated indices under
+    /// `field_number` (no root coverage, no whole-field wildcard, and no index ranges), returns
+    /// those exact indices for $O(k)$ direct indexing.
+    pub fn explicit_indices(&self, field_number: u32) -> Option<Vec<usize>> {
+        if self.tree.root.local != 0 {
+            return None;
+        }
+        let Some(slot) = self.tree.root.fields.get(&field_number) else {
+            return Some(Vec::new());
+        };
+        if slot.whole.is_some() || !slot.index_ranges.is_empty() {
+            return None;
+        }
+        Some(slot.indices.keys().copied().collect())
+    }
+
+    /// Returns `true` when ANY path under `field_number` belongs to this region.
+    pub fn intersects_field(&self, field_number: u32) -> bool {
+        if let Some(bits) = self.dense_bits {
+            return (1..=128).contains(&field_number) && ((bits >> (field_number - 1)) & 1) != 0;
+        }
+        if self.tree.root.local != 0 {
+            // Root is included; only disjoint from `field_number` if `field_number` is
+            // explicitly cancelled in full with zero re-inclusions below.
+            return !self.project_field_whole(field_number).is_empty()
+                || self.field_has_subscripts(field_number);
+        }
+        self.tree.root.fields.contains_key(&field_number)
+    }
+
+    /// Project this region down to the child message / value at singular or whole field
+    /// `field_number` (re-rooted at `field_number`), ignoring collection subscripts.
+    pub fn project_field_whole(&self, field_number: u32) -> RegionMask {
+        let base_local = self.tree.root.local;
+        let whole_node = self
+            .tree
+            .root
+            .fields
+            .get(&field_number)
+            .and_then(|s| s.whole.as_deref());
+        let nodes: Vec<&MaskNode<i8>> = whole_node.into_iter().collect();
+        let root = project_mobius_reroot(&nodes, base_local, 0);
+        RegionMask::from_root(root)
+    }
+
+    /// Project this region down to list element `field_number[index]` (re-rooted at that element),
+    /// combining root weight, `whole`, `indices[index]`, and any covering `index_ranges`.
+    pub fn project_index(&self, field_number: u32, index: usize) -> RegionMask {
+        let base_local = self.tree.root.local;
+        let mut nodes: Vec<&MaskNode<i8>> = Vec::new();
+        if let Some(slot) = self.tree.root.fields.get(&field_number) {
+            if let Some(w) = &slot.whole {
+                nodes.push(w.as_ref());
+            }
+            if let Some(in_node) = slot.indices.get(&index) {
+                nodes.push(in_node);
+            }
+            for (r, rn) in &slot.index_ranges {
+                if r.contains(index) {
+                    nodes.push(rn);
+                }
+            }
+        }
+        let root = project_mobius_reroot(&nodes, base_local, 0);
+        RegionMask::from_root(root)
+    }
+
+    /// Project this region down to map entry `field_number[key]` (re-rooted at that map value),
+    /// combining root weight, `whole`, and `keys[key]`.
+    pub fn project_key(&self, field_number: u32, key: &MapKey) -> RegionMask {
+        let base_local = self.tree.root.local;
+        let mut nodes: Vec<&MaskNode<i8>> = Vec::new();
+        if let Some(slot) = self.tree.root.fields.get(&field_number) {
+            if let Some(w) = &slot.whole {
+                nodes.push(w.as_ref());
+            }
+            if let Some(kn) = slot.keys.get(key) {
+                nodes.push(kn);
+            }
+        }
+        let root = project_mobius_reroot(&nodes, base_local, 0);
+        RegionMask::from_root(root)
+    }
+
+    /// Wrap this child region under whole field `field_number` in a parent message.
+    pub fn wrap_under_field(&self, field_number: u32) -> RegionMask {
+        if self.is_empty() {
+            return RegionMask::empty();
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            field_number,
+            FieldSlot {
+                whole: Some(Box::new(self.tree.root.clone())),
+                indices: BTreeMap::new(),
+                index_ranges: Vec::new(),
+                keys: BTreeMap::new(),
+            },
+        );
+        RegionMask::from_root(MaskNode { local: 0, fields })
+    }
+
+    /// Wrap this child region under repeated index `field_number[index]` in a parent message.
+    pub fn wrap_under_index(&self, field_number: u32, index: usize) -> RegionMask {
+        if self.is_empty() {
+            return RegionMask::empty();
+        }
+        let mut indices = BTreeMap::new();
+        indices.insert(index, self.tree.root.clone());
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            field_number,
+            FieldSlot {
+                whole: None,
+                indices,
+                index_ranges: Vec::new(),
+                keys: BTreeMap::new(),
+            },
+        );
+        RegionMask::from_root(MaskNode { local: 0, fields })
+    }
+
+    /// Wrap this child region under map key `field_number[key]` in a parent message.
+    pub fn wrap_under_key(&self, field_number: u32, key: MapKey) -> RegionMask {
+        if self.is_empty() {
+            return RegionMask::empty();
+        }
+        let mut keys = BTreeMap::new();
+        keys.insert(key, self.tree.root.clone());
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            field_number,
+            FieldSlot {
+                whole: None,
+                indices: BTreeMap::new(),
+                index_ranges: Vec::new(),
+                keys,
+            },
+        );
+        RegionMask::from_root(MaskNode { local: 0, fields })
+    }
+
+    /// Collect all explicit positive paths in a purely positive region (one with no negative
+    /// Möbius weights). Returns `None` if `self` contains exclusions (`has_exclusions()`).
+    pub fn positive_paths(&self) -> Option<Vec<FieldPath>> {
+        if self.has_exclusions() {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut prefix = Vec::new();
+        collect_positive_paths(&self.tree.root, &mut prefix, &mut out);
+        Some(out)
+    }
+}
+
+fn node_has_negative_weight(node: &MaskNode<i8>) -> bool {
+    if node.local < 0 {
+        return true;
+    }
+    for slot in node.fields.values() {
+        if let Some(w) = &slot.whole
+            && node_has_negative_weight(w)
+        {
+            return true;
+        }
+        if slot.indices.values().any(node_has_negative_weight)
+            || slot
+                .index_ranges
+                .iter()
+                .any(|(_, n)| node_has_negative_weight(n))
+            || slot.keys.values().any(node_has_negative_weight)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn project_mobius_reroot(
+    nodes: &[&MaskNode<i8>],
+    inherited_in: i8,
+    inherited_out: i8,
+) -> MaskNode<i8> {
+    let f_in = inherited_in.wrapping_add(sum_local_i8(nodes));
+    let target = i8::from(f_in != 0);
+    let local = target.wrapping_sub(inherited_out);
+    let next_out = target;
+
+    let mut all_fields = BTreeSet::new();
+    collect_field_numbers(nodes, &mut all_fields);
+
+    let mut fields = BTreeMap::new();
+    for field_num in all_fields {
+        let w_nodes = collect_whole(nodes, field_num);
+        let whole_node = project_mobius_reroot(&w_nodes, f_in, next_out);
+        let mut slot = FieldSlot::default();
+        if !whole_node.is_empty() {
+            slot.whole = Some(Box::new(whole_node));
+        }
+        let sub_out = next_out.wrapping_add(slot.whole.as_ref().map_or(0, |w| w.local));
+
+        let mut keys = BTreeSet::new();
+        collect_map_keys(nodes, field_num, &mut keys);
+        for key in keys {
+            let knodes = collect_key_nodes(nodes, field_num, &key);
+            let kn = project_mobius_reroot(&knodes, f_in, sub_out);
+            if !kn.is_empty() {
+                slot.keys.insert(key, kn);
+            }
+        }
+
+        let mut pts = BTreeSet::new();
+        let mut has_unbounded = false;
+        collect_index_breakpoints(nodes, field_num, &mut pts, &mut has_unbounded);
+        if !pts.is_empty() {
+            let pt_vec: Vec<usize> = pts.into_iter().collect();
+            let mut elementary = Vec::with_capacity(pt_vec.len());
+            for pair in pt_vec.windows(2) {
+                if pair[0] < pair[1] {
+                    elementary.push(IndexRange::new(pair[0], Some(pair[1])));
+                }
+            }
+            if has_unbounded && let Some(&last) = pt_vec.last() {
+                elementary.push(IndexRange::from(last));
+            }
+            let mut coalesced: Vec<(IndexRange, MaskNode<i8>)> = Vec::new();
+            for elem in elementary {
+                let inodes = collect_interval_nodes(nodes, field_num, elem);
+                let rn = project_mobius_reroot(&inodes, f_in, sub_out);
+                if rn.is_empty() {
+                    continue;
+                }
+                if let Some((prev_r, prev_n)) = coalesced.last_mut()
+                    && prev_r.end == Some(elem.start)
+                    && *prev_n == rn
+                {
+                    prev_r.end = elem.end;
+                } else {
+                    coalesced.push((elem, rn));
+                }
+            }
+            for (r, node) in coalesced {
+                if let Some(idx) = r.as_single_index() {
+                    slot.indices.insert(idx, node);
+                } else {
+                    slot.index_ranges.push((r, node));
+                }
+            }
+        }
+
+        if !slot.is_empty() {
+            fields.insert(field_num, slot);
+        }
+    }
+
+    MaskNode { local, fields }
+}
+
+fn collect_positive_paths(
+    node: &MaskNode<i8>,
+    prefix: &mut Vec<PathStep>,
+    out: &mut Vec<FieldPath>,
+) {
+    if node.local > 0 {
+        out.push(FieldPath::new(prefix.clone()));
+    }
+    for (&field_num, slot) in &node.fields {
+        if let Some(w) = &slot.whole {
+            prefix.push(PathStep::field(field_num));
+            collect_positive_paths(w, prefix, out);
+            prefix.pop();
+        }
+        for (&idx, child) in &slot.indices {
+            prefix.push(PathStep::index(field_num, idx));
+            collect_positive_paths(child, prefix, out);
+            prefix.pop();
+        }
+        for (r, child) in &slot.index_ranges {
+            let sub = protoarc_rule::IndexRange {
+                start: Some(r.start as i64),
+                end: r.end.map(|e| e as i64),
+                inclusive: false,
+            };
+            prefix.push(PathStep::range(field_num, sub));
+            collect_positive_paths(child, prefix, out);
+            prefix.pop();
+        }
+        for (k, child) in &slot.keys {
+            prefix.push(PathStep::key(field_num, k.clone()));
+            collect_positive_paths(child, prefix, out);
+            prefix.pop();
+        }
+    }
+}
+
+// ── CommittedMaskTree: MaskTree<A> <-> ProtoArc Round-Trip & TreeHash ───────
+
+/// Metadata header matching fields `1..=3` of `protoarc.CommittedMaskTree`
+/// (`proto/protoarc/mask_algebra.proto`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CommittedMaskTreeMeta {
+    /// Full Protobuf message name of the addressed value schema (optional for schema-free groups).
+    pub target_schema: String,
+    /// Full Protobuf message name of the annotation message `A`.
+    pub annotation_schema: String,
+    /// Digest of the pinned `FileDescriptorSet` / `AlgebraSpec` covering `annotation_schema`.
+    pub algebra_descriptor_digest: Vec<u8>,
+}
+
+/// Errors decoding a [`MaskTree`] or [`RegionMask`] from a committed [`ProtoArc`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MaskCodecError {
+    #[error("committed MaskTree node is cold; hydrate before decoding")]
+    ColdNode,
+    #[error("unexpected field value type for field {field_number} in {message}")]
+    UnexpectedFieldType {
+        message: &'static str,
+        field_number: u32,
+    },
+    #[error("invalid index range: start={start}, end={end:?}")]
+    InvalidRange { start: u64, end: Option<u64> },
+    #[error("annotation decode error: {0}")]
+    AnnotationDecode(String),
+}
+
+// Field numbers matching `proto/protoarc/mask_algebra.proto`:
+// CommittedMaskTree: 1=target_schema, 2=annotation_schema, 3=algebra_descriptor_digest, 4=root
+// MaskTreeNode:      1=whole_annotation, 2=fields
+// MaskFieldSlot:     1=whole, 2=indices, 3=index_ranges, 4=string_keys, 5=int_keys, 6=uint_keys, 7=guarded, 8=bool_keys
+// MaskRangeEntry:    1=start, 2=end_exclusive, 3=node
+
+impl<A: MaskAnnotation> MaskTree<A> {
+    /// Commit this `MaskTree<A>` into a content-addressed [`crate::ProtoArc`] matching the
+    /// `protoarc.CommittedMaskTree` schema (`proto/protoarc/mask_algebra.proto`).
+    ///
+    /// Identical trees with identical metadata and canonical annotation encoding always yield
+    /// the exact same [`crate::TreeHash`] regardless of insertion history.
+    pub fn to_proto_arc(
+        &self,
+        meta: &CommittedMaskTreeMeta,
+        encode_ann: &impl Fn(&A) -> Vec<u8>,
+    ) -> crate::ProtoArc {
+        let mut fields = BTreeMap::new();
+        if !meta.target_schema.is_empty() {
+            fields.insert(
+                1,
+                crate::FieldValue::String(std::sync::Arc::from(meta.target_schema.as_str())),
+            );
+        }
+        if !meta.annotation_schema.is_empty() {
+            fields.insert(
+                2,
+                crate::FieldValue::String(std::sync::Arc::from(meta.annotation_schema.as_str())),
+            );
+        }
+        if !meta.algebra_descriptor_digest.is_empty() {
+            fields.insert(
+                3,
+                crate::FieldValue::Bytes(bytes::Bytes::copy_from_slice(
+                    &meta.algebra_descriptor_digest,
+                )),
+            );
+        }
+        if !self.is_empty() {
+            let root_node = encode_mask_node_to_proto(&self.root, encode_ann);
+            fields.insert(
+                4,
+                crate::FieldValue::Message(crate::NodeRef::Hot(std::sync::Arc::new(root_node))),
+            );
+        }
+        let node =
+            crate::ProtoNode::new(protoarc_rule::RedactionMode::PlainHash, fields, Vec::new());
+        crate::ProtoArc::from_node(std::sync::Arc::new(node))
+    }
+
+    /// Compute the deterministic content-addressed [`crate::TreeHash`] of this `MaskTree<A>`
+    /// committed under `meta` and `alg`.
+    pub fn root_hash(
+        &self,
+        meta: &CommittedMaskTreeMeta,
+        encode_ann: &impl Fn(&A) -> Vec<u8>,
+        alg: &dyn crate::HasherAlg,
+    ) -> Result<crate::TreeHash, crate::ArcError> {
+        self.to_proto_arc(meta, encode_ann).root_hash(alg)
+    }
+
+    /// Reconstruct a [`MaskTree<A>`] and its [`CommittedMaskTreeMeta`] from a hot
+    /// [`crate::ProtoArc`] previously encoded via [`Self::to_proto_arc`].
+    pub fn from_proto_arc(
+        arc: &crate::ProtoArc,
+        decode_ann: &impl Fn(&[u8]) -> Result<A, MaskCodecError>,
+    ) -> Result<(Self, CommittedMaskTreeMeta), MaskCodecError> {
+        let node = arc.root();
+        let mut meta = CommittedMaskTreeMeta::default();
+        if let Some(v) = node.get_field(1) {
+            match v {
+                crate::FieldValue::String(s) => {
+                    meta.target_schema = s.to_string();
+                }
+                _ => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "CommittedMaskTree",
+                        field_number: 1,
+                    });
+                }
+            }
+        }
+        if let Some(v) = node.get_field(2) {
+            match v {
+                crate::FieldValue::String(s) => {
+                    meta.annotation_schema = s.to_string();
+                }
+                _ => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "CommittedMaskTree",
+                        field_number: 2,
+                    });
+                }
+            }
+        }
+        if let Some(v) = node.get_field(3) {
+            match v {
+                crate::FieldValue::Bytes(b) => {
+                    meta.algebra_descriptor_digest = b.to_vec();
+                }
+                _ => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "CommittedMaskTree",
+                        field_number: 3,
+                    });
+                }
+            }
+        }
+        let root = match node.get_field(4) {
+            None => MaskNode::new(),
+            Some(crate::FieldValue::Message(crate::NodeRef::Hot(n))) => {
+                decode_mask_node_from_proto(n, decode_ann)?
+            }
+            Some(crate::FieldValue::Message(crate::NodeRef::Cold(_))) => {
+                return Err(MaskCodecError::ColdNode);
+            }
+            Some(_) => {
+                return Err(MaskCodecError::UnexpectedFieldType {
+                    message: "CommittedMaskTree",
+                    field_number: 4,
+                });
+            }
+        };
+        Ok((Self { root }, meta))
+    }
+}
+
+impl RegionMask {
+    /// Commit this canonical [`RegionMask`] into a content-addressed [`crate::ProtoArc`]
+    /// (`protoarc.CommittedMaskTree`) encoding each non-zero Möbius weight as 1-byte `i8`.
+    pub fn to_proto_arc(&self, meta: &CommittedMaskTreeMeta) -> crate::ProtoArc {
+        self.tree.to_proto_arc(meta, &|w: &i8| vec![*w as u8])
+    }
+
+    /// Compute the deterministic [`crate::TreeHash`] of this canonical [`RegionMask`].
+    pub fn root_hash(
+        &self,
+        meta: &CommittedMaskTreeMeta,
+        alg: &dyn crate::HasherAlg,
+    ) -> Result<crate::TreeHash, crate::ArcError> {
+        self.to_proto_arc(meta).root_hash(alg)
+    }
+
+    /// Reconstruct a [`RegionMask`] from a hot [`crate::ProtoArc`] produced by
+    /// [`Self::to_proto_arc`].
+    pub fn from_proto_arc(
+        arc: &crate::ProtoArc,
+    ) -> Result<(Self, CommittedMaskTreeMeta), MaskCodecError> {
+        let (tree, meta) = MaskTree::<i8>::from_proto_arc(arc, &|bytes| match bytes {
+            [] => Ok(0),
+            [b] => Ok(*b as i8),
+            other => Err(MaskCodecError::AnnotationDecode(format!(
+                "expected 1-byte i8 weight, got {} bytes",
+                other.len()
+            ))),
+        })?;
+        Ok((Self::from_root(tree.root), meta))
+    }
+}
+
+fn encode_mask_node_to_proto<A: MaskAnnotation>(
+    node: &MaskNode<A>,
+    encode_ann: &impl Fn(&A) -> Vec<u8>,
+) -> crate::ProtoNode {
+    let mut fields = BTreeMap::new();
+    if !node.local.is_zero() {
+        let bytes = encode_ann(&node.local);
+        if !bytes.is_empty() {
+            fields.insert(1, crate::FieldValue::Bytes(bytes::Bytes::from(bytes)));
+        }
+    }
+    if !node.fields.is_empty() {
+        let mut map = BTreeMap::new();
+        for (&field_num, slot) in &node.fields {
+            let slot_node = encode_slot_to_proto(slot, encode_ann);
+            map.insert(
+                MapKey::Uint(field_num as u64),
+                crate::FieldValue::Message(crate::NodeRef::Hot(std::sync::Arc::new(slot_node))),
+            );
+        }
+        fields.insert(2, crate::FieldValue::Map(std::sync::Arc::new(map)));
+    }
+    crate::ProtoNode::new(protoarc_rule::RedactionMode::PlainHash, fields, Vec::new())
+}
+
+fn encode_slot_to_proto<A: MaskAnnotation>(
+    slot: &FieldSlot<A>,
+    encode_ann: &impl Fn(&A) -> Vec<u8>,
+) -> crate::ProtoNode {
+    let mut fields = BTreeMap::new();
+    if let Some(w) = &slot.whole {
+        let wn = encode_mask_node_to_proto(w, encode_ann);
+        fields.insert(
+            1,
+            crate::FieldValue::Message(crate::NodeRef::Hot(std::sync::Arc::new(wn))),
+        );
+    }
+    if !slot.indices.is_empty() {
+        let mut imap = BTreeMap::new();
+        for (&idx, child) in &slot.indices {
+            let cn = encode_mask_node_to_proto(child, encode_ann);
+            imap.insert(
+                MapKey::Uint(idx as u64),
+                crate::FieldValue::Message(crate::NodeRef::Hot(std::sync::Arc::new(cn))),
+            );
+        }
+        fields.insert(2, crate::FieldValue::Map(std::sync::Arc::new(imap)));
+    }
+    if !slot.index_ranges.is_empty() {
+        let mut list = Vec::with_capacity(slot.index_ranges.len());
+        for (r, child) in &slot.index_ranges {
+            let mut rf = BTreeMap::new();
+            rf.insert(
+                1,
+                crate::FieldValue::Scalar(crate::Scalar::Uint64(r.start as u64)),
+            );
+            if let Some(end) = r.end {
+                rf.insert(
+                    2,
+                    crate::FieldValue::Scalar(crate::Scalar::Uint64(end as u64)),
+                );
+            }
+            let cn = encode_mask_node_to_proto(child, encode_ann);
+            rf.insert(
+                3,
+                crate::FieldValue::Message(crate::NodeRef::Hot(std::sync::Arc::new(cn))),
+            );
+            let rnode =
+                crate::ProtoNode::new(protoarc_rule::RedactionMode::PlainHash, rf, Vec::new());
+            list.push(crate::FieldValue::Message(crate::NodeRef::Hot(
+                std::sync::Arc::new(rnode),
+            )));
+        }
+        fields.insert(3, crate::FieldValue::Repeated(std::sync::Arc::from(list)));
+    }
+    let mut str_keys = BTreeMap::new();
+    let mut int_keys = BTreeMap::new();
+    let mut uint_keys = BTreeMap::new();
+    let mut bool_keys = BTreeMap::new();
+    for (k, child) in &slot.keys {
+        let cn = crate::FieldValue::Message(crate::NodeRef::Hot(std::sync::Arc::new(
+            encode_mask_node_to_proto(child, encode_ann),
+        )));
+        match k {
+            MapKey::String(_) => {
+                str_keys.insert(k.clone(), cn);
+            }
+            MapKey::Int(_) => {
+                int_keys.insert(k.clone(), cn);
+            }
+            MapKey::Uint(_) => {
+                uint_keys.insert(k.clone(), cn);
+            }
+            MapKey::Bool(_) => {
+                bool_keys.insert(k.clone(), cn);
+            }
+            _ => {}
+        }
+    }
+    if !str_keys.is_empty() {
+        fields.insert(4, crate::FieldValue::Map(std::sync::Arc::new(str_keys)));
+    }
+    if !int_keys.is_empty() {
+        fields.insert(5, crate::FieldValue::Map(std::sync::Arc::new(int_keys)));
+    }
+    if !uint_keys.is_empty() {
+        fields.insert(6, crate::FieldValue::Map(std::sync::Arc::new(uint_keys)));
+    }
+    if !bool_keys.is_empty() {
+        fields.insert(8, crate::FieldValue::Map(std::sync::Arc::new(bool_keys)));
+    }
+    crate::ProtoNode::new(protoarc_rule::RedactionMode::PlainHash, fields, Vec::new())
+}
+
+fn decode_mask_node_from_proto<A: MaskAnnotation>(
+    node: &crate::ProtoNode,
+    decode_ann: &impl Fn(&[u8]) -> Result<A, MaskCodecError>,
+) -> Result<MaskNode<A>, MaskCodecError> {
+    let local = match node.get_field(1) {
+        None => A::zero(),
+        Some(crate::FieldValue::Bytes(b)) => decode_ann(b)?,
+        Some(_) => {
+            return Err(MaskCodecError::UnexpectedFieldType {
+                message: "MaskTreeNode",
+                field_number: 1,
+            });
+        }
+    };
+    let mut fields = BTreeMap::new();
+    if let Some(fv) = node.get_field(2) {
+        let entries: Vec<(MapKey, &crate::FieldValue)> = match fv {
+            crate::FieldValue::Map(m) => m.iter().map(|(k, v)| (k.clone(), v)).collect(),
+            _ => {
+                return Err(MaskCodecError::UnexpectedFieldType {
+                    message: "MaskTreeNode",
+                    field_number: 2,
+                });
+            }
+        };
+        for (k, v) in entries {
+            let MapKey::Uint(fnum) = k else {
+                return Err(MaskCodecError::UnexpectedFieldType {
+                    message: "MaskTreeNode",
+                    field_number: 2,
+                });
+            };
+            let fnum_u32 =
+                u32::try_from(fnum).map_err(|_| MaskCodecError::UnexpectedFieldType {
+                    message: "MaskTreeNode",
+                    field_number: 2,
+                })?;
+            let slot_proto = match v {
+                crate::FieldValue::Message(crate::NodeRef::Hot(n)) => n,
+                crate::FieldValue::Message(crate::NodeRef::Cold(_)) => {
+                    return Err(MaskCodecError::ColdNode);
+                }
+                _ => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "MaskTreeNode",
+                        field_number: 2,
+                    });
+                }
+            };
+            let slot = decode_slot_from_proto(slot_proto, decode_ann)?;
+            if !slot.is_empty() {
+                fields.insert(fnum_u32, slot);
+            }
+        }
+    }
+    Ok(MaskNode { local, fields })
+}
+
+fn decode_slot_from_proto<A: MaskAnnotation>(
+    node: &crate::ProtoNode,
+    decode_ann: &impl Fn(&[u8]) -> Result<A, MaskCodecError>,
+) -> Result<FieldSlot<A>, MaskCodecError> {
+    let mut slot = FieldSlot::default();
+    if let Some(v) = node.get_field(1) {
+        match v {
+            crate::FieldValue::Message(crate::NodeRef::Hot(n)) => {
+                let wn = decode_mask_node_from_proto(n, decode_ann)?;
+                if !wn.is_empty() {
+                    slot.whole = Some(Box::new(wn));
+                }
+            }
+            crate::FieldValue::Message(crate::NodeRef::Cold(_)) => {
+                return Err(MaskCodecError::ColdNode);
+            }
+            _ => {
+                return Err(MaskCodecError::UnexpectedFieldType {
+                    message: "MaskFieldSlot",
+                    field_number: 1,
+                });
+            }
+        }
+    }
+    if let Some(v) = node.get_field(2) {
+        let crate::FieldValue::Map(m) = v else {
+            return Err(MaskCodecError::UnexpectedFieldType {
+                message: "MaskFieldSlot",
+                field_number: 2,
+            });
+        };
+        for (k, mv) in m.iter() {
+            let MapKey::Uint(idx) = k else {
+                return Err(MaskCodecError::UnexpectedFieldType {
+                    message: "MaskFieldSlot",
+                    field_number: 2,
+                });
+            };
+            let idx_usize =
+                usize::try_from(*idx).map_err(|_| MaskCodecError::UnexpectedFieldType {
+                    message: "MaskFieldSlot",
+                    field_number: 2,
+                })?;
+            let child_node = match mv {
+                crate::FieldValue::Message(crate::NodeRef::Hot(n)) => {
+                    decode_mask_node_from_proto(n, decode_ann)?
+                }
+                crate::FieldValue::Message(crate::NodeRef::Cold(_)) => {
+                    return Err(MaskCodecError::ColdNode);
+                }
+                _ => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "MaskFieldSlot",
+                        field_number: 2,
+                    });
+                }
+            };
+            if !child_node.is_empty() {
+                slot.indices.insert(idx_usize, child_node);
+            }
+        }
+    }
+    if let Some(v) = node.get_field(3) {
+        let crate::FieldValue::Repeated(list) = v else {
+            return Err(MaskCodecError::UnexpectedFieldType {
+                message: "MaskFieldSlot",
+                field_number: 3,
+            });
+        };
+        for item in list.iter() {
+            let entry = match item {
+                crate::FieldValue::Message(crate::NodeRef::Hot(n)) => n,
+                crate::FieldValue::Message(crate::NodeRef::Cold(_)) => {
+                    return Err(MaskCodecError::ColdNode);
+                }
+                _ => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "MaskFieldSlot",
+                        field_number: 3,
+                    });
+                }
+            };
+            let start = match entry.get_field(1) {
+                Some(crate::FieldValue::Scalar(crate::Scalar::Uint64(s))) => *s,
+                None => 0,
+                _ => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "MaskRangeEntry",
+                        field_number: 1,
+                    });
+                }
+            };
+            let end_opt = match entry.get_field(2) {
+                None => None,
+                Some(crate::FieldValue::Scalar(crate::Scalar::Uint64(e))) => Some(*e),
+                _ => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "MaskRangeEntry",
+                        field_number: 2,
+                    });
+                }
+            };
+            if let Some(e) = end_opt
+                && e <= start
+            {
+                return Err(MaskCodecError::InvalidRange {
+                    start,
+                    end: end_opt,
+                });
+            }
+            let start_usize = usize::try_from(start).map_err(|_| MaskCodecError::InvalidRange {
+                start,
+                end: end_opt,
+            })?;
+            let end_usize = match end_opt {
+                None => None,
+                Some(e) => Some(
+                    usize::try_from(e).map_err(|_| MaskCodecError::InvalidRange {
+                        start,
+                        end: end_opt,
+                    })?,
+                ),
+            };
+            let child_node = match entry.get_field(3) {
+                Some(crate::FieldValue::Message(crate::NodeRef::Hot(n))) => {
+                    decode_mask_node_from_proto(n, decode_ann)?
+                }
+                Some(crate::FieldValue::Message(crate::NodeRef::Cold(_))) => {
+                    return Err(MaskCodecError::ColdNode);
+                }
+                _ => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "MaskRangeEntry",
+                        field_number: 3,
+                    });
+                }
+            };
+            if !child_node.is_empty() {
+                slot.index_ranges
+                    .push((IndexRange::new(start_usize, end_usize), child_node));
+            }
+        }
+        slot.index_ranges.sort_by_key(|(r, _)| *r);
+    }
+    for key_field in [4u32, 5, 6, 8] {
+        if let Some(v) = node.get_field(key_field) {
+            let crate::FieldValue::Map(m) = v else {
+                return Err(MaskCodecError::UnexpectedFieldType {
+                    message: "MaskFieldSlot",
+                    field_number: key_field,
+                });
+            };
+            for (k, mv) in m.iter() {
+                let child_node = match mv {
+                    crate::FieldValue::Message(crate::NodeRef::Hot(n)) => {
+                        decode_mask_node_from_proto(n, decode_ann)?
+                    }
+                    crate::FieldValue::Message(crate::NodeRef::Cold(_)) => {
+                        return Err(MaskCodecError::ColdNode);
+                    }
+                    _ => {
+                        return Err(MaskCodecError::UnexpectedFieldType {
+                            message: "MaskFieldSlot",
+                            field_number: key_field,
+                        });
+                    }
+                };
+                if !child_node.is_empty() {
+                    slot.keys.insert(k.clone(), child_node);
+                }
+            }
+        }
+    }
+    Ok(slot)
+}
+
+// ── Hybrid O(1) / O(E) Admission Path Overlap Check ─────────────────────────
+
+/// Hybrid conflict detector for a Diff's write paths (including `[i..∞)` list-shift ranges):
+/// - **Shallow whole-field fast path:** single `u128` bitmask (`1..=128`) with zero allocations.
+/// - **Small Diff (`E <= 48`):** stack-only pairwise comparison with zero heap allocation.
+/// - **Large Diff (`E > 48`):** $O(E)$ incremental [`MaskTree<Presence>`] check eliminating the
+///   $O(E^2)$ quadratic cliff.
+pub fn has_path_overlap(paths: &[FieldPath]) -> bool {
+    if paths.len() <= 1 {
+        return false;
+    }
+
+    // Fast path 1: all single-step whole fields in 1..=128 -> single u128 bitmask!
+    let mut seen_bits = 0u128;
+    let mut all_shallow_whole = true;
+    for path in paths {
+        let steps = path.steps();
+        if steps.len() == 1
+            && (1..=128).contains(&steps[0].field_number)
+            && matches!(steps[0].subscript, None | Some(Subscript::Wildcard))
+        {
+            let bit = 1u128 << (steps[0].field_number - 1);
+            if (seen_bits & bit) != 0 {
+                return true;
+            }
+            seen_bits |= bit;
+        } else {
+            all_shallow_whole = false;
+            break;
+        }
+    }
+    if all_shallow_whole {
+        return false;
+    }
+
+    // Fast path 2: small Diff (E <= 48) -> zero-allocation pairwise scan.
+    const SMALL_DIFF_THRESHOLD: usize = 48;
+    if paths.len() <= SMALL_DIFF_THRESHOLD {
+        for i in 1..paths.len() {
+            for j in 0..i {
+                if paths_overlap_pair(&paths[i], &paths[j]) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // General path (E > 48): O(E) incremental MaskTree<Presence>.
+    let mut seen: MaskTree<Presence> = MaskTree::new();
+    for path in paths {
+        if seen.collect_intersecting(path).is_present() {
+            return true;
+        }
+        seen.insert(path, Presence::PRESENT);
+    }
+    false
+}
+
+fn paths_overlap_pair(a: &FieldPath, b: &FieldPath) -> bool {
+    if path_has_empty_range(a) || path_has_empty_range(b) {
+        return false;
+    }
+    for (x, y) in a.steps().iter().zip(b.steps().iter()) {
+        if x.field_number != y.field_number {
+            return false;
+        }
+        match (&x.subscript, &y.subscript) {
+            (None, _)
+            | (_, None)
+            | (Some(Subscript::Wildcard), _)
+            | (_, Some(Subscript::Wildcard)) => {}
+            (Some(Subscript::Index(i)), Some(Subscript::Index(j))) => {
+                if i != j {
+                    return false;
+                }
+            }
+            (Some(Subscript::Key(k1)), Some(Subscript::Key(k2))) => {
+                if k1 != k2 {
+                    return false;
+                }
+            }
+            (Some(Subscript::Range(r)), Some(Subscript::Index(i)))
+            | (Some(Subscript::Index(i)), Some(Subscript::Range(r))) => {
+                if let Some(ir) = IndexRange::from_subscript_range(*r)
+                    && !ir.contains(*i)
+                {
+                    return false;
+                }
+            }
+            (Some(Subscript::Range(r1)), Some(Subscript::Range(r2))) => {
+                if let (Some(ir1), Some(ir2)) = (
+                    IndexRange::from_subscript_range(*r1),
+                    IndexRange::from_subscript_range(*r2),
+                ) && !ir1.overlaps(ir2)
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }

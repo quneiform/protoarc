@@ -10,6 +10,7 @@
 
 mod clever_bare;
 mod config;
+mod track_algebra;
 mod track_branching;
 mod track_compat;
 mod track_crossover;
@@ -179,6 +180,28 @@ fn main() {
             jsonl_lines.push(serde_json::to_string(r).unwrap());
         }
         for r in &report.size_rows {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+    }
+
+    if track == "all" || track == "algebra" {
+        let report = track_algebra::run(&work_dir.join("algebra"), &cfg.algebra);
+        for r in &report.fast_path {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+        for r in &report.overlap {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+        for r in &report.committed_mask {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+        for r in &report.engine {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+        for r in &report.partial_hydration {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+        for r in &report.exposure {
             jsonl_lines.push(serde_json::to_string(r).unwrap());
         }
     }

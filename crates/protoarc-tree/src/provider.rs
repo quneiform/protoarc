@@ -1298,6 +1298,129 @@ impl PersistedProviderMeta {
 }
 
 #[cfg(any(feature = "mmap-protected-slab", test))]
+const META_WAL_DELTA_MAGIC: &[u8; 4] = b"PMWD";
+#[cfg(any(feature = "mmap-protected-slab", test))]
+const META_WAL_DELTA_VERSION: u32 = 1;
+
+/// Incremental metadata commit delta appended inside `active.wal` so `SyncMode::Synced` commits
+/// persist both block payloads and manifest updates in a single `sync_all` barrier without
+/// rewriting `manifests.bin`.
+#[cfg(any(feature = "mmap-protected-slab", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PersistedMetaWalDelta {
+    pub commit_seq: u64,
+    pub manifests: Vec<(String, Option<PublishedManifest>)>,
+    pub unreclaimed: Vec<TreeHash>,
+    pub added_edges: Vec<(TreeHash, Vec<TreeHash>)>,
+}
+
+#[cfg(any(feature = "mmap-protected-slab", test))]
+impl PersistedMetaWalDelta {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(META_WAL_DELTA_MAGIC);
+        buf.extend_from_slice(&META_WAL_DELTA_VERSION.to_le_bytes());
+        buf.extend_from_slice(&self.commit_seq.to_le_bytes());
+
+        buf.extend_from_slice(&(self.manifests.len() as u32).to_le_bytes());
+        for (name, opt) in &self.manifests {
+            write_len_bytes(&mut buf, name.as_bytes());
+            match opt {
+                Some(m) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&m.generation.to_le_bytes());
+                    write_len_bytes(&mut buf, m.format_tag.as_bytes());
+                    write_hash_vec(&mut buf, &m.pinned_roots);
+                    write_hash_vec(&mut buf, &m.delivery_roots);
+                    write_len_bytes(&mut buf, &m.payload);
+                }
+                None => {
+                    buf.push(0);
+                }
+            }
+        }
+
+        write_hash_vec(&mut buf, &self.unreclaimed);
+
+        buf.extend_from_slice(&(self.added_edges.len() as u32).to_le_bytes());
+        for (parent, children) in &self.added_edges {
+            write_hash(&mut buf, *parent);
+            write_hash_vec(&mut buf, children);
+        }
+        buf
+    }
+
+    pub(crate) fn decode(mut input: &[u8]) -> Result<Self, ProviderError> {
+        let err = |msg: &str| ProviderError::CorruptManifestStore(msg.to_owned());
+        if input.len() < 16 {
+            return Err(err("truncated PMWD header"));
+        }
+        if &input[..4] != META_WAL_DELTA_MAGIC {
+            return Err(err("bad PMWD magic"));
+        }
+        input = &input[4..];
+        let version = read_u32(&mut input)?;
+        if version != META_WAL_DELTA_VERSION {
+            return Err(ProviderError::CorruptManifestStore(format!(
+                "unsupported PMWD version {version}"
+            )));
+        }
+        let commit_seq = read_u64(&mut input)?;
+
+        let manifest_count = read_u32(&mut input)? as usize;
+        let mut manifests = Vec::with_capacity(manifest_count);
+        for _ in 0..manifest_count {
+            let name = String::from_utf8(read_len_bytes(&mut input)?.to_vec())
+                .map_err(|_| err("invalid utf-8 manifest name in PMWD"))?;
+            if input.is_empty() {
+                return Err(err("unexpected eof (PMWD manifest tag)"));
+            }
+            let present = input[0];
+            input = &input[1..];
+            if present == 1 {
+                let generation = read_u64(&mut input)?;
+                let format_tag = String::from_utf8(read_len_bytes(&mut input)?.to_vec())
+                    .map_err(|_| err("invalid utf-8 format_tag in PMWD"))?;
+                let pinned_roots = read_hash_vec(&mut input)?;
+                let delivery_roots = read_hash_vec(&mut input)?;
+                let payload = Bytes::copy_from_slice(read_len_bytes(&mut input)?);
+                manifests.push((
+                    name,
+                    Some(PublishedManifest {
+                        generation,
+                        format_tag,
+                        pinned_roots,
+                        delivery_roots,
+                        payload,
+                    }),
+                ));
+            } else if present == 0 {
+                manifests.push((name, None));
+            } else {
+                return Err(err("invalid PMWD manifest presence byte"));
+            }
+        }
+
+        let unreclaimed = read_hash_vec(&mut input)?;
+
+        let edge_count = read_u32(&mut input)? as usize;
+        let mut added_edges = Vec::with_capacity(edge_count);
+        for _ in 0..edge_count {
+            let parent = read_hash(&mut input)?;
+            let children = read_hash_vec(&mut input)?;
+            added_edges.push((parent, children));
+        }
+
+        Ok(Self {
+            commit_seq,
+            manifests,
+            unreclaimed,
+            added_edges,
+        })
+    }
+}
+
+#[cfg(any(feature = "mmap-protected-slab", test))]
 fn write_len_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     buf.extend_from_slice(bytes);

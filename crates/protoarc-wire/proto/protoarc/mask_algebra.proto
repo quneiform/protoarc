@@ -1,0 +1,110 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// protoarc 0.6 draft: open mask algebras, product field options, and committed MaskTrees.
+//
+// Owned by protoarc. Extends `google.protobuf.FieldOptions` at 50402 alongside
+// `FieldSieveOptions sieve = 50401` in `protoarc/path.proto`.
+
+edition = "2023";
+package protoarc;
+
+import "google/protobuf/descriptor.proto";
+import "protoarc/path.proto";
+
+// The four fixed algebraic classes understood by the ProtoArc MaskTree engine.
+enum AlgebraClass {
+  ALGEBRA_CLASS_UNSPECIFIED = 0;
+  // Associative, commutative, identity (zero). Additive on positive masks; no inverse.
+  COMMUTATIVE_MONOID = 1;
+  // Commutative monoid + idempotent (a join a == a); induces partial order a <= b.
+  JOIN_SEMILATTICE = 2;
+  // Join + meet with absorption; supports both union-like and intersection-like merges.
+  LATTICE = 3;
+  // Commutative monoid + inverse (-a); supports retraction and schema-free Mobius -1 exclusions.
+  ABELIAN_GROUP = 4;
+}
+
+// Tier 1 declarative built-in combiners (proved by construction, native execution).
+enum BuiltinAlgebra {
+  BUILTIN_ALGEBRA_UNSPECIFIED = 0;
+  ADD_I64 = 1;            // AbelianGroup: signed integer addition + negation
+  ADD_I64_VEC = 2;        // AbelianGroup: element-wise signed vector addition (e.g. RDP moments)
+  ZSET_BYTES = 3;         // AbelianGroup: signed multiset of opaque byte keys
+  MIN_U64 = 4;            // JoinSemilattice (bottom = absent / +inf)
+  MAX_U64 = 5;            // JoinSemilattice (bottom = 0 / absent)
+  BITSET_OR = 6;          // JoinSemilattice: bitwise OR over bytes
+  SET_UNION = 7;          // JoinSemilattice: deduplicated union of repeated entries
+  SATURATING_ADD_U64 = 8; // CommutativeMonoid: min(a + b, saturation_cap)
+}
+
+// Tier 2 open custom combiner specified as a digest-pinned pure computation.
+message CustomAlgebraSpec {
+  AlgebraClass algebra_class = 1;
+  // Digest of pure fn(a: A, b: A) -> A (combine / join / add).
+  bytes combine_digest = 2;
+  // Optional digest of pure fn(a: A) -> A (negate; required for ABELIAN_GROUP).
+  bytes negate_digest = 3;
+  // Optional digest of pure fn(a: A, b: A) -> A (meet; required for LATTICE).
+  bytes meet_digest = 4;
+  // Canonical encoded identity / bottom value; defaults to empty message bytes.
+  bytes identity_bytes = 5;
+  // Optional formal proof / SMT verification receipt digest.
+  bytes law_proof_digest = 6;
+}
+
+// Per-field algebra annotation enabling automatic product composition over Protobuf messages.
+message FieldAlgebraOptions {
+  oneof algebra {
+    BuiltinAlgebra builtin = 1;
+    CustomAlgebraSpec custom = 2;
+  }
+  // Optional saturation cap for SATURATING_ADD_U64.
+  uint64 saturation_cap = 3;
+}
+
+extend google.protobuf.FieldOptions {
+  FieldAlgebraOptions algebra = 50402;
+}
+
+// Canonical committed representation of a MaskTree stored as a content-addressed ProtoArc.
+message CommittedMaskTree {
+  // Full Protobuf message name of the addressed value schema (optional for schema-free groups).
+  string target_schema = 1;
+  // Full Protobuf message name of the annotation message A.
+  string annotation_schema = 2;
+  // Digest of the pinned FileDescriptorSet / AlgebraSpec covering annotation_schema.
+  bytes algebra_descriptor_digest = 3;
+  // Root node of the structurally shared mask trie.
+  MaskTreeNode root = 4;
+}
+
+message MaskTreeNode {
+  // Canonical encoded annotation message A applied to the whole subtree rooted here.
+  bytes whole_annotation = 1;
+  // Child field slots keyed by Protobuf field number (auto-promotes to Radix16V1 MerkleMap).
+  map<uint32, MaskFieldSlot> fields = 2;
+}
+
+message MaskFieldSlot {
+  MaskTreeNode whole = 1;
+  map<uint64, MaskTreeNode> indices = 2;
+  repeated MaskRangeEntry index_ranges = 3;
+  map<string, MaskTreeNode> string_keys = 4;
+  map<int64, MaskTreeNode> int_keys = 5;
+  map<uint64, MaskTreeNode> uint_keys = 6;
+  // Exclusion-guarded entries for non-group lattices over open collections.
+  repeated GuardedMaskEntry guarded = 7;
+  map<bool, MaskTreeNode> bool_keys = 8;
+}
+
+message MaskRangeEntry {
+  uint64 start = 1;
+  uint64 end_exclusive = 2;
+  MaskTreeNode node = 3;
+}
+
+message GuardedMaskEntry {
+  Mask region = 1;
+  bytes annotation = 2;
+}

@@ -1742,7 +1742,11 @@ pub struct ColdOrderedView<'a, R: BlockReader + ?Sized> {
     alg: &'a dyn HasherAlg,
     reader: &'a R,
     opts: DecodeOptions,
+    /// Bounded cache of decoded immutable `PA3B` buckets keyed by content-addressed `TreeHash`.
+    bucket_cache: std::sync::RwLock<std::collections::HashMap<TreeHash, Arc<ColdBucket>>>,
 }
+
+const COLD_ORDERED_BUCKET_CACHE_CAP: usize = 1_024;
 
 impl<'a, R: BlockReader + ?Sized> ColdOrderedView<'a, R> {
     pub fn new(root: TreeHash, alg: &'a dyn HasherAlg, reader: &'a R, opts: DecodeOptions) -> Self {
@@ -1751,10 +1755,16 @@ impl<'a, R: BlockReader + ?Sized> ColdOrderedView<'a, R> {
             alg,
             reader,
             opts,
+            bucket_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
         }
     }
 
-    fn load_bucket(&self, hash: TreeHash) -> Result<ColdBucket, ArcError> {
+    fn load_bucket(&self, hash: TreeHash) -> Result<Arc<ColdBucket>, ArcError> {
+        if let Ok(cache) = self.bucket_cache.read()
+            && let Some(cached) = cache.get(&hash)
+        {
+            return Ok(Arc::clone(cached));
+        }
         let bytes = self
             .reader
             .get(&hash)
@@ -1818,11 +1828,18 @@ impl<'a, R: BlockReader + ?Sized> ColdOrderedView<'a, R> {
                 }
             }
         }
-        Ok(ColdBucket {
+        let bucket = Arc::new(ColdBucket {
             prefix,
             value,
             children,
-        })
+        });
+        if let Ok(mut cache) = self.bucket_cache.write() {
+            if cache.len() >= COLD_ORDERED_BUCKET_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(hash, Arc::clone(&bucket));
+        }
+        Ok(bucket)
     }
 
     fn resolve_value(&self, val: &ColdBucketValue) -> Result<Bytes, ArcError> {

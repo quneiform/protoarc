@@ -829,88 +829,130 @@ pub fn run(base_dir: &Path, cfg: &DistanceConfig) -> Vec<DistanceRow> {
     let mut rows = Vec::new();
 
     // Redb
-    rows.push(bench_bare_redb(&base_dir.join("bare-redb"), cfg));
+    {
+        let d = base_dir.join("bare-redb");
+        rows.push(bench_bare_redb(&d, cfg));
+        let _ = fs::remove_dir_all(&d);
+    }
     {
         let d = base_dir.join("cb-redb");
-        let p = RedbProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
-        rows.push(bench_clever_bare_provider("Redb", &p, &d, cfg));
+        {
+            let p = RedbProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
+            rows.push(bench_clever_bare_provider("Redb", &p, &d, cfg));
+        }
+        let _ = fs::remove_dir_all(&d);
     }
     {
         let d = base_dir.join("cbh-redb");
-        let p = RedbProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
-        rows.push(bench_clever_bare_hashed_provider("Redb", &p, &d, cfg));
+        {
+            let p = RedbProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
+            rows.push(bench_clever_bare_hashed_provider("Redb", &p, &d, cfg));
+        }
+        let _ = fs::remove_dir_all(&d);
     }
     {
         let d = base_dir.join("pa-redb-provable");
-        let p = RedbProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
-        rows.push(bench_protoarc_provider(
-            "Redb",
-            "PA 0.5 Provable (PA3B)",
-            &p,
-            &d,
-            cfg,
-        ));
+        {
+            let p = RedbProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
+            rows.push(bench_protoarc_provider(
+                "Redb",
+                "PA 0.5 Provable (PA3B)",
+                &p,
+                &d,
+                cfg,
+            ));
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     // SQLite
-    rows.push(bench_bare_sqlite(&base_dir.join("bare-sqlite"), cfg));
+    {
+        let d = base_dir.join("bare-sqlite");
+        rows.push(bench_bare_sqlite(&d, cfg));
+        let _ = fs::remove_dir_all(&d);
+    }
     {
         let d = base_dir.join("cb-sqlite");
-        let p = SqliteProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
-        rows.push(bench_clever_bare_provider("SQLite", &p, &d, cfg));
+        {
+            let p = SqliteProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
+            rows.push(bench_clever_bare_provider("SQLite", &p, &d, cfg));
+        }
+        let _ = fs::remove_dir_all(&d);
     }
     {
         let d = base_dir.join("cbh-sqlite");
-        let p = SqliteProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
-        rows.push(bench_clever_bare_hashed_provider("SQLite", &p, &d, cfg));
+        {
+            let p = SqliteProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
+            rows.push(bench_clever_bare_hashed_provider("SQLite", &p, &d, cfg));
+        }
+        let _ = fs::remove_dir_all(&d);
     }
     {
         let d = base_dir.join("pa-sqlite-provable");
-        let p = SqliteProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
-        rows.push(bench_protoarc_provider(
-            "SQLite",
-            "PA 0.5 Provable (PA3B)",
-            &p,
-            &d,
-            cfg,
-        ));
+        {
+            let p = SqliteProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
+            rows.push(bench_protoarc_provider(
+                "SQLite",
+                "PA 0.5 Provable (PA3B)",
+                &p,
+                &d,
+                cfg,
+            ));
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     // Fjall
-    rows.push(bench_bare_fjall(&base_dir.join("bare-fjall"), cfg));
+    {
+        let d = base_dir.join("bare-fjall");
+        rows.push(bench_bare_fjall(&d, cfg));
+        let _ = fs::remove_dir_all(&d);
+    }
     {
         let d = base_dir.join("cb-fjall");
-        let p = FjallProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
-        rows.push(bench_clever_bare_provider("Fjall", &p, &d, cfg));
+        {
+            let p = FjallProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
+            rows.push(bench_clever_bare_provider("Fjall", &p, &d, cfg));
+        }
+        let _ = fs::remove_dir_all(&d);
     }
     {
         let d = base_dir.join("cbh-fjall");
-        let p = FjallProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
-        rows.push(bench_clever_bare_hashed_provider("Fjall", &p, &d, cfg));
+        {
+            let p = FjallProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
+            rows.push(bench_clever_bare_hashed_provider("Fjall", &p, &d, cfg));
+        }
+        let _ = fs::remove_dir_all(&d);
     }
     {
         let d = base_dir.join("pa-fjall-provable");
-        let p = FjallProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
-        rows.push(bench_protoarc_provider(
-            "Fjall",
-            "PA 0.5 Provable (PA3B)",
-            &p,
-            &d,
-            cfg,
-        ));
+        {
+            let p = FjallProvider::open_with(&d, VerifyMode::TrustedMetadata).unwrap();
+            rows.push(bench_protoarc_provider(
+                "Fjall",
+                "PA 0.5 Provable (PA3B)",
+                &p,
+                &d,
+                cfg,
+            ));
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     // MmapProtectedSlab (ProtoArc native 0444 PROT_READ mmap CAS slab)
     {
         let d = base_dir.join("pa-mmapslab-provable");
-        let p = ProtectedSlabProvider::open(&d).unwrap();
-        rows.push(bench_protoarc_provider(
-            "MmapProtSlab*",
-            "PA 0.5 Provable (Cold)",
-            &p,
-            &d,
-            cfg,
-        ));
+        {
+            let p = ProtectedSlabProvider::open(&d).unwrap();
+            rows.push(bench_protoarc_provider(
+                "MmapProtSlab*",
+                "PA 0.5 Provable (PA3B)",
+                &p,
+                &d,
+                cfg,
+            ));
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     println!(

@@ -2,6 +2,59 @@
 
 All notable changes to `protoarc` are documented in this file.
 
+## [0.6.0] - 2026-12-23
+
+ProtoArc 0.6 introduces the Open 4-Class Mask Algebra Engine, content-addressed `CommittedMaskTree`
+(`protoarc/mask_algebra.proto`), a dense `u128` shallow-field bitmask fast path on `RegionMask`,
+demand-driven partial Thing hydration (`HydrationDemand` + `hydrate_region` / `dehydrate_region`),
+regional `Hold` closure projection (`project_regional_hold` / `project_held_hashes`), three-level
+disclosure & exposure accounting (`ExposureTracker`, `novel_region_for_value`,
+`check_cross_cut_differencing`), and major `ProtectedSlabProvider` / `MmapProtectedSlab`
+single-`fsync` WAL, MVCC `born_seq`, and `ColdOrderedView` cache performance improvements.
+
+### Open 4-Class Mask Algebra & Committed MaskTrees
+- **`proto/protoarc/mask_algebra.proto` (`edition = "2023"`):** Generated and bundled in
+  `protoarc-wire` alongside `protoarc/path.proto` with extension `50402`
+  (`[(protoarc.algebra) = ...]`), `AlgebraClass`, `BuiltinAlgebra`, `CustomAlgebraSpec`, and
+  `CommittedMaskTree` (all 4 Protobuf `MapKey` types, bounded/open-ended `IndexRange`s, and
+  guarded entries).
+- **`CommittedMaskTree` (`protoarc-tree`):** `MaskTree::to_proto_arc` / `from_proto_arc` /
+  `root_hash` and `RegionMask::to_proto_arc` / `from_proto_arc` / `root_hash` commit mask trees
+  directly as content-addressed `ProtoArc`s with order-independent `TreeHash`.
+- **Dense `u128` shallow-field fast path (`protoarc-tree`):** `RegionMask` accelerates
+  `is_disjoint`, `is_subset`, `contains`, `union`, `intersect`, `difference`, and
+  `symmetric_difference` over shallow whole-field masks (`1..=128`) in single-word bit ops,
+  verified against all 5 oracle proof suites in `mask_tree_proof.rs`.
+- **4-Class Algebra Traits & Tier 1/2 Engine (`protoarc-tree` + `protoarc-wire`):** Added
+  `JoinSemilattice`, `Lattice`, native Tier 1 types (`MinU64`, `MaxU64`, `BitsetOr`,
+  `CappedAddU64`, `AddI64Vec`), `MaskTree::join` / `leq` / `meet` / `support_region` /
+  `add_region`, `GuardedMaskTree`, `extract_message_algebra_plan` (`50402`),
+  `ProductAlgebraEngine`, `CustomAlgebraRegistry`, exhaustive `(a, b, c)` law verification
+  (`verify_algebra_laws`), `fold_canonical`, and schema-driven `expand_positive_region`.
+
+### Demand-Driven Hydration, Regional Holds & Three-Level Exposure Accounting
+- **`HydrationDemand` & Partial Unpacking (`protoarc-tree::hydration`):** `MaskTree<i64>`
+  refcounted demand tracker returning strictly `to_fetch` / `newly_cold` delta `RegionMask`s,
+  paired with `hydrate_region` and `dehydrate_region` (zero redundant block reads, zero reads for
+  excluded siblings).
+- **Regional `Hold` Closure Projection (`protoarc-tree::hydration`):** `project_regional_hold`
+  separates partial ancestor `spine_hashes` from GC-safe `held_subtree_roots` so GC can reclaim
+  excluded sibling subtrees while keeping every held block intact.
+- **Three-Level Exposure Accounting (`protoarc-tree::exposure`):** Level 1 `ExposureTracker`
+  (`DisclosureStats` release caps + quasi-identifier combination suppression), Level 2
+  `novel_region_for_value` (`TreeHash` novelty pruning), and Level 3 `diff_region_between_cuts` /
+  `check_cross_cut_differencing` (cross-cut cohort differencing detection).
+
+### `MmapProtectedSlab` / `ProtectedSlabProvider` Performance (included from `main` `51e5e08`)
+- Single-`fsync` `PMWD` WAL metadata commits (eliminating per-commit `manifests.bin` rewrites),
+  MVCC `born_seq` replacing duplicate `live_synced: Arc<HashSet<TreeHash>>`, and a bounded
+  `1,024`-entry `ColdOrderedView` bucket decode cache (`26–59×` faster point reads, `3.3–10.8×`
+  faster sync writes, `5.6–9.6×` faster 6-validator Commonware Multimmit Commit p50).
+
+### Benchmarks
+- Added Track 5 (`--track algebra`) to `bench/protoarc-05-suite` measuring all ProtoArc `0.6`
+  primitives against direct baselines.
+
 ## [0.5.1] - 2026-12-23
 
 ### Crates.io Packaging & Release Hygiene

@@ -1128,6 +1128,14 @@ impl MerkleMap {
         }
     }
 
+    /// Return the cold `PA3X` promoted root hash if this map is currently cold.
+    pub fn cold_root_hash(&self) -> Option<TreeHash> {
+        match &self.root {
+            MapRoot::ColdRoot { promoted_hash } => Some(*promoted_hash),
+            _ => None,
+        }
+    }
+
     /// Construct a lazy cold `MerkleMap` referencing its `PA3X` root block `promoted_hash`
     /// with zero store reads. `PA3X`/`PA3B` blocks are loaded and verified on demand via
     /// [`Self::hydrate_key_path`] or [`Self::hydrate_all`].

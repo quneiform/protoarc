@@ -17,6 +17,8 @@ pub mod diff;
 pub mod diff_codec;
 pub mod digest;
 pub mod draft;
+pub mod exposure;
+pub mod hydration;
 pub mod mask_tree;
 pub mod merkle_collection;
 pub mod migrate;
@@ -61,9 +63,18 @@ pub use digest::{
     hash_bytes_leaf, hash_collection_root, hash_string_leaf, provisional_chunk_config,
 };
 pub use draft::ProtoDraft;
+pub use exposure::{
+    CrossCutDiffReport, DisclosureStats, ExposureTracker, NovelExposureReport,
+    check_cross_cut_differencing, diff_region_between_cuts, novel_region_for_value,
+};
+pub use hydration::{
+    HydrationDemand, RegionalHoldProjection, dehydrate_region, hydrate_region, project_held_hashes,
+    project_regional_hold,
+};
 pub use mask_tree::{
-    IndexRange as MaskIndexRange, MaskAnnotation, MaskGroup, MaskOverlap, MaskTree, Presence,
-    RegionMask, ZSet,
+    AddI64Vec, BitsetOr, CappedAddU64, CommittedMaskTreeMeta, GuardedMaskTree,
+    IndexRange as MaskIndexRange, JoinSemilattice, Lattice, MaskAnnotation, MaskCodecError,
+    MaskGroup, MaskOverlap, MaskTree, MaxU64, MinU64, Presence, RegionMask, ZSet, has_path_overlap,
 };
 pub use merkle_collection::{
     MERKLE_ARITY, MerkleCollection, MerkleMap, build_4ary_merkle_tree, merkle_4ary_path,
