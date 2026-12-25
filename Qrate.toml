@@ -1,6 +1,6 @@
 [module]
 name = "protoarc"
-version = "0.6.2"
+version = "0.7.1"
 description = "Verifiable, structurally shared, copy-on-write Protocol Buffer trees"
 
 [requires]
@@ -19,12 +19,14 @@ package = { description = "no_std structural tree-hash rules, proof/witness veri
 
 [build.protoarc-rule.manifest.dependencies]
 blake3 = { default-features = false, version = "1.8" }
+serde = { default-features = false, features = ["derive", "alloc"], optional = true, version = "1.0" }
 sha2 = { default-features = false, version = "0.11" }
 sha3 = { default-features = false, version = "0.11" }
 
 [build.protoarc-rule.manifest.features]
 alloc = []
 default = ["alloc"]
+serde = ["dep:serde"]
 sim-canaries = []
 
 [build.protoarc-tree]
@@ -194,12 +196,28 @@ protoarc-tree = { unit = "protoarc-tree" }
 protoarc-wire = { unit = "protoarc-wire" }
 protoc-bin-vendored = { version = "3.3.0" }
 
+[build.protoarc-view]
+provider = "qn.build.cargo"
+schema = 2
+toolchain = "rust"
+inputs = ["crates/protoarc-view/src/**/*", "crates/protoarc-view/tests/**/*"]
+requires = ["protoarc-tree"]
+
+[build.protoarc-view.manifest]
+directory = "crates/protoarc-view"
+lib = { path = "src/lib.rs" }
+package = { description = "Values read out of bytes in a protoarc tree, each with the region that it was read from", edition = "2024", license = "MIT OR Apache-2.0", name = "protoarc-view", rust-version = "1.90" }
+
+[build.protoarc-view.manifest.dependencies]
+protoarc-tree = { unit = "protoarc-tree" }
+thiserror = { version = "2" }
+
 [build.protoarc]
 provider = "qn.build.cargo"
 schema = 2
 toolchain = "rust"
 inputs = ["src/**/*", "tests/**/*"]
-requires = ["protoarc-rule", "protoarc-tree", "protoarc-wire"]
+requires = ["protoarc-rule", "protoarc-tree", "protoarc-view", "protoarc-wire"]
 
 [build.protoarc.manifest]
 directory = "."
@@ -210,6 +228,7 @@ package = { description = "Verifiable, structurally shared, copy-on-write Protoc
 bytes = { version = "1" }
 protoarc-rule = { unit = "protoarc-rule" }
 protoarc-tree = { unit = "protoarc-tree" }
+protoarc-view = { optional = true, unit = "protoarc-view" }
 protoarc-wire = { unit = "protoarc-wire" }
 
 [build.protoarc.manifest.dev-dependencies]
@@ -220,6 +239,7 @@ sha2 = { version = "0.11" }
 [build.protoarc.manifest.features]
 default = []
 conformance = ["protoarc-tree/conformance"]
+view = ["dep:protoarc-view"]
 mmap = ["protoarc-tree/mmap", "protoarc-wire/mmap"]
 mmap-protected-slab = ["mmap", "protoarc-tree/mmap-protected-slab"]
 mmap-sealed = ["mmap-protected-slab"]
