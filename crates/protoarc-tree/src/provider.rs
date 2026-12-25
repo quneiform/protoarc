@@ -34,11 +34,10 @@ use thiserror::Error;
 #[cfg(any(feature = "mmap-protected-slab", test))]
 use protoarc_rule::RuleError;
 use protoarc_rule::{
-    AlgorithmId, BlockKind, DecodedValue, HasherAlg, MAP_COLLECTION_THRESHOLD, MapScheme,
-    RedactionMode, TreeHash, decode_hidden_chunk_body, decode_list_chunk_body,
-    decode_list_node_body, decode_list_root_body, decode_map_root_body,
-    decode_node_block_for_profile, hash_list_chunk_body, hash_map_radix16_root_dyn,
-    hidden_chunk_key, varint, verify_stored_block,
+    AlgorithmId, BlockKind, DecodedValue, HasherAlg, RedactionMode, TreeHash,
+    decode_hidden_chunk_body, decode_list_chunk_body, decode_list_node_body, decode_list_root_body,
+    decode_map_root_body, decode_node_block_any_map_scheme, hash_list_chunk_body,
+    hash_map_radix16_root_dyn, hidden_chunk_key, varint, verify_stored_block,
 };
 
 use crate::cache::CachedBlockStore;
@@ -1034,15 +1033,11 @@ pub fn extract_protoarc_children(hash: TreeHash, bytes: &[u8], out: &mut Vec<Tre
         | BlockKind::Bucket
         | BlockKind::PlainHashMessage
         | BlockKind::PlainHashBucket => {
-            let decoded = decode_node_block_for_profile(
-                bytes,
-                None,
-                MapScheme::Radix16V1 {
-                    threshold: MAP_COLLECTION_THRESHOLD,
-                },
-            )
-            .or_else(|_| decode_node_block_for_profile(bytes, None, MapScheme::Inline));
-            if let Ok(node) = decoded {
+            // Threshold-agnostic decode: a single StorageProvider may hold roots committed under
+            // any MapScheme (Inline, Radix16V1 { threshold: 0 }, Radix16V1 { threshold: 16 }, etc.).
+            // Tracing with a hardcoded threshold would silently drop promoted MapCollection
+            // children whose entry count is <= MAP_COLLECTION_THRESHOLD.
+            if let Ok(node) = decode_node_block_any_map_scheme(bytes, None) {
                 for val in node.fields.values() {
                     collect_decoded_value_children(val, alg_id, out);
                 }

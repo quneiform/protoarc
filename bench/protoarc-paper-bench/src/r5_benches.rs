@@ -231,6 +231,9 @@ pub fn run_memo_content_diversity(
                 valid,
             )
         }
+        Profile::BareHamt => {
+            panic!("bare_hamt profile is only supported for multithread_branch_scaling");
+        }
         Profile::VersionedCow => {
             let parent = EhrPatientRecordPersistent::from_flat(&parent_flat);
             drop(parent_flat);
@@ -1041,6 +1044,56 @@ pub fn run_multithread_branch_scaling(
                 },
             }
         }
+        Profile::BareHamt => {
+            let out = run_mt_parent_scope(
+                parent_flat,
+                threads,
+                total_branches,
+                independent_parent,
+                |flat| {
+                    let mut m = rpds::HashTrieMapSync::new_sync();
+                    for (k_s, v_m) in &flat.medications {
+                        m.insert_mut(k_s.clone(), v_m.clone());
+                    }
+                    m
+                },
+                |parent, c| {
+                    let mut fork = parent.clone();
+                    for e in 0..edits_per_block {
+                        let (key, med) = make_mt_med(c, e, edits_per_block, k, edit_memo_bytes);
+                        fork.insert_mut(key, med);
+                    }
+                    let rkey = format!("m_{:04}", (c * 13) % k);
+                    black_box(fork.get(&rkey));
+                    (fork, 0)
+                },
+            );
+            let reclaim_ok = out.reclaimed_delta <= 65_536;
+            BenchRecord {
+                case: case_id.to_string(),
+                workload: "multithread_branch_scaling".into(),
+                profile: cfg.label.clone(),
+                is_protoarc: false,
+                outcome: if out.total_kept == total_branches && reclaim_ok {
+                    "ok".into()
+                } else {
+                    "err".into()
+                },
+                comportance_ok: out.total_kept == total_branches && reclaim_ok,
+                protoarc_version: env!("CARGO_PKG_VERSION"),
+                evidence_kind: "",
+                fixture_kind: "",
+                metrics: BenchMetrics {
+                    op_ns: out.wall_ns / (total_branches as u64),
+                    bytes_written: out.reclaimed_delta,
+                    live_heap_bytes: out.live_heap_delta,
+                    peak_rss_bytes: peak_rss_bytes(),
+                    blocks_written: None,
+                    store_lookups: None,
+                    l3_bytes_read: None,
+                },
+            }
+        }
         Profile::VersionedCow => {
             let out = run_mt_parent_scope(
                 parent_flat,
@@ -1090,7 +1143,8 @@ pub fn run_multithread_branch_scaling(
             }
         }
         _ => {
-            // Committed / Witnessable concurrent fork + root computation across `threads` workers.
+            // CommittedEpoch (deferred: hash every 16th branch) vs WitnessableEager (hash every branch).
+            let is_eager = cfg.profile == Profile::WitnessableEager;
             // Pre-initialize the process-static `DescriptorPool` `OnceLock` outside `h0` so
             // `reclaimed_delta` measures true per-branch reclamation rather than one-time FDS decode.
             {
@@ -1121,7 +1175,9 @@ pub fn run_multithread_branch_scaling(
                             .unwrap();
                         delta_bytes += d.encode().len() as u64;
                     }
-                    black_box(fork.root().unwrap());
+                    if is_eager || (c + 1) % 16 == 0 || c + 1 == total_branches {
+                        black_box(fork.root().unwrap());
+                    }
                     (fork, delta_bytes)
                 },
             );

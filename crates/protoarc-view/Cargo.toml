@@ -1,0 +1,12 @@
+[package]
+name = "protoarc-view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Values read out of bytes in a protoarc tree, each with the region that it was read from"
+
+[dependencies]
+protoarc-tree.workspace = true
+thiserror.workspace = true

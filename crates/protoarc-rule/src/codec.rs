@@ -629,7 +629,7 @@ pub fn decode_list_chunk_body(
             max_depth,
             true,
             Some(COLLECTION_THRESHOLD),
-            crate::profile::MapScheme::Inline,
+            Some(crate::profile::MapScheme::Inline),
             mode,
         )?;
         if matches!(
@@ -2190,6 +2190,44 @@ pub fn decode_node_block_for_profile(
     decode_node_body_for_profile(kind, mode, &input[4..], max_depth, map_scheme)
 }
 
+/// Decode a node block (`magic || body`) accepting both inline maps (`0x0F`) and promoted
+/// `MapCollection` (`0x12`) entries regardless of the writer's `MapScheme::Radix16V1 { threshold }`.
+///
+/// Intended for store-level GC reachability tracing and multi-profile inspection where a single
+/// `StorageProvider` may hold blocks committed under different map promotion thresholds (e.g.
+/// `Inline`, `threshold = 0`, and `threshold = 16`). Untrusted wire/profile decoders MUST continue
+/// using [`decode_node_block_for_profile`] to enforce strict canonical promotion rules.
+#[cfg(feature = "alloc")]
+pub fn decode_node_block_any_map_scheme(
+    input: &[u8],
+    max_depth: Option<usize>,
+) -> Result<DecodedNode, RuleError> {
+    if input.len() < 4 {
+        return Err(RuleError::UnexpectedEof);
+    }
+    let (kind, mode) = NodeKind::from_node_block_magic_with_mode(&input[..4])?;
+    decode_node_body_any_map_scheme(kind, mode, &input[4..], max_depth)
+}
+
+/// Decode a compact format v3 `body` slice accepting both inline maps (`0x0F`) and promoted
+/// `MapCollection` (`0x12`, `len >= 1`) entries regardless of map promotion threshold.
+#[cfg(feature = "alloc")]
+pub fn decode_node_body_any_map_scheme(
+    kind: NodeKind,
+    mode: RedactionMode,
+    input: &[u8],
+    max_depth: Option<usize>,
+) -> Result<DecodedNode, RuleError> {
+    decode_node_body_bounded(
+        kind,
+        mode,
+        input,
+        max_depth,
+        Some(COLLECTION_THRESHOLD),
+        None,
+    )
+}
+
 /// Decode a compact format v3 `body` slice for a known [`NodeKind`] and redaction mode. An
 /// inline list (`0x0E`) holds at most [`COLLECTION_THRESHOLD`] elements; a longer one is a
 /// collection (`0x10`). A stub (`0x11`) is accepted only under mode `PLAIN_HASH`.
@@ -2206,7 +2244,7 @@ pub fn decode_node_body(
         input,
         max_depth,
         Some(COLLECTION_THRESHOLD),
-        crate::profile::MapScheme::Inline,
+        Some(crate::profile::MapScheme::Inline),
     )
 }
 
@@ -2231,7 +2269,7 @@ pub fn decode_node_body_for_profile(
         input,
         max_depth,
         Some(COLLECTION_THRESHOLD),
-        map_scheme,
+        Some(map_scheme),
     )
 }
 
@@ -2253,12 +2291,12 @@ pub fn decode_node_body_lists_unbounded(
         input,
         max_depth,
         None,
-        crate::profile::MapScheme::Inline,
+        Some(crate::profile::MapScheme::Inline),
     )
 }
 
 /// Decode a node body, refusing an inline list longer than `inline_list_max` when it is set
-/// and enforcing canonical map promotion according to `map_scheme`.
+/// and enforcing canonical map promotion according to `map_scheme` (when `Some`).
 #[cfg(feature = "alloc")]
 fn decode_node_body_bounded(
     kind: NodeKind,
@@ -2266,7 +2304,7 @@ fn decode_node_body_bounded(
     mut input: &[u8],
     max_depth: Option<usize>,
     inline_list_max: Option<usize>,
-    map_scheme: crate::profile::MapScheme,
+    map_scheme: Option<crate::profile::MapScheme>,
 ) -> Result<DecodedNode, RuleError> {
     let field_count = read_varint_usize(&mut input)?;
     if field_count > input.len() {
@@ -2342,7 +2380,7 @@ fn decode_value(
     max_depth: Option<usize>,
     in_collection: bool,
     inline_list_max: Option<usize>,
-    map_scheme: crate::profile::MapScheme,
+    map_scheme: Option<crate::profile::MapScheme>,
     mode: RedactionMode,
 ) -> Result<DecodedValue, RuleError> {
     if let Some(limit) = max_depth
@@ -2419,7 +2457,7 @@ fn decode_value(
                 return Err(RuleError::NestedCollection);
             }
             let count = read_varint_usize(input)?;
-            if let crate::profile::MapScheme::Radix16V1 { threshold } = map_scheme
+            if let Some(crate::profile::MapScheme::Radix16V1 { threshold }) = map_scheme
                 && count > threshold as usize
             {
                 return Err(RuleError::InvalidCollectionShape);
@@ -2472,9 +2510,16 @@ fn decode_value(
             }
             let len = read_varint_usize(input)?;
             match map_scheme {
-                crate::profile::MapScheme::Inline => return Err(RuleError::InvalidCollectionShape),
-                crate::profile::MapScheme::Radix16V1 { threshold } => {
+                Some(crate::profile::MapScheme::Inline) => {
+                    return Err(RuleError::InvalidCollectionShape);
+                }
+                Some(crate::profile::MapScheme::Radix16V1 { threshold }) => {
                     if len <= threshold as usize {
+                        return Err(RuleError::InvalidCollectionShape);
+                    }
+                }
+                None => {
+                    if len == 0 {
                         return Err(RuleError::InvalidCollectionShape);
                     }
                 }

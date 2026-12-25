@@ -134,6 +134,11 @@ pub enum ArcError {
     /// A `ProtoArcProfile` disagreed with the tree's mode, chunk config, or bare roots.
     #[error("profile mismatch: {0}")]
     ProfileMismatch(&'static str),
+    /// A path carried a [`protoarc_rule::ByteRange`] on an operation that expects a whole-value
+    /// path (use [`ProtoArc::prove_byte_range_path_with`] or [`crate::masked_map_values`] for
+    /// byte-range operations).
+    #[error("field {field_number}: byte_range path is not supported by this whole-value operation")]
+    ByteRangeNotSupported { field_number: u32 },
 }
 
 impl ArcError {
@@ -146,12 +151,18 @@ impl ArcError {
     }
 }
 
-/// Refuse `path` when any step names a set of positions (wildcard, range).
+/// Refuse `path` when any step names a set of positions (wildcard, range) or carries a
+/// sub-value [`protoarc_rule::ByteRange`].
 pub(crate) fn require_exact(path: &FieldPath) -> Result<(), ArcError> {
-    match path.first_inexact() {
-        None => Ok(()),
-        Some((field_number, kind)) => Err(ArcError::InexactSubscript { field_number, kind }),
+    if let Some((field_number, kind)) = path.first_inexact() {
+        return Err(ArcError::InexactSubscript { field_number, kind });
     }
+    if let Some(step) = path.steps().iter().find(|s| s.byte_range.is_some()) {
+        return Err(ArcError::ByteRangeNotSupported {
+            field_number: step.field_number,
+        });
+    }
+    Ok(())
 }
 
 /// Content-addressed cold reference carrying one [`TreeHash`] per algorithm in use.
@@ -575,6 +586,28 @@ impl ProtoNode {
         }
     }
 
+    /// Construct a `ProtoNode` with an explicit [`NodeKind`], redaction mode, [`MapScheme`],
+    /// and [`ChunkTreeConfig`].
+    pub fn with_config_and_scheme(
+        kind: NodeKind,
+        mode: RedactionMode,
+        map_scheme: protoarc_rule::MapScheme,
+        fields: BTreeMap<u32, FieldValue>,
+        unknown: Vec<UnknownField>,
+        chunk_config: ChunkTreeConfig,
+    ) -> Result<Self, ArcError> {
+        chunk_config.validate()?;
+        Ok(Self {
+            kind,
+            mode,
+            chunk_config,
+            map_scheme,
+            fields,
+            unknown,
+            cache: NodeHashCache::default(),
+        })
+    }
+
     /// Construct a `ProtoNode` with an explicit [`NodeKind`], redaction mode and
     /// [`ChunkTreeConfig`].
     pub fn with_chunk_config(
@@ -980,7 +1013,7 @@ impl ProtoNode {
         }
     }
 
-    fn list_levels_for(
+    pub(crate) fn list_levels_for(
         &self,
         alg: &dyn HasherAlg,
         field_number: u32,
@@ -1828,6 +1861,24 @@ impl ProtoArc {
         })
     }
 
+    /// Apply a canonical [`crate::PatchTree`] (`PFD2`) supporting whole-field edits and sub-value
+    /// byte overwrites/splices.
+    pub fn fork_patch(
+        &self,
+        patch: &crate::patch_tree::PatchTree,
+    ) -> Result<Self, crate::patch_tree::PatchError> {
+        patch.apply_to(self)
+    }
+
+    /// Apply a canonical [`crate::PatchTree`] and return `(forked_arc, inverse_patch)` where
+    /// `forked_arc.fork_patch(&inverse_patch)` restores the exact original tree and `TreeHash`.
+    pub fn fork_patch_with_inverse(
+        &self,
+        patch: &crate::patch_tree::PatchTree,
+    ) -> Result<(Self, crate::patch_tree::PatchTree), crate::patch_tree::PatchError> {
+        patch.apply_with_inverse(self)
+    }
+
     /// Observed variant of [`ProtoArc::fork`] notifying `observer` without altering tree state.
     #[inline]
     pub fn fork_observed(
@@ -2016,6 +2067,59 @@ impl ProtoArc {
     ) -> Result<FieldProof<TreeHash>, ArcError> {
         require_exact(path)?;
         prove_path(&self.root, path, alg)
+    }
+
+    /// Construct a composed SHA-256 [`protoarc_rule::FieldByteRangeProof`] for `range` inside
+    /// the `bytes` or `string` value addressed by `value_path` (which may traverse messages,
+    /// lists, and promoted `Radix16V1` `MerkleMap` fields).
+    pub fn prove_byte_range(
+        &self,
+        value_path: &FieldPath,
+        range: protoarc_rule::ByteRange,
+    ) -> Result<protoarc_rule::FieldByteRangeProof<TreeHash>, ArcError> {
+        self.prove_byte_range_with(value_path, range, &Sha256Alg::new())
+    }
+
+    /// Construct a composed [`protoarc_rule::FieldByteRangeProof`] under `alg`.
+    pub fn prove_byte_range_with(
+        &self,
+        value_path: &FieldPath,
+        range: protoarc_rule::ByteRange,
+        alg: &dyn HasherAlg,
+    ) -> Result<protoarc_rule::FieldByteRangeProof<TreeHash>, ArcError> {
+        require_exact(value_path)?;
+        crate::proof::prove_field_byte_range(&self.root, value_path, range, alg)
+    }
+
+    /// Construct a composed [`protoarc_rule::FieldByteRangeProof`] from a [`FieldPath`] whose
+    /// terminal step carries a [`protoarc_rule::ByteRange`].
+    ///
+    /// Fails closed with [`ArcError::ByteRangeNotSupported`] if any non-terminal (ancestor)
+    /// step carries a `byte_range`.
+    pub fn prove_byte_range_path_with(
+        &self,
+        path: &FieldPath,
+        alg: &dyn HasherAlg,
+    ) -> Result<protoarc_rule::FieldByteRangeProof<TreeHash>, ArcError> {
+        let steps = path.steps();
+        if steps.is_empty() {
+            return Err(ArcError::EmptyPath);
+        }
+        for step in &steps[..steps.len() - 1] {
+            if step.byte_range.is_some() {
+                return Err(ArcError::ByteRangeNotSupported {
+                    field_number: step.field_number,
+                });
+            }
+        }
+        let range = steps.last().and_then(|s| s.byte_range).ok_or_else(|| {
+            ArcError::DecodeBlock(
+                "prove_byte_range_path_with requires a terminal byte_range on FieldPath"
+                    .to_string(),
+            )
+        })?;
+        let base = path.without_byte_range();
+        self.prove_byte_range_with(&base, range, alg)
     }
 
     /// Construct a key-absence proof for a protobuf `map<K, V>` field at `path_to_map`.

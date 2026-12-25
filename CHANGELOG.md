@@ -2,6 +2,130 @@
 
 All notable changes to `protoarc` are documented in this file.
 
+## [0.7.1] - 2026-12-25
+
+### Canonical `ProtoArc::region_hash` & Singleflight Region-Hash Memoization
+- **`ProtoArc::region_hash` & Hydrating Cold-Spine Digest (`protoarc-tree::region_hash`, `protoarc`):**
+  Added `ProtoArc::region_hash`, `region_hash_with_alg`, `region_hash_hydrating`,
+  `region_hash_hydrating_with_alg`, and `TAG_REGION_HASH` (`b"protoarc:v4:region-hash"`).
+  - Returns a deterministic empty-region digest for `RegionMask::empty()` and `self.root_hash(alg)`
+    in $O(1)$ without descending for `RegionMask::all()`.
+  - Enforces the Frame Law (mutations disjoint from `mask` leave `region_hash(mask)` bit-identical)
+    and Hot-vs-Cold parity: fully-covered child `Message`, `ColdBytes`/`ColdString`, `ColdRepeated`,
+    and `Radix16V1` `MerkleMap` boundaries hash directly in $O(1)$ without descending or hydrating.
+  - Fails closed (`ArcError::{ColdNode, ColdBytes, ColdList}`) on partial cold interiors without a
+    `BlockStore`; `region_hash_hydrating*` fetches only cold routing spine nodes along `mask` (and
+    only overlapping chunks for partial `ByteRange` slices), reading zero disjoint siblings and zero
+    fully-covered cold boundary leaves.
+- **Region-Hash-Keyed Singleflight `DerivedCache<V>` (`protoarc-tree::functor`, `protoarc`):**
+  Extended `DerivedCache<V>` (preserving 100% of `0.7.0` APIs) with thread-safe `&self`
+  region-hash memoization and per-key `(Mutex, Condvar)` singleflight coalescing:
+  `get_by_region`, `insert_by_region`, `remove_by_region`, `get_or_compute_by_region`,
+  `memoize_for_mask`, `memoize_for_mask_with_alg`, `memoize_for_mask_hydrating`,
+  `memoize_for_mask_hydrating_with_alg`, `MemoizeError<E>`, and telemetry accessors
+  (`region_len`, `region_hits`, `region_misses`, `region_coalesced`).
+  - Concurrent callers requesting the same `region_hash` run `compute` once and share the exact
+    `Arc<V>` handle; a RAII in-flight guard cleans up and wakes waiters on `Err` or panic so no
+    caller can deadlock.
+  - Unifies Harvard Stele `ClosureDigest = region_hash(RX_reachable ∪ RO_reachable)` with input
+    demand `R_f` into a single `region_hash(RX ∪ RO ∪ R_f)` key, enabling confluent fork
+    recombination across divergent histories.
+
+### Hydration, Custom `Radix16V1` Threshold Safety & `#![no_std]` Proof `serde`
+- **`ColdBytes` / `ColdString` Support in `hydrate_region` (`protoarc-tree::hydration`):**
+  Completed `hydrate_node_region` so cold byte/string leaves (`ColdBytes`, `ColdString`) hydrate
+  from the `BlockStore` across top-level fields, `Repeated` elements, inline `Map` entries, and
+  `Radix16V1` `MerkleMap` entries rather than remaining cold.
+- **Custom `MapScheme::Radix16V1` Threshold Safety (`protoarc-rule::codec`, `protoarc-tree`):**
+  Added `decode_node_block_any_map_scheme` and `decode_node_body_any_map_scheme` and wired them
+  into `extract_protoarc_children`, `decode_cold_child`, `hydrate_node_region`, and
+  `project_regional_hold` so `StorageProvider::reclaim_unreachable` and cold hydration trace
+  `Radix16V1 { threshold: 0 }` and mixed-threshold `MerkleMap` blocks reliably without manual
+  child-edge workarounds.
+- **Lazy `MerkleMap` TRE Lookup Fix (`protoarc-tree`):**
+  Fixed lazy `MerkleMap` tree-entry lookups so cold-backed `Radix16V1` map reads resolve cleanly
+  against dehydrated slabs.
+- **Optional `#![no_std]` `serde` Feature on `protoarc-rule` (`crates/protoarc-rule`):**
+  Added optional `serde` feature (`serde = { version = "1.0", default-features = false, features = ["derive", "alloc"], optional = true }`)
+  deriving `Serialize`/`Deserialize` on all proof and update-witness types for zero-boilerplate
+  host ↔ zkVM guest witness transport across RISC Zero, Open Magnetar, and Lattice Jolt Whiteout.
+
+### Canonical `0.7.1` Benchmark Manifest & Reproduction Suites
+- **Single-Source-of-Truth `bench/paper_cohorts.toml` & `--paper-cohort` Invoker (`bench/`):**
+  Unified cohort definitions and naming across RQ1–RQ5, added the 10-point crossover sweep,
+  Track 2B `Bare HAMT (rpds)` multithreaded scaling on the exact Track 2A setup, Track 5g
+  `region_hash` singleflight memoization benchmark, and RQ5.2 verifiable-negative (`Indexed
+  Negative (Query)` + `Derived Index Update (Per-Write)`) ZK cohorts with mandatory cold-slab
+  hydration and tamper-canary gates.
+
+## [0.7.0] - 2026-12-24
+
+### Byte-Range Paths, Proofs & `Radix16V1` `FieldProof` Integration
+- **`ByteRange` on `FieldPath` (`proto/protoarc/path.proto`, `protoarc-rule`, `protoarc-wire`):**
+  Added `ByteRange` (`start: u64`, optional `end: u64` for half-open `[start, end)` and
+  open-ended `[start, ∞)`) at field 13 of `FieldPathElement` outside `oneof subscript`, so byte
+  slices compose with direct `bytes`/`string` fields, repeated elements, map keys, and wildcards
+  (e.g. `#1[*][bytes 64..128]`) while keeping V1–V6 canonical wire encodings byte-identical.
+- **Byte-Range Proofs & Incremental Chunk Levels (`protoarc-rule::proof`, `protoarc-tree::byte_range`):**
+  Added `ByteRangeProof`, `ChunkLevelSiblings`, `FieldByteRangeProof`, `BytesChunkLevels`
+  (with incremental dirty-chunk `update_in_place`), `ProtoArc::prove_byte_range*`,
+  `verify_byte_range_proof`, and `verify_field_byte_range_proof` across SHA-256, BLAKE3, and
+  Keccak-256, opening only the covering chunks plus `O(log N)` siblings while reporting exact
+  `opened` vs `requested` byte bounds.
+- **`Radix16V1` `MerkleMap` inside `FieldProof` & `MapFieldAbsenceProof` (`protoarc-rule`, `protoarc-tree`):**
+  Added `KeyedMapPath`, `CollectionSiblings::MapCollection`, and
+  `MapFieldAbsenceProof::MapCollectionAbsent`, enabling `O(log_16 N)` inclusion, absence,
+  nested-message, and single-page byte-range proofs directly against the enclosing `ProtoArc`
+  root hash across SHA-256, BLAKE3, and Keccak-256.
+- **ArcStar ↔ ProtoArc 0.7 Interop (`protoarc-view`, `protoarc-arcstar`):**
+  Added `ByteRegion::to_region_mask` (bit-granular view regions → byte-granular `RegionMask`),
+  `ByteRegion::prove_in` (end-to-end `FieldByteRangeProof` over `Pages` / `Radix16V1` maps),
+  and `RangeProof::to_protoarc_byte_range_proof` (lossless conversion to `no_std`
+  `protoarc_rule::ByteRangeProof`).
+- **`MaskTree<A>` / `RegionMask` Byte-Range Algebra & Safe Annotation Maps (`protoarc-tree::mask_tree`, `proto/protoarc/mask_algebra.proto`):**
+  Added sorted disjoint `byte_ranges` on `MaskNode<A>` (and `MaskTreeNode` field 3 in
+  `CommittedMaskTree`) with full Möbius `-1` exclusion, `RegionMask::byte_ranges_for` /
+  `root_byte_ranges`, `verify_homomorphism`, `MaskTree::map_homomorphic` (for monoid
+  homomorphisms), and exact top-down Möbius `MaskTree::map_effective` (for arbitrary
+  non-homomorphic annotation maps).
+
+### `FunctorDemand`, Side-by-Side `DerivedCache`, & Vectorized Masked Maps
+- **Sublinear `FunctorDemand` & Cut-Pinned `DerivedCache` (`protoarc-tree::functor`, `mask_tree`):**
+  Added `MaskTree<ZSet<DerivationId>>`-backed per-region derivation demand tracking whose
+  `affected_derivations(&write_mask)` restricts directly via `MaskTree::intersect` with
+  untouched-field / untouched-map-key pruning in `mobius_restrict` (`1.33 us` vs `5.18 s` linear
+  scan at 4,096 consumers), content-addressed `(TreeHash, DerivationId)` side-by-side derived view
+  caching with cut-pinned retention (`pin_cut`, `release_cut`, `reclaim_unpinned`,
+  `with_max_entries` LRU eviction of unpinned entries), and `O(|dirty|)` `IncrementalMapFold`.
+- **Shape-Preserving Vectorized Masked Maps (`protoarc-tree::functor`):** Added
+  `masked_map_values` (with no-op slice-change avoidance before copying buffers),
+  `masked_map_fixed_bytes`, `ExecutionHint` (`ScalarInPlace`, `ColumnarBatch`, `ParallelColumnar`
+  via `std::thread::scope`), and SIMD-friendly `ByteColumnKernels` (`xor_u64_le`, `add_u64_le`,
+  `scale_clamp_u32_le`), verified bit-exact against plain one-by-one scalar updates across SHA-256,
+  BLAKE3, and Keccak-256.
+- **Fail-Closed `ByteRange` on Whole-Value Surfaces (`protoarc-tree::node`, `diff_codec`):**
+  Added `ArcError::ByteRangeNotSupported` (enforced by `require_exact` across `get`, `fork`,
+  `hydrate_path`, `prove`, `prove_map_absence`, and `witness_update`) and
+  `DiffCodecError::ByteRangeNotSupported` (enforced by `FieldDiff::encode`).
+- **EVM & ABCI/Celestia `protoarc-view` Decoders & Committed Demand Masks (`crates/protoarc-view`):**
+  Promoted `protoarc-view` to a first-class workspace and `Qrate.toml` crate (`protoarc` feature
+  `view`) with strict traced `rlp`, `ssz`, `json`, and `celestia` (512 B DA shares + Cosmos
+  `TxRaw`) decoders composable with `Pages`, `Derived`, and `InTree`, plus
+  `ByteRegion::to_committed_mask_tree`, `put_patch`, and the `abci_evm_before_after_bench`
+  release benchmark.
+- **Canonical `PatchTree` (`PFD2`), Span-Tied `DerivedCache`, & Quantitative 3-Region Disclosure (`protoarc-tree::patch_tree`, `functor`, `exposure`):**
+  Added overlap-free `PatchTree` with `BytePatchOp::{Overwrite, Splice}`, canonical `PFD2` wire
+  encoding (`version = 2`), sequential composition (`compose`), exact inverses
+  (`fork_patch_with_inverse`), `SpanBoundDerived<V>` zero-copy carry-forward / incremental
+  field planning (`DerivedCache::plan_or_carry_forward`), and `ExposureTracker::audit_byte_range_proofs`
+  quantifying Carrier, Read, Opened, Collateral, Collateral-Sensitive, and cross-cut Novel bytes.
+- **Unified ArcStar Layer (`internal/arcstar/crates/*`, `Qrate.toml`):**
+  Added `protoarc_layout::view` over `protoarc_view::Bytes` (`Pages` / `InTree` / `Derived`)
+  for single-page `Radix16V1` C-struct proofs, updated `protoarc-arcstar` `schema_root` to
+  accept schemas carrying `protoarc.sieve` (`50401`) and `protoarc.algebra` (`50402`), and wired
+  `protoarc-arcstar`, `protoarc-der`, and `protoarc-layout` in `Qrate.toml` under `INTERNAL-ONLY`
+  markers.
+
 ## [0.6.2] - 2026-12-24
 
 ### `MmapProtectedSlab` Zero-Heap `PASG` v2 Index & Linux 4 KiB Slab-Pack Fix

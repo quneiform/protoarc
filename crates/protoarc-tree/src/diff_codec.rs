@@ -60,7 +60,10 @@ use crate::value::{
     ColdCollection, FieldValue, MapKey, Scalar, Stub, StubKind, UnknownField, WireType,
 };
 
-/// Leading magic of an encoded [`FieldDiff`].
+/// Encoding version for `PFD2` (`PatchTree` with sub-value byte patches).
+pub const FIELD_DIFF_VERSION_V2: u8 = 2;
+
+/// Leading magic of an encoded [`FieldDiff`] or [`crate::PatchTree`].
 pub const FIELD_DIFF_MAGIC: &[u8; 4] = b"PAFD";
 /// Encoding version written after [`FIELD_DIFF_MAGIC`].
 pub const FIELD_DIFF_VERSION: u8 = 1;
@@ -100,6 +103,9 @@ pub enum DiffCodecError {
         field_number: u32,
         kind: SubscriptKind,
     },
+    /// A sub-value `byte_range` in an edit path (field diffs address whole values only).
+    #[error("field {field_number}: byte_range has no PFD1 field diff encoding")]
+    ByteRangeNotSupported { field_number: u32 },
     #[error("{0} kind has no field diff encoding")]
     UnsupportedValue(&'static str),
     #[error("cold reference carries no hash")]
@@ -228,7 +234,7 @@ impl FieldDiff {
 }
 
 /// Minimal unsigned LEB128, the form `varint::read_varint_u64` accepts.
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;
@@ -236,12 +242,12 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-fn put_len_bytes(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn put_len_bytes(out: &mut Vec<u8>, b: &[u8]) {
     put_varint(out, b.len() as u64);
     out.extend_from_slice(b);
 }
 
-fn encode_path(out: &mut Vec<u8>, path: &FieldPath) -> Result<(), DiffCodecError> {
+pub(crate) fn encode_path(out: &mut Vec<u8>, path: &FieldPath) -> Result<(), DiffCodecError> {
     if path.is_empty() {
         return Err(DiffCodecError::EmptyPath);
     }
@@ -249,6 +255,11 @@ fn encode_path(out: &mut Vec<u8>, path: &FieldPath) -> Result<(), DiffCodecError
     for step in path.steps() {
         if step.field_number == 0 {
             return Err(DiffCodecError::ZeroFieldNumber);
+        }
+        if step.byte_range.is_some() {
+            return Err(DiffCodecError::ByteRangeNotSupported {
+                field_number: step.field_number,
+            });
         }
         put_varint(out, u64::from(step.field_number));
         match &step.subscript {
@@ -304,7 +315,7 @@ fn encode_cold_ref(out: &mut Vec<u8>, cold: &ColdRef) {
     }
 }
 
-fn encode_value(out: &mut Vec<u8>, value: &FieldValue) -> Result<(), DiffCodecError> {
+pub(crate) fn encode_value(out: &mut Vec<u8>, value: &FieldValue) -> Result<(), DiffCodecError> {
     match value {
         FieldValue::Scalar(s) => match *s {
             Scalar::Bool(v) => {
@@ -422,7 +433,7 @@ fn encode_value(out: &mut Vec<u8>, value: &FieldValue) -> Result<(), DiffCodecEr
     Ok(())
 }
 
-fn take<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8], DiffCodecError> {
+pub(crate) fn take<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8], DiffCodecError> {
     if cur.len() < n {
         return Err(DiffCodecError::UnexpectedEof);
     }
@@ -431,7 +442,7 @@ fn take<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8], DiffCodecError> {
     Ok(head)
 }
 
-fn take_u8(cur: &mut &[u8]) -> Result<u8, DiffCodecError> {
+pub(crate) fn take_u8(cur: &mut &[u8]) -> Result<u8, DiffCodecError> {
     Ok(take(cur, 1)?[0])
 }
 
@@ -449,7 +460,7 @@ fn take_bool(cur: &mut &[u8]) -> Result<bool, DiffCodecError> {
     }
 }
 
-fn take_len_bytes<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], DiffCodecError> {
+pub(crate) fn take_len_bytes<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], DiffCodecError> {
     let len = varint::read_varint_usize(cur)?;
     take(cur, len)
 }
@@ -466,7 +477,7 @@ fn take_field_number(cur: &mut &[u8]) -> Result<u32, DiffCodecError> {
     Ok(n)
 }
 
-fn decode_path(cur: &mut &[u8]) -> Result<FieldPath, DiffCodecError> {
+pub(crate) fn decode_path(cur: &mut &[u8]) -> Result<FieldPath, DiffCodecError> {
     let count = varint::read_varint_usize(cur)?;
     if count == 0 {
         return Err(DiffCodecError::EmptyPath);
@@ -500,6 +511,7 @@ fn decode_path(cur: &mut &[u8]) -> Result<FieldPath, DiffCodecError> {
         steps.push(PathStep {
             field_number,
             subscript,
+            byte_range: None,
         });
     }
     Ok(FieldPath::new(steps))
@@ -537,7 +549,7 @@ fn decode_cold_ref(cur: &mut &[u8]) -> Result<ColdRef, DiffCodecError> {
     Ok(ColdRef::multi(hashes)?)
 }
 
-fn decode_value(
+pub(crate) fn decode_value(
     cur: &mut &[u8],
     chunk_config: ChunkTreeConfig,
     mode: RedactionMode,

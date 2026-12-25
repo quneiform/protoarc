@@ -9,6 +9,7 @@
 #![cfg_attr(not(feature = "mmap"), forbid(unsafe_code))]
 
 pub mod arena;
+pub mod byte_range;
 pub mod cache;
 pub mod chunk_view;
 #[cfg(any(feature = "conformance", test))]
@@ -18,6 +19,7 @@ pub mod diff_codec;
 pub mod digest;
 pub mod draft;
 pub mod exposure;
+pub mod functor;
 pub mod hydration;
 pub mod mask_tree;
 pub mod merkle_collection;
@@ -26,11 +28,13 @@ pub mod morton;
 pub mod node;
 pub mod observer;
 pub mod ordered;
+pub mod patch_tree;
 pub mod path;
 pub mod persistent;
 pub mod profile;
 pub mod proof;
 pub mod provider;
+pub mod region_hash;
 pub mod remote;
 pub mod select;
 pub mod sieve;
@@ -49,6 +53,7 @@ pub use arena::{
     EpochDropReport, EpochId, EpochScope, ForkHandle, PromoteReport, PromotionPin, SlotId,
     VecSlabBacking,
 };
+pub use byte_range::{BytesChunkLevels, prove_bytes_range};
 pub use bytes::Bytes;
 pub use cache::{CacheStats, CachedBlockStore, NodeCache};
 pub use chunk_view::{
@@ -56,7 +61,7 @@ pub use chunk_view::{
     TreeDesc, ViewBytes, ViewError, borrow_contiguous,
 };
 pub use diff::{EditOp, FieldDiff, FieldEdit};
-pub use diff_codec::{DiffCodecError, FIELD_DIFF_MAGIC, FIELD_DIFF_VERSION};
+pub use diff_codec::{DiffCodecError, FIELD_DIFF_MAGIC, FIELD_DIFF_VERSION, FIELD_DIFF_VERSION_V2};
 pub use digest::{
     AlgorithmId, Blake3Alg, Blake3Hasher, ChunkTreeConfig, HashAlgorithm, HasherAlg, Keccak256Alg,
     Keccak256Hasher, NodeKind, RuleHasher, RuleHasherAlg, Sha256Alg, Sha256Hasher, TreeHash,
@@ -64,8 +69,14 @@ pub use digest::{
 };
 pub use draft::ProtoDraft;
 pub use exposure::{
-    CrossCutDiffReport, DisclosureStats, ExposureTracker, NovelExposureReport,
-    check_cross_cut_differencing, diff_region_between_cuts, novel_region_for_value,
+    CrossCutDiffReport, DisclosureQuant, DisclosureStats, ExposureTracker, NovelExposureReport,
+    ProofDisclosureAudit, check_cross_cut_differencing, diff_region_between_cuts,
+    novel_region_for_value, opened_region_from_proofs, region_byte_count,
+};
+pub use functor::{
+    ByteColumnKernels, DerivationId, DerivedCache, DerivedUpdatePlan, ExecutionHint,
+    ExecutionStrategy, FunctorDemand, IncrementalMapFold, MaskedMapStats, MemoizeError,
+    SpanBoundDerived, masked_map_fixed_bytes, masked_map_values,
 };
 pub use hydration::{
     HashDemand, HydrationDemand, RegionalHoldProjection, dehydrate_region, evict_alg_region,
@@ -76,6 +87,7 @@ pub use mask_tree::{
     AddI64Vec, BitsetOr, CappedAddU64, CommittedMaskTreeMeta, GuardedMaskTree,
     IndexRange as MaskIndexRange, JoinSemilattice, Lattice, MaskAnnotation, MaskCodecError,
     MaskGroup, MaskOverlap, MaskTree, MaxU64, MinU64, Presence, RegionMask, ZSet, has_path_overlap,
+    verify_homomorphism,
 };
 pub use merkle_collection::{
     MERKLE_ARITY, MerkleCollection, MerkleMap, build_4ary_merkle_tree, merkle_4ary_path,
@@ -96,17 +108,21 @@ pub use ordered::{
     OrderedMapView, OrderedProofNode, OrderedProtoMap, OrderedRangeProof, OrderedReader,
     OrderedWriter, SnapshotOrderedView, next_prefix_bound, verify_ordered_range_proof,
 };
-pub use path::{FieldPath, IndexRange, PathStep, Subscript, SubscriptKind};
+pub use patch_tree::{
+    BytePatchOp, PatchError, PatchOp, PatchTree, patch_tree_from_byte_range_overwrite,
+};
+pub use path::{ByteRange, FieldPath, IndexRange, PathStep, Subscript, SubscriptKind};
 pub use persistent::{PersistentMap, PersistentVec};
 pub use profile::ProfiledRoots;
 pub use proof::{
-    CollectionLevel, CollectionPath, CollectionProof, CollectionSiblings, FieldProof,
-    KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
+    ByteRangeProof, ChunkLevelSiblings, CollectionLevel, CollectionPath, CollectionProof,
+    CollectionSiblings, FieldByteRangeProof, FieldProof, KeyedMapAbsenceProof,
+    KeyedMapInclusionProof, KeyedMapPath, KeyedMapSiblingProof, KeyedMapStep,
     KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue, UpdateWitness,
     WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
     verify_and_update_batch, verify_and_update_keyed_map, verify_and_update_root,
-    verify_collection_proof, verify_keyed_map_absence, verify_keyed_map_inclusion,
-    verify_map_field_absence, verify_proof,
+    verify_byte_range_proof, verify_collection_proof, verify_field_byte_range_proof,
+    verify_keyed_map_absence, verify_keyed_map_inclusion, verify_map_field_absence, verify_proof,
 };
 pub use protoarc_rule::{
     BlockKind, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, CollectionLevels, CollectionShape,
@@ -122,6 +138,7 @@ pub use provider::{
     ReaderAsBlockStore, ReclaimOptions, ReclaimReport, SnapshotId, SnapshotView, StorageProvider,
     SyncMode, VerifyMode, VerifyReport, WriteTransaction, dehydrate_into_tx,
 };
+pub use region_hash::TAG_REGION_HASH;
 pub use remote::StoreBackedTree;
 pub use select::{FieldKind, FieldKindTable, Mask, MessageId, ScalarKind, Selection, ValueKind};
 pub use sieve::{

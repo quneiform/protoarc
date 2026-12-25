@@ -248,8 +248,8 @@ impl<const D: usize> MortonBox<D> {
     /// Returns `true` iff `coords` lies inside this inclusive box.
     #[inline]
     pub fn contains(&self, coords: [u64; D]) -> bool {
-        for d in 0..D {
-            if coords[d] < self.min[d] || coords[d] > self.max[d] {
+        for (d, &c) in coords.iter().enumerate() {
+            if c < self.min[d] || c > self.max[d] {
                 return false;
             }
         }

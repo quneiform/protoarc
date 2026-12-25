@@ -15,15 +15,12 @@ use protoarc_rule::{
 use protoarc_tree::{
     AlgorithmId, Blake3Alg, EditOp, FieldDiff, FieldEdit, FieldPath, FieldValue,
     MAP_COLLECTION_THRESHOLD, MapKey, MerkleMap, NodeKind, PathStep, ProtoArc, ProtoNode, Scalar,
-    Sha256Alg, Subscript, TREE_DESC_VERSION, TREE_DESC_VERSION_V3, TreeDesc,
-    encode_node_block_with, provisional_chunk_config,
+    Sha256Alg, TREE_DESC_VERSION, TREE_DESC_VERSION_V3, TreeDesc, encode_node_block_with,
+    provisional_chunk_config,
 };
 
 fn map_path(field: u32, key: u64) -> FieldPath {
-    FieldPath::new(vec![PathStep {
-        field_number: field,
-        subscript: Some(Subscript::Key(MapKey::Uint(key))),
-    }])
+    FieldPath::new(vec![PathStep::key(field, MapKey::Uint(key))])
 }
 
 #[test]
@@ -658,10 +655,7 @@ fn lazy_merkle_map_zero_reads_on_from_cold_and_log_reads_on_key_hydrate() {
     );
     assert_eq!(hydrated.tree_hash(), root);
     let existing_val_path = FieldPath::new(vec![
-        PathStep {
-            field_number: 1,
-            subscript: Some(Subscript::Key(MapKey::Uint(existing_key))),
-        },
+        PathStep::key(1, MapKey::Uint(existing_key)),
         PathStep::field(1),
     ]);
     assert_eq!(

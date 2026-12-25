@@ -35,6 +35,7 @@ pub use compiled_schema::{
     CompiledSchemaRegistry, CompiledValueKind, from_wire_compiled, from_wire_compiled_observed,
     to_wire_compiled, to_wire_compiled_declared,
 };
+pub use descriptor_path::ByteRange;
 pub use lazy::LazyProtoArc;
 pub use mask::{
     ProjectedBundle, field_kinds, mask_from_named_paths, mask_from_proto, project_arc_for_paths,

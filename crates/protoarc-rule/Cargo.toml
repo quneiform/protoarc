@@ -10,9 +10,11 @@ description = "no_std structural tree-hash rules, proof/witness verification, an
 [features]
 default = ["alloc"]
 alloc = []
+serde = ["dep:serde"]
 sim-canaries = []
 
 [dependencies]
 blake3.workspace = true
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"], optional = true }
 sha2.workspace = true
 sha3.workspace = true

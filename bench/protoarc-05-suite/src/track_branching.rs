@@ -34,8 +34,7 @@ use protoarc::provider::{PublishedManifest, StorageProvider, SyncMode, WriteTran
 use protoarc::{
     CasArena, CasArenaConfig, DecodeOptions, FieldDiff, FieldEdit, FieldPath, FieldValue,
     MAP_COLLECTION_THRESHOLD, MapKey, MapScheme, MemProvider, MerkleMap, NodeRef, PathStep,
-    ProtoArc, ProtoNode, ReaderAsBlockStore, RedactionMode, Scalar, Sha256Alg, Subscript,
-    dehydrate_into_tx,
+    ProtoArc, ProtoNode, ReaderAsBlockStore, RedactionMode, Scalar, Sha256Alg, dehydrate_into_tx,
 };
 use rpds::HashTrieMapSync;
 use serde::Serialize;
@@ -43,7 +42,28 @@ use serde::Serialize;
 use crate::config::BranchingConfig;
 use crate::{live_heap_bytes, peak_heap_bytes, reset_peak_heap};
 
+#[derive(Clone, Debug, Serialize)]
+pub struct BranchingMtRow {
+    pub track: &'static str,
+    pub workload: &'static str,
+    pub representation: &'static str,
+    pub arc_isolation: &'static str,
+    pub threads: usize,
+    pub branches: usize,
+    pub wall_us_per_branch: f64,
+    pub live_kib_per_branch: f64,
+    pub peak_mib_delta: f64,
+    pub reclaim_us: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BranchingReport {
+    pub rows: Vec<BranchingRow>,
+    pub mt_rows: Vec<BranchingMtRow>,
+}
+
 const FLAT_CLONE_CAP: usize = 32;
+const MT_THREADS: [usize; 5] = [1, 2, 4, 8, 16];
 
 #[derive(Clone, Debug, Serialize)]
 pub struct BranchingRow {
@@ -157,21 +177,12 @@ pub(crate) fn build_radix_record_arc(
 }
 
 pub(crate) fn record_key_step(target: u64) -> PathStep {
-    PathStep {
-        field_number: 1,
-        subscript: Some(Subscript::Key(MapKey::Uint(target))),
-    }
+    PathStep::key(1, MapKey::Uint(target))
 }
 
 pub(crate) fn record_scalar_edit_diff(target: u64, new_balance: u64) -> FieldDiff {
     FieldDiff::new(vec![FieldEdit::set(
-        FieldPath::new(vec![
-            record_key_step(target),
-            PathStep {
-                field_number: 2,
-                subscript: None,
-            },
-        ]),
+        FieldPath::new(vec![record_key_step(target), PathStep::field(2)]),
         FieldValue::Scalar(Scalar::Uint64(new_balance)),
     )])
 }
@@ -195,23 +206,11 @@ fn record_edit_diff(
     apply_memo_edit(&mut m, mode, seed);
     FieldDiff::new(vec![
         FieldEdit::set(
-            FieldPath::new(vec![
-                key_step.clone(),
-                PathStep {
-                    field_number: 2,
-                    subscript: None,
-                },
-            ]),
+            FieldPath::new(vec![key_step.clone(), PathStep::field(2)]),
             FieldValue::Scalar(Scalar::Uint64(new_balance)),
         ),
         FieldEdit::set(
-            FieldPath::new(vec![
-                key_step,
-                PathStep {
-                    field_number: 3,
-                    subscript: None,
-                },
-            ]),
+            FieldPath::new(vec![key_step, PathStep::field(3)]),
             FieldValue::Bytes(Bytes::from(m)),
         ),
     ])
@@ -320,7 +319,7 @@ fn bench_flat_clone(
     BranchingRow {
         track: "branching",
         workload,
-        representation: "Flat Clone (Deep Copy)",
+        representation: "Flat Clone",
         branches: cfg.branches,
         sampled_branches: sampled,
         init_ms,
@@ -512,9 +511,9 @@ fn bench_protoarc_cow(
         track: "branching",
         workload,
         representation: if hashed {
-            "PA 0.5 Hashed COW"
+            "ProtoArc (Eager Hash)"
         } else {
-            "PA 0.5 COW (No Hash)"
+            "ProtoArc (Unhashed COW)"
         },
         branches,
         sampled_branches: branches,
@@ -591,13 +590,7 @@ fn bench_protoarc_cas_epoch(
         let store = ReaderAsBlockStore(&fork_handles[idx]);
         let cold = ProtoArc::from_cold_with(roots[idx], &store, &opts, RedactionMode::None)
             .expect("from_cold");
-        let path = FieldPath::new(vec![
-            record_key_step(target),
-            PathStep {
-                field_number: 2,
-                subscript: None,
-            },
-        ]);
+        let path = FieldPath::new(vec![record_key_step(target), PathStep::field(2)]);
         let hyd = cold.hydrate_path_with(&path, &store, &opts).unwrap();
         if let Some(FieldValue::Scalar(Scalar::Uint64(bal))) = hyd.get(&path).unwrap() {
             sum = sum.wrapping_add(*bal as usize);
@@ -613,13 +606,7 @@ fn bench_protoarc_cas_epoch(
     for i in 0..mixed_ops {
         let idx = (i * 31 + 7) % fork_handles.len();
         let target = ((i * 17 + 3) % base_records) as u64;
-        let path_bal = FieldPath::new(vec![
-            record_key_step(target),
-            PathStep {
-                field_number: 2,
-                subscript: None,
-            },
-        ]);
+        let path_bal = FieldPath::new(vec![record_key_step(target), PathStep::field(2)]);
         if i % 2 == 0 {
             let store = ReaderAsBlockStore(&fork_handles[idx]);
             let cold =
@@ -661,7 +648,7 @@ fn bench_protoarc_cas_epoch(
     BranchingRow {
         track: "branching",
         workload,
-        representation: "PA 0.5 CasArena+Epoch (Hashed)",
+        representation: "ProtoArc (CasArena+Epoch)",
         branches,
         sampled_branches: branches,
         init_ms,
@@ -674,9 +661,220 @@ fn bench_protoarc_cas_epoch(
     }
 }
 
-pub fn run(cfg: &BranchingConfig) -> Vec<BranchingRow> {
+fn run_mt_scoped<P, B, F>(
+    workload: &'static str,
+    representation: &'static str,
+    arc_isolation: &'static str,
+    threads: usize,
+    branches: usize,
+    build_parent: B,
+    run_branch: F,
+) -> BranchingMtRow
+where
+    P: Send + Sync,
+    B: Fn() -> P + Sync,
+    F: Fn(&P, u64) -> P + Sync,
+{
+    let independent = arc_isolation == "independent_parent";
+    let shared_parent = (!independent).then(&build_parent);
+    let per_thread = branches.div_ceil(threads);
+
+    let ready_bar = std::sync::Barrier::new(threads + 1);
+    let start_bar = std::sync::Barrier::new(threads + 1);
+    let end_bar = std::sync::Barrier::new(threads + 1);
+
+    let mut before_live = 0i64;
+    let mut wall_us = 0.0f64;
+
+    let results: Vec<(Vec<P>, Option<P>)> = std::thread::scope(|s| {
+        let shared_ref = &shared_parent;
+        let build_ref = &build_parent;
+        let run_ref = &run_branch;
+        let r_ref = &ready_bar;
+        let s_ref = &start_bar;
+        let e_ref = &end_bar;
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let start = tid * per_thread;
+            let end = (start + per_thread).min(branches);
+            handles.push(s.spawn(move || {
+                let local_parent = independent.then(build_ref);
+                let pref = local_parent
+                    .as_ref()
+                    .or(shared_ref.as_ref())
+                    .expect("parent exists");
+                let mut local = Vec::with_capacity(end.saturating_sub(start));
+                r_ref.wait();
+                s_ref.wait();
+                for b in start..end {
+                    local.push(run_ref(pref, b as u64));
+                }
+                e_ref.wait();
+                (local, local_parent)
+            }));
+        }
+        ready_bar.wait();
+        before_live = reset_peak_heap();
+        start_bar.wait();
+        let t0 = Instant::now();
+        end_bar.wait();
+        wall_us = t0.elapsed().as_secs_f64() * 1e6;
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let after_live = live_heap_bytes();
+    let peak_delta = (peak_heap_bytes() - before_live).max(0) as f64 / (1024.0 * 1024.0);
+    let live_kib_per_branch = (after_live - before_live).max(0) as f64 / (1024.0 * branches as f64);
+
+    let (forks, local_parents): (Vec<Vec<P>>, Vec<Option<P>>) = results.into_iter().unzip();
+    let t_drop = Instant::now();
+    drop(forks);
+    let reclaim_us = t_drop.elapsed().as_secs_f64() * 1e6;
+    drop(local_parents);
+    drop(shared_parent);
+
+    BranchingMtRow {
+        track: "branching_mt",
+        workload,
+        representation,
+        arc_isolation,
+        threads,
+        branches,
+        wall_us_per_branch: wall_us / branches as f64,
+        live_kib_per_branch,
+        peak_mib_delta: peak_delta,
+        reclaim_us,
+    }
+}
+
+fn run_multithread(cfg: &BranchingConfig) -> Vec<BranchingMtRow> {
+    let base_records = cfg.base_records;
+    let branches = cfg.branches;
+    let memo_bytes = cfg.memo_bytes;
+    let mut mt_rows = Vec::new();
+
     println!(
-        "--- Track 2: Speculative Branching Ladder (Matched {} branches, {} records × {:.1} KiB memo, Radix16V1 MerkleMap) ---",
+        "--- Track 2B: Multithread Branch Scaling (Exact Track 2A Setup: {} branches, {} records × {:.1} KiB memo) ---",
+        branches,
+        base_records,
+        memo_bytes as f64 / 1024.0
+    );
+
+    for (workload, mode) in [
+        ("nested-scalar-edit", MemoEditMode::ScalarOnly),
+        ("50.4KiB-partial-edit", MemoEditMode::Partial),
+    ] {
+        for &arc_isolation in &["shared_parent", "independent_parent"] {
+            for &threads in &MT_THREADS {
+                mt_rows.push(run_mt_scoped(
+                    workload,
+                    "Bare HAMT (rpds)",
+                    arc_isolation,
+                    threads,
+                    branches,
+                    || {
+                        let base_memo = vec![0x42u8; memo_bytes];
+                        let mut base = HashTrieMapSync::new_sync();
+                        for i in 0..base_records as u64 {
+                            base.insert_mut(i, make_opaque_record(i, 1000 + i, &base_memo));
+                        }
+                        base
+                    },
+                    |base, b| {
+                        let target = b % (base_records as u64);
+                        let updated = match mode {
+                            MemoEditMode::Partial | MemoEditMode::FullRandom => {
+                                let mut buf = vec![0x42u8; memo_bytes];
+                                apply_memo_edit(&mut buf, mode, b + 1);
+                                make_opaque_record(target, 2000 + b, &buf)
+                            }
+                            MemoEditMode::ScalarOnly => {
+                                let old = base.get(&target).unwrap();
+                                make_opaque_record(target, 2000 + b, &old[16..])
+                            }
+                        };
+                        let f = base.insert(target, updated);
+                        let rk = ((b * 13) + 7) % (base_records as u64);
+                        black_box(f.get(&rk));
+                        f
+                    },
+                ));
+
+                mt_rows.push(run_mt_scoped(
+                    workload,
+                    "ProtoArc (Unhashed COW)",
+                    arc_isolation,
+                    threads,
+                    branches,
+                    || build_radix_record_arc(base_records, memo_bytes, false),
+                    |base_arc, b| {
+                        let target = b % (base_records as u64);
+                        let diff = record_edit_diff(target, 2000 + b, memo_bytes, mode, b + 1);
+                        let f = base_arc.fork(&diff).unwrap();
+                        let rk = ((b * 13) + 7) % (base_records as u64);
+                        black_box(read_merkle_record(&f, rk));
+                        f
+                    },
+                ));
+
+                mt_rows.push(run_mt_scoped(
+                    workload,
+                    "ProtoArc (Eager Hash)",
+                    arc_isolation,
+                    threads,
+                    branches,
+                    || {
+                        let alg = Sha256Alg::default();
+                        let arc = build_radix_record_arc(base_records, memo_bytes, false);
+                        let _ = arc.root_hash(&alg).unwrap();
+                        arc
+                    },
+                    |base_arc, b| {
+                        let alg = Sha256Alg::default();
+                        let target = b % (base_records as u64);
+                        let diff = record_edit_diff(target, 2000 + b, memo_bytes, mode, b + 1);
+                        let f = base_arc.fork(&diff).unwrap();
+                        let root = f.root_hash(&alg).unwrap();
+                        black_box(root);
+                        f
+                    },
+                ));
+            }
+        }
+    }
+
+    println!(
+        "{:<21} {:<24} {:<19} {:>3} {:>10} {:>11} {:>9} {:>10}",
+        "Workload",
+        "Representation",
+        "ParentMode",
+        "T",
+        "Wall/br",
+        "Live/br",
+        "PeakΔMiB",
+        "Reclaim"
+    );
+    println!("{}", "-".repeat(116));
+    for r in &mt_rows {
+        println!(
+            "{:<21} {:<24} {:<19} {:>3} {:>8.2}µs {:>8.2}KiB {:>9.1} {:>8.1}µs",
+            r.workload,
+            r.representation,
+            r.arc_isolation,
+            r.threads,
+            r.wall_us_per_branch,
+            r.live_kib_per_branch,
+            r.peak_mib_delta,
+            r.reclaim_us
+        );
+    }
+    println!();
+    mt_rows
+}
+
+pub fn run(cfg: &BranchingConfig) -> BranchingReport {
+    println!(
+        "--- Track 2A: Speculative Branching Ladder (Matched {} branches, {} records × {:.1} KiB memo, Radix16V1 MerkleMap) ---",
         cfg.branches,
         cfg.base_records,
         cfg.memo_bytes as f64 / 1024.0
@@ -695,7 +893,7 @@ pub fn run(cfg: &BranchingConfig) -> Vec<BranchingRow> {
     }
 
     println!(
-        "{:<21} {:<31} {:>7} {:>8} {:>9} {:>11} {:>9} {:>9} {:>9} {:>10}",
+        "{:<21} {:<28} {:>7} {:>8} {:>9} {:>11} {:>9} {:>9} {:>9} {:>10}",
         "Workload",
         "Representation",
         "Sample",
@@ -707,10 +905,10 @@ pub fn run(cfg: &BranchingConfig) -> Vec<BranchingRow> {
         "Mix50/50",
         "Reclaim"
     );
-    println!("{}", "-".repeat(136));
+    println!("{}", "-".repeat(133));
     for r in &rows {
         println!(
-            "{:<21} {:<31} {:>7} {:>7.1}ms {:>7.1}µs {:>8.2}KiB {:>9.1} {:>7.0}ns {:>7.1}µs {:>8.1}µs",
+            "{:<21} {:<28} {:>7} {:>7.1}ms {:>7.1}µs {:>8.2}KiB {:>9.1} {:>7.0}ns {:>7.1}µs {:>8.1}µs",
             r.workload,
             r.representation,
             r.sampled_branches,
@@ -728,5 +926,7 @@ pub fn run(cfg: &BranchingConfig) -> Vec<BranchingRow> {
         cfg.branches.min(FLAT_CLONE_CAP),
         cfg.branches
     );
-    rows
+
+    let mt_rows = run_multithread(cfg);
+    BranchingReport { rows, mt_rows }
 }

@@ -3,7 +3,11 @@
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
-use crate::chunk::{ChunkTreeConfig, hash_collection_root_with};
+use crate::chunk::{
+    ChunkTreeConfig, TAG_BYTES_ROOT, TAG_STRING_ROOT, hash_chunk_leaf_generic,
+    hash_chunk_node_generic, hash_chunk_root_generic, hash_collection_root_with, hash_inline_leaf,
+    hash_map_radix16_root_with,
+};
 use crate::codec::{
     hash_list_chunk_generic, hash_list_node_generic, hash_list_root_generic, hash_node,
     ph_element_digest_generic, ph_map_digest_generic, ph_map_entry_digest_generic, validate_digest,
@@ -13,8 +17,8 @@ use crate::collection::{COLLECTION_ARITY, CollectionShape, LeafKind};
 use crate::error::RuleError;
 use crate::hasher::{Blake3Hasher, HasherSink, Keccak256Hasher, RuleHasher, Sha256Hasher};
 use crate::types::{
-    AlgorithmId, FieldKindTag, FieldPath, MapKey, NodeKind, PathStep, RedactionMode, Scalar,
-    Subscript, TreeHash, UnknownField,
+    AlgorithmId, ByteRange, FieldKindTag, FieldPath, MapKey, NodeKind, PathStep, RedactionMode,
+    Scalar, Subscript, TreeHash, UnknownField,
 };
 use crate::view::{
     FieldVisitor, MapEntryVisitor, MapView, NodeView, RepeatedView, UnknownVisitor, ValueVisitor,
@@ -32,6 +36,7 @@ const TAG_MAP_KEY: &[u8] = b"protoarc:v3:mapkey";
 /// sibling's plaintext. Digests are unsalted.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ProofValue<D = TreeHash> {
     Scalar(Scalar),
     BytesInline(Vec<u8>),
@@ -72,6 +77,7 @@ impl<D> ProofValue<D> {
 /// The sibling digests of one node level on the path from a list collection leaf to its
 /// inner root: the digests before and after the path's own position in its group of four.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CollectionLevel<D = TreeHash> {
     pub left: Vec<D>,
     pub right: Vec<D>,
@@ -95,6 +101,7 @@ impl<D> CollectionLevel<D> {
 /// hold the other elements of the element's chunk. `levels` holds one entry per node level,
 /// leaves first, so a proof carries at most `3 × height` sibling digests.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CollectionPath<D = TreeHash> {
     pub kind: LeafKind,
     pub len: usize,
@@ -110,9 +117,20 @@ impl<D> CollectionPath<D> {
     }
 }
 
+/// Inclusion path for a single key inside a promoted `PARC3` v2 `MapScheme::Radix16V1`
+/// map field (`FieldKindTag::MapCollection`).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct KeyedMapPath<D = TreeHash> {
+    pub len: usize,
+    pub sibling_entries: BTreeMap<MapKey, ProofValue<D>>,
+    pub steps: Vec<KeyedMapStep<D>>,
+}
+
 /// Sibling elements within a `Repeated` or `Map` field at a single proof step.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CollectionSiblings<D = TreeHash> {
     None,
     Repeated {
@@ -134,10 +152,91 @@ pub enum CollectionSiblings<D = TreeHash> {
         before: Vec<D>,
         after: Vec<D>,
     },
+    /// An entry of a promoted `PARC3` v2 `MapScheme::Radix16V1` map collection
+    /// (`FieldKindTag::MapCollection`), verified with SHA-256 routing and the enclosing
+    /// commitment hasher.
+    MapCollection(KeyedMapPath<D>),
+}
+
+/// Sibling digests at one level of a `bytes` / `string` chunk-tree byte-range proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChunkLevelSiblings<D = TreeHash> {
+    pub left: Vec<D>,
+    pub right: Vec<D>,
+}
+
+/// Self-contained Merkle proof for a contiguous [`ByteRange`] inside a committed `bytes`
+/// or `string` value (either inline when `<= inline_bytes_threshold`, or chunk-tree backed).
+///
+/// For chunk-tree values, `opened` records the exact chunk-aligned byte interval `[c0, c1)`
+/// covered by `chunks` (honestly reporting any sub-chunk prefix/suffix revealed alongside
+/// `requested`), and `levels` carries only the `left`/`right` sibling digests needed to
+/// recompute the chunk-tree root without disclosing untouched chunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ByteRangeProof<D = TreeHash> {
+    pub is_string: bool,
+    pub total_len: u64,
+    pub requested: ByteRange,
+    pub opened: ByteRange,
+    pub inline: bool,
+    pub chunks: Vec<Vec<u8>>,
+    pub levels: Vec<ChunkLevelSiblings<D>>,
+}
+
+impl<D> ByteRangeProof<D> {
+    /// Extract the exact bytes corresponding to `self.requested` (resolved against
+    /// `self.total_len`) from the opened chunks.
+    pub fn extract_bytes(&self) -> Result<Vec<u8>, RuleError> {
+        let total =
+            usize::try_from(self.total_len).map_err(|_| RuleError::InvalidCollectionShape)?;
+        let req = self.requested.resolve(total);
+        if req.is_empty() {
+            return Ok(Vec::new());
+        }
+        let open_start =
+            usize::try_from(self.opened.start).map_err(|_| RuleError::InvalidCollectionShape)?;
+        let open_end = self
+            .opened
+            .end
+            .and_then(|e| usize::try_from(e).ok())
+            .ok_or(RuleError::InvalidCollectionShape)?;
+        if req.start < open_start || req.end > open_end {
+            return Err(RuleError::InvalidCollectionShape);
+        }
+        let mut out = Vec::with_capacity(req.end - req.start);
+        let mut cursor = open_start;
+        for chunk in &self.chunks {
+            let chunk_end = cursor
+                .checked_add(chunk.len())
+                .ok_or(RuleError::InvalidCollectionShape)?;
+            let lo = req.start.max(cursor);
+            let hi = req.end.min(chunk_end);
+            if lo < hi {
+                out.extend_from_slice(&chunk[(lo - cursor)..(hi - cursor)]);
+            }
+            cursor = chunk_end;
+        }
+        if cursor != open_end || out.len() != req.end - req.start {
+            return Err(RuleError::InvalidCollectionShape);
+        }
+        Ok(out)
+    }
+}
+
+/// Composed inclusion proof from a top-level `ProtoArc` root (across messages, lists, and
+/// `Radix16V1` maps) down to a specific [`ByteRange`] inside a `bytes` or `string` value.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FieldByteRangeProof<D = TreeHash> {
+    pub field_proof: FieldProof<D>,
+    pub range_proof: ByteRangeProof<D>,
 }
 
 /// One level of a Merkle field-inclusion proof, corresponding to one node along `FieldPath`.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProofStep<D = TreeHash> {
     pub kind: NodeKind,
     pub step: PathStep,
@@ -148,6 +247,7 @@ pub struct ProofStep<D = TreeHash> {
 
 /// Self-contained Merkle inclusion proof for a single field value at `path`.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FieldProof<D = TreeHash> {
     pub path: FieldPath,
     pub value: ProofValue<D>,
@@ -156,6 +256,7 @@ pub struct FieldProof<D = TreeHash> {
 
 /// Self-contained Merkle inclusion proof for a field inside a `MerkleCollection`.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CollectionProof<D = TreeHash> {
     pub len: usize,
     pub root_hash: D,
@@ -165,6 +266,7 @@ pub struct CollectionProof<D = TreeHash> {
 /// Absence proof for a key in a protobuf `map<K, V>` field inside a message.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MapFieldAbsenceProof<D = TreeHash> {
     /// The map field itself is absent from its parent message.
     FieldAbsent {
@@ -182,10 +284,18 @@ pub enum MapFieldAbsenceProof<D = TreeHash> {
         entries: BTreeMap<MapKey, ProofValue<D>>,
         steps: Vec<ProofStep<D>>,
     },
+    /// The map field is present as a promoted `PARC3` v2 `Radix16V1` `MapCollection`, and
+    /// `proof` proves `target_key`'s absence inside its radix trie.
+    MapCollectionAbsent {
+        path_to_map: FieldPath,
+        proof: KeyedMapAbsenceProof<D>,
+        steps: Vec<ProofStep<D>>,
+    },
 }
 
 /// Provisional step inside a keyed Merkle map proof (layout unsettled per `#3`).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KeyedMapStep<D = TreeHash> {
     pub nibble: u8,
     pub sibling_slots: BTreeMap<u32, ProofValue<D>>,
@@ -193,6 +303,7 @@ pub struct KeyedMapStep<D = TreeHash> {
 
 /// Provisional inclusion proof for a key in an encapsulated `MerkleMap` (layout unsettled per `#3`).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KeyedMapInclusionProof<D = TreeHash> {
     pub key: MapKey,
     pub value: ProofValue<D>,
@@ -205,6 +316,7 @@ pub struct KeyedMapInclusionProof<D = TreeHash> {
 /// Provisional absence proof for a key in an encapsulated `MerkleMap` (layout unsettled per `#3`).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum KeyedMapAbsenceProof<D = TreeHash> {
     Empty,
     EmptySlot {
@@ -225,6 +337,7 @@ pub enum KeyedMapAbsenceProof<D = TreeHash> {
 /// Single-path edit operation inside an [`UpdateWitness`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum WitnessOp<D = TreeHash> {
     /// Set a field, map entry, or repeated element; `old` is `Some` if previously present or `None` if absent.
     Set {
@@ -239,6 +352,7 @@ pub enum WitnessOp<D = TreeHash> {
 
 /// Single-path update witness (wire layout unsettled per `#3`).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UpdateWitness<D = TreeHash> {
     pub path: FieldPath,
     pub op: WitnessOp<D>,
@@ -248,6 +362,7 @@ pub struct UpdateWitness<D = TreeHash> {
 /// Element-level edit inside a batched [`WitnessFieldEdit::Repeated`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum WitnessElementEdit<D = TreeHash> {
     Replace {
         index: usize,
@@ -271,6 +386,7 @@ pub enum WitnessElementEdit<D = TreeHash> {
 /// Map-entry-level edit inside a batched [`WitnessFieldEdit::Map`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum WitnessMapEdit<D = TreeHash> {
     Insert {
         new: ProofValue<D>,
@@ -288,6 +404,7 @@ pub enum WitnessMapEdit<D = TreeHash> {
 /// Field-level edit inside a batched [`WitnessNode`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum WitnessFieldEdit<D = TreeHash> {
     Leaf {
         old: Option<ProofValue<D>>,
@@ -307,6 +424,7 @@ pub enum WitnessFieldEdit<D = TreeHash> {
 
 /// Batched sparse update witness node (wire layout unsettled per `#3`).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WitnessNode<D = TreeHash> {
     pub kind: NodeKind,
     pub untouched_fields: BTreeMap<u32, ProofValue<D>>,
@@ -318,6 +436,7 @@ pub struct WitnessNode<D = TreeHash> {
 /// leaves its parent internal bucket with `sibling_slots.len() == 1` (layout unsettled per `#3`).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum KeyedMapSiblingProof<D = TreeHash> {
     /// Sole sibling is a single-entry `Leaf` bucket, which must collapse upward.
     SingleLeaf(BTreeMap<MapKey, ProofValue<D>>),
@@ -331,6 +450,7 @@ pub enum KeyedMapSiblingProof<D = TreeHash> {
 
 /// Provisional single-key update witness for `MerkleMap` (layout unsettled per `#3`).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KeyedMapUpdateWitness<D = TreeHash> {
     pub key: MapKey,
     pub old_value: Option<ProofValue<D>>,
@@ -720,6 +840,37 @@ where
                 };
                 stub
             }
+            (Some(Subscript::Key(k)), CollectionSiblings::MapCollection(km_path)) => {
+                if km_path.len == 0 || km_path.sibling_entries.contains_key(k) {
+                    return false;
+                }
+                let rk = keyed_map_radix_sha256(k);
+                if !validate_km_steps(&rk, &km_path.steps) {
+                    return false;
+                }
+                let mut entries = km_path.sibling_entries.clone();
+                entries.insert(k.clone(), current);
+                if !has_uniform_map_keys(&entries) {
+                    return false;
+                }
+                let mut leaf_fields = BTreeMap::new();
+                leaf_fields.insert(1u32, ProofValue::Map(entries));
+                let Ok(leaf_hash) = hash_proof_node::<H>(NodeKind::Bucket, &leaf_fields, &[], cfg)
+                else {
+                    return false;
+                };
+                let Some(inner_root) = walk_km_steps_up::<H>(leaf_hash, &km_path.steps, cfg) else {
+                    return false;
+                };
+                let Ok(digest) = hash_map_radix16_root_with::<H>(km_path.len, Some(inner_root))
+                else {
+                    return false;
+                };
+                ProofValue::MapCollection {
+                    len: km_path.len,
+                    digest,
+                }
+            }
             _ => return false,
         };
 
@@ -794,14 +945,14 @@ where
 // ── Map Field Absence Proof Verifier ───────────────────────────────────────
 
 /// Verify absence of a key in a protobuf `map<K, V>` field inside a message.
+/// The root's algorithm picks the hasher (SHA-256, BLAKE3, or Keccak-256).
 pub fn verify_map_field_absence(
     root: TreeHash,
     proof: &MapFieldAbsenceProof<TreeHash>,
     cfg: &ChunkTreeConfig,
 ) -> bool {
-    let Ok(root_bytes) = sha256_bytes(root) else {
-        return false;
-    };
+    let alg = root.algorithm_id();
+    let conv_val = |v: &ProofValue<TreeHash>| try_convert_proof_value_for(v, alg);
     let converted = match proof {
         MapFieldAbsenceProof::FieldAbsent {
             parent_path,
@@ -812,14 +963,14 @@ pub fn verify_map_field_absence(
         } => {
             let Ok(sibs) = sibling_fields
                 .iter()
-                .map(|(k, v)| Ok((*k, try_convert_proof_value(v)?)))
+                .map(|(k, v)| Ok((*k, conv_val(v)?)))
                 .collect::<Result<BTreeMap<_, _>, RuleError>>()
             else {
                 return false;
             };
             let Ok(steps) = parent_steps
                 .iter()
-                .map(try_convert_proof_step)
+                .map(|s| try_convert_proof_step_for(s, alg))
                 .collect::<Result<Vec<_>, _>>()
             else {
                 return false;
@@ -840,14 +991,14 @@ pub fn verify_map_field_absence(
         } => {
             let Ok(ents) = entries
                 .iter()
-                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                .map(|(k, v)| Ok((k.clone(), conv_val(v)?)))
                 .collect::<Result<BTreeMap<_, _>, RuleError>>()
             else {
                 return false;
             };
             let Ok(steps) = steps
                 .iter()
-                .map(try_convert_proof_step)
+                .map(|s| try_convert_proof_step_for(s, alg))
                 .collect::<Result<Vec<_>, _>>()
             else {
                 return false;
@@ -859,8 +1010,38 @@ pub fn verify_map_field_absence(
                 steps,
             }
         }
+        MapFieldAbsenceProof::MapCollectionAbsent {
+            path_to_map,
+            proof,
+            steps,
+        } => {
+            let Ok(km_proof) = try_convert_km_absence_for(proof, alg) else {
+                return false;
+            };
+            let Ok(steps) = steps
+                .iter()
+                .map(|s| try_convert_proof_step_for(s, alg))
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return false;
+            };
+            MapFieldAbsenceProof::MapCollectionAbsent {
+                path_to_map: path_to_map.clone(),
+                proof: km_proof,
+                steps,
+            }
+        }
     };
-    verify_map_field_absence_with::<Sha256Hasher>(root_bytes, &converted, cfg)
+    let root_bytes = *root.as_bytes();
+    if alg == AlgorithmId::SHA256 {
+        verify_map_field_absence_with::<Sha256Hasher>(root_bytes, &converted, cfg)
+    } else if alg == AlgorithmId::BLAKE3 {
+        verify_map_field_absence_with::<Blake3Hasher>(root_bytes, &converted, cfg)
+    } else if alg == AlgorithmId::KECCAK256 {
+        verify_map_field_absence_with::<Keccak256Hasher>(root_bytes, &converted, cfg)
+    } else {
+        false
+    }
 }
 
 /// Verify absence of a key in a protobuf `map<K, V>` field under any [`RuleHasher`].
@@ -926,6 +1107,292 @@ where
             };
             verify_proof_with::<H>(root, &fp, cfg, RedactionMode::None)
         }
+        MapFieldAbsenceProof::MapCollectionAbsent {
+            path_to_map,
+            proof,
+            steps,
+        } => {
+            if let Some(last) = path_to_map.steps().last()
+                && last.subscript.is_some()
+            {
+                return false;
+            }
+            let (len, inner) = match proof {
+                KeyedMapAbsenceProof::Empty => (0usize, None),
+                KeyedMapAbsenceProof::EmptySlot {
+                    len, inner_root, ..
+                }
+                | KeyedMapAbsenceProof::LeafMismatch {
+                    len, inner_root, ..
+                } => (*len, Some(*inner_root)),
+            };
+            let Ok(map_root) = hash_map_radix16_root_with::<H>(len, inner) else {
+                return false;
+            };
+            if !verify_radix16_v1_absence_with::<H>(map_root, proof, cfg) {
+                return false;
+            }
+            let fp = FieldProof {
+                path: path_to_map.clone(),
+                value: ProofValue::MapCollection {
+                    len,
+                    digest: map_root,
+                },
+                steps: steps.clone(),
+            };
+            verify_proof_with::<H>(root, &fp, cfg, RedactionMode::None)
+        }
+    }
+}
+
+// ── Byte-Range Inclusion Proof Verifiers ───────────────────────────────────
+
+/// Verify a standalone [`ByteRangeProof`] against the committed value digest (`protoarc:v3:bytes`
+/// or `protoarc:v3:string`). The digest's algorithm selects SHA-256, BLAKE3, or Keccak-256.
+pub fn verify_byte_range_proof(
+    value_digest: TreeHash,
+    proof: &ByteRangeProof<TreeHash>,
+    cfg: &ChunkTreeConfig,
+) -> bool {
+    let alg = value_digest.algorithm_id();
+    let Ok(converted) = try_convert_byte_range_proof_for(proof, alg) else {
+        return false;
+    };
+    let digest_bytes = *value_digest.as_bytes();
+    if alg == AlgorithmId::SHA256 {
+        verify_byte_range_proof_with::<Sha256Hasher>(digest_bytes, &converted, cfg)
+    } else if alg == AlgorithmId::BLAKE3 {
+        verify_byte_range_proof_with::<Blake3Hasher>(digest_bytes, &converted, cfg)
+    } else if alg == AlgorithmId::KECCAK256 {
+        verify_byte_range_proof_with::<Keccak256Hasher>(digest_bytes, &converted, cfg)
+    } else {
+        false
+    }
+}
+
+/// Verify a standalone [`ByteRangeProof`] under commitment hasher `H`.
+pub fn verify_byte_range_proof_with<H: RuleHasher>(
+    value_digest: H::Digest,
+    proof: &ByteRangeProof<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> bool
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if cfg.validate().is_err() {
+        return false;
+    }
+    let Ok(total_usize) = usize::try_from(proof.total_len) else {
+        return false;
+    };
+
+    if proof.inline {
+        if total_usize > cfg.inline_bytes_threshold
+            || !proof.levels.is_empty()
+            || proof.chunks.len() != 1
+            || proof.chunks[0].len() != total_usize
+            || proof.opened != ByteRange::bounded(0, proof.total_len)
+        {
+            return false;
+        }
+        if proof.is_string && core::str::from_utf8(&proof.chunks[0]).is_err() {
+            return false;
+        }
+        let tag = if proof.is_string {
+            TAG_STRING_ROOT
+        } else {
+            TAG_BYTES_ROOT
+        };
+        return hash_inline_leaf::<H>(tag, &proof.chunks[0]) == value_digest;
+    }
+
+    let chunk_size = cfg.chunk_size as u64;
+    let arity = cfg.arity as u64;
+    let num_leaves = if proof.total_len == 0 {
+        1u64
+    } else {
+        proof.total_len.div_ceil(chunk_size)
+    };
+    let req = proof.requested.resolve(total_usize);
+    let (first_chunk, last_chunk_excl) = if req.is_empty() {
+        let idx = ((req.start as u64) / chunk_size).min(num_leaves - 1);
+        (idx, idx + 1)
+    } else {
+        let first = (req.start as u64) / chunk_size;
+        let last_excl = (req.end as u64).div_ceil(chunk_size);
+        (first, last_excl)
+    };
+    if last_chunk_excl > num_leaves || first_chunk >= last_chunk_excl {
+        return false;
+    }
+    let expected_opened = ByteRange::bounded(
+        first_chunk * chunk_size,
+        (last_chunk_excl * chunk_size).min(proof.total_len),
+    );
+    if proof.opened != expected_opened {
+        return false;
+    }
+    let expected_chunk_count = (last_chunk_excl - first_chunk) as usize;
+    if proof.chunks.len() != expected_chunk_count {
+        return false;
+    }
+
+    let mut cur_window = Vec::with_capacity(expected_chunk_count);
+    for (i, chunk) in proof.chunks.iter().enumerate() {
+        let c_idx = first_chunk + i as u64;
+        let c_start = c_idx * chunk_size;
+        let c_end = (c_start + chunk_size).min(proof.total_len);
+        let expected_len = (c_end - c_start) as usize;
+        if chunk.len() != expected_len {
+            return false;
+        }
+        cur_window.push(hash_chunk_leaf_generic::<H>(proof.is_string, chunk));
+    }
+
+    let mut level_count = num_leaves;
+    let mut win_start = first_chunk;
+    let mut win_end = last_chunk_excl;
+    let mut level_iter = proof.levels.iter();
+
+    while level_count > 1 {
+        let Some(sibs) = level_iter.next() else {
+            return false;
+        };
+        let group_start = (win_start / arity) * arity;
+        let group_end = (((win_end - 1) / arity) * arity + arity).min(level_count);
+        let expected_left = (win_start - group_start) as usize;
+        let expected_right = (group_end - win_end) as usize;
+        if sibs.left.len() != expected_left || sibs.right.len() != expected_right {
+            return false;
+        }
+        for d in sibs.left.iter().chain(sibs.right.iter()) {
+            if validate_digest(*d, H::ALGORITHM_ID).is_err() {
+                return false;
+            }
+        }
+        let mut combined =
+            Vec::with_capacity(sibs.left.len() + cur_window.len() + sibs.right.len());
+        combined.extend_from_slice(&sibs.left);
+        combined.extend_from_slice(&cur_window);
+        combined.extend_from_slice(&sibs.right);
+
+        let mut next_window = Vec::with_capacity(combined.len().div_ceil(cfg.arity));
+        for group in combined.chunks(cfg.arity) {
+            next_window.push(hash_chunk_node_generic::<H>(proof.is_string, group));
+        }
+        cur_window = next_window;
+        win_start = group_start / arity;
+        win_end = (group_end - 1) / arity + 1;
+        level_count = level_count.div_ceil(arity);
+    }
+
+    if level_iter.next().is_some() || cur_window.len() != 1 {
+        return false;
+    }
+    hash_chunk_root_generic::<H>(proof.is_string, total_usize, cur_window[0]) == value_digest
+}
+
+/// Verify a composed [`FieldByteRangeProof`] against a top-level `ProtoArc` root hash
+/// (SHA-256, BLAKE3, or Keccak-256).
+pub fn verify_field_byte_range_proof(
+    root: TreeHash,
+    proof: &FieldByteRangeProof<TreeHash>,
+    cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
+) -> bool {
+    let alg = root.algorithm_id();
+    let (Ok(value), Ok(steps), Ok(range_proof)) = (
+        try_convert_proof_value_for(&proof.field_proof.value, alg),
+        proof
+            .field_proof
+            .steps
+            .iter()
+            .map(|s| try_convert_proof_step_for(s, alg))
+            .collect::<Result<Vec<_>, _>>(),
+        try_convert_byte_range_proof_for(&proof.range_proof, alg),
+    ) else {
+        return false;
+    };
+    let converted = FieldByteRangeProof {
+        field_proof: FieldProof {
+            path: proof.field_proof.path.clone(),
+            value,
+            steps,
+        },
+        range_proof,
+    };
+    let root_bytes = *root.as_bytes();
+    if alg == AlgorithmId::SHA256 {
+        verify_field_byte_range_proof_with::<Sha256Hasher>(root_bytes, &converted, cfg, mode)
+    } else if alg == AlgorithmId::BLAKE3 {
+        verify_field_byte_range_proof_with::<Blake3Hasher>(root_bytes, &converted, cfg, mode)
+    } else if alg == AlgorithmId::KECCAK256 {
+        verify_field_byte_range_proof_with::<Keccak256Hasher>(root_bytes, &converted, cfg, mode)
+    } else {
+        false
+    }
+}
+
+/// Verify a composed [`FieldByteRangeProof`] against a top-level `ProtoArc` root under `H`.
+pub fn verify_field_byte_range_proof_with<H: RuleHasher>(
+    root: H::Digest,
+    proof: &FieldByteRangeProof<H::Digest>,
+    cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
+) -> bool
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if proof.field_proof.path.has_byte_range() {
+        return false;
+    }
+    if !verify_proof_with::<H>(root, &proof.field_proof, cfg, mode) {
+        return false;
+    }
+    match &proof.field_proof.value {
+        ProofValue::BytesInline(b) => {
+            if b.len() > cfg.inline_bytes_threshold {
+                return false;
+            }
+            proof.range_proof.inline
+                && !proof.range_proof.is_string
+                && proof.range_proof.total_len == b.len() as u64
+                && proof.range_proof.levels.is_empty()
+                && proof.range_proof.opened == ByteRange::bounded(0, b.len() as u64)
+                && proof.range_proof.chunks.len() == 1
+                && proof.range_proof.chunks[0] == *b
+        }
+        ProofValue::StringInline(s) => {
+            if s.len() > cfg.inline_bytes_threshold {
+                return false;
+            }
+            proof.range_proof.inline
+                && proof.range_proof.is_string
+                && proof.range_proof.total_len == s.len() as u64
+                && proof.range_proof.levels.is_empty()
+                && proof.range_proof.opened == ByteRange::bounded(0, s.len() as u64)
+                && proof.range_proof.chunks.len() == 1
+                && proof.range_proof.chunks[0] == s.as_bytes()
+        }
+        ProofValue::Stub {
+            kind: FieldKindTag::BytesTree,
+            digest,
+        } => {
+            !proof.range_proof.inline
+                && !proof.range_proof.is_string
+                && proof.range_proof.total_len > cfg.inline_bytes_threshold as u64
+                && verify_byte_range_proof_with::<H>(*digest, &proof.range_proof, cfg)
+        }
+        ProofValue::Stub {
+            kind: FieldKindTag::StringTree,
+            digest,
+        } => {
+            !proof.range_proof.inline
+                && proof.range_proof.is_string
+                && proof.range_proof.total_len > cfg.inline_bytes_threshold as u64
+                && verify_byte_range_proof_with::<H>(*digest, &proof.range_proof, cfg)
+        }
+        _ => false,
     }
 }
 
@@ -2142,19 +2609,107 @@ fn try_convert_proof_step_for(
                         .collect::<Result<Vec<_>, RuleError>>()?,
                 })
             }
+            CollectionSiblings::MapCollection(km_path) => {
+                CollectionSiblings::MapCollection(KeyedMapPath {
+                    len: km_path.len,
+                    sibling_entries: km_path
+                        .sibling_entries
+                        .iter()
+                        .map(|(k, v)| Ok((k.clone(), conv(v)?)))
+                        .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+                    steps: km_path
+                        .steps
+                        .iter()
+                        .map(|st| try_convert_km_step_for(st, alg))
+                        .collect::<Result<Vec<_>, RuleError>>()?,
+                })
+            }
         },
         unknown: s.unknown.clone(),
     })
 }
 
 fn try_convert_km_step(s: &KeyedMapStep<TreeHash>) -> Result<KeyedMapStep<[u8; 32]>, RuleError> {
+    try_convert_km_step_for(s, AlgorithmId::SHA256)
+}
+
+fn try_convert_km_step_for(
+    s: &KeyedMapStep<TreeHash>,
+    alg: AlgorithmId,
+) -> Result<KeyedMapStep<[u8; 32]>, RuleError> {
     Ok(KeyedMapStep {
         nibble: s.nibble,
         sibling_slots: s
             .sibling_slots
             .iter()
-            .map(|(k, v)| Ok((*k, try_convert_proof_value(v)?)))
+            .map(|(k, v)| Ok((*k, try_convert_proof_value_for(v, alg)?)))
             .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+    })
+}
+
+fn try_convert_km_absence_for(
+    proof: &KeyedMapAbsenceProof<TreeHash>,
+    alg: AlgorithmId,
+) -> Result<KeyedMapAbsenceProof<[u8; 32]>, RuleError> {
+    match proof {
+        KeyedMapAbsenceProof::Empty => Ok(KeyedMapAbsenceProof::Empty),
+        KeyedMapAbsenceProof::EmptySlot {
+            key,
+            steps,
+            len,
+            inner_root,
+        } => Ok(KeyedMapAbsenceProof::EmptySlot {
+            key: key.clone(),
+            steps: steps
+                .iter()
+                .map(|s| try_convert_km_step_for(s, alg))
+                .collect::<Result<Vec<_>, _>>()?,
+            len: *len,
+            inner_root: tree_bytes(*inner_root, alg)?,
+        }),
+        KeyedMapAbsenceProof::LeafMismatch {
+            key,
+            leaf_entries,
+            steps,
+            len,
+            inner_root,
+        } => Ok(KeyedMapAbsenceProof::LeafMismatch {
+            key: key.clone(),
+            leaf_entries: leaf_entries
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value_for(v, alg)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+            steps: steps
+                .iter()
+                .map(|s| try_convert_km_step_for(s, alg))
+                .collect::<Result<Vec<_>, _>>()?,
+            len: *len,
+            inner_root: tree_bytes(*inner_root, alg)?,
+        }),
+    }
+}
+
+fn try_convert_byte_range_proof_for(
+    proof: &ByteRangeProof<TreeHash>,
+    alg: AlgorithmId,
+) -> Result<ByteRangeProof<[u8; 32]>, RuleError> {
+    Ok(ByteRangeProof {
+        is_string: proof.is_string,
+        total_len: proof.total_len,
+        requested: proof.requested,
+        opened: proof.opened,
+        inline: proof.inline,
+        chunks: proof.chunks.clone(),
+        levels: proof
+            .levels
+            .iter()
+            .map(|l| {
+                Ok(ChunkLevelSiblings {
+                    left: try_convert_digests_for(&l.left, alg)?,
+                    right: try_convert_digests_for(&l.right, alg)?,
+                })
+            })
+            .collect::<Result<Vec<_>, RuleError>>()?,
     })
 }
 

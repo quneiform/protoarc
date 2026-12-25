@@ -41,7 +41,8 @@ pub use codec::{
 pub use codec::{
     DecodedNode, DecodedValue, EntryDigests, MapEntryDigests, collection_levels_dyn,
     decode_hidden_chunk_body, decode_list_chunk_body, decode_list_node_body, decode_list_root_body,
-    decode_map_root_body, decode_node_block, decode_node_block_for_profile, decode_node_body,
+    decode_map_root_body, decode_node_block, decode_node_block_any_map_scheme,
+    decode_node_block_for_profile, decode_node_body, decode_node_body_any_map_scheme,
     decode_node_body_for_profile, decode_node_body_lists_unbounded, encode_hidden_chunk_block,
     encode_list_chunk_dyn, encode_list_node_block, encode_list_root_block, encode_map_root_block,
     encode_node_block, encode_node_block_with, hash_list_chunk_body, hash_node_block_body,
@@ -68,21 +69,23 @@ pub use profile::{
 };
 #[cfg(feature = "alloc")]
 pub use proof::{
-    CollectionLevel, CollectionPath, CollectionProof, CollectionSiblings, FieldProof,
-    KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
+    ByteRangeProof, ChunkLevelSiblings, CollectionLevel, CollectionPath, CollectionProof,
+    CollectionSiblings, FieldByteRangeProof, FieldProof, KeyedMapAbsenceProof,
+    KeyedMapInclusionProof, KeyedMapPath, KeyedMapSiblingProof, KeyedMapStep,
     KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue, UpdateWitness,
     WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp, keyed_map_radix,
     keyed_map_radix_sha256, verify_and_update_batch, verify_and_update_batch_sha256,
     verify_and_update_keyed_map, verify_and_update_keyed_map_sha256, verify_and_update_root,
-    verify_and_update_root_sha256, verify_collection_proof, verify_collection_proof_with,
-    verify_keyed_map_absence, verify_keyed_map_absence_with, verify_keyed_map_inclusion,
-    verify_keyed_map_inclusion_with, verify_map_field_absence, verify_map_field_absence_with,
-    verify_proof, verify_proof_with, verify_radix16_v1_absence_with,
+    verify_and_update_root_sha256, verify_byte_range_proof, verify_byte_range_proof_with,
+    verify_collection_proof, verify_collection_proof_with, verify_field_byte_range_proof,
+    verify_field_byte_range_proof_with, verify_keyed_map_absence, verify_keyed_map_absence_with,
+    verify_keyed_map_inclusion, verify_keyed_map_inclusion_with, verify_map_field_absence,
+    verify_map_field_absence_with, verify_proof, verify_proof_with, verify_radix16_v1_absence_with,
     verify_radix16_v1_inclusion_with,
 };
 pub use types::{
-    AlgorithmId, BlockKind, FieldKindTag, HashAlgorithm, IndexRange, MapKeyRef, MapKeyTag,
-    NodeKind, RedactionMode, Scalar, SubscriptKind, TreeHash, WireType,
+    AlgorithmId, BlockKind, ByteRange, FieldKindTag, HashAlgorithm, IndexRange, MapKeyRef,
+    MapKeyTag, NodeKind, RedactionMode, Scalar, SubscriptKind, TreeHash, WireType,
 };
 #[cfg(feature = "alloc")]
 pub use types::{FieldPath, MapKey, PathStep, Subscript, UnknownField};

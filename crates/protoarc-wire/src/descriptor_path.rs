@@ -41,9 +41,9 @@ use thiserror::Error;
 
 use crate::proto;
 
-/// The in-memory subscript type and its range, re-exported so callers of [`PathElement`]
+/// The in-memory subscript type and its ranges, re-exported so callers of [`PathElement`]
 /// need not depend on `protoarc-rule` directly.
-pub use protoarc_rule::{IndexRange, Subscript, SubscriptKind};
+pub use protoarc_rule::{ByteRange, IndexRange, Subscript, SubscriptKind};
 
 /// Errors from resolving, reading, writing and projecting descriptor-guided paths.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -237,6 +237,7 @@ impl CanonicalMapKey {
 pub struct CanonicalStep {
     pub field_number: u32,
     pub subscript: Option<CanonicalSubscript>,
+    pub byte_range: Option<ByteRange>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -291,6 +292,9 @@ impl fmt::Display for CanonicalFieldPath {
             write!(f, "#{}", s.field_number)?;
             if let Some(sub) = &s.subscript {
                 fmt_canonical_subscript(sub, f)?;
+            }
+            if let Some(br) = s.byte_range {
+                write!(f, "[bytes {br}]")?;
             }
         }
         Ok(())
@@ -354,6 +358,7 @@ pub struct PathElement {
     pub key_type: Option<ProtoFieldType>,
     pub value_type: Option<ProtoFieldType>,
     pub subscript: Option<StructuralSubscript>,
+    pub byte_range: Option<ByteRange>,
 }
 
 impl PathElement {
@@ -390,6 +395,7 @@ impl PathElement {
                 Ok(Self {
                     field_number: Some(fnum),
                     subscript: step.subscript.clone(),
+                    byte_range: step.byte_range,
                     ..Default::default()
                 })
             })
@@ -411,6 +417,7 @@ impl PathElement {
                 Ok(StructuralPathStep {
                     field_number,
                     subscript: e.subscript.clone(),
+                    byte_range: e.byte_range,
                 })
             })
             .collect::<Result<Vec<_>, PathError>>()?;
@@ -461,6 +468,13 @@ impl PathElement {
                 inclusive: r.inclusive,
             })),
         };
+        if let Some(br) = element.byte_range.as_option() {
+            refuse_unknowns("ByteRange", &br.__buffa_unknown_fields)?;
+        }
+        let byte_range = element.byte_range.as_option().map(|br| ByteRange {
+            start: br.start,
+            end: br.end,
+        });
         Ok(Self {
             field_number: element.field_number,
             field_name: element.field_name.clone(),
@@ -468,6 +482,7 @@ impl PathElement {
             key_type: element.key_type,
             value_type: element.value_type,
             subscript,
+            byte_range,
         })
     }
 
@@ -497,6 +512,14 @@ impl PathElement {
                 ..Default::default()
             }))),
         };
+        let byte_range = match self.byte_range {
+            None => buffa::MessageField::none(),
+            Some(br) => buffa::MessageField::some(proto::ByteRange {
+                start: br.start,
+                end: br.end,
+                ..Default::default()
+            }),
+        };
         Ok(proto::FieldPathElement {
             field_number: self.field_number,
             field_name: self.field_name.clone(),
@@ -504,6 +527,7 @@ impl PathElement {
             key_type: self.key_type,
             value_type: self.value_type,
             subscript,
+            byte_range,
             ..Default::default()
         })
     }
@@ -576,19 +600,31 @@ pub fn parse_field_path<'a>(
             .take()
             .ok_or_else(|| bad("a step follows a field that is not a message"))?;
         let fd = u32::try_from(field_number).ok().and_then(|n| desc.field(n));
-        let subscript = match rest.strip_prefix('[') {
-            None => None,
-            Some(after) => {
-                let close = closing_bracket(after).ok_or_else(|| bad("unclosed '['"))?;
-                let token = &after[..close];
-                rest = &after[close + 1..];
+        let mut subscript = None;
+        let mut byte_range = None;
+        if let Some(after) = rest.strip_prefix('[') {
+            let close = closing_bracket(after).ok_or_else(|| bad("unclosed '['"))?;
+            let token = &after[..close];
+            rest = &after[close + 1..];
+            if let Some(br_tok) = token.strip_prefix("bytes ") {
+                byte_range = Some(parse_byte_range(br_tok).map_err(|why| bad(&why))?);
+            } else {
                 let key_kind = fd.and_then(|f| match f.kind() {
                     FieldKind::Map { key, .. } => Some(key),
                     _ => None,
                 });
-                Some(parse_subscript(token, key_kind).map_err(|why| bad(&why))?)
+                subscript = Some(parse_subscript(token, key_kind).map_err(|why| bad(&why))?);
+                if let Some(after2) = rest.strip_prefix('[') {
+                    let close2 = closing_bracket(after2).ok_or_else(|| bad("unclosed '['"))?;
+                    let tok2 = &after2[..close2];
+                    let br_tok = tok2
+                        .strip_prefix("bytes ")
+                        .ok_or_else(|| bad("expected '[bytes start..end]' after subscript"))?;
+                    rest = &after2[close2 + 1..];
+                    byte_range = Some(parse_byte_range(br_tok).map_err(|why| bad(&why))?);
+                }
             }
-        };
+        }
         // Descend for the next step; resolution below reports a bad step precisely.
         if let Some(fd) = fd {
             cur = match (&subscript, fd.kind()) {
@@ -609,6 +645,7 @@ pub fn parse_field_path<'a>(
         elements.push(PathElement {
             field_number: Some(field_number),
             subscript,
+            byte_range,
             ..Default::default()
         });
     }
@@ -800,6 +837,31 @@ fn closing_bracket(s: &str) -> Option<usize> {
 }
 
 /// One subscript token. `key_kind` is the map key kind when the field is a map.
+fn parse_byte_range(token: &str) -> Result<ByteRange, String> {
+    let token = token.trim();
+    let Some(dots) = token.find("..") else {
+        return Err(format!(
+            "byte range {token:?} must have form 'start..end' or 'start..'"
+        ));
+    };
+    let (lo, hi) = (&token[..dots], &token[dots + 2..]);
+    let start = if lo.is_empty() {
+        0u64
+    } else {
+        lo.parse::<u64>()
+            .map_err(|_| format!("byte range start {lo:?} is not an unsigned integer"))?
+    };
+    let end = if hi.is_empty() {
+        None
+    } else {
+        Some(
+            hi.parse::<u64>()
+                .map_err(|_| format!("byte range end {hi:?} is not an unsigned integer"))?,
+        )
+    };
+    Ok(ByteRange::new(start, end))
+}
+
 fn parse_subscript(
     token: &str,
     key_kind: Option<ScalarType>,
@@ -1081,9 +1143,43 @@ pub fn resolve_steps(
             }
         };
 
+        if elem.byte_range.is_some() {
+            if !is_last {
+                return Err(PathError::InvalidArgument(format!(
+                    "byte_range is only allowed on the terminal step (found on '{}')",
+                    field_full_name()
+                )));
+            }
+            let value_is_bytes_or_string = matches!(
+                (&canon_sub, fd.kind()),
+                (
+                    None,
+                    FieldKind::Singular(SingularKind::Scalar(
+                        ScalarType::Bytes | ScalarType::String,
+                    )),
+                ) | (
+                    Some(_),
+                    FieldKind::List(SingularKind::Scalar(ScalarType::Bytes | ScalarType::String)),
+                ) | (
+                    Some(_),
+                    FieldKind::Map {
+                        value: SingularKind::Scalar(ScalarType::Bytes | ScalarType::String),
+                        ..
+                    },
+                )
+            );
+            if !value_is_bytes_or_string {
+                return Err(PathError::InvalidArgument(format!(
+                    "byte_range requires a bytes or string target on '{}'",
+                    field_full_name()
+                )));
+            }
+        }
+
         steps.push(CanonicalStep {
             field_number: fnum,
             subscript: canon_sub,
+            byte_range: elem.byte_range,
         });
     }
     Ok(steps)
@@ -1210,6 +1306,7 @@ impl CanonicalStep {
         Ok(StructuralPathStep {
             field_number: self.field_number,
             subscript,
+            byte_range: self.byte_range,
         })
     }
 }

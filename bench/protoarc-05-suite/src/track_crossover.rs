@@ -31,7 +31,7 @@ use serde::Serialize;
 use crate::config::CrossoverConfig;
 use crate::track_branching::{build_radix_record_arc, record_scalar_edit_diff};
 
-const PAYLOAD_SIZES: [usize; 5] = [256, 1024, 4096, 16384, 65536];
+const PAYLOAD_SIZES: [usize; 10] = [256, 512, 1024, 2048, 4096, 8192, 12288, 16384, 32768, 65536];
 const DEPTH_SWEEP: [usize; 4] = [1, 16, 64, 256];
 const SIZE_SWEEP: [usize; 3] = [256, 2048, 16384];
 
@@ -527,7 +527,13 @@ pub fn run(cfg: &CrossoverConfig) -> CrossoverReport {
     let crossover_rows = run_crossover_sweep(cfg);
     println!(
         "{:<10} {:>12} {:>12} {:>10} {:>11} {:>11} {:>10}",
-        "Payload", "Opaque B/ed", "PA 0.5 B/ed", "WriteAmp×", "Opaque µs", "PA 0.5 µs", "CPU Ratio"
+        "Payload",
+        "Opaque B/ed",
+        "PA 0.7.1 B/ed",
+        "WriteAmp×",
+        "Opaque µs",
+        "PA 0.7.1 µs",
+        "CPU Ratio"
     );
     println!("{}", "-".repeat(82));
     for r in &crossover_rows {

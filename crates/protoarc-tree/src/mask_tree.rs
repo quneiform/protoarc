@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use protoarc_rule::{FieldPath, MapKey, PathStep, Subscript};
+use protoarc_rule::{ByteRange, FieldPath, MapKey, PathStep, Subscript};
 
 /// Commutative monoid annotation carried at nodes of a [`MaskTree`].
 ///
@@ -960,6 +960,145 @@ impl<A: MaskGroup> FieldSlot<A> {
 struct MaskNode<A> {
     local: A,
     fields: BTreeMap<u32, FieldSlot<A>>,
+    /// Sorted, disjoint, non-zero byte-range annotations when this node addresses a `bytes` or
+    /// `string` value.
+    byte_ranges: Vec<(ByteRange, A)>,
+}
+
+fn add_byte_range_entry<A: MaskAnnotation>(
+    entries: &mut Vec<(ByteRange, A)>,
+    range: ByteRange,
+    ann: &A,
+) {
+    if range.is_empty() || ann.is_zero() {
+        return;
+    }
+    let mut pts = BTreeSet::new();
+    let mut has_unbounded = false;
+    pts.insert(range.start);
+    match range.end {
+        Some(e) => {
+            pts.insert(e);
+        }
+        None => has_unbounded = true,
+    }
+    for (r, _) in entries.iter() {
+        if r.is_empty() {
+            continue;
+        }
+        pts.insert(r.start);
+        match r.end {
+            Some(e) => {
+                pts.insert(e);
+            }
+            None => has_unbounded = true,
+        }
+    }
+    let elementary = elementary_byte_ranges(pts, has_unbounded);
+    let mut out: Vec<(ByteRange, A)> = Vec::new();
+    for elem in elementary {
+        let mut acc = A::zero();
+        for (r, a) in entries.iter() {
+            if r.covers(elem) {
+                acc.combine_assign(a);
+            }
+        }
+        if range.covers(elem) {
+            acc.combine_assign(ann);
+        }
+        if acc.is_zero() {
+            continue;
+        }
+        if let Some((prev_r, prev_a)) = out.last_mut()
+            && prev_r.end == Some(elem.start)
+            && *prev_a == acc
+        {
+            prev_r.end = elem.end;
+        } else {
+            out.push((elem, acc));
+        }
+    }
+    *entries = out;
+}
+
+fn collect_byte_breakpoints<A>(
+    nodes: &[&MaskNode<A>],
+    pts: &mut BTreeSet<u64>,
+    has_unbounded: &mut bool,
+) {
+    for n in nodes {
+        for (r, _) in &n.byte_ranges {
+            if r.is_empty() {
+                continue;
+            }
+            pts.insert(r.start);
+            match r.end {
+                Some(e) => {
+                    pts.insert(e);
+                }
+                None => *has_unbounded = true,
+            }
+        }
+    }
+}
+
+fn elementary_byte_ranges(pts: BTreeSet<u64>, has_unbounded: bool) -> Vec<ByteRange> {
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    let pt_vec: Vec<u64> = pts.into_iter().collect();
+    let mut out = Vec::with_capacity(pt_vec.len());
+    for pair in pt_vec.windows(2) {
+        if pair[0] < pair[1] {
+            out.push(ByteRange::bounded(pair[0], pair[1]));
+        }
+    }
+    if has_unbounded && let Some(&last) = pt_vec.last() {
+        out.push(ByteRange::from(last));
+    }
+    out
+}
+
+fn sum_byte_range<A: MaskAnnotation>(nodes: &[&MaskNode<A>], elem: ByteRange) -> A {
+    let mut acc = A::zero();
+    for n in nodes {
+        for (r, a) in &n.byte_ranges {
+            if r.covers(elem) {
+                acc.combine_assign(a);
+            }
+        }
+    }
+    acc
+}
+
+fn sum_byte_range_i8(nodes: &[&MaskNode<i8>], elem: ByteRange) -> i8 {
+    let mut acc = 0i8;
+    for n in nodes {
+        for (r, a) in &n.byte_ranges {
+            if r.covers(elem) {
+                acc = acc.wrapping_add(*a);
+            }
+        }
+    }
+    acc
+}
+
+fn push_coalesced_byte_range<A: MaskAnnotation>(
+    out: &mut Vec<(ByteRange, A)>,
+    elem: ByteRange,
+    val: A,
+) {
+    if elem.is_empty() || val.is_zero() {
+        return;
+    }
+    if let Some((prev_r, prev_a)) = out.last_mut()
+        && prev_r.end == Some(elem.start)
+        && *prev_a == val
+    {
+        prev_r.end = elem.end;
+    } else {
+        out.push((elem, val));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -983,6 +1122,7 @@ impl<A: MaskAnnotation> MaskNode<A> {
         Self {
             local: A::zero(),
             fields: BTreeMap::new(),
+            byte_ranges: Vec::new(),
         }
     }
 
@@ -990,11 +1130,12 @@ impl<A: MaskAnnotation> MaskNode<A> {
         Self {
             local,
             fields: BTreeMap::new(),
+            byte_ranges: Vec::new(),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.local.is_zero() && self.fields.is_empty()
+        self.local.is_zero() && self.fields.is_empty() && self.byte_ranges.is_empty()
     }
 
     fn insert(&mut self, steps: &[PathStep], ann: A) {
@@ -1005,6 +1146,58 @@ impl<A: MaskAnnotation> MaskNode<A> {
             self.local.combine_assign(&ann);
             return;
         };
+        if let Some(br) = first.byte_range {
+            if br.is_empty() {
+                return;
+            }
+            if rest.is_empty() {
+                let slot = self.fields.entry(first.field_number).or_default();
+                let apply_br = |node: &mut MaskNode<A>| {
+                    add_byte_range_entry(&mut node.byte_ranges, br, &ann);
+                };
+                match &first.subscript {
+                    None | Some(Subscript::Wildcard) => {
+                        let w = slot.whole.get_or_insert_with(|| Box::new(MaskNode::new()));
+                        apply_br(w);
+                        if w.is_empty() {
+                            slot.whole = None;
+                        }
+                    }
+                    Some(Subscript::Index(i)) => {
+                        let child = slot.indices.entry(*i).or_insert_with(MaskNode::new);
+                        apply_br(child);
+                        if child.is_empty() {
+                            slot.indices.remove(i);
+                        }
+                    }
+                    Some(Subscript::Key(k)) => {
+                        let child = slot.keys.entry(k.clone()).or_insert_with(MaskNode::new);
+                        apply_br(child);
+                        if child.is_empty() {
+                            slot.keys.remove(k);
+                        }
+                    }
+                    Some(Subscript::Range(r)) => match IndexRange::from_subscript_range(*r) {
+                        Some(ir) => {
+                            let mut leaf = MaskNode::new();
+                            apply_br(&mut leaf);
+                            slot.add_range_node(ir, &leaf);
+                        }
+                        None => {
+                            let w = slot.whole.get_or_insert_with(|| Box::new(MaskNode::new()));
+                            apply_br(w);
+                            if w.is_empty() {
+                                slot.whole = None;
+                            }
+                        }
+                    },
+                }
+                if slot.is_empty() {
+                    self.fields.remove(&first.field_number);
+                }
+                return;
+            }
+        }
         let slot = self.fields.entry(first.field_number).or_default();
         match &first.subscript {
             None | Some(Subscript::Wildcard) => {
@@ -1131,6 +1324,9 @@ impl<A: MaskAnnotation> MaskNode<A> {
 
     fn add_assign(&mut self, other: &Self) {
         self.local.combine_assign(&other.local);
+        for (r, a) in &other.byte_ranges {
+            add_byte_range_entry(&mut self.byte_ranges, *r, a);
+        }
         for (&field_num, other_slot) in &other.fields {
             let slot = self.fields.entry(field_num).or_default();
             slot.add_assign(other_slot);
@@ -1142,8 +1338,23 @@ impl<A: MaskAnnotation> MaskNode<A> {
 
     fn collect_all(&self, acc: &mut A) {
         acc.combine_assign(&self.local);
+        for (_, a) in &self.byte_ranges {
+            acc.combine_assign(a);
+        }
         for slot in self.fields.values() {
             slot.collect_all(acc);
+        }
+    }
+
+    fn effective_at_byte_range(&self, br: ByteRange, acc: &mut A) {
+        acc.combine_assign(&self.local);
+        if br.is_empty() {
+            return;
+        }
+        for (r, a) in &self.byte_ranges {
+            if r.covers(br) {
+                acc.combine_assign(a);
+            }
         }
     }
 
@@ -1155,49 +1366,70 @@ impl<A: MaskAnnotation> MaskNode<A> {
         let Some(slot) = self.fields.get(&first.field_number) else {
             return;
         };
+        let descend = |node: &MaskNode<A>, acc: &mut A| {
+            if let Some(br) = first.byte_range
+                && rest.is_empty()
+            {
+                node.effective_at_byte_range(br, acc);
+            } else {
+                node.effective_at(rest, acc);
+            }
+        };
         match &first.subscript {
             None | Some(Subscript::Wildcard) => {
                 if let Some(w) = &slot.whole {
-                    w.effective_at(rest, acc);
+                    descend(w, acc);
                 }
             }
             Some(Subscript::Index(i)) => {
                 if let Some(w) = &slot.whole {
-                    w.effective_at(rest, acc);
+                    descend(w, acc);
                 }
                 if let Some(child) = slot.indices.get(i) {
-                    child.effective_at(rest, acc);
+                    descend(child, acc);
                 }
                 for (r, child) in &slot.index_ranges {
                     if r.contains(*i) {
-                        child.effective_at(rest, acc);
+                        descend(child, acc);
                     }
                 }
             }
             Some(Subscript::Key(k)) => {
                 if let Some(w) = &slot.whole {
-                    w.effective_at(rest, acc);
+                    descend(w, acc);
                 }
                 if let Some(child) = slot.keys.get(k) {
-                    child.effective_at(rest, acc);
+                    descend(child, acc);
                 }
             }
             Some(Subscript::Range(r)) => {
                 if let Some(w) = &slot.whole {
-                    w.effective_at(rest, acc);
+                    descend(w, acc);
                 }
                 if let Some(ir) = IndexRange::from_subscript_range(*r) {
                     for (cr, child) in &slot.index_ranges {
                         if cr.covers(ir) {
-                            child.effective_at(rest, acc);
+                            descend(child, acc);
                         }
                     }
                     if let Some(idx) = ir.as_single_index()
                         && let Some(child) = slot.indices.get(&idx)
                     {
-                        child.effective_at(rest, acc);
+                        descend(child, acc);
                     }
                 }
+            }
+        }
+    }
+
+    fn collect_intersecting_byte_range(&self, br: ByteRange, acc: &mut A) {
+        acc.combine_assign(&self.local);
+        if br.is_empty() {
+            return;
+        }
+        for (r, a) in &self.byte_ranges {
+            if r.overlaps(br) {
+                acc.combine_assign(a);
             }
         }
     }
@@ -1205,6 +1437,9 @@ impl<A: MaskAnnotation> MaskNode<A> {
     fn collect_intersecting(&self, steps: &[PathStep], acc: &mut A) {
         acc.combine_assign(&self.local);
         let Some((first, rest)) = steps.split_first() else {
+            for (_, a) in &self.byte_ranges {
+                acc.combine_assign(a);
+            }
             for slot in self.fields.values() {
                 slot.collect_all(acc);
             }
@@ -1213,74 +1448,83 @@ impl<A: MaskAnnotation> MaskNode<A> {
         let Some(slot) = self.fields.get(&first.field_number) else {
             return;
         };
+        let descend = |node: &MaskNode<A>, acc: &mut A| {
+            if let Some(br) = first.byte_range
+                && rest.is_empty()
+            {
+                node.collect_intersecting_byte_range(br, acc);
+            } else {
+                node.collect_intersecting(rest, acc);
+            }
+        };
         match &first.subscript {
             None | Some(Subscript::Wildcard) => {
                 if let Some(w) = &slot.whole {
-                    w.collect_intersecting(rest, acc);
+                    descend(w, acc);
                 }
                 for child in slot.indices.values() {
-                    child.collect_intersecting(rest, acc);
+                    descend(child, acc);
                 }
                 for (_, child) in &slot.index_ranges {
-                    child.collect_intersecting(rest, acc);
+                    descend(child, acc);
                 }
                 for child in slot.keys.values() {
-                    child.collect_intersecting(rest, acc);
+                    descend(child, acc);
                 }
             }
             Some(Subscript::Index(i)) => {
                 if let Some(w) = &slot.whole {
-                    w.collect_intersecting(rest, acc);
+                    descend(w, acc);
                 }
                 if let Some(child) = slot.indices.get(i) {
-                    child.collect_intersecting(rest, acc);
+                    descend(child, acc);
                 }
                 for (r, child) in &slot.index_ranges {
                     if r.contains(*i) {
-                        child.collect_intersecting(rest, acc);
+                        descend(child, acc);
                     }
                 }
             }
             Some(Subscript::Key(k)) => {
                 if let Some(w) = &slot.whole {
-                    w.collect_intersecting(rest, acc);
+                    descend(w, acc);
                 }
                 if let Some(child) = slot.keys.get(k) {
-                    child.collect_intersecting(rest, acc);
+                    descend(child, acc);
                 }
             }
             Some(Subscript::Range(r)) => match IndexRange::from_subscript_range(*r) {
                 Some(ir) => {
                     if let Some(w) = &slot.whole {
-                        w.collect_intersecting(rest, acc);
+                        descend(w, acc);
                     }
                     match ir.end {
                         Some(end) => {
                             for (_, child) in slot.indices.range(ir.start..end) {
-                                child.collect_intersecting(rest, acc);
+                                descend(child, acc);
                             }
                         }
                         None => {
                             for (_, child) in slot.indices.range(ir.start..) {
-                                child.collect_intersecting(rest, acc);
+                                descend(child, acc);
                             }
                         }
                     }
                     for (cr, child) in &slot.index_ranges {
                         if cr.overlaps(ir) {
-                            child.collect_intersecting(rest, acc);
+                            descend(child, acc);
                         }
                     }
                 }
                 None => {
                     if let Some(w) = &slot.whole {
-                        w.collect_intersecting(rest, acc);
+                        descend(w, acc);
                     }
                     for child in slot.indices.values() {
-                        child.collect_intersecting(rest, acc);
+                        descend(child, acc);
                     }
                     for (_, child) in &slot.index_ranges {
-                        child.collect_intersecting(rest, acc);
+                        descend(child, acc);
                     }
                 }
             },
@@ -1418,11 +1662,26 @@ impl<A: MaskGroup> MaskNode<A> {
                 (!neg.is_empty()).then_some((f, neg))
             })
             .collect();
-        Self { local, fields }
+        let byte_ranges = self
+            .byte_ranges
+            .iter()
+            .filter_map(|(r, a)| {
+                let neg = a.negate();
+                (!neg.is_zero()).then_some((*r, neg))
+            })
+            .collect();
+        Self {
+            local,
+            fields,
+            byte_ranges,
+        }
     }
 
     fn sub_assign(&mut self, other: &Self) {
         self.local.sub_assign(&other.local);
+        for (r, a) in &other.byte_ranges {
+            add_byte_range_entry(&mut self.byte_ranges, *r, &a.negate());
+        }
         for (&field_num, other_slot) in &other.fields {
             let slot = self.fields.entry(field_num).or_default();
             slot.sub_assign(other_slot);
@@ -1435,11 +1694,12 @@ impl<A: MaskGroup> MaskNode<A> {
 
 fn path_has_empty_range(path: &FieldPath) -> bool {
     path.steps().iter().any(|step| {
-        matches!(
-            &step.subscript,
-            Some(Subscript::Range(r))
-                if IndexRange::from_subscript_range(*r).is_some_and(|ir| ir.is_empty())
-        )
+        step.byte_range.is_some_and(|br| br.is_empty())
+            || matches!(
+                &step.subscript,
+                Some(Subscript::Range(r))
+                    if IndexRange::from_subscript_range(*r).is_some_and(|ir| ir.is_empty())
+            )
     })
 }
 
@@ -2351,7 +2611,7 @@ impl Default for RegionMask {
 }
 
 fn compute_dense_bits(root: &MaskNode<i8>) -> Option<u128> {
-    if root.local != 0 {
+    if root.local != 0 || !root.byte_ranges.is_empty() {
         return None;
     }
     let mut bits = 0u128;
@@ -2363,7 +2623,7 @@ fn compute_dense_bits(root: &MaskNode<i8>) -> Option<u128> {
             return None;
         }
         let w = slot.whole.as_deref()?;
-        if w.local != 1 || !w.fields.is_empty() {
+        if w.local != 1 || !w.fields.is_empty() || !w.byte_ranges.is_empty() {
             return None;
         }
         bits |= 1u128 << (field_num - 1);
@@ -2390,7 +2650,11 @@ fn region_from_dense_bits(bits: u128) -> RegionMask {
     }
     RegionMask {
         tree: MaskTree {
-            root: MaskNode { local: 0, fields },
+            root: MaskNode {
+                local: 0,
+                fields,
+                byte_ranges: Vec::new(),
+            },
         },
         dense_bits: Some(bits),
     }
@@ -2431,7 +2695,9 @@ impl RegionMask {
 
     /// Returns `true` when this region is the universal root region (`⊤`).
     pub fn is_all(&self) -> bool {
-        self.tree.root.local == 1 && self.tree.root.fields.is_empty()
+        self.tree.root.local == 1
+            && self.tree.root.fields.is_empty()
+            && self.tree.root.byte_ranges.is_empty()
     }
 
     /// Returns `true` when the root message itself is included (`f([]) == 1`).
@@ -2451,6 +2717,7 @@ impl RegionMask {
         if steps.len() == 1
             && (1..=128).contains(&steps[0].field_number)
             && matches!(steps[0].subscript, None | Some(Subscript::Wildcard))
+            && steps[0].byte_range.is_none()
         {
             return region_from_dense_bits(1u128 << (steps[0].field_number - 1));
         }
@@ -2657,6 +2924,68 @@ fn collect_index_breakpoints<A>(
     }
 }
 
+fn collect_index_breakpoints_bounded<A>(
+    nodes: &[&MaskNode<A>],
+    field_num: u32,
+    lo: usize,
+    hi: Option<usize>,
+    finite_pts: &mut BTreeSet<usize>,
+    has_unbounded: &mut bool,
+) {
+    for n in nodes {
+        if let Some(slot) = n.fields.get(&field_num) {
+            match hi {
+                Some(hi_bound) => {
+                    for &idx in slot.indices.range(lo..hi_bound).map(|(k, _)| k) {
+                        finite_pts.insert(idx);
+                        if let Some(next) = idx.checked_add(1) {
+                            finite_pts.insert(next.min(hi_bound));
+                        }
+                    }
+                }
+                None => {
+                    for &idx in slot.indices.range(lo..).map(|(k, _)| k) {
+                        finite_pts.insert(idx);
+                        if let Some(next) = idx.checked_add(1) {
+                            finite_pts.insert(next);
+                        } else {
+                            *has_unbounded = true;
+                        }
+                    }
+                }
+            }
+            for (r, _) in &slot.index_ranges {
+                if r.is_empty() {
+                    continue;
+                }
+                if let Some(hi_bound) = hi
+                    && r.start >= hi_bound
+                {
+                    continue;
+                }
+                if let Some(r_end) = r.end
+                    && r_end <= lo
+                {
+                    continue;
+                }
+                finite_pts.insert(r.start.max(lo));
+                match (r.end, hi) {
+                    (Some(re), Some(hb)) => {
+                        finite_pts.insert(re.min(hb));
+                    }
+                    (Some(re), None) => {
+                        finite_pts.insert(re);
+                    }
+                    (None, Some(hb)) => {
+                        finite_pts.insert(hb);
+                    }
+                    (None, None) => *has_unbounded = true,
+                }
+            }
+        }
+    }
+}
+
 fn collect_interval_nodes<'a, A>(
     nodes: &[&'a MaskNode<A>],
     field_num: u32,
@@ -2818,7 +3147,28 @@ fn mobius_pointwise(
         }
     }
 
-    MaskNode { local, fields }
+    let mut byte_pts = BTreeSet::new();
+    let mut byte_unbounded = false;
+    collect_byte_breakpoints(a_nodes, &mut byte_pts, &mut byte_unbounded);
+    collect_byte_breakpoints(b_nodes, &mut byte_pts, &mut byte_unbounded);
+    collect_byte_breakpoints(out_ancestors, &mut byte_pts, &mut byte_unbounded);
+    let mut byte_ranges = Vec::new();
+    if !byte_pts.is_empty() {
+        for elem in elementary_byte_ranges(byte_pts, byte_unbounded) {
+            let fa_b = fa_sum.wrapping_add(sum_byte_range_i8(a_nodes, elem));
+            let fb_b = fb_sum.wrapping_add(sum_byte_range_i8(b_nodes, elem));
+            let anc_b = next_out.wrapping_add(sum_byte_range_i8(out_ancestors, elem));
+            let target_b = i8::from(op(fa_b != 0, fb_b != 0));
+            let delta = target_b.wrapping_sub(anc_b);
+            push_coalesced_byte_range(&mut byte_ranges, elem, delta);
+        }
+    }
+
+    MaskNode {
+        local,
+        fields,
+        byte_ranges,
+    }
 }
 
 /// Top-down Möbius inversion restricting a [`MaskTree<A>`] (`A: MaskGroup`) to a
@@ -2847,7 +3197,9 @@ fn mobius_restrict<A: MaskGroup>(
     let next_out = target;
 
     let mut all_fields = BTreeSet::new();
-    collect_field_numbers(a_nodes, &mut all_fields);
+    if fr_sum != 0 {
+        collect_field_numbers(a_nodes, &mut all_fields);
+    }
     collect_field_numbers(r_nodes, &mut all_fields);
     collect_field_numbers(out_ancestors, &mut all_fields);
 
@@ -2870,9 +3222,12 @@ fn mobius_restrict<A: MaskGroup>(
             sub_out_anc.push(w.as_ref());
         }
 
-        // Map keys.
+        // Map keys: when `write_mask` does not cover the whole field (`fr_sum == 0` and
+        // `r_whole` is empty), skip untouched keys in `a_nodes` in O(1)!
         let mut keys = BTreeSet::new();
-        collect_map_keys(a_nodes, field_num, &mut keys);
+        if fr_sum != 0 || !r_whole.is_empty() {
+            collect_map_keys(a_nodes, field_num, &mut keys);
+        }
         collect_map_keys(r_nodes, field_num, &mut keys);
         collect_map_keys(out_ancestors, field_num, &mut keys);
         for key in keys {
@@ -2892,12 +3247,31 @@ fn mobius_restrict<A: MaskGroup>(
             }
         }
 
-        // List indices & ranges: partition all finite endpoints into disjoint elementary intervals.
+        // List indices & ranges: partition active endpoints into disjoint elementary intervals.
+        // When `fr_sum == 0 && r_whole.is_empty()`, only indices overlapping `r_nodes` or
+        // `out_ancestors` can contribute, so we query `a_nodes` via `BTreeMap::range(lo..hi)`
+        // in `O(log N + k)` instead of scanning all `N` indices.
         let mut pts = BTreeSet::new();
         let mut has_unbounded = false;
-        collect_index_breakpoints(a_nodes, field_num, &mut pts, &mut has_unbounded);
         collect_index_breakpoints(r_nodes, field_num, &mut pts, &mut has_unbounded);
         collect_index_breakpoints(out_ancestors, field_num, &mut pts, &mut has_unbounded);
+        if fr_sum != 0 || !r_whole.is_empty() {
+            collect_index_breakpoints(a_nodes, field_num, &mut pts, &mut has_unbounded);
+        } else if let Some(&lo) = pts.first() {
+            let hi = if has_unbounded {
+                None
+            } else {
+                pts.last().copied()
+            };
+            collect_index_breakpoints_bounded(
+                a_nodes,
+                field_num,
+                lo,
+                hi,
+                &mut pts,
+                &mut has_unbounded,
+            );
+        }
 
         if !pts.is_empty() {
             let pt_vec: Vec<usize> = pts.into_iter().collect();
@@ -2913,7 +3287,6 @@ fn mobius_restrict<A: MaskGroup>(
 
             let mut coalesced: Vec<(IndexRange, MaskNode<A>)> = Vec::new();
             for elem in elementary {
-                let ai = collect_interval_nodes(a_nodes, field_num, elem);
                 let ri = collect_interval_nodes(r_nodes, field_num, elem);
                 let mut oi = sub_out_anc.clone();
                 for n in out_ancestors {
@@ -2930,6 +3303,10 @@ fn mobius_restrict<A: MaskGroup>(
                         }
                     }
                 }
+                if fr_sum == 0 && r_whole.is_empty() && ri.is_empty() && oi.is_empty() {
+                    continue;
+                }
+                let ai = collect_interval_nodes(a_nodes, field_num, elem);
                 let rnode = mobius_restrict(&ai, &ri, &oi, &fa_sum, fr_sum, &next_out);
                 if rnode.is_empty() {
                     continue;
@@ -2957,12 +3334,183 @@ fn mobius_restrict<A: MaskGroup>(
         }
     }
 
-    MaskNode { local, fields }
+    let mut byte_pts = BTreeSet::new();
+    let mut byte_unbounded = false;
+    collect_byte_breakpoints(a_nodes, &mut byte_pts, &mut byte_unbounded);
+    collect_byte_breakpoints(r_nodes, &mut byte_pts, &mut byte_unbounded);
+    collect_byte_breakpoints(out_ancestors, &mut byte_pts, &mut byte_unbounded);
+    let mut byte_ranges = Vec::new();
+    if !byte_pts.is_empty() {
+        for elem in elementary_byte_ranges(byte_pts, byte_unbounded) {
+            let fa_b = fa_sum.combine(&sum_byte_range(a_nodes, elem));
+            let fr_b = fr_sum.wrapping_add(sum_byte_range_i8(r_nodes, elem));
+            let anc_b = next_out.combine(&sum_byte_range(out_ancestors, elem));
+            let target_b = if fr_b != 0 { fa_b } else { A::zero() };
+            let mut delta = target_b;
+            delta.sub_assign(&anc_b);
+            push_coalesced_byte_range(&mut byte_ranges, elem, delta);
+        }
+    }
+
+    MaskNode {
+        local,
+        fields,
+        byte_ranges,
+    }
 }
 
 // ── ProtoArc 0.6: Support Regions, Lattices, Top-Down Projection & CommittedMaskTree ──
 
+impl<K: Clone + Ord> MaskTree<ZSet<K>> {
+    /// Extract the exact positive support [`RegionMask`] for every key `K` with strictly
+    /// positive effective weight anywhere in `self`.
+    ///
+    /// Runs in a single linear pass over non-overlapping top-level map keys and concrete list
+    /// indices (avoiding `O(M^2)` rescans when a broad write touches `M` per-key or per-index
+    /// consumers simultaneously), while running exact top-down `support_region` for any key
+    /// present in root/whole/index-range ancestor slots.
+    pub fn split_positive_supports_into(&self, out: &mut BTreeMap<K, RegionMask>) {
+        let mut shared_ids = BTreeSet::new();
+        let collect_z = |z: &ZSet<K>, set: &mut BTreeSet<K>| {
+            for (k, w) in z.iter() {
+                if w != 0 {
+                    set.insert(k.clone());
+                }
+            }
+        };
+        let collect_subtree_ids = |node: &MaskNode<ZSet<K>>, set: &mut BTreeSet<K>| {
+            fn rec<K: Clone + Ord>(n: &MaskNode<ZSet<K>>, set: &mut BTreeSet<K>) {
+                for (k, w) in n.local.iter() {
+                    if w != 0 {
+                        set.insert(k.clone());
+                    }
+                }
+                for (_, z) in &n.byte_ranges {
+                    for (k, w) in z.iter() {
+                        if w != 0 {
+                            set.insert(k.clone());
+                        }
+                    }
+                }
+                for s in n.fields.values() {
+                    if let Some(w) = &s.whole {
+                        rec(w, set);
+                    }
+                    for c in s.indices.values() {
+                        rec(c, set);
+                    }
+                    for (_, c) in &s.index_ranges {
+                        rec(c, set);
+                    }
+                    for c in s.keys.values() {
+                        rec(c, set);
+                    }
+                }
+            }
+            rec(node, set);
+        };
+
+        // Any id appearing at root or inside any top-level `whole` or `index_ranges` slot may
+        // overlap child keys/indices, so extract it with full-tree `support_region`.
+        collect_z(&self.root.local, &mut shared_ids);
+        for (_, z) in &self.root.byte_ranges {
+            collect_z(z, &mut shared_ids);
+        }
+        for slot in self.root.fields.values() {
+            if let Some(w) = &slot.whole {
+                collect_subtree_ids(w, &mut shared_ids);
+            }
+            for (_, rnode) in &slot.index_ranges {
+                collect_subtree_ids(rnode, &mut shared_ids);
+            }
+        }
+
+        // 1. Exact full-tree pass for shared/ancestor ids (typically 0 or a handful).
+        for id in &shared_ids {
+            let dirty = self.support_region(|z| z.weight(id) > 0);
+            if !dirty.is_empty() {
+                out.insert(id.clone(), dirty);
+            }
+        }
+
+        // 2. Single linear pass over disjoint top-level map keys and concrete list indices for
+        //    all remaining ids (each child node is tiny, so work is O(|tree|) instead of O(M^2)).
+        let mut child_ids = BTreeSet::new();
+        for (&field_num, slot) in &self.root.fields {
+            for (k, child) in &slot.keys {
+                child_ids.clear();
+                collect_subtree_ids(child, &mut child_ids);
+                let child_tree = MaskTree {
+                    root: child.clone(),
+                };
+                for id in &child_ids {
+                    if shared_ids.contains(id) {
+                        continue;
+                    }
+                    let sub_region = child_tree.support_region(|z| z.weight(id) > 0);
+                    if sub_region.is_empty() {
+                        continue;
+                    }
+                    let entry = out.entry(id.clone()).or_insert_with(RegionMask::empty);
+                    let fslot = entry.tree.root.fields.entry(field_num).or_default();
+                    fslot.keys.insert(k.clone(), sub_region.tree.root);
+                    entry.dense_bits = None;
+                }
+            }
+            for (&idx, child) in &slot.indices {
+                child_ids.clear();
+                collect_subtree_ids(child, &mut child_ids);
+                let child_tree = MaskTree {
+                    root: child.clone(),
+                };
+                for id in &child_ids {
+                    if shared_ids.contains(id) {
+                        continue;
+                    }
+                    let sub_region = child_tree.support_region(|z| z.weight(id) > 0);
+                    if sub_region.is_empty() {
+                        continue;
+                    }
+                    let entry = out.entry(id.clone()).or_insert_with(RegionMask::empty);
+                    let fslot = entry.tree.root.fields.entry(field_num).or_default();
+                    fslot.indices.insert(idx, sub_region.tree.root);
+                    entry.dense_bits = None;
+                }
+            }
+        }
+    }
+}
+
 impl<A: MaskAnnotation> MaskTree<A> {
+    /// Visit every non-zero local and byte-range annotation stored in this trie.
+    pub fn visit_annotations(&self, mut f: impl FnMut(&A)) {
+        fn walk<A: MaskAnnotation>(node: &MaskNode<A>, f: &mut impl FnMut(&A)) {
+            if !node.local.is_zero() {
+                f(&node.local);
+            }
+            for (_, a) in &node.byte_ranges {
+                if !a.is_zero() {
+                    f(a);
+                }
+            }
+            for slot in node.fields.values() {
+                if let Some(w) = &slot.whole {
+                    walk(w, f);
+                }
+                for child in slot.indices.values() {
+                    walk(child, f);
+                }
+                for (_, child) in &slot.index_ranges {
+                    walk(child, f);
+                }
+                for child in slot.keys.values() {
+                    walk(child, f);
+                }
+            }
+        }
+        walk(&self.root, &mut f);
+    }
+
     /// Extract the exact canonical [`RegionMask`] of all paths `p` where `pred(&self.effective_at(p))`
     /// holds, computed in a single top-down Möbius pass with zero schema enumeration.
     pub fn support_region(&self, pred: impl Fn(&A) -> bool + Copy) -> RegionMask {
@@ -3087,7 +3635,265 @@ fn support_region_node<A: MaskAnnotation>(
         }
     }
 
-    MaskNode { local, fields }
+    let mut byte_pts = BTreeSet::new();
+    let mut byte_unbounded = false;
+    collect_byte_breakpoints(a_nodes, &mut byte_pts, &mut byte_unbounded);
+    collect_byte_breakpoints(out_ancestors, &mut byte_pts, &mut byte_unbounded);
+    let mut byte_ranges = Vec::new();
+    if !byte_pts.is_empty() {
+        for elem in elementary_byte_ranges(byte_pts, byte_unbounded) {
+            let fa_b = fa_sum.combine(&sum_byte_range(a_nodes, elem));
+            let anc_b = next_out.wrapping_add(sum_byte_range_i8(out_ancestors, elem));
+            let target_b = i8::from(pred(&fa_b));
+            let delta = target_b.wrapping_sub(anc_b);
+            push_coalesced_byte_range(&mut byte_ranges, elem, delta);
+        }
+    }
+
+    MaskNode {
+        local,
+        fields,
+        byte_ranges,
+    }
+}
+
+/// Verify empirically on `samples` that `f: A -> B` is a commutative-monoid homomorphism:
+/// `f(0) == 0` and `∀a, b ∈ samples, f(a + b) == f(a) + f(b)`.
+///
+/// Only homomorphisms may safely be applied via [`MaskTree::map_homomorphic`]; arbitrary
+/// non-homomorphic functions (such as thresholds, saturating clamps, or nonlinear costs)
+/// MUST use [`MaskTree::map_effective`].
+pub fn verify_homomorphism<A: MaskAnnotation, B: MaskAnnotation>(
+    samples: &[A],
+    f: impl Fn(&A) -> B,
+) -> bool {
+    if !f(&A::zero()).is_zero() {
+        return false;
+    }
+    for a in samples {
+        let fa = f(a);
+        for b in samples {
+            let fb = f(b);
+            if f(&a.combine(b)) != fa.combine(&fb) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+impl<A: MaskAnnotation> MaskTree<A> {
+    /// Map node-local annotations directly via a monoid homomorphism `f: A -> B` in `O(|tree|)`.
+    ///
+    /// **Precondition:** `f` must preserve identity (`f(0) == 0`) and combination
+    /// (`f(a + b) == f(a) + f(b)`). Because a path's effective annotation is the sum of its
+    /// ancestors' local annotations, applying a non-homomorphic function node-by-node is
+    /// mathematically unsound; use [`Self::map_effective`] for non-homomorphic functions.
+    pub fn map_homomorphic<B: MaskAnnotation>(&self, f: impl Fn(&A) -> B + Copy) -> MaskTree<B> {
+        MaskTree {
+            root: map_node_homomorphic(&self.root, f),
+        }
+    }
+
+    /// Map effective annotations pointwise via an arbitrary pure function `f: A -> B`
+    /// (`B: MaskGroup`), using a single top-down Möbius inversion pass so that for EVERY path
+    /// `p` (including fields, map keys, index ranges, and byte ranges):
+    ///
+    /// `out.effective_at(p) == f(&self.effective_at(p))`
+    ///
+    /// even when `f(a + b) != f(a) + f(b)` (for example thresholds, saturating caps, or
+    /// nonlinear cost functions).
+    pub fn map_effective<B: MaskGroup>(&self, f: impl Fn(&A) -> B + Copy) -> MaskTree<B> {
+        let zero_a = A::zero();
+        let zero_b = B::zero();
+        let root = map_effective_node(&[&self.root], &[], &zero_a, &zero_b, f);
+        MaskTree { root }
+    }
+}
+
+fn map_node_homomorphic<A: MaskAnnotation, B: MaskAnnotation>(
+    node: &MaskNode<A>,
+    f: impl Fn(&A) -> B + Copy,
+) -> MaskNode<B> {
+    let local = f(&node.local);
+    let mut byte_ranges = Vec::new();
+    for (r, a) in &node.byte_ranges {
+        let mapped = f(a);
+        push_coalesced_byte_range(&mut byte_ranges, *r, mapped);
+    }
+    let mut fields = BTreeMap::new();
+    for (&field_num, slot) in &node.fields {
+        let mut out_slot = FieldSlot::default();
+        if let Some(w) = &slot.whole {
+            let mw = map_node_homomorphic(w, f);
+            if !mw.is_empty() {
+                out_slot.whole = Some(Box::new(mw));
+            }
+        }
+        for (&idx, child) in &slot.indices {
+            let mc = map_node_homomorphic(child, f);
+            if !mc.is_empty() {
+                out_slot.indices.insert(idx, mc);
+            }
+        }
+        for (r, child) in &slot.index_ranges {
+            let mc = map_node_homomorphic(child, f);
+            if !mc.is_empty() {
+                out_slot.index_ranges.push((*r, mc));
+            }
+        }
+        for (k, child) in &slot.keys {
+            let mc = map_node_homomorphic(child, f);
+            if !mc.is_empty() {
+                out_slot.keys.insert(k.clone(), mc);
+            }
+        }
+        if !out_slot.is_empty() {
+            fields.insert(field_num, out_slot);
+        }
+    }
+    MaskNode {
+        local,
+        fields,
+        byte_ranges,
+    }
+}
+
+fn map_effective_node<A: MaskAnnotation, B: MaskGroup>(
+    a_nodes: &[&MaskNode<A>],
+    out_ancestors: &[&MaskNode<B>],
+    fa_inherited: &A,
+    out_inherited: &B,
+    f: impl Fn(&A) -> B + Copy,
+) -> MaskNode<B> {
+    let mut fa_sum = fa_inherited.clone();
+    fa_sum.combine_assign(&sum_local(a_nodes));
+
+    let inherited_out = out_inherited.combine(&sum_local(out_ancestors));
+    let target = f(&fa_sum);
+    let mut local = target.clone();
+    local.sub_assign(&inherited_out);
+    let next_out = target;
+
+    let mut all_fields = BTreeSet::new();
+    collect_field_numbers(a_nodes, &mut all_fields);
+    collect_field_numbers(out_ancestors, &mut all_fields);
+
+    let mut fields: BTreeMap<u32, FieldSlot<B>> = BTreeMap::new();
+    for field_num in all_fields {
+        let a_whole = collect_whole(a_nodes, field_num);
+        let anc_whole = collect_whole(out_ancestors, field_num);
+
+        let whole_node = map_effective_node(&a_whole, &anc_whole, &fa_sum, &next_out, f);
+        let mut slot = FieldSlot::default();
+        if !whole_node.is_empty() {
+            slot.whole = Some(Box::new(whole_node));
+        }
+
+        let mut sub_out_anc = anc_whole;
+        if let Some(w) = &slot.whole {
+            sub_out_anc.push(w.as_ref());
+        }
+
+        let mut keys = BTreeSet::new();
+        collect_map_keys(a_nodes, field_num, &mut keys);
+        collect_map_keys(out_ancestors, field_num, &mut keys);
+        for key in keys {
+            let ak = collect_key_nodes(a_nodes, field_num, &key);
+            let mut ok = sub_out_anc.clone();
+            for n in out_ancestors {
+                if let Some(s) = n.fields.get(&field_num)
+                    && let Some(kn) = s.keys.get(&key)
+                {
+                    ok.push(kn);
+                }
+            }
+            let knode = map_effective_node(&ak, &ok, &fa_sum, &next_out, f);
+            if !knode.is_empty() {
+                slot.keys.insert(key, knode);
+            }
+        }
+
+        let mut pts = BTreeSet::new();
+        let mut has_unbounded = false;
+        collect_index_breakpoints(a_nodes, field_num, &mut pts, &mut has_unbounded);
+        collect_index_breakpoints(out_ancestors, field_num, &mut pts, &mut has_unbounded);
+        if !pts.is_empty() {
+            let pt_vec: Vec<usize> = pts.into_iter().collect();
+            let mut elementary = Vec::with_capacity(pt_vec.len());
+            for pair in pt_vec.windows(2) {
+                if pair[0] < pair[1] {
+                    elementary.push(IndexRange::new(pair[0], Some(pair[1])));
+                }
+            }
+            if has_unbounded && let Some(&last) = pt_vec.last() {
+                elementary.push(IndexRange::from(last));
+            }
+            let mut coalesced: Vec<(IndexRange, MaskNode<B>)> = Vec::new();
+            for elem in elementary {
+                let ai = collect_interval_nodes(a_nodes, field_num, elem);
+                let mut oi = sub_out_anc.clone();
+                for n in out_ancestors {
+                    if let Some(s) = n.fields.get(&field_num) {
+                        if let Some(idx) = elem.as_single_index()
+                            && let Some(inode) = s.indices.get(&idx)
+                        {
+                            oi.push(inode);
+                        }
+                        for (r, rnode) in &s.index_ranges {
+                            if r.covers(elem) {
+                                oi.push(rnode);
+                            }
+                        }
+                    }
+                }
+                let rnode = map_effective_node(&ai, &oi, &fa_sum, &next_out, f);
+                if rnode.is_empty() {
+                    continue;
+                }
+                if let Some((prev_r, prev_n)) = coalesced.last_mut()
+                    && prev_r.end == Some(elem.start)
+                    && *prev_n == rnode
+                {
+                    prev_r.end = elem.end;
+                } else {
+                    coalesced.push((elem, rnode));
+                }
+            }
+            for (r, node) in coalesced {
+                if let Some(idx) = r.as_single_index() {
+                    slot.indices.insert(idx, node);
+                } else {
+                    slot.index_ranges.push((r, node));
+                }
+            }
+        }
+
+        if !slot.is_empty() {
+            fields.insert(field_num, slot);
+        }
+    }
+
+    let mut byte_pts = BTreeSet::new();
+    let mut byte_unbounded = false;
+    collect_byte_breakpoints(a_nodes, &mut byte_pts, &mut byte_unbounded);
+    collect_byte_breakpoints(out_ancestors, &mut byte_pts, &mut byte_unbounded);
+    let mut byte_ranges = Vec::new();
+    if !byte_pts.is_empty() {
+        for elem in elementary_byte_ranges(byte_pts, byte_unbounded) {
+            let fa_b = fa_sum.combine(&sum_byte_range(a_nodes, elem));
+            let anc_b = next_out.combine(&sum_byte_range(out_ancestors, elem));
+            let mut delta = f(&fa_b);
+            delta.sub_assign(&anc_b);
+            push_coalesced_byte_range(&mut byte_ranges, elem, delta);
+        }
+    }
+
+    MaskNode {
+        local,
+        fields,
+        byte_ranges,
+    }
 }
 
 impl<A: MaskGroup> MaskTree<A> {
@@ -3160,7 +3966,16 @@ fn scale_node_by_i8<A: MaskGroup>(node: &MaskNode<i8>, ann: &A) -> MaskNode<A> {
             fields.insert(field_num, out_slot);
         }
     }
-    MaskNode { local, fields }
+    let mut byte_ranges = Vec::new();
+    for (r, w) in &node.byte_ranges {
+        let scaled = scale_group_by_i8(ann, *w);
+        push_coalesced_byte_range(&mut byte_ranges, *r, scaled);
+    }
+    MaskNode {
+        local,
+        fields,
+        byte_ranges,
+    }
 }
 
 impl<A: JoinSemilattice> MaskTree<A> {
@@ -3188,6 +4003,20 @@ fn lattice_leq_nodes<A: JoinSemilattice>(
     fb.combine_assign(&sum_local(b_nodes));
     if !fa.leq(&fb) {
         return false;
+    }
+
+    let mut byte_pts = BTreeSet::new();
+    let mut byte_unbounded = false;
+    collect_byte_breakpoints(a_nodes, &mut byte_pts, &mut byte_unbounded);
+    collect_byte_breakpoints(b_nodes, &mut byte_pts, &mut byte_unbounded);
+    if !byte_pts.is_empty() {
+        for elem in elementary_byte_ranges(byte_pts, byte_unbounded) {
+            let fa_b = fa.combine(&sum_byte_range(a_nodes, elem));
+            let fb_b = fb.combine(&sum_byte_range(b_nodes, elem));
+            if !fa_b.leq(&fb_b) {
+                return false;
+            }
+        }
     }
 
     let mut all_fields = BTreeSet::new();
@@ -3380,7 +4209,29 @@ fn lattice_meet_nodes<A: Lattice>(
         }
     }
 
-    MaskNode { local, fields }
+    let mut byte_pts = BTreeSet::new();
+    let mut byte_unbounded = false;
+    collect_byte_breakpoints(a_nodes, &mut byte_pts, &mut byte_unbounded);
+    collect_byte_breakpoints(b_nodes, &mut byte_pts, &mut byte_unbounded);
+    collect_byte_breakpoints(out_ancestors, &mut byte_pts, &mut byte_unbounded);
+    let mut byte_ranges = Vec::new();
+    if !byte_pts.is_empty() {
+        for elem in elementary_byte_ranges(byte_pts, byte_unbounded) {
+            let fa_b = fa.combine(&sum_byte_range(a_nodes, elem));
+            let fb_b = fb.combine(&sum_byte_range(b_nodes, elem));
+            let anc_b = next_out.combine(&sum_byte_range(out_ancestors, elem));
+            let target_b = fa_b.meet(&fb_b);
+            if target_b != anc_b {
+                push_coalesced_byte_range(&mut byte_ranges, elem, target_b);
+            }
+        }
+    }
+
+    MaskNode {
+        local,
+        fields,
+        byte_ranges,
+    }
 }
 
 /// Non-group [`MaskTree`] extended with exclusion-guarded [`RegionMask`] entries for open
@@ -3591,7 +4442,11 @@ impl RegionMask {
                 keys: BTreeMap::new(),
             },
         );
-        RegionMask::from_root(MaskNode { local: 0, fields })
+        RegionMask::from_root(MaskNode {
+            local: 0,
+            fields,
+            byte_ranges: Vec::new(),
+        })
     }
 
     /// Wrap this child region under repeated index `field_number[index]` in a parent message.
@@ -3611,7 +4466,11 @@ impl RegionMask {
                 keys: BTreeMap::new(),
             },
         );
-        RegionMask::from_root(MaskNode { local: 0, fields })
+        RegionMask::from_root(MaskNode {
+            local: 0,
+            fields,
+            byte_ranges: Vec::new(),
+        })
     }
 
     /// Wrap this child region under map key `field_number[key]` in a parent message.
@@ -3631,7 +4490,71 @@ impl RegionMask {
                 keys,
             },
         );
-        RegionMask::from_root(MaskNode { local: 0, fields })
+        RegionMask::from_root(MaskNode {
+            local: 0,
+            fields,
+            byte_ranges: Vec::new(),
+        })
+    }
+
+    /// Exact sorted disjoint [`ByteRange`] intervals selected at the root of this (projected)
+    /// region.
+    ///
+    /// - Returns `[ByteRange::all()]` when the entire value `[0, ∞)` is selected.
+    /// - Returns `[]` when no bytes are selected.
+    /// - Evaluates Möbius `-1` exclusions cleanly (e.g., `[0, ∞) \ [64, 128)` yields
+    ///   `[0..64, 128..∞)`).
+    pub fn root_byte_ranges(&self) -> Vec<ByteRange> {
+        let base = self.tree.root.local;
+        if self.tree.root.byte_ranges.is_empty() {
+            return if base != 0 {
+                vec![ByteRange::all()]
+            } else {
+                Vec::new()
+            };
+        }
+        let mut pts = BTreeSet::new();
+        let mut has_unbounded = base != 0;
+        pts.insert(0u64);
+        collect_byte_breakpoints(&[&self.tree.root], &mut pts, &mut has_unbounded);
+        let mut out: Vec<ByteRange> = Vec::new();
+        for elem in elementary_byte_ranges(pts, has_unbounded) {
+            let eff = base.wrapping_add(sum_byte_range_i8(&[&self.tree.root], elem));
+            if eff != 0 {
+                if let Some(prev) = out.last_mut()
+                    && prev.end == Some(elem.start)
+                {
+                    prev.end = elem.end;
+                } else {
+                    out.push(elem);
+                }
+            }
+        }
+        out
+    }
+
+    /// Project this region down to the exact value at `value_path` (fields, concrete indices,
+    /// and concrete map keys) and return the sorted disjoint [`ByteRange`] intervals selected
+    /// inside that `bytes` or `string` value.
+    pub fn byte_ranges_for(&self, value_path: &FieldPath) -> Vec<ByteRange> {
+        let mut cur = self.clone();
+        for step in value_path.steps() {
+            cur = match &step.subscript {
+                None | Some(Subscript::Wildcard) => cur.project_field_whole(step.field_number),
+                Some(Subscript::Index(i)) => cur.project_index(step.field_number, *i),
+                Some(Subscript::Key(k)) => cur.project_key(step.field_number, k),
+                Some(Subscript::Range(_)) => cur.project_field_whole(step.field_number),
+            };
+            if cur.is_empty() {
+                return Vec::new();
+            }
+        }
+        cur.root_byte_ranges()
+    }
+
+    /// Returns `true` if any node in this region carries a sub-value byte-range annotation.
+    pub fn has_byte_ranges(&self) -> bool {
+        node_has_byte_ranges(&self.tree.root)
     }
 
     /// Collect all explicit positive paths in a purely positive region (one with no negative
@@ -3647,8 +4570,31 @@ impl RegionMask {
     }
 }
 
+fn node_has_byte_ranges<A>(node: &MaskNode<A>) -> bool {
+    if !node.byte_ranges.is_empty() {
+        return true;
+    }
+    for slot in node.fields.values() {
+        if let Some(w) = &slot.whole
+            && node_has_byte_ranges(w)
+        {
+            return true;
+        }
+        if slot.indices.values().any(node_has_byte_ranges)
+            || slot
+                .index_ranges
+                .iter()
+                .any(|(_, n)| node_has_byte_ranges(n))
+            || slot.keys.values().any(node_has_byte_ranges)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn node_has_negative_weight(node: &MaskNode<i8>) -> bool {
-    if node.local < 0 {
+    if node.local < 0 || node.byte_ranges.iter().any(|(_, w)| *w < 0) {
         return true;
     }
     for slot in node.fields.values() {
@@ -3747,7 +4693,24 @@ fn project_mobius_reroot(
         }
     }
 
-    MaskNode { local, fields }
+    let mut byte_pts = BTreeSet::new();
+    let mut byte_unbounded = false;
+    collect_byte_breakpoints(nodes, &mut byte_pts, &mut byte_unbounded);
+    let mut byte_ranges = Vec::new();
+    if !byte_pts.is_empty() {
+        for elem in elementary_byte_ranges(byte_pts, byte_unbounded) {
+            let f_in_b = f_in.wrapping_add(sum_byte_range_i8(nodes, elem));
+            let target_b = i8::from(f_in_b != 0);
+            let delta = target_b.wrapping_sub(next_out);
+            push_coalesced_byte_range(&mut byte_ranges, elem, delta);
+        }
+    }
+
+    MaskNode {
+        local,
+        fields,
+        byte_ranges,
+    }
 }
 
 fn collect_positive_paths(
@@ -3757,6 +4720,17 @@ fn collect_positive_paths(
 ) {
     if node.local > 0 {
         out.push(FieldPath::new(prefix.clone()));
+    }
+    if !prefix.is_empty() {
+        for (br, w) in &node.byte_ranges {
+            if *w > 0 {
+                let mut path_steps = prefix.clone();
+                if let Some(last) = path_steps.last_mut() {
+                    last.byte_range = Some(*br);
+                }
+                out.push(FieldPath::new(path_steps));
+            }
+        }
     }
     for (&field_num, slot) in &node.fields {
         if let Some(w) = &slot.whole {
@@ -3999,6 +4973,28 @@ fn encode_mask_node_to_proto<A: MaskAnnotation>(
         }
         fields.insert(2, crate::FieldValue::Map(std::sync::Arc::new(map)));
     }
+    if !node.byte_ranges.is_empty() {
+        let mut list = Vec::with_capacity(node.byte_ranges.len());
+        for (r, a) in &node.byte_ranges {
+            let mut rf = BTreeMap::new();
+            if r.start != 0 {
+                rf.insert(1, crate::FieldValue::Scalar(crate::Scalar::Uint64(r.start)));
+            }
+            if let Some(end) = r.end {
+                rf.insert(2, crate::FieldValue::Scalar(crate::Scalar::Uint64(end)));
+            }
+            let bytes = encode_ann(a);
+            if !bytes.is_empty() {
+                rf.insert(3, crate::FieldValue::Bytes(bytes::Bytes::from(bytes)));
+            }
+            let rnode =
+                crate::ProtoNode::new(protoarc_rule::RedactionMode::PlainHash, rf, Vec::new());
+            list.push(crate::FieldValue::Message(crate::NodeRef::Hot(
+                std::sync::Arc::new(rnode),
+            )));
+        }
+        fields.insert(3, crate::FieldValue::Repeated(std::sync::Arc::from(list)));
+    }
     crate::ProtoNode::new(protoarc_rule::RedactionMode::PlainHash, fields, Vec::new())
 }
 
@@ -4146,7 +5142,63 @@ fn decode_mask_node_from_proto<A: MaskAnnotation>(
             }
         }
     }
-    Ok(MaskNode { local, fields })
+    let mut byte_ranges = Vec::new();
+    if let Some(fv) = node.get_field(3) {
+        let crate::FieldValue::Repeated(items) = fv else {
+            return Err(MaskCodecError::UnexpectedFieldType {
+                message: "MaskTreeNode",
+                field_number: 3,
+            });
+        };
+        for item in items.iter() {
+            let crate::FieldValue::Message(crate::NodeRef::Hot(rn)) = item else {
+                return Err(MaskCodecError::UnexpectedFieldType {
+                    message: "MaskTreeNode",
+                    field_number: 3,
+                });
+            };
+            let start = match rn.get_field(1) {
+                None => 0u64,
+                Some(crate::FieldValue::Scalar(crate::Scalar::Uint64(v))) => *v,
+                Some(_) => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "MaskByteRangeEntry",
+                        field_number: 1,
+                    });
+                }
+            };
+            let end = match rn.get_field(2) {
+                None => None,
+                Some(crate::FieldValue::Scalar(crate::Scalar::Uint64(v))) => Some(*v),
+                Some(_) => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "MaskByteRangeEntry",
+                        field_number: 2,
+                    });
+                }
+            };
+            let ann = match rn.get_field(3) {
+                None => A::zero(),
+                Some(crate::FieldValue::Bytes(b)) => decode_ann(b)?,
+                Some(_) => {
+                    return Err(MaskCodecError::UnexpectedFieldType {
+                        message: "MaskByteRangeEntry",
+                        field_number: 3,
+                    });
+                }
+            };
+            let br = ByteRange::new(start, end);
+            if br.is_empty() {
+                return Err(MaskCodecError::InvalidRange { start, end });
+            }
+            add_byte_range_entry(&mut byte_ranges, br, &ann);
+        }
+    }
+    Ok(MaskNode {
+        local,
+        fields,
+        byte_ranges,
+    })
 }
 
 fn decode_slot_from_proto<A: MaskAnnotation>(
