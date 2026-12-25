@@ -84,6 +84,14 @@ message MaskTreeNode {
   bytes whole_annotation = 1;
   // Child field slots keyed by Protobuf field number (auto-promotes to Radix16V1 MerkleMap).
   map<uint32, MaskFieldSlot> fields = 2;
+  // Sorted disjoint byte-range annotations when this node addresses a `bytes` or `string` value.
+  repeated MaskByteRangeEntry byte_ranges = 3;
+}
+
+message MaskByteRangeEntry {
+  uint64 start = 1 [features.field_presence = IMPLICIT];
+  uint64 end_exclusive = 2;
+  bytes annotation = 3;
 }
 
 message MaskFieldSlot {

@@ -40,6 +40,7 @@ pub const TAG_PH_MAP_ENTRY: &[u8] = b"protoarc:v3:ph:map:entry";
 /// Deliberately has **no** `Default` implementation in `protoarc-rule`: `inline_bytes_threshold`,
 /// `chunk_size`, and `arity` remain unsettled parameters supplied by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChunkTreeConfig {
     pub inline_bytes_threshold: usize,
     pub chunk_size: usize,
@@ -231,7 +232,7 @@ pub fn hash_map_radix16_root_dyn(
 }
 
 #[inline]
-fn hash_inline_leaf<H: RuleHasher>(tag: &[u8], bytes: &[u8]) -> H::Digest {
+pub(crate) fn hash_inline_leaf<H: RuleHasher>(tag: &[u8], bytes: &[u8]) -> H::Digest {
     let mut len_buf = [0u8; 10];
     let len_len = encode_varint_stack(bytes.len() as u64, &mut len_buf);
     let mut h = H::new();
@@ -241,7 +242,7 @@ fn hash_inline_leaf<H: RuleHasher>(tag: &[u8], bytes: &[u8]) -> H::Digest {
     h.finalize()
 }
 
-fn hash_chunk_leaf_generic<H: RuleHasher>(is_string: bool, chunk: &[u8]) -> H::Digest {
+pub(crate) fn hash_chunk_leaf_generic<H: RuleHasher>(is_string: bool, chunk: &[u8]) -> H::Digest {
     let tag = if is_string {
         TAG_STRING_CHUNK_LEAF
     } else {
@@ -250,7 +251,10 @@ fn hash_chunk_leaf_generic<H: RuleHasher>(is_string: bool, chunk: &[u8]) -> H::D
     hash_inline_leaf::<H>(tag, chunk)
 }
 
-fn hash_chunk_node_generic<H: RuleHasher>(is_string: bool, children: &[H::Digest]) -> H::Digest {
+pub(crate) fn hash_chunk_node_generic<H: RuleHasher>(
+    is_string: bool,
+    children: &[H::Digest],
+) -> H::Digest {
     let tag = if is_string {
         TAG_STRING_CHUNK_NODE
     } else {
@@ -267,7 +271,7 @@ fn hash_chunk_node_generic<H: RuleHasher>(is_string: bool, children: &[H::Digest
     h.finalize()
 }
 
-fn hash_chunk_root_generic<H: RuleHasher>(
+pub(crate) fn hash_chunk_root_generic<H: RuleHasher>(
     is_string: bool,
     total_len: usize,
     inner_root: H::Digest,

@@ -141,6 +141,7 @@ pub(crate) struct RunConfig {
 pub(crate) enum Profile {
     PlainBuffa,
     FlatPfd1,
+    BareHamt,
     VersionedCow,
     CommittedEpoch,
     WitnessableEager,
@@ -151,6 +152,7 @@ impl Profile {
         match s {
             "plain_buffa" => Ok(Self::PlainBuffa),
             "flat_pfd1" => Ok(Self::FlatPfd1),
+            "bare_hamt" => Ok(Self::BareHamt),
             "versioned_cow" => Ok(Self::VersionedCow),
             "committed_epoch" => Ok(Self::CommittedEpoch),
             "witnessable_eager" => Ok(Self::WitnessableEager),
@@ -161,6 +163,7 @@ impl Profile {
         match self {
             Self::PlainBuffa => "plain_buffa",
             Self::FlatPfd1 => "flat_pfd1",
+            Self::BareHamt => "bare_hamt",
             Self::VersionedCow => "versioned_cow",
             Self::CommittedEpoch => "committed_epoch",
             Self::WitnessableEager => "witnessable_eager",
@@ -425,6 +428,9 @@ fn run_ehrql_power_scale(
             black_box(&retained);
             (ns, (total_bytes / iters) as u64, None, None, ok)
         }
+        Profile::BareHamt => {
+            panic!("bare_hamt profile is only supported for multithread_branch_scaling");
+        }
         Profile::CommittedEpoch | Profile::WitnessableEager => {
             let store = CountingBlockStore::new(MemStore::new());
             let mut session = Dehydrator::new(&store);
@@ -649,6 +655,9 @@ fn run_abci_multimmit_chains(
                 black_box(&heads);
                 (ns, (total_bytes / chains) as u64, None, None, hd, ok)
             }
+            Profile::BareHamt => {
+                panic!("bare_hamt profile is only supported for multithread_branch_scaling");
+            }
             Profile::CommittedEpoch | Profile::WitnessableEager => {
                 let store = CountingBlockStore::new(MemStore::new());
                 let mut session = Dehydrator::new(&store);
@@ -811,6 +820,9 @@ fn run_retained_cuts(case_id: &str, params: &serde_json::Value, cfg: &RunConfig)
                     && history.last().unwrap().to_flat() == ref_last;
                 black_box(&history);
                 (ns, (total_bytes / cuts.max(1)) as u64, None, None, hd, ok)
+            }
+            Profile::BareHamt => {
+                panic!("bare_hamt profile is only supported for multithread_branch_scaling");
             }
             Profile::CommittedEpoch | Profile::WitnessableEager => {
                 let store = CountingBlockStore::new(MemStore::new());
@@ -1215,6 +1227,9 @@ fn run_multi_audience_disclosure(
                 None,
                 all_ok,
             )
+        }
+        Profile::BareHamt => {
+            panic!("bare_hamt profile is only supported for multithread_branch_scaling");
         }
         Profile::CommittedEpoch | Profile::WitnessableEager => {
             let store = CountingBlockStore::new(MemStore::new());
@@ -1666,8 +1681,14 @@ fn hydrate_slice_from_protoarc_tiers(
 
     let load_med = |k_str: &str| -> Option<(String, i64, String)> {
         let mk = MapKey::String(k_str.to_string());
+        let hydrated_mm;
         let fv = match root_arc.root().get_field(2)? {
-            FieldValue::MerkleMap(mm) => mm.get(&mk),
+            FieldValue::MerkleMap(mm) => {
+                hydrated_mm = mm
+                    .hydrate_key_path(&mk, &protoarc_tree::Sha256Alg::new(), l2, v2_opts)
+                    .expect("hydrate med key");
+                hydrated_mm.get(&mk)
+            }
             FieldValue::Map(m) => m.get(&mk),
             _ => None,
         }?;

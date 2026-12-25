@@ -15,6 +15,7 @@ use crate::error::RuleError;
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum HashAlgorithm {
     /// SHA-256 (32-byte output).
     Sha256 = 1,
@@ -64,6 +65,7 @@ impl HashAlgorithm {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RedactionMode {
     None = 0,
     PlainHash = 1,
@@ -101,6 +103,7 @@ impl fmt::Display for RedactionMode {
 /// Opaque non-zero 1-byte algorithm identifier allowing multi-algorithm parameterization
 /// beyond the named algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AlgorithmId(u8);
 
 impl AlgorithmId {
@@ -150,6 +153,7 @@ impl fmt::Display for AlgorithmId {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(u8)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NodeKind {
     /// A protobuf message node (domain tag `protoarc:v3:message`, magic `PA3M`).
     #[default]
@@ -234,6 +238,7 @@ impl NodeKind {
 /// v2 layout; their hashes still moved, with the v3 domain tags.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BlockKind {
     /// A message node: `PA3M || body`.
     Message,
@@ -384,6 +389,7 @@ impl BlockKind {
 
 /// Algorithm-tagged 32-byte structural tree hash of a node, collection, or leaf.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TreeHash {
     algorithm: AlgorithmId,
     bytes: [u8; 32],
@@ -465,6 +471,7 @@ impl fmt::Display for TreeHash {
 /// Protobuf scalar value.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Scalar {
     Bool(bool),
     Int32(i32),
@@ -498,6 +505,7 @@ impl Scalar {
 /// 1-byte field value kind tag `k` in the unified `body` layout (`0x01..=0x11`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FieldKindTag {
     Bool = 0x01,
     Int32 = 0x02,
@@ -571,6 +579,7 @@ impl FieldKindTag {
 /// 1-byte map key tag in the unified `body` layout (`0x01..=0x04`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MapKeyTag {
     Bool = 0x01,
     Int = 0x02,
@@ -634,6 +643,7 @@ impl PartialOrd for MapKeyRef<'_> {
 #[cfg(feature = "alloc")]
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MapKey {
     Bool(bool),
     Int(i64),
@@ -717,6 +727,7 @@ impl From<String> for MapKey {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum WireType {
     Varint = 0,
     Fixed64 = 1,
@@ -739,6 +750,7 @@ impl WireType {
 /// Preserved unknown field in wire order for faithful raw wire round-trips.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UnknownField {
     pub field_number: u32,
     pub wire_type: WireType,
@@ -767,6 +779,7 @@ impl UnknownField {
 /// resolves one target has to say what it does with the new kind.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Subscript {
     /// One list position (`index`, field 6).
     Index(usize),
@@ -780,6 +793,7 @@ pub enum Subscript {
 
 /// The kind of a [`Subscript`], without its payload; used to name a refused subscript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SubscriptKind {
     Index,
     Key,
@@ -826,6 +840,7 @@ impl Subscript {
 /// past its end after resolution is empty, not an error. Positions always refer to the list as
 /// stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IndexRange {
     pub start: Option<i64>,
     pub end: Option<i64>,
@@ -867,12 +882,152 @@ impl fmt::Display for IndexRange {
     }
 }
 
-/// One step in a protobuf field path: a field number with an optional subscript.
+/// Half-open `[start, end)` or open-ended `[start, ∞)` byte slice within a `bytes` or `string`
+/// value (`protoarc.ByteRange`).
+///
+/// When `end` is `None`, the range extends through EOF (and any bytes appended by a
+/// length-extending edit). When `end` is `Some(e)` with `e <= start`, the range is empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: Option<u64>,
+}
+
+impl ByteRange {
+    /// Construct a byte range `[start, end)` (or `[start, ∞)` when `end` is `None`).
+    pub const fn new(start: u64, end: Option<u64>) -> Self {
+        Self { start, end }
+    }
+
+    /// Construct a bounded half-open byte range `[start, end)`.
+    pub const fn bounded(start: u64, end: u64) -> Self {
+        Self {
+            start,
+            end: Some(end),
+        }
+    }
+
+    /// Construct an open-ended byte range `[start, ∞)`.
+    pub const fn from(start: u64) -> Self {
+        Self { start, end: None }
+    }
+
+    /// Full byte buffer `[0, ∞)`.
+    pub const fn all() -> Self {
+        Self {
+            start: 0,
+            end: None,
+        }
+    }
+
+    /// Returns `true` when this range covers zero bytes (`end <= Some(start)`).
+    pub const fn is_empty(&self) -> bool {
+        match self.end {
+            Some(e) => e <= self.start,
+            None => false,
+        }
+    }
+
+    /// Exact byte length if bounded, or `None` if open-ended.
+    pub const fn len(&self) -> Option<u64> {
+        match self.end {
+            Some(e) => Some(e.saturating_sub(self.start)),
+            None => None,
+        }
+    }
+
+    /// Returns `true` if `offset` falls within this byte range.
+    pub const fn contains_offset(&self, offset: u64) -> bool {
+        if offset < self.start {
+            return false;
+        }
+        match self.end {
+            Some(e) => offset < e,
+            None => true,
+        }
+    }
+
+    /// Returns `true` if `self` and `other` share at least one byte offset.
+    pub const fn overlaps(&self, other: Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        let left_before_right_end = match other.end {
+            Some(e2) => self.start < e2,
+            None => true,
+        };
+        let right_before_left_end = match self.end {
+            Some(e1) => other.start < e1,
+            None => true,
+        };
+        left_before_right_end && right_before_left_end
+    }
+
+    /// Returns `true` if every byte offset in `other` is contained in `self` (`other ⊆ self`).
+    pub const fn covers(&self, other: Self) -> bool {
+        if other.is_empty() {
+            return true;
+        }
+        if self.is_empty() || self.start > other.start {
+            return false;
+        }
+        match (self.end, other.end) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(e1), Some(e2)) => e2 <= e1,
+        }
+    }
+
+    /// Intersection `self ∩ other`, or `None` if disjoint or empty.
+    pub fn intersect(&self, other: Self) -> Option<Self> {
+        if !self.overlaps(other) {
+            return None;
+        }
+        let start = self.start.max(other.start);
+        let end = match (self.end, other.end) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let out = Self { start, end };
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Resolve this byte range against a concrete byte length `len`, clamping to `[0, len]`.
+    pub fn resolve(&self, len: usize) -> core::ops::Range<usize> {
+        let len_u64 = len as u64;
+        let start = self.start.min(len_u64) as usize;
+        let end = match self.end {
+            Some(e) => e.min(len_u64) as usize,
+            None => len,
+        }
+        .max(start);
+        start..end
+    }
+}
+
+/// Text form: `64..128`, `64..`, `0..`.
+impl fmt::Display for ByteRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}..", self.start)?;
+        if let Some(e) = self.end {
+            write!(f, "{e}")?;
+        }
+        Ok(())
+    }
+}
+
+/// One step in a protobuf field path: a field number with an optional subscript and an
+/// optional terminal [`ByteRange`] for addressing a slice inside a `bytes` or `string` value.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PathStep {
     pub field_number: u32,
     pub subscript: Option<Subscript>,
+    pub byte_range: Option<ByteRange>,
 }
 
 #[cfg(feature = "alloc")]
@@ -881,6 +1036,7 @@ impl PathStep {
         Self {
             field_number,
             subscript: None,
+            byte_range: None,
         }
     }
 
@@ -888,6 +1044,7 @@ impl PathStep {
         Self {
             field_number,
             subscript: Some(Subscript::Index(index)),
+            byte_range: None,
         }
     }
 
@@ -895,6 +1052,7 @@ impl PathStep {
         Self {
             field_number,
             subscript: Some(Subscript::Key(key.into())),
+            byte_range: None,
         }
     }
 
@@ -902,6 +1060,7 @@ impl PathStep {
         Self {
             field_number,
             subscript: Some(Subscript::Wildcard),
+            byte_range: None,
         }
     }
 
@@ -909,7 +1068,24 @@ impl PathStep {
         Self {
             field_number,
             subscript: Some(Subscript::Range(range)),
+            byte_range: None,
         }
+    }
+
+    /// Construct a step selecting a byte slice of a direct `bytes`/`string` field.
+    pub fn byte_range(field_number: u32, range: ByteRange) -> Self {
+        Self {
+            field_number,
+            subscript: None,
+            byte_range: Some(range),
+        }
+    }
+
+    /// Attach a byte-range slice to an existing step (for example `PathStep::key(1, 42u64).with_byte_range(...)`
+    /// or `PathStep::wildcard(1).with_byte_range(...)`).
+    pub fn with_byte_range(mut self, range: ByteRange) -> Self {
+        self.byte_range = Some(range);
+        self
     }
 
     /// The kind of this step's subscript when it names a set of positions (wildcard, range).
@@ -925,6 +1101,7 @@ impl PathStep {
 /// (`proto/protoarc/path.proto`), which keeps `buf.validate.FieldPath`'s wire numbers.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FieldPath {
     steps: Vec<PathStep>,
 }
@@ -950,6 +1127,31 @@ impl FieldPath {
         self.steps.is_empty()
     }
 
+    /// Returns `true` if any step carries a [`ByteRange`].
+    pub fn has_byte_range(&self) -> bool {
+        self.steps.iter().any(|s| s.byte_range.is_some())
+    }
+
+    /// The [`ByteRange`] on the terminal step, if present.
+    pub fn terminal_byte_range(&self) -> Option<ByteRange> {
+        self.steps.last().and_then(|s| s.byte_range)
+    }
+
+    /// Clone this path with `byte_range` cleared on every step (addressing the whole value).
+    pub fn without_byte_range(&self) -> Self {
+        Self {
+            steps: self
+                .steps
+                .iter()
+                .map(|s| PathStep {
+                    field_number: s.field_number,
+                    subscript: s.subscript.clone(),
+                    byte_range: None,
+                })
+                .collect(),
+        }
+    }
+
     /// The field number and kind of the first step whose subscript names a set of positions
     /// (wildcard, range), or `None` when every step names at most one target.
     pub fn first_inexact(&self) -> Option<(u32, SubscriptKind)> {
@@ -958,7 +1160,8 @@ impl FieldPath {
             .find_map(|s| s.inexact().map(|k| (s.field_number, k)))
     }
 
-    /// Returns `true` if `self` and `other` overlap — i.e., one is a prefix of the other.
+    /// Returns `true` if `self` and `other` overlap — i.e., one is a prefix of the other and
+    /// any byte ranges on matching steps intersect.
     ///
     /// A wildcard or range step overlaps any subscript on the same field: a range cannot be
     /// resolved without the list's length, so the answer is conservative.
@@ -973,6 +1176,19 @@ impl FieldPath {
                 && sa != sb
             {
                 return false;
+            }
+            match (a.byte_range, b.byte_range) {
+                (Some(ra), Some(rb)) => {
+                    if !ra.overlaps(rb) {
+                        return false;
+                    }
+                }
+                (Some(r), None) | (None, Some(r)) => {
+                    if r.is_empty() {
+                        return false;
+                    }
+                }
+                (None, None) => {}
             }
         }
         true

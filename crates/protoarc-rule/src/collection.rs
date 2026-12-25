@@ -85,6 +85,7 @@ pub const fn list_chunk_tag(mode: RedactionMode) -> &'static [u8] {
 /// What a list collection's leaves are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LeafKind {
     /// One leaf per element, the element's message digest.
     Message = 1,
@@ -109,6 +110,7 @@ impl LeafKind {
 /// compare costs, and produce digests no v3 reader accepts.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CollectionParams {
     pub threshold: usize,
     pub chunk_size: usize,
@@ -123,6 +125,7 @@ impl CollectionParams {
 
 /// The shape a list collection's length and leaf kind fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CollectionShape {
     pub kind: LeafKind,
     pub len: usize,
@@ -227,6 +230,7 @@ impl CollectionShape {
 /// Every digest of a list collection, level by level, with its root.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CollectionLevels {
     shape: CollectionShape,
     /// `levels[0]` holds the leaves; the last level holds the inner root alone.

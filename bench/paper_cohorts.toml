@@ -1,0 +1,361 @@
+# ProtoArc 0.7.1 — Single Source of Truth Paper Benchmark Cohort & Taxonomy Manifest
+#
+# Every RQ1–RQ5 benchmark runner, CI test, HTML stats view, and paper table derives its
+# representation display names, cohort parameters, and unified metric strata from this file.
+# Do NOT hardcode ad-hoc representation labels or divergent parameters inside individual runners.
+
+[meta]
+schema_version = 1
+protoarc_version = "0.7.1"
+paper_scope = ["RQ1", "RQ2", "RQ3", "RQ4", "RQ5"]
+seed = 7046029254386353131
+
+# ============================================================================
+# 1. Canonical Representation & Mode Taxonomy (Single Vocabulary Across RQ1–RQ5)
+# ============================================================================
+
+[taxonomy.representations.flat_clone]
+display_name = "Flat Clone"
+category = "baseline"
+hashed = false
+structural_sharing = false
+description = "Full deep-copied / re-encoded Protobuf record with no structural sharing or Merkle hashing."
+
+[taxonomy.representations.flat_4plane_split]
+display_name = "Flat 4-Plane Split"
+category = "baseline"
+hashed = false
+structural_sharing = false
+description = "Manually pre-sharded into 4 separate flat files by sensitivity plane for one hard-coded query."
+
+[taxonomy.representations.bare_hamt_rpds]
+display_name = "Bare HAMT (rpds)"
+category = "baseline"
+hashed = false
+structural_sharing = true
+description = "Persistent rpds::HashTrieMapSync map over opaque serialized record bytes (shared map spine, no sub-record sharing, unhashed)."
+
+[taxonomy.representations.raw_db_floor]
+display_name = "Raw DB (Floor)"
+category = "baseline"
+hashed = false
+structural_sharing = false
+description = "Direct bespoke embedded KV engine calls (redb / rusqlite / fjall) with no abstraction, hashing, or proofs."
+
+[taxonomy.representations.clever_bare]
+display_name = "CleverBare"
+category = "baseline"
+hashed = false
+structural_sharing = false
+description = "Minimal generic Rust through ProtoArc's StorageProvider + OrderedReader/OrderedWriter interface (isolates interface cost; unhashed)."
+
+[taxonomy.representations.clever_bare_hashed]
+display_name = "CleverBareHashed"
+category = "baseline"
+hashed = true
+structural_sharing = false
+description = "Minimal generic StorageProvider plus a persistent 16-way SHA-256 FlatMerkleKv root per commit (isolates hashing cost; zero schema awareness or masking)."
+
+[taxonomy.representations.opaque_merkle_kv]
+display_name = "Opaque Merkle KV"
+category = "baseline"
+hashed = true
+structural_sharing = true
+description = "16-way SHA-256 radix trie over opaque serialized record blobs (hashed, no sub-record sharing)."
+
+[taxonomy.representations.opaque_merkle_kv_qmdb]
+display_name = "Opaque Merkle KV (QMDB)"
+category = "baseline"
+hashed = true
+structural_sharing = true
+description = "QMDB-style append-only opaque Merkle KV baseline for ABCI consensus."
+
+[taxonomy.representations.opaque_merkle_kv_iavl]
+display_name = "Opaque Merkle KV (IAVL+)"
+category = "baseline"
+hashed = true
+structural_sharing = true
+description = "Cosmos IAVL+-style balanced opaque Merkle KV baseline for ABCI consensus."
+
+[taxonomy.representations.stateless_eip1186]
+display_name = "Stateless EIP-1186 (Helios-style)"
+category = "baseline"
+hashed = true
+structural_sharing = false
+description = "Stateless Ethereum light client verifying raw EIP-1186 MPT proofs on every eth_call with zero local state."
+
+[taxonomy.representations.revm_cachedb_clone]
+display_name = "Flat Clone · revm CacheDB (RAM-only)"
+category = "baseline"
+hashed = false
+structural_sharing = false
+description = "In-memory revm CacheDB deep-cloned per speculative fork with zero persistence or Merkle proofs."
+
+[taxonomy.representations.raw_redb_kv]
+display_name = "Raw Redb KV (unverified)"
+category = "baseline"
+hashed = false
+structural_sharing = false
+description = "Unverified raw Redb key-value store serving EVM state without MPT/ProtoArc commitments."
+
+[taxonomy.representations.protoarc_unhashed_cow]
+display_name = "ProtoArc · Unhashed COW"
+category = "protoarc"
+hashed = false
+structural_sharing = true
+description = "ProtoArc field-decomposed copy-on-write tree with delta emission and no Merkle hashing."
+
+[taxonomy.representations.protoarc_deferred_hash]
+display_name = "ProtoArc · Deferred Hash"
+category = "protoarc"
+hashed = true
+structural_sharing = true
+description = "ProtoArc field-decomposed COW with epoch-batched SHA-256 commits (amortized every 16 cuts/branches)."
+
+[taxonomy.representations.protoarc_eager_hash]
+display_name = "ProtoArc · Eager Hash"
+category = "protoarc"
+hashed = true
+structural_sharing = true
+description = "ProtoArc field-decomposed COW with per-edit SHA-256 Merkle root and immediate inclusion proofs."
+
+[taxonomy.representations.protoarc_sealed_slab]
+display_name = "ProtoArc · Sealed Slab"
+category = "protoarc"
+hashed = true
+structural_sharing = true
+description = "ProtoArc dehydrated into immutable 0444 PROT_READ CAS slabs (MmapProtSlab / CasArena+Epoch) for cold reopen and peak fork density."
+
+[taxonomy.representations.protoarc_derived_index]
+display_name = "ProtoArc · Derived Index"
+category = "protoarc"
+hashed = true
+structural_sharing = true
+description = "ProtoArc Cut-bound derived index over masked state regions for O(1) cohort aggregation and absence proofs."
+
+# ============================================================================
+# 2. RQ1 — Wire Efficiency & Directly Measured 10-Point Crossover
+# ============================================================================
+
+[cohorts.rq1_crossover]
+rq = "RQ1.1"
+title = "Write-Amplification & CPU Crossover Sweep (10 Directly Measured Payload Sizes)"
+runner = "protoarc-05-suite"
+track = "crossover"
+base_records = 1024
+edits_per_size = 64
+payload_sizes = [256, 512, 1024, 2048, 4096, 8192, 12288, 16384, 32768, 65536]
+decomp_records = 2048
+decomp_edits = 256
+depth_sweep = [1, 16, 64, 256]
+size_sweep = [256, 2048, 16384]
+representations = ["opaque_merkle_kv", "protoarc_eager_hash"]
+
+[cohorts.rq1_incremental_wire]
+rq = "RQ1.2"
+title = "Incremental Clinical Map Delta (ehrql_k4096)"
+runner = "protoarc-paper-bench"
+case_ids = ["ehrql_k16", "ehrql_k256", "ehrql_k4096"]
+reps = 5
+representations = [
+  "flat_clone",
+  "protoarc_unhashed_cow",
+  "protoarc_deferred_hash",
+  "protoarc_eager_hash",
+]
+
+# ============================================================================
+# 3. RQ2 — Durable Storage Overhead & Unified ST/MT Speculative Branching
+# ============================================================================
+
+[cohorts.rq2_storage_ablation]
+rq = "RQ2.1"
+title = "4-Engine Durable Storage 'Distance-from-Free' Ablation"
+runner = "protoarc-05-suite"
+track = "distance"
+grid_side = 128
+point_reads = 2000
+range_iters = 50
+range_span = 100
+morton_box_side = 16
+sync_write_iters = 60
+batch_size = 20
+batch_count = 5
+payload_bytes = 4096
+backends = ["redb", "sqlite", "fjall", "mmap_prot_slab"]
+representations = [
+  "raw_db_floor",
+  "clever_bare",
+  "clever_bare_hashed",
+  "protoarc_eager_hash",
+  "protoarc_sealed_slab",
+]
+
+[cohorts.rq2_branching]
+rq = "RQ2.2 / RQ2.3"
+title = "Unified Single-Thread & Multithread Speculative Branching Ladder (Exact Shared Setup)"
+runner = "protoarc-05-suite"
+track = "branching"
+branches = 4096
+base_records = 256
+memo_bytes = 51609
+hist_reads = 2000
+workloads_st = ["50.4KiB-partial-edit", "50.4KiB-full-random", "nested-scalar-edit"]
+workloads_mt = ["nested-scalar-edit", "50.4KiB-partial-edit"]
+threads_mt = [1, 2, 4, 8, 16]
+parent_modes_mt = ["shared_parent", "independent_parent"]
+representations_st = [
+  "flat_clone",
+  "bare_hamt_rpds",
+  "protoarc_unhashed_cow",
+  "protoarc_eager_hash",
+  "protoarc_sealed_slab",
+]
+representations_mt = [
+  "bare_hamt_rpds",
+  "protoarc_unhashed_cow",
+  "protoarc_eager_hash",
+]
+
+[cohorts.rq2_large_state_mt]
+rq = "RQ2.4"
+title = "Large-State Multithread Scaling (100 MiB × 4,096 Branches with Bare HAMT)"
+runner = "protoarc-paper-bench"
+case_ids = [
+  "mt_matched_100mib_p4096_memo6400_t1",
+  "mt_matched_100mib_p4096_memo6400_shared_t8",
+  "mt_matched_100mib_p4096_memo6400_indep_t8",
+]
+reps = 3
+k = 16384
+value_pad_bytes = 6400
+edits_per_block = 8
+threads = [1, 8]
+representations = [
+  "flat_clone",
+  "bare_hamt_rpds",
+  "protoarc_unhashed_cow",
+  "protoarc_deferred_hash",
+  "protoarc_eager_hash",
+]
+
+# ============================================================================
+# 4. RQ3 — Mask Algebra, 0.7.1 Memoization & Private-Space Queries
+# ============================================================================
+
+[cohorts.rq3_algebra]
+rq = "RQ3.1"
+title = "Mask Algebra, Partial Cold-Slab Hydration & 0.7.1 Region-Hash Singleflight"
+runner = "protoarc-05-suite"
+track = "algebra"
+representations = ["protoarc_eager_hash", "protoarc_sealed_slab"]
+
+[cohorts.rq3_cohort_sdc]
+rq = "RQ3.2"
+title = "Private-Space Statistical Disclosure Control (N=16,384, B=16)"
+runner = "protoarc-paper-bench"
+case_ids = [
+  "cohort_sdc_plain_buffa_n16k_b16",
+  "cohort_sdc_flat_4plane_split_n16k_b16",
+  "cohort_sdc_versioned_cow_n16k_b16",
+  "cohort_sdc_witnessable_eager_n16k_b16",
+  "cohort_sdc_cut_bound_derived_index_n16k_b16",
+]
+reps = 5
+cohort_size = 16384
+strata = 16
+representations = [
+  "flat_clone",
+  "flat_4plane_split",
+  "protoarc_unhashed_cow",
+  "protoarc_eager_hash",
+  "protoarc_derived_index",
+]
+
+# ============================================================================
+# 5. RQ4 — Unified 4-Stratum End-to-End Blockchain Systems (ABCI & EVM)
+# ============================================================================
+
+[cohorts.rq4_blockchain_systems]
+rq = "RQ4"
+title = "Unified 4-Stratum Blockchain Systems Matrix (S1 Call · S2 Fork p50/p99 · S3 Density/GiB · S4 Reopen & Reorg)"
+call_iterations = 200
+matched_fork_wall_k = 64
+reorg_depth = 4
+ram_budget_mib = 2048
+required_metrics = [
+  "call_p50_us",
+  "call_p99_us",
+  "fork_exec_p50_us",
+  "fork_exec_p99_us",
+  "forks_64_wall_ms",
+  "kib_per_fork",
+  "forks_per_gib",
+  "cold_reopen_us",
+  "reorg_4blk_us",
+]
+
+[cohorts.rq4_blockchain_systems.abci]
+rq = "RQ4.1"
+runner = "protoarc-abci-branch-sweep"
+tier = "1gib"
+max_branches = 16384
+mempool_overlap_bps = 8000
+representations = [
+  "protoarc_sealed_slab",
+  "protoarc_eager_hash",
+  "opaque_merkle_kv_qmdb",
+  "opaque_merkle_kv_iavl",
+  "flat_clone",
+]
+
+[cohorts.rq4_blockchain_systems.evm]
+rq = "RQ4.2"
+runner = "qune-evm-bench"
+account_tiers = [1024, 16384]
+representations = [
+  "protoarc_sealed_slab",
+  "protoarc_eager_hash",
+  "stateless_eip1186",
+  "revm_cachedb_clone",
+  "raw_redb_kv",
+]
+
+# ============================================================================
+# 6. RQ5 — Pure-CPU 3-Prover Post-Quantum & STARK zkVM Verification
+# ============================================================================
+
+[cohorts.rq5_zkvm]
+rq = "RQ5"
+title = "Pure-CPU 3-Prover Post-Quantum & STARK zkVM Matrix (ProtoArc 0.7.1 Cold-Slab Hydration + Native protoarc-rule Verifiers)"
+provers = ["risc0_v32", "open_magnetar_provable120", "lattice_jolt_whiteout_pqzk"]
+reps = 3
+require_cold_slab_hydration = true
+require_tamper_canaries = true
+
+[cohorts.rq5_zkvm.single_key]
+rq = "RQ5.1"
+title = "Single-Key Point Proof Crossover (K = 16..4,096)"
+k_sweep = [16, 64, 256, 1024, 4096]
+representations = ["flat_clone", "protoarc_eager_hash"]
+witness_modes = [
+  "Flat Clone",
+  "ProtoArc · Eager Hash (Inclusion Proof)",
+  "ProtoArc · Salted Inclusion Proof",
+]
+
+[cohorts.rq5_zkvm.cohort_eligibility]
+rq = "RQ5.2"
+title = "Private Cohort Eligibility & Verifiable-Negative Proof (K = 256 records/patient)"
+k = 256
+representations = ["flat_clone", "flat_4plane_split", "protoarc_eager_hash", "protoarc_derived_index"]
+witness_modes = [
+  "Flat Clone",
+  "Flat 4-Plane Split",
+  "ProtoArc · Early-Exit (Ineligible)",
+  "ProtoArc · Positive Match (SHA-256)",
+  "ProtoArc · Positive Match (SHA-384 PQ)",
+  "ProtoArc · Unindexed Negative (All-K)",
+  "ProtoArc · Indexed Negative (Query)",
+  "ProtoArc · Derived Index Update (Per-Write)",
+]

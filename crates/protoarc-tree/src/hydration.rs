@@ -452,6 +452,7 @@ fn decode_cold_child(
     alg: &dyn HasherAlg,
     store: &(impl BlockStore + ?Sized),
     mode: protoarc_rule::RedactionMode,
+    preferred_scheme: MapScheme,
 ) -> Result<Arc<ProtoNode>, ArcError> {
     let hash = cref
         .get(alg.algorithm_id())
@@ -460,17 +461,71 @@ fn decode_cold_child(
         .get(&hash)
         .map_err(|e| ArcError::Store(e.to_string()))?
         .ok_or(ArcError::MissingBlock(hash))?;
-    let v2_opts = DecodeOptions::default().with_map_scheme(MapScheme::Radix16V1 {
-        threshold: MAP_COLLECTION_THRESHOLD,
-    });
     let single = SingleBlockStore {
         hash,
         raw: Arc::clone(&raw),
     };
-    if let Ok(arc) = ProtoArc::from_cold_with_alg(hash, alg, &single, &v2_opts, mode) {
-        return Ok(Arc::clone(arc.root()));
+    let candidate_schemes = [
+        preferred_scheme,
+        MapScheme::Radix16V1 {
+            threshold: MAP_COLLECTION_THRESHOLD,
+        },
+        MapScheme::Radix16V1 { threshold: 0 },
+    ];
+    for scheme in candidate_schemes {
+        let opts = DecodeOptions::default().with_map_scheme(scheme);
+        if let Ok(arc) = ProtoArc::from_cold_with_alg(hash, alg, &single, &opts, mode) {
+            return Ok(Arc::clone(arc.root()));
+        }
     }
     Ok(Arc::new(decode_node_block(&raw)?))
+}
+
+fn hydrate_leaf_or_message(
+    fv: &FieldValue,
+    sub: &RegionMask,
+    store: &(impl BlockStore + ?Sized),
+    alg: &dyn HasherAlg,
+    mode: protoarc_rule::RedactionMode,
+    parent_scheme: MapScheme,
+    opts: &DecodeOptions,
+) -> Result<Option<FieldValue>, ArcError> {
+    if sub.is_empty() {
+        return Ok(None);
+    }
+    let alg_id = alg.algorithm_id();
+    match fv {
+        FieldValue::Message(nr) => {
+            let (hot_child, decoded_cold) = match nr {
+                NodeRef::Hot(c) => (Arc::clone(c), false),
+                NodeRef::Cold(cref) => (
+                    decode_cold_child(cref, alg, store, mode, parent_scheme)?,
+                    true,
+                ),
+            };
+            let hydrated = hydrate_node_region(&hot_child, sub, store, alg)?;
+            if decoded_cold || !Arc::ptr_eq(&hydrated, &hot_child) {
+                Ok(Some(FieldValue::Message(NodeRef::Hot(hydrated))))
+            } else {
+                Ok(None)
+            }
+        }
+        FieldValue::ColdBytes(cref) => {
+            let target = cref
+                .get(alg_id)
+                .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+            let bytes = crate::store::hydrate_bytes_from_store(target, alg, store, opts)?;
+            Ok(Some(FieldValue::Bytes(bytes)))
+        }
+        FieldValue::ColdString(cref) => {
+            let target = cref
+                .get(alg_id)
+                .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+            let s = crate::store::hydrate_string_from_store(target, alg, store, opts)?;
+            Ok(Some(FieldValue::String(s)))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn hydrate_node_region(
@@ -482,6 +537,14 @@ fn hydrate_node_region(
     if region.is_empty() {
         return Ok(Arc::clone(node));
     }
+    let parent_scheme = node.map_scheme();
+    let effective_scheme = match parent_scheme {
+        MapScheme::Inline => MapScheme::Radix16V1 {
+            threshold: MAP_COLLECTION_THRESHOLD,
+        },
+        other => other,
+    };
+    let opts = DecodeOptions::default().with_map_scheme(effective_scheme);
     let mut changed = false;
     let mut new_fields = node.fields().clone();
 
@@ -490,23 +553,22 @@ fn hydrate_node_region(
             continue;
         }
         let updated = match fv {
-            FieldValue::Message(nr) => {
+            FieldValue::Message(_) | FieldValue::ColdBytes(_) | FieldValue::ColdString(_) => {
                 let sub = region.project_field_whole(field_num);
-                if sub.is_empty() {
+                let Some(next_val) = hydrate_leaf_or_message(
+                    fv,
+                    &sub,
+                    store,
+                    alg,
+                    node.mode(),
+                    parent_scheme,
+                    &opts,
+                )?
+                else {
                     continue;
-                }
-                let hot_child = match nr {
-                    NodeRef::Hot(child) => Arc::clone(child),
-                    NodeRef::Cold(cref) => {
-                        changed = true;
-                        decode_cold_child(cref, alg, store, node.mode())?
-                    }
                 };
-                let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
-                if !Arc::ptr_eq(&hydrated, &hot_child) {
-                    changed = true;
-                }
-                FieldValue::Message(NodeRef::Hot(hydrated))
+                changed = true;
+                next_val
             }
             FieldValue::Repeated(list) => {
                 if let Some(indices) = region.explicit_indices(field_num) {
@@ -516,21 +578,17 @@ fn hydrate_node_region(
                             continue;
                         };
                         let sub = region.project_index(field_num, idx);
-                        if sub.is_empty() {
-                            continue;
-                        }
-                        if let FieldValue::Message(nr) = item {
-                            let (hot_child, decoded_cold) = match nr {
-                                NodeRef::Hot(c) => (Arc::clone(c), false),
-                                NodeRef::Cold(cref) => {
-                                    (decode_cold_child(cref, alg, store, node.mode())?, true)
-                                }
-                            };
-                            let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
-                            if decoded_cold || !Arc::ptr_eq(&hydrated, &hot_child) {
-                                let buf = next_list.get_or_insert_with(|| list.to_vec());
-                                buf[idx] = FieldValue::Message(NodeRef::Hot(hydrated));
-                            }
+                        if let Some(next_item) = hydrate_leaf_or_message(
+                            item,
+                            &sub,
+                            store,
+                            alg,
+                            node.mode(),
+                            parent_scheme,
+                            &opts,
+                        )? {
+                            let buf = next_list.get_or_insert_with(|| list.to_vec());
+                            buf[idx] = next_item;
                         }
                     }
                     let Some(updated_list) = next_list else {
@@ -543,26 +601,19 @@ fn hydrate_node_region(
                     let mut next_list = Vec::with_capacity(list.len());
                     for (idx, item) in list.iter().enumerate() {
                         let sub = region.project_index(field_num, idx);
-                        if sub.is_empty() {
+                        if let Some(next_item) = hydrate_leaf_or_message(
+                            item,
+                            &sub,
+                            store,
+                            alg,
+                            node.mode(),
+                            parent_scheme,
+                            &opts,
+                        )? {
+                            list_changed = true;
+                            next_list.push(next_item);
+                        } else {
                             next_list.push(item.clone());
-                            continue;
-                        }
-                        match item {
-                            FieldValue::Message(nr) => {
-                                let hot_child = match nr {
-                                    NodeRef::Hot(c) => Arc::clone(c),
-                                    NodeRef::Cold(cref) => {
-                                        list_changed = true;
-                                        decode_cold_child(cref, alg, store, node.mode())?
-                                    }
-                                };
-                                let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
-                                if !Arc::ptr_eq(&hydrated, &hot_child) {
-                                    list_changed = true;
-                                }
-                                next_list.push(FieldValue::Message(NodeRef::Hot(hydrated)));
-                            }
-                            other => next_list.push(other.clone()),
                         }
                     }
                     if !list_changed {
@@ -582,21 +633,17 @@ fn hydrate_node_region(
                             continue;
                         };
                         let sub = region.project_key(field_num, &k);
-                        if sub.is_empty() {
-                            continue;
-                        }
-                        if let FieldValue::Message(nr) = mv {
-                            let (hot_child, decoded_cold) = match nr {
-                                NodeRef::Hot(c) => (Arc::clone(c), false),
-                                NodeRef::Cold(cref) => {
-                                    (decode_cold_child(cref, alg, store, node.mode())?, true)
-                                }
-                            };
-                            let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
-                            if decoded_cold || !Arc::ptr_eq(&hydrated, &hot_child) {
-                                let m = next_map.get_or_insert_with(|| (**map).clone());
-                                m.insert(k, FieldValue::Message(NodeRef::Hot(hydrated)));
-                            }
+                        if let Some(next_val) = hydrate_leaf_or_message(
+                            mv,
+                            &sub,
+                            store,
+                            alg,
+                            node.mode(),
+                            parent_scheme,
+                            &opts,
+                        )? {
+                            let m = next_map.get_or_insert_with(|| (**map).clone());
+                            m.insert(k, next_val);
                         }
                     }
                     let Some(updated_map) = next_map else {
@@ -609,22 +656,17 @@ fn hydrate_node_region(
                     let mut next_map = (**map).clone();
                     for (k, mv) in map.iter() {
                         let sub = region.project_key(field_num, k);
-                        if sub.is_empty() {
-                            continue;
-                        }
-                        if let FieldValue::Message(nr) = mv {
-                            let hot_child = match nr {
-                                NodeRef::Hot(c) => Arc::clone(c),
-                                NodeRef::Cold(cref) => {
-                                    map_changed = true;
-                                    decode_cold_child(cref, alg, store, node.mode())?
-                                }
-                            };
-                            let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
-                            if !Arc::ptr_eq(&hydrated, &hot_child) {
-                                map_changed = true;
-                            }
-                            next_map.insert(k.clone(), FieldValue::Message(NodeRef::Hot(hydrated)));
+                        if let Some(next_val) = hydrate_leaf_or_message(
+                            mv,
+                            &sub,
+                            store,
+                            alg,
+                            node.mode(),
+                            parent_scheme,
+                            &opts,
+                        )? {
+                            map_changed = true;
+                            next_map.insert(k.clone(), next_val);
                         }
                     }
                     if !map_changed {
@@ -637,9 +679,6 @@ fn hydrate_node_region(
             FieldValue::MerkleMap(mm) => {
                 // True O(k log_16 N) structural hydration on Radix16V1 MerkleMap with ZERO O(N)
                 // full-map clone!
-                let opts = DecodeOptions::default().with_map_scheme(MapScheme::Radix16V1 {
-                    threshold: MAP_COLLECTION_THRESHOLD,
-                });
                 let mut cur_mm = (**mm).clone();
                 let mut mm_changed = false;
                 if let Some(keys) = region.explicit_map_keys(field_num) {
@@ -653,19 +692,19 @@ fn hydrate_node_region(
                             mm_changed = true;
                         }
                         cur_mm = next_mm;
-                        if let Some(FieldValue::Message(nr)) = cur_mm.get(&k).cloned() {
-                            let (hot_child, decoded_cold) = match nr {
-                                NodeRef::Hot(c) => (c, false),
-                                NodeRef::Cold(cref) => {
-                                    (decode_cold_child(&cref, alg, store, node.mode())?, true)
-                                }
-                            };
-                            let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
-                            if decoded_cold || !Arc::ptr_eq(&hydrated, &hot_child) {
-                                cur_mm = cur_mm
-                                    .insert(k, FieldValue::Message(NodeRef::Hot(hydrated)))?;
-                                mm_changed = true;
-                            }
+                        if let Some(mv) = cur_mm.get(&k).cloned()
+                            && let Some(next_val) = hydrate_leaf_or_message(
+                                &mv,
+                                &sub,
+                                store,
+                                alg,
+                                node.mode(),
+                                parent_scheme,
+                                &opts,
+                            )?
+                        {
+                            cur_mm = cur_mm.insert(k, next_val)?;
+                            mm_changed = true;
                         }
                     }
                 } else {
@@ -675,21 +714,16 @@ fn hydrate_node_region(
                     mm_changed = true;
                     for (k, mv) in entries {
                         let sub = region.project_key(field_num, &k);
-                        if sub.is_empty() {
-                            continue;
-                        }
-                        if let FieldValue::Message(nr) = mv {
-                            let (hot_child, decoded_cold) = match nr {
-                                NodeRef::Hot(c) => (c, false),
-                                NodeRef::Cold(cref) => {
-                                    (decode_cold_child(&cref, alg, store, node.mode())?, true)
-                                }
-                            };
-                            let hydrated = hydrate_node_region(&hot_child, &sub, store, alg)?;
-                            if decoded_cold || !Arc::ptr_eq(&hydrated, &hot_child) {
-                                cur_mm = cur_mm
-                                    .insert(k, FieldValue::Message(NodeRef::Hot(hydrated)))?;
-                            }
+                        if let Some(next_val) = hydrate_leaf_or_message(
+                            &mv,
+                            &sub,
+                            store,
+                            alg,
+                            node.mode(),
+                            parent_scheme,
+                            &opts,
+                        )? {
+                            cur_mm = cur_mm.insert(k, next_val)?;
                         }
                     }
                 }
@@ -923,31 +957,31 @@ fn project_held_rec(
     let Some(raw) = reader.get(&hash)? else {
         return Ok(());
     };
-    let v2_scheme = MapScheme::Radix16V1 {
-        threshold: MAP_COLLECTION_THRESHOLD,
-    };
-    let v2_opts = DecodeOptions::default().with_map_scheme(v2_scheme);
     let single = SingleBlockStore {
         hash,
         raw: Arc::clone(&raw),
     };
-    let node_arc = if let Ok(arc) = ProtoArc::from_cold_with_alg(
-        hash,
-        alg,
-        &single,
-        &v2_opts,
-        protoarc_rule::RedactionMode::None,
-    )
-    .or_else(|_| {
-        ProtoArc::from_cold_with_alg(
-            hash,
-            alg,
-            &single,
-            &v2_opts,
+    let mut decoded_node: Option<Arc<ProtoNode>> = None;
+    'decode: for scheme in [
+        MapScheme::Radix16V1 {
+            threshold: MAP_COLLECTION_THRESHOLD,
+        },
+        MapScheme::Radix16V1 { threshold: 0 },
+    ] {
+        let candidate_opts = DecodeOptions::default().with_map_scheme(scheme);
+        for mode in [
+            protoarc_rule::RedactionMode::None,
             protoarc_rule::RedactionMode::PlainHash,
-        )
-    }) {
-        Arc::clone(arc.root())
+        ] {
+            if let Ok(arc) = ProtoArc::from_cold_with_alg(hash, alg, &single, &candidate_opts, mode)
+            {
+                decoded_node = Some(Arc::clone(arc.root()));
+                break 'decode;
+            }
+        }
+    }
+    let node_arc = if let Some(n) = decoded_node {
+        n
     } else if let Ok(n) = decode_node_block(&raw) {
         Arc::new(n)
     } else {

@@ -10,6 +10,7 @@
 
 mod clever_bare;
 mod config;
+mod paper_cohorts;
 mod track_algebra;
 mod track_branching;
 mod track_compat;
@@ -103,6 +104,7 @@ pub fn dir_bytes(dir: &Path) -> u64 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut config_path: Option<PathBuf> = None;
+    let mut paper_cohort: Option<String> = None;
     let mut scale_name = "small".to_string();
     let mut track = "all".to_string();
     let mut json_path: Option<PathBuf> = None;
@@ -115,6 +117,14 @@ fn main() {
                 config_path = Some(PathBuf::from(
                     args.get(i).expect("--config requires a path"),
                 ));
+            }
+            "--paper-cohort" => {
+                i += 1;
+                paper_cohort = Some(
+                    args.get(i)
+                        .expect("--paper-cohort requires a cohort id")
+                        .clone(),
+                );
             }
             "--scale" => {
                 i += 1;
@@ -133,8 +143,19 @@ fn main() {
         i += 1;
     }
 
-    let resolved_path = config_path.unwrap_or_else(|| SuiteConfig::canon_path(&scale_name));
-    let loaded = SuiteConfig::load_from_path(&resolved_path);
+    let loaded = if let Some(cohort_id) = paper_cohort.as_deref() {
+        let manifest_path =
+            config_path.unwrap_or_else(paper_cohorts::PaperCohortsManifest::default_path);
+        let (manifest, sha) = paper_cohorts::PaperCohortsManifest::load_from_path(&manifest_path);
+        let (cfg_loaded, cohort_track) = manifest.to_suite_config(&manifest_path, sha, cohort_id);
+        if track == "all" {
+            track = cohort_track.to_string();
+        }
+        cfg_loaded
+    } else {
+        let resolved_path = config_path.unwrap_or_else(|| SuiteConfig::canon_path(&scale_name));
+        SuiteConfig::load_from_path(&resolved_path)
+    };
     let cfg = &loaded.config;
 
     let mut jsonl_lines: Vec<String> = Vec::new();
@@ -164,8 +185,11 @@ fn main() {
     }
 
     if track == "all" || track == "branching" {
-        let rows = track_branching::run(&cfg.branching);
-        for r in &rows {
+        let report = track_branching::run(&cfg.branching);
+        for r in &report.rows {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+        for r in &report.mt_rows {
             jsonl_lines.push(serde_json::to_string(r).unwrap());
         }
     }
@@ -202,6 +226,9 @@ fn main() {
             jsonl_lines.push(serde_json::to_string(r).unwrap());
         }
         for r in &report.exposure {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+        for r in &report.region_memo {
             jsonl_lines.push(serde_json::to_string(r).unwrap());
         }
     }

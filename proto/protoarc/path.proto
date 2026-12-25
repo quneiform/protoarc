@@ -45,9 +45,22 @@ message FieldPathElement {
     // A run of list positions. Text form: `#3[2..5]`, `#3[2..=4]`, `#3[-10..]`.
     IndexRange range = 12;
   }
+  // Optional half-open or open-ended byte slice within a `bytes` or `string` value reached by
+  // this step (either a direct bytes/string field, a repeated bytes/string element, or a map
+  // value). Allowed only on the terminal element of a FieldPath. Text form: `[bytes 64..128]`
+  // or `[bytes 64..]`.
+  ByteRange byte_range = 13;
 }
 
 message Wildcard {}
+
+// Half-open `[start, end)` or open-ended `[start, ∞)` byte slice within a `bytes` or `string`
+// value. When `end` is absent, the range extends through EOF (and any bytes appended by a
+// length-extending edit). When `end` is present and `end <= start`, the range is empty.
+message ByteRange {
+  uint64 start = 1 [features.field_presence = IMPLICIT];
+  uint64 end = 2;
+}
 
 // Positions of a list of length len. An absent start is 0 and an absent end is len. A negative
 // start or end counts from the end (offset + len), as in Python; both are then clamped to

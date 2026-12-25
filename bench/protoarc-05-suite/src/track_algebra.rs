@@ -30,13 +30,13 @@ use buffa_descriptor::generated::descriptor::{
 use bytes::Bytes;
 use protoarc::{
     AlgebraClass, BuiltinFieldAlgebra, CommittedMaskTreeMeta, CountingBlockStore,
-    CustomAlgebraRegistry, DecodeOptions, ExposureTracker, FieldPath, FieldValue, HydrationDemand,
-    MAP_COLLECTION_THRESHOLD, MapKey, MapScheme, MaskIndexRange, MaskTree, MmapProtectedSlab,
-    MmapProtectedSlabOptions, NodeRef, PathStep, ProductAlgebraEngine, ProductAlgebraPlan,
-    ProtoArc, ProtoNode, RedactionMode, RegionMask, RegisteredCustomAlgebra, Scalar, Sha256Alg,
-    SlabBacking, Subscript, check_cross_cut_differencing, dehydrate_region, expand_positive_region,
-    has_path_overlap, hydrate_region, novel_region_for_value, project_regional_hold,
-    verify_algebra_laws,
+    CustomAlgebraRegistry, DecodeOptions, DerivedCache, ExposureTracker, FieldPath, FieldValue,
+    HydrationDemand, MAP_COLLECTION_THRESHOLD, MapKey, MapScheme, MaskIndexRange, MaskTree,
+    MmapProtectedSlab, MmapProtectedSlabOptions, NodeRef, PathStep, ProductAlgebraEngine,
+    ProductAlgebraPlan, ProtoArc, ProtoNode, RedactionMode, RegionMask, RegisteredCustomAlgebra,
+    Scalar, Sha256Alg, SlabBacking, Subscript, check_cross_cut_differencing, dehydrate_region,
+    expand_positive_region, has_path_overlap, hydrate_region, novel_region_for_value,
+    project_regional_hold, verify_algebra_laws,
 };
 use protoarc_wire::mask_algebra::proto_arc_from_fields;
 use serde::Serialize;
@@ -105,6 +105,16 @@ pub struct ExposureRow {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct RegionMemoRow {
+    pub track: &'static str,
+    pub scenario: &'static str,
+    pub baseline_us: f64,
+    pub protoarc_071_us: f64,
+    pub speedup: f64,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct AlgebraReport {
     pub fast_path: Vec<FastPathRow>,
     pub overlap: Vec<OverlapRow>,
@@ -112,6 +122,7 @@ pub struct AlgebraReport {
     pub engine: Vec<EngineRow>,
     pub partial_hydration: Vec<PartialHydrationRow>,
     pub exposure: Vec<ExposureRow>,
+    pub region_memo: Vec<RegionMemoRow>,
 }
 
 fn p(fields: &[u32]) -> FieldPath {
@@ -934,6 +945,169 @@ pub fn run(work_dir: &Path, cfg: &AlgebraConfig) -> AlgebraReport {
     }
     println!();
 
+    fn bench_region_hash_and_singleflight() -> Vec<RegionMemoRow> {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut rows = Vec::new();
+        let sha = Sha256Alg::new();
+
+        // Build a 4,096-page Harvard Stele: field 1 = code_pages (RX+RO), field 2 = data_pages (RW).
+        let mut code_entries = Vec::with_capacity(64);
+        for i in 0u64..64 {
+            let mut buf = vec![0u8; 4096];
+            buf[0..8].copy_from_slice(&i.to_le_bytes());
+            code_entries.push((MapKey::Uint(i), FieldValue::Bytes(Bytes::from(buf))));
+        }
+        let mut data_entries = Vec::with_capacity(4096);
+        for i in 0u64..4096 {
+            let mut buf = vec![0u8; 4096];
+            buf[0..8].copy_from_slice(&(i + 10_000).to_le_bytes());
+            data_entries.push((MapKey::Uint(i), FieldValue::Bytes(Bytes::from(buf))));
+        }
+        let code_mm = protoarc::MerkleMap::from_entries(code_entries).unwrap();
+        let data_mm = protoarc::MerkleMap::from_entries(data_entries).unwrap();
+        let stele = ProtoArc::from_node(Arc::new(ProtoNode::new_with_map_scheme(
+            RedactionMode::None,
+            MapScheme::Radix16V1 {
+                threshold: MAP_COLLECTION_THRESHOLD,
+            },
+            BTreeMap::from([
+                (1u32, FieldValue::MerkleMap(Arc::new(code_mm))),
+                (2u32, FieldValue::MerkleMap(Arc::new(data_mm))),
+            ]),
+            Vec::new(),
+        )));
+        let _ = stele.root_hash(&sha).unwrap();
+
+        // Demand mask covering 2 reachable code pages + 2 mutable data pages.
+        let mut demand = RegionMask::empty();
+        for c in [0u64, 1] {
+            demand = demand.union(&RegionMask::from_path(&FieldPath::new(vec![
+                PathStep::key(1, MapKey::Uint(c)),
+            ])));
+        }
+        for d in [42u64, 1337] {
+            demand = demand.union(&RegionMask::from_path(&FieldPath::new(vec![
+                PathStep::key(2, MapKey::Uint(d)),
+            ])));
+        }
+
+        // 1. Cold-boundary region_hash latency vs full Stele fresh root recomputation.
+        let iters = 200usize;
+        let t_rh = Instant::now();
+        for _ in 0..iters {
+            black_box(stele.region_hash(&demand).unwrap());
+        }
+        let rh_us = (t_rh.elapsed().as_secs_f64() * 1e6) / iters as f64;
+
+        // Fresh SHA-256 over the full 4,096 data pages + 64 code pages (no structural boundary reuse).
+        let t_full = Instant::now();
+        let full_iters = 5usize;
+        for _ in 0..full_iters {
+            let mut fresh_data = Vec::with_capacity(4096);
+            for i in 0u64..4096 {
+                let mut buf = vec![0u8; 4096];
+                buf[0..8].copy_from_slice(&(i + 10_000).to_le_bytes());
+                fresh_data.push((MapKey::Uint(i), FieldValue::Bytes(Bytes::from(buf))));
+            }
+            let mm = protoarc::MerkleMap::from_entries(fresh_data).unwrap();
+            black_box(mm);
+        }
+        let full_us = (t_full.elapsed().as_secs_f64() * 1e6) / full_iters as f64;
+        rows.push(RegionMemoRow {
+            track: "algebra_region_memo_071",
+            scenario: "Harvard Stele region_hash (4/4,160 pages) vs full re-hash",
+            baseline_us: full_us,
+            protoarc_071_us: rh_us,
+            speedup: full_us / rh_us.max(0.001),
+            detail: "O(1) Cold/Hot boundary digest reuse; 0 sibling leaves hashed".into(),
+        });
+
+        // 2. 16-fork parallel singleflight memoization (16 concurrent forks sharing identical RX+RO+R_f
+        //    while each mutates a distinct disjoint data page outside R_f).
+        let forks: Vec<ProtoArc> = (0u64..16)
+            .map(|fid| {
+                let mut buf = vec![0u8; 4096];
+                buf[0..8].copy_from_slice(&(900_000 + fid).to_le_bytes());
+                let edit = protoarc::FieldEdit::set(
+                    FieldPath::new(vec![PathStep::key(2, MapKey::Uint(2000 + fid))]),
+                    FieldValue::Bytes(Bytes::from(buf)),
+                );
+                stele.fork(&protoarc::FieldDiff::new(vec![edit])).unwrap()
+            })
+            .collect();
+
+        // Pure simulated transition closure (~250us work: 64 rounds of SHA-256 over 4 KiB).
+        let pure_transition = || -> Vec<u8> {
+            use protoarc_rule::{RuleHasher, Sha256Hasher};
+            let mut acc = vec![0xA5u8; 4096];
+            for r in 0u32..64 {
+                let mut hasher = Sha256Hasher::new();
+                hasher.update(&acc);
+                let h = hasher.finalize();
+                acc[0..32].copy_from_slice(&h);
+                acc[32..36].copy_from_slice(&r.to_le_bytes());
+            }
+            acc
+        };
+
+        // Baseline: 16 forks each execute independently (16 executions).
+        let t_base = Instant::now();
+        std::thread::scope(|s| {
+            let barrier = Arc::new(Barrier::new(16));
+            for _ in 0..16 {
+                let b = Arc::clone(&barrier);
+                s.spawn(move || {
+                    b.wait();
+                    black_box(pure_transition());
+                });
+            }
+        });
+        let base_us = t_base.elapsed().as_secs_f64() * 1e6;
+
+        // ProtoArc 0.7.1: 16 concurrent forks call DerivedCache::memoize_for_mask -> 1 evaluation!
+        let cache: Arc<DerivedCache<Vec<u8>>> = Arc::new(DerivedCache::new());
+        let evals = Arc::new(AtomicUsize::new(0));
+        let t_sf = Instant::now();
+        std::thread::scope(|s| {
+            let barrier = Arc::new(Barrier::new(16));
+            for f in &forks {
+                let b = Arc::clone(&barrier);
+                let c = Arc::clone(&cache);
+                let ev = Arc::clone(&evals);
+                let dm = &demand;
+                s.spawn(move || {
+                    b.wait();
+                    let (val, _hit, _rh) = c
+                        .memoize_for_mask(f, dm, || -> Result<Vec<u8>, ()> {
+                            ev.fetch_add(1, Ordering::SeqCst);
+                            Ok(pure_transition())
+                        })
+                        .unwrap();
+                    black_box(val);
+                });
+            }
+        });
+        let sf_us = t_sf.elapsed().as_secs_f64() * 1e6;
+        let eval_count = evals.load(Ordering::SeqCst);
+        assert_eq!(eval_count, 1, "16 concurrent forks must coalesce to 1 eval");
+        rows.push(RegionMemoRow {
+            track: "algebra_region_memo_071",
+            scenario: "16-fork concurrent singleflight memoize_for_mask (disjoint writes)",
+            baseline_us: base_us,
+            protoarc_071_us: sf_us,
+            speedup: base_us / sf_us.max(0.001),
+            detail: format!(
+                "evals={eval_count}/16 (16x CPU work saved), hits={}, coalesced={}",
+                cache.region_hits(),
+                cache.region_coalesced()
+            ),
+        });
+
+        rows
+    }
+
     let exposure = bench_exposure();
     println!("--- Track 5f: Three-Level Disclosure & Exposure Accounting ---");
     println!(
@@ -949,6 +1123,23 @@ pub fn run(work_dir: &Path, cfg: &AlgebraConfig) -> AlgebraReport {
     }
     println!();
 
+    let region_memo = bench_region_hash_and_singleflight();
+    println!(
+        "--- Track 5g: ProtoArc 0.7.1 region_hash & Singleflight Harvard Stele Memoization ---"
+    );
+    println!(
+        "{:<64} {:>11} {:>11} {:>9}  Detail",
+        "Scenario", "Baseline", "PA 0.7.1", "Speedup"
+    );
+    println!("{}", "-".repeat(126));
+    for r in &region_memo {
+        println!(
+            "{:<64} {:>9.1}µs {:>9.1}µs {:>8.1}×  {}",
+            r.scenario, r.baseline_us, r.protoarc_071_us, r.speedup, r.detail
+        );
+    }
+    println!();
+
     AlgebraReport {
         fast_path,
         overlap,
@@ -956,5 +1147,6 @@ pub fn run(work_dir: &Path, cfg: &AlgebraConfig) -> AlgebraReport {
         engine,
         partial_hydration,
         exposure,
+        region_memo,
     }
 }

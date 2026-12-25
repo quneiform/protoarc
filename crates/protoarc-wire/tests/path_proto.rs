@@ -295,6 +295,27 @@ fn rust_elements_convert_to_and_from_the_structural_path() {
 }
 
 #[test]
+fn byte_range_proto_and_structural_roundtrip() {
+    use protoarc_wire::ByteRange;
+    for structural in [
+        StructuralFieldPath::new(vec![PathStep::byte_range(3, ByteRange::bounded(64, 128))]),
+        StructuralFieldPath::new(vec![
+            PathStep::key(1, MapKey::Uint(42)).with_byte_range(ByteRange::bounded(64, 128)),
+        ]),
+        StructuralFieldPath::new(vec![
+            PathStep::wildcard(1).with_byte_range(ByteRange::from(4096)),
+        ]),
+    ] {
+        let elements = PathElement::from_structural(&structural).unwrap();
+        let proto = PathElement::to_proto_path(&elements).unwrap();
+        let wire = proto.encode_to_vec();
+        let decoded = proto::FieldPath::decode_from_slice(&wire).unwrap();
+        let back_elems = PathElement::from_proto_path(&decoded).unwrap();
+        assert_eq!(PathElement::to_structural(&back_elems).unwrap(), structural);
+    }
+}
+
+#[test]
 fn unknown_fields_are_refused_by_the_rust_conversion() {
     // `PathElement` has no place for unknown fields, so `from_proto_path` refuses them rather
     // than drop them; the generated message still writes them back (see the test above).

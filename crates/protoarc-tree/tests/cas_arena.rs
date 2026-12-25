@@ -362,7 +362,6 @@ fn epoch_scope_strict_isolation_winner_promotion_and_o_slabs_teardown() {
 fn cas_arena_dehydrate_merkle_map_is_incremental_and_fail_closed() {
     use protoarc_tree::{
         EditOp, FieldDiff, FieldEdit, MAP_COLLECTION_THRESHOLD, MapKey, MapScheme, MemStore,
-        Subscript,
     };
 
     let base = MemProvider::with_verify_mode(VerifyMode::OnRead);
@@ -408,10 +407,7 @@ fn cas_arena_dehydrate_merkle_map_is_incremental_and_fail_closed() {
     tx.commit(SyncMode::Synced).expect("commit seed");
 
     // Mutate 1 of 4,096 keys and dehydrate into CasArena anchored by the base snapshot.
-    let target_path = FieldPath::new(vec![PathStep {
-        field_number: 1,
-        subscript: Some(Subscript::Key(MapKey::Uint(2048))),
-    }]);
+    let target_path = FieldPath::new(vec![PathStep::key(1, MapKey::Uint(2048))]);
     let updated_child = Arc::new(ProtoNode::new(
         RedactionMode::None,
         BTreeMap::from([(1u32, FieldValue::Scalar(Scalar::Uint64(999_999)))]),

@@ -4,18 +4,21 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub use protoarc_rule::{
+    ByteRange, ByteRangeProof, ChunkLevelSiblings, CollectionLevel, CollectionPath,
+    CollectionProof, CollectionSiblings, FieldByteRangeProof, FieldProof, KeyedMapAbsenceProof,
+    KeyedMapInclusionProof, KeyedMapPath, KeyedMapSiblingProof, KeyedMapStep,
+    KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue, UpdateWitness,
+    WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
+};
 use protoarc_rule::{
     COLLECTION_THRESHOLD, ChunkTreeConfig, EntryDigests, FieldKindTag, HasherAlg, MapKey,
     RedactionMode, Subscript, TreeHash, collection_levels_dyn, encode_list_chunk_dyn,
     hash_bytes_chunk_tree_dyn, hash_string_chunk_tree_dyn, plain_hash_chunk_digests,
     plain_hash_entry_digests,
 };
-pub use protoarc_rule::{
-    CollectionLevel, CollectionPath, CollectionProof, CollectionSiblings, FieldProof,
-    KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapSiblingProof, KeyedMapStep,
-    KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue, UpdateWitness,
-    WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
-};
+
+use crate::byte_range::prove_bytes_range;
 
 use crate::diff::EditOp;
 use crate::digest::provisional_chunk_config;
@@ -24,9 +27,23 @@ use crate::path::{FieldPath, PathStep};
 use crate::value::{FieldValue, StubKind};
 
 /// Verify a [`FieldProof`] of a tree of redaction `mode` under [`provisional_chunk_config`];
-/// the root's algorithm (SHA-256 or BLAKE3) picks the hasher.
+/// the root's algorithm (SHA-256, BLAKE3, or Keccak-256) picks the hasher.
 pub fn verify_proof(root: TreeHash, proof: &FieldProof<TreeHash>, mode: RedactionMode) -> bool {
     protoarc_rule::verify_proof(root, proof, &provisional_chunk_config(), mode)
+}
+
+/// Verify a standalone [`ByteRangeProof`] under [`provisional_chunk_config`].
+pub fn verify_byte_range_proof(value_digest: TreeHash, proof: &ByteRangeProof<TreeHash>) -> bool {
+    protoarc_rule::verify_byte_range_proof(value_digest, proof, &provisional_chunk_config())
+}
+
+/// Verify a composed [`FieldByteRangeProof`] under [`provisional_chunk_config`].
+pub fn verify_field_byte_range_proof(
+    root: TreeHash,
+    proof: &FieldByteRangeProof<TreeHash>,
+    mode: RedactionMode,
+) -> bool {
+    protoarc_rule::verify_field_byte_range_proof(root, proof, &provisional_chunk_config(), mode)
 }
 
 /// A stub [`ProofValue`] for a value of `kind` with value digest `digest`; a message is its
@@ -514,6 +531,10 @@ pub(crate) fn prove_path(
                     let item = item.ok_or_else(|| ArcError::MissingMapKey { key: k.clone() })?;
                     (item, sibs)
                 }
+                FieldValue::MerkleMap(mm) => {
+                    let (item, km_path) = mm.prove_radix16_v1_path_and_value(k, alg)?;
+                    (item, CollectionSiblings::MapCollection(km_path))
+                }
                 _ => {
                     return Err(ArcError::NotAMap {
                         field_number: head.field_number,
@@ -612,6 +633,9 @@ pub(crate) fn prove_map_field_absence(
                     FieldValue::Map(entries) => entries
                         .get(k)
                         .ok_or_else(|| ArcError::MissingMapKey { key: k.clone() })?,
+                    FieldValue::MerkleMap(mm) => mm
+                        .get(k)
+                        .ok_or_else(|| ArcError::MissingMapKey { key: k.clone() })?,
                     _ => {
                         return Err(ArcError::NotAMap {
                             field_number: step.field_number,
@@ -670,10 +694,77 @@ pub(crate) fn prove_map_field_absence(
                 steps: proof.steps,
             })
         }
+        Some(FieldValue::MerkleMap(mm)) => {
+            let km_proof = mm.prove_radix16_v1_absence_internal(target_key, alg)?;
+            let proof = prove_path(root, path_to_map, alg)?;
+            Ok(MapFieldAbsenceProof::MapCollectionAbsent {
+                path_to_map: path_to_map.clone(),
+                proof: km_proof,
+                steps: proof.steps,
+            })
+        }
         Some(_) => Err(ArcError::NotAMap {
             field_number: last.field_number,
         }),
     }
+}
+
+/// Construct a composed [`FieldByteRangeProof`] for `range` inside the `bytes` or `string`
+/// value addressed by `value_path` under `alg`.
+///
+/// For values larger than `chunk_config().inline_bytes_threshold`, the enclosing `FieldProof`
+/// carries only the `BytesTree` / `StringTree` digest stub so untouched byte chunks are never
+/// disclosed.
+pub(crate) fn prove_field_byte_range(
+    root: &ProtoNode,
+    value_path: &FieldPath,
+    range: ByteRange,
+    alg: &dyn HasherAlg,
+) -> Result<FieldByteRangeProof<TreeHash>, ArcError> {
+    if value_path.is_empty() {
+        return Err(ArcError::EmptyPath);
+    }
+    if value_path.has_byte_range() {
+        return Err(ArcError::DecodeBlock(
+            "prove_field_byte_range expects value_path without embedded byte_range".to_string(),
+        ));
+    }
+    let mut fp = prove_path(root, value_path, alg)?;
+    let cfg = *root.chunk_config();
+    let (bytes, is_string) = match &fp.value {
+        ProofValue::BytesInline(b) => (b.clone(), false),
+        ProofValue::StringInline(s) => (s.as_bytes().to_vec(), true),
+        _ => {
+            return Err(ArcError::DecodeBlock(format!(
+                "path {:?} does not address an in-memory bytes or string value",
+                value_path
+            )));
+        }
+    };
+    let range_proof = prove_bytes_range(&bytes, is_string, range, &cfg, alg)?;
+    if bytes.len() > cfg.inline_bytes_threshold {
+        let digest = if is_string {
+            protoarc_rule::hash_string_chunk_tree_dyn(
+                alg,
+                core::str::from_utf8(&bytes).map_err(|e| ArcError::DecodeBlock(e.to_string()))?,
+                &cfg,
+            )?
+        } else {
+            protoarc_rule::hash_bytes_chunk_tree_dyn(alg, &bytes, &cfg)?
+        };
+        fp.value = ProofValue::Stub {
+            kind: if is_string {
+                FieldKindTag::StringTree
+            } else {
+                FieldKindTag::BytesTree
+            },
+            digest,
+        };
+    }
+    Ok(FieldByteRangeProof {
+        field_proof: fp,
+        range_proof,
+    })
 }
 
 /// Construct a single-path [`UpdateWitness`] for applying `(path, op)` to `root` under `alg`.

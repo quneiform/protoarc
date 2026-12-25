@@ -7,6 +7,8 @@
 
 pub use protoarc_rule as rule;
 pub use protoarc_tree as tree;
+#[cfg(feature = "view")]
+pub use protoarc_view as view;
 pub use protoarc_wire as wire_codec;
 
 #[cfg(feature = "conformance")]
@@ -22,9 +24,9 @@ pub use protoarc_tree::sealed_provider;
 #[cfg(feature = "mmap")]
 pub use protoarc_tree::slab;
 pub use protoarc_tree::{
-    arena, cache, diff, digest, exposure, hydration, mask_tree, merkle_collection, morton, node,
-    observer, ordered, path, profile, proof, provider, remote, sieve, store, traits, transfer,
-    typed_cow, value, watch,
+    arena, byte_range, cache, diff, digest, exposure, functor, hydration, mask_tree,
+    merkle_collection, morton, node, observer, ordered, patch_tree, path, profile, proof, provider,
+    region_hash, remote, sieve, store, traits, transfer, typed_cow, value, watch,
 };
 #[cfg(feature = "mmap-protected-slab")]
 pub use protoarc_tree::{protected_slab, protected_slab_provider};
@@ -88,6 +90,16 @@ pub use protoarc_tree::{
     verify_ordered_range_proof, verify_proof, verify_radix16_v1_absence_with,
     verify_radix16_v1_inclusion_with, verify_salted_leaf_proof, verify_shredded_rollup,
     wrap_key_for_attested_tee,
+};
+pub use protoarc_tree::{
+    ByteColumnKernels, BytePatchOp, ByteRange, ByteRangeProof, BytesChunkLevels,
+    ChunkLevelSiblings, DerivationId, DerivedCache, DerivedUpdatePlan, DisclosureQuant,
+    ExecutionHint, ExecutionStrategy, FIELD_DIFF_VERSION_V2, FieldByteRangeProof, FunctorDemand,
+    IncrementalMapFold, KeyedMapPath, MaskedMapStats, MemoizeError, PatchError, PatchOp, PatchTree,
+    ProofDisclosureAudit, SpanBoundDerived, TAG_REGION_HASH, masked_map_fixed_bytes,
+    masked_map_values, opened_region_from_proofs, patch_tree_from_byte_range_overwrite,
+    prove_bytes_range, region_byte_count, verify_byte_range_proof, verify_field_byte_range_proof,
+    verify_homomorphism,
 };
 #[cfg(feature = "mmap-protected-slab")]
 pub use protoarc_tree::{

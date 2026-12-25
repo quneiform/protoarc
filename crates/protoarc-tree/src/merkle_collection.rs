@@ -1439,6 +1439,35 @@ impl MerkleMap {
         }
     }
 
+    /// Returns `true` if `key` is present in this hot `MerkleMap`.
+    pub fn contains_key(&self, key: &MapKey) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Visit every hot `(key, value)` entry in this `MerkleMap` without allocating an
+    /// intermediate `BTreeMap`.
+    pub fn for_each_entry(&self, mut f: impl FnMut(&MapKey, &FieldValue)) {
+        fn walk(tree: &MapTree, f: &mut impl FnMut(&MapKey, &FieldValue)) {
+            match tree {
+                MapTree::Cold(_) => {}
+                MapTree::SingleLeaf { key, value, .. } => f(key, value),
+                MapTree::MultiLeaf { entries, .. } => {
+                    for (k, v) in entries {
+                        f(k, v);
+                    }
+                }
+                MapTree::Internal { children, .. } => {
+                    for (_, child) in children.iter() {
+                        walk(child, f);
+                    }
+                }
+            }
+        }
+        if let MapRoot::Tree(root) = &self.root {
+            walk(root, &mut f);
+        }
+    }
+
     /// Look up `key` in `O(log N)` steps (precomputing routing digest once).
     ///
     /// Returns `None` if `key` is absent or behind an unhydrated `Cold` node; use
@@ -1451,6 +1480,49 @@ impl MerkleMap {
     pub fn tree_hash(&self) -> TreeHash {
         self.root_hash(&Sha256Alg::new())
             .expect("SHA-256 MerkleMap root_hash")
+    }
+
+    /// Warm cached subtree hashes in parallel across top-level radix children using
+    /// `std::thread::scope`, accelerating subsequent [`Self::root_hash`] / [`Self::promoted_root_hash`]
+    /// calls on large batches without changing any commitment bytes.
+    pub fn warm_hashes_parallel(
+        &self,
+        alg: &(dyn HasherAlg + Sync),
+        threads: usize,
+    ) -> Result<TreeHash, ArcError> {
+        let MapRoot::Tree(root) = &self.root else {
+            return self.promoted_root_hash(alg);
+        };
+        if threads <= 1 || self.len() < 64 {
+            return self.promoted_root_hash(alg);
+        }
+        if let MapTree::Internal { children, .. } = root.as_ref() {
+            let slots: &[Arc<MapTree>] = &children.slots;
+            let workers = threads.min(slots.len()).max(1);
+            let per_worker = slots.len().div_ceil(workers);
+            let cfg = self.chunk_config;
+            let first_err: std::sync::Mutex<Option<ArcError>> = std::sync::Mutex::new(None);
+            std::thread::scope(|s| {
+                for chunk in slots.chunks(per_worker) {
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        for child in chunk {
+                            if let Err(e) = child.hash_for(alg, cfg) {
+                                let mut g = err_ref.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e);
+            }
+        }
+        self.promoted_root_hash(alg)
     }
 
     /// Domain-separated root [`TreeHash`] under `alg`.
@@ -1598,6 +1670,89 @@ impl MerkleMap {
             (MapRoot::Tree(a), MapRoot::Tree(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
+    }
+
+    /// Return a reference to the value at `key` together with its `Radix16V1` [`KeyedMapPath`]
+    /// for embedding inside a [`protoarc_rule::FieldProof`].
+    pub(crate) fn prove_radix16_v1_path_and_value(
+        &self,
+        key: &MapKey,
+        alg: &dyn HasherAlg,
+    ) -> Result<(&FieldValue, protoarc_rule::KeyedMapPath<TreeHash>), ArcError> {
+        let root = match &self.root {
+            MapRoot::Empty => return Err(ArcError::MissingMapKey { key: key.clone() }),
+            MapRoot::ColdRoot { promoted_hash } => return Err(ArcError::ColdNode(*promoted_hash)),
+            MapRoot::Tree(r) => r,
+        };
+        let digest = routing_digest(key);
+        let mut cur = root.as_ref();
+        let mut depth = 0usize;
+        let mut steps = Vec::new();
+        loop {
+            match cur {
+                MapTree::Cold(h) => return Err(ArcError::ColdNode(*h)),
+                MapTree::SingleLeaf {
+                    key: ek, value: ev, ..
+                } => {
+                    if ek != key {
+                        return Err(ArcError::MissingMapKey { key: key.clone() });
+                    }
+                    return Ok((
+                        ev,
+                        protoarc_rule::KeyedMapPath {
+                            len: self.len(),
+                            sibling_entries: BTreeMap::new(),
+                            steps,
+                        },
+                    ));
+                }
+                MapTree::MultiLeaf { entries, .. } => {
+                    let Some(val) = entries.get(key) else {
+                        return Err(ArcError::MissingMapKey { key: key.clone() });
+                    };
+                    let mut sibling_entries = BTreeMap::new();
+                    for (ek, ev) in entries {
+                        if ek != key {
+                            sibling_entries.insert(
+                                ek.clone(),
+                                proof_value_from_field(ev, None, &self.chunk_config, alg)?,
+                            );
+                        }
+                    }
+                    return Ok((
+                        val,
+                        protoarc_rule::KeyedMapPath {
+                            len: self.len(),
+                            sibling_entries,
+                            steps,
+                        },
+                    ));
+                }
+                MapTree::Internal { children, .. } => {
+                    let nib = nibble_at(&digest, depth);
+                    let Some(next) = children.get(nib) else {
+                        return Err(ArcError::MissingMapKey { key: key.clone() });
+                    };
+                    let sibling_slots =
+                        collect_sibling_slots(children, nib, alg, self.chunk_config)?;
+                    steps.push(KeyedMapStep {
+                        nibble: nib,
+                        sibling_slots,
+                    });
+                    cur = next.as_ref();
+                    depth += 1;
+                }
+            }
+        }
+    }
+
+    /// Construct a `PARC3` v2 (`MapScheme::Radix16V1`) absence proof under any `alg`.
+    pub(crate) fn prove_radix16_v1_absence_internal(
+        &self,
+        key: &MapKey,
+        alg: &dyn HasherAlg,
+    ) -> Result<KeyedMapAbsenceProof<TreeHash>, ArcError> {
+        self.prove_absence_any_alg(key, alg)
     }
 
     /// Construct a provisional inclusion proof for `key` under `alg`.

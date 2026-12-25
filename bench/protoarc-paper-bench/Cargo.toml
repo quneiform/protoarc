@@ -4,7 +4,7 @@ members = ["."]
 
 [package]
 name = "protoarc-paper-bench"
-version = "0.6.0"
+version = "0.7.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -21,6 +21,7 @@ libc = "0.2"
 protoarc-codegen-conformance = { path = "../../crates/protoarc-codegen/conformance" }
 protoarc-tree = { path = "../../crates/protoarc-tree", features = ["mmap", "mmap-protected-slab"] }
 protoarc-wire = { path = "../../crates/protoarc-wire" }
+rpds = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"

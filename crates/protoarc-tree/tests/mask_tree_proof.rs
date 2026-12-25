@@ -1289,3 +1289,286 @@ fn adversarial_single_index_overlap_out_ancestors_and_bounds() {
         }
     }
 }
+
+/// Complete separating 3-level `(FieldPath × Subscript × ByteInterval)` point universe:
+/// - Direct bytes field `#1` at concrete byte offsets `0..8` and tail sentinel `100` (plus whole)
+/// - Map field `#3` with keys `"a"`, `"b"`, unmentioned sentinel `"c"` at byte offsets `0..8, 100`
+/// - List field `#4` with indices `0, 1, 2, 3` and tail sentinel `99` at byte offsets `0..8, 100`
+fn build_byte_range_universe() -> Vec<FieldPath> {
+    use protoarc_rule::ByteRange;
+    let offsets = [0u64, 1, 2, 3, 4, 5, 6, 7, 100];
+    let mut u = Vec::with_capacity(200);
+
+    // Root and unmentioned sentinel field #5 (for `complement()` separation).
+    u.push(fp(vec![]));
+    u.push(fp(vec![PathStep::field(5)]));
+
+    // Direct bytes field #1.
+    u.push(fp(vec![PathStep::field(1)]));
+    for &b in &offsets {
+        u.push(fp(vec![PathStep::byte_range(
+            1,
+            ByteRange::bounded(b, b + 1),
+        )]));
+    }
+
+    // Map field #3: unsubscripted, wildcard, keys "a", "b", unmentioned sentinel "c".
+    u.push(fp(vec![PathStep::field(3)]));
+    u.push(fp(vec![PathStep::wildcard(3)]));
+    for &b in &offsets {
+        u.push(fp(vec![
+            PathStep::wildcard(3).with_byte_range(ByteRange::bounded(b, b + 1)),
+        ]));
+    }
+    for k in ["a", "b", "c"] {
+        u.push(fp(vec![key_step(3, k)]));
+        for &b in &offsets {
+            u.push(fp(vec![
+                key_step(3, k).with_byte_range(ByteRange::bounded(b, b + 1)),
+            ]));
+        }
+    }
+
+    // List field #4: unsubscripted, wildcard, concrete indices 0..=6 and tail sentinel 99.
+    u.push(fp(vec![PathStep::field(4)]));
+    u.push(fp(vec![PathStep::wildcard(4)]));
+    for &b in &offsets {
+        u.push(fp(vec![
+            PathStep::wildcard(4).with_byte_range(ByteRange::bounded(b, b + 1)),
+        ]));
+    }
+    for idx in [0usize, 1, 2, 3, 4, 5, 6, 99] {
+        u.push(fp(vec![PathStep::index(4, idx)]));
+        for &b in &offsets {
+            u.push(fp(vec![
+                PathStep::index(4, idx).with_byte_range(ByteRange::bounded(b, b + 1)),
+            ]));
+        }
+    }
+    u
+}
+
+fn rand_byte_range(rng: &mut Rng) -> Option<protoarc_rule::ByteRange> {
+    use protoarc_rule::ByteRange;
+    match rng.usize(5) {
+        0 => None, // whole value
+        1 => {
+            let start = rng.usize(8) as u64;
+            Some(ByteRange::from(start))
+        }
+        _ => {
+            let a = rng.usize(8) as u64;
+            let b = rng.usize(8) as u64;
+            let lo = a.min(b);
+            let hi = a.max(b) + 1;
+            Some(ByteRange::bounded(lo, hi))
+        }
+    }
+}
+
+fn rand_byte_range_atom(rng: &mut Rng) -> RegionMask {
+    let br = rand_byte_range(rng);
+    let mut step = match rng.usize(7) {
+        0 => PathStep::field(1),
+        1 => PathStep::wildcard(3),
+        2 => key_step(3, "a"),
+        3 => key_step(3, "b"),
+        4 => PathStep::wildcard(4),
+        5 => PathStep::index(4, rng.usize(4)),
+        _ => {
+            let lo = rng.usize(4) as i64;
+            let end = if rng.bool() {
+                None
+            } else {
+                Some(lo + 1 + rng.usize(3) as i64)
+            };
+            range_step(4, Some(lo), end, false)
+        }
+    };
+    if let Some(r) = br {
+        step = step.with_byte_range(r);
+    }
+    RegionMask::from_path(&fp(vec![step]))
+}
+
+fn rand_byte_range_region(rng: &mut Rng, terms: usize) -> RegionMask {
+    let mut acc = RegionMask::empty();
+    for _ in 0..terms {
+        let atom = rand_byte_range_atom(rng);
+        match rng.usize(4) {
+            0 | 1 => acc = acc.union(&atom),
+            2 => acc = acc.difference(&atom),
+            _ => acc = acc.intersect(&atom),
+        }
+    }
+    if rng.usize(10) == 0 {
+        acc = acc.complement();
+    }
+    acc
+}
+
+#[test]
+fn randomized_3000_byte_range_poset_and_functor_algebra_oracle() {
+    use protoarc_tree::{DerivationId, FunctorDemand};
+
+    let t0 = Instant::now();
+    let universe = build_byte_range_universe();
+    let mut rng = Rng::new(0x0707_B77E_FA11_C0DE);
+
+    for trial in 0..3_000usize {
+        let na = 1 + rng.usize(4);
+        let a = rand_byte_range_region(&mut rng, na);
+        let nb = 1 + rng.usize(4);
+        let b = rand_byte_range_region(&mut rng, nb);
+        let nc = 1 + rng.usize(3);
+        let c = rand_byte_range_region(&mut rng, nc);
+
+        // Ground-truth indicator vectors over the separating byte-point universe.
+        let va: Vec<bool> = universe.iter().map(|p| a.contains(p)).collect();
+        let vb: Vec<bool> = universe.iter().map(|p| b.contains(p)).collect();
+        let vc: Vec<bool> = universe.iter().map(|p| c.contains(p)).collect();
+
+        // 1. Möbius indicator invariant ∈ {0, 1} at every concrete byte point.
+        for (idx, p) in universe.iter().enumerate() {
+            let eff_a = a.as_mask_tree().effective_at(p);
+            assert!(
+                eff_a == 0 || eff_a == 1,
+                "trial {trial}: Mobius invariant violated for A at {p:?}: {eff_a}"
+            );
+            assert_eq!(eff_a == 1, va[idx]);
+        }
+
+        // 2. Boolean algebra laws with ByteRange intervals + wildcards + exclusions.
+        let u_ab = a.union(&b);
+        let i_ab = a.intersect(&b);
+        let d_ab = a.difference(&b);
+        let neg_a = a.complement();
+        let demorgan = a.complement().intersect(&b.complement());
+        let u_ab_comp = u_ab.complement();
+
+        for (idx, p) in universe.iter().enumerate() {
+            assert_eq!(
+                u_ab.contains(p),
+                va[idx] || vb[idx],
+                "trial {trial}: union mismatch at {p:?}"
+            );
+            assert_eq!(
+                i_ab.contains(p),
+                va[idx] && vb[idx],
+                "trial {trial}: intersect mismatch at {p:?}"
+            );
+            assert_eq!(
+                d_ab.contains(p),
+                va[idx] && !vb[idx],
+                "trial {trial}: difference mismatch at {p:?}"
+            );
+            assert_eq!(
+                neg_a.contains(p),
+                !va[idx],
+                "trial {trial}: complement mismatch at {p:?}"
+            );
+            assert_eq!(
+                demorgan.contains(p),
+                u_ab_comp.contains(p),
+                "trial {trial}: De Morgan mismatch at {p:?}"
+            );
+        }
+        assert_eq!(
+            a.is_subset(&b),
+            va.iter().zip(&vb).all(|(&x, &y)| !x || y),
+            "trial {trial}: is_subset mismatch"
+        );
+        assert_eq!(
+            a.is_disjoint(&b),
+            va.iter().zip(&vb).all(|(&x, &y)| !(x && y)),
+            "trial {trial}: is_disjoint mismatch"
+        );
+
+        // 3. MaskTree<i64> module laws (add_region, intersect, difference, map_homomorphic,
+        //    and non-homomorphic map_effective) over ByteRange regions.
+        let w1 = rng.i64_nonzero();
+        let w2 = rng.i64_nonzero();
+        let mut tree: MaskTree<i64> = MaskTree::new();
+        tree.add_region(&a, &w1);
+        tree.add_region(&b, &w2);
+        let restricted = tree.intersect(&c);
+        let differed = tree.difference(&c);
+        let mapped_hom = tree.map_homomorphic(|v| v * 3);
+        let mapped_eff = tree.map_effective(|v| if *v > 0 { 1i64 } else { 0i64 });
+
+        for (idx, p) in universe.iter().enumerate() {
+            let expected = (if va[idx] { w1 } else { 0 }) + (if vb[idx] { w2 } else { 0 });
+            assert_eq!(
+                tree.effective_at(p),
+                expected,
+                "trial {trial}: MaskTree add_region mismatch at {p:?}"
+            );
+            assert_eq!(
+                restricted.effective_at(p),
+                if vc[idx] { expected } else { 0 },
+                "trial {trial}: MaskTree intersect mismatch at {p:?}"
+            );
+            assert_eq!(
+                differed.effective_at(p),
+                if !vc[idx] { expected } else { 0 },
+                "trial {trial}: MaskTree difference mismatch at {p:?}"
+            );
+            assert_eq!(
+                mapped_hom.effective_at(p),
+                expected * 3,
+                "trial {trial}: map_homomorphic mismatch at {p:?}"
+            );
+            assert_eq!(
+                mapped_eff.effective_at(p),
+                if expected > 0 { 1 } else { 0 },
+                "trial {trial}: map_effective mismatch at {p:?}"
+            );
+        }
+
+        // 4. FunctorDemand sublinear affected_derivations soundness & completeness oracle.
+        if trial % 5 == 0 {
+            let mut demand = FunctorDemand::new();
+            let mut expected_regions: Vec<(DerivationId, RegionMask)> = Vec::new();
+            for d in 0..6u8 {
+                let id = DerivationId::from_name(&format!("d_{d}"));
+                let nr = 1 + rng.usize(3);
+                let r = rand_byte_range_region(&mut rng, nr);
+                demand.register(&r, id);
+                expected_regions.push((id, r));
+            }
+            let fast = demand.affected_derivations(&c);
+            let linear = demand.affected_derivations_linear_scan(&c);
+            assert_eq!(
+                fast.len(),
+                linear.len(),
+                "trial {trial}: FunctorDemand fast vs linear count mismatch"
+            );
+            for (id, r) in &expected_regions {
+                let oracle_dirty = r.intersect(&c);
+                assert_eq!(
+                    fast.contains_key(id),
+                    !oracle_dirty.is_empty(),
+                    "trial {trial}: FunctorDemand membership mismatch for {id:?}"
+                );
+                if let Some(got) = fast.get(id) {
+                    let lin = linear.get(id).expect("present in linear scan");
+                    for p in &universe {
+                        let exp = oracle_dirty.contains(p);
+                        assert_eq!(
+                            got.contains(p),
+                            exp,
+                            "trial {trial}: FunctorDemand dirty region mismatch at {p:?}"
+                        );
+                        assert_eq!(lin.contains(p), exp);
+                    }
+                }
+            }
+        }
+    }
+
+    eprintln!(
+        "randomized_3000_byte_range_poset_and_functor_algebra_oracle: 3000 trials x {} byte-points passed in {:?}",
+        universe.len(),
+        t0.elapsed()
+    );
+}

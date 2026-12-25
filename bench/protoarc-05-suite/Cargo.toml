@@ -2,7 +2,7 @@
 
 [package]
 name = "protoarc-05-suite"
-version = "0.6.0"
+version = "0.7.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Continuous single-variable ProtoArc 0.5 benchmark & correctness harness (Bare vs ProtoArc, HAMT 4096-memo, scaled ABCI node, and Protobuf/block integrity gate)"

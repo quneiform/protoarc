@@ -354,6 +354,7 @@ fn csteps(schema: &str, fnums: &[u32]) -> CanonicalFieldPath {
             .map(|&n| CanonicalStep {
                 field_number: n,
                 subscript: None,
+                byte_range: None,
             })
             .collect(),
     }
@@ -1245,14 +1246,17 @@ fn implicit_default_into_a_real_oneof_arm_selects_it_and_clears_the_sibling() {
                 CanonicalStep {
                     field_number: 3,
                     subscript: None,
+                    byte_range: None,
                 },
                 CanonicalStep {
                     field_number: 1,
                     subscript: Some(CanonicalSubscript::Index(0)),
+                    byte_range: None,
                 },
                 CanonicalStep {
                     field_number: 1,
                     subscript: None,
+                    byte_range: None,
                 },
             ],
         };

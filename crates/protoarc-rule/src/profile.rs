@@ -45,6 +45,7 @@ pub const TAG_PROFILE_FULL: &[u8] = b"protoarc:v3:profile:full";
 ///   canonical single-leaf collapse, depth-64 multi-leaf fallback, and domain-separated root
 ///   tag `protoarc:v3:map:radix16:v1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MapScheme {
     /// `PARC3` v1 / `PATD` v2: all maps encoded inline (`0x0F`).
     Inline,
@@ -167,6 +168,7 @@ pub fn decode_profile_tail(bytes: &[u8]) -> Result<(RedactionMode, ChunkTreeConf
 ///          | varint list_threshold | varint list_chunk_size
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProtoArcProfile {
     algorithms: [AlgorithmId; MAX_PROFILE_ALGORITHMS],
     alg_len: u8,

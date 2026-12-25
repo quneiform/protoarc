@@ -133,9 +133,7 @@ mod tests {
     use crate::diff::FieldEdit;
     use crate::node::ProtoNode;
     use crate::value::Scalar;
-    use protoarc_rule::{
-        IndexRange as SubscriptIndexRange, MapKey, PathStep, RedactionMode, Subscript,
-    };
+    use protoarc_rule::{IndexRange as SubscriptIndexRange, MapKey, PathStep, RedactionMode};
 
     fn sample_arc() -> ProtoArc {
         let mut child_a = BTreeMap::new();
@@ -176,14 +174,8 @@ mod tests {
         let mut ws = WatchSet::new();
         let p_a1 = FieldPath::new(vec![PathStep::field(1), PathStep::field(1)]);
         let p_a_whole = FieldPath::new(vec![PathStep::field(1)]);
-        let p_sec0 = FieldPath::new(vec![PathStep {
-            field_number: 2,
-            subscript: Some(Subscript::Key(MapKey::String("sec_000".into()))),
-        }]);
-        let p_sec1 = FieldPath::new(vec![PathStep {
-            field_number: 2,
-            subscript: Some(Subscript::Key(MapKey::String("sec_001".into()))),
-        }]);
+        let p_sec0 = FieldPath::new(vec![PathStep::key(2, "sec_000")]);
+        let p_sec1 = FieldPath::new(vec![PathStep::key(2, "sec_001")]);
 
         ws.watch(WatchId(1), vec![p_a1.clone()]);
         ws.watch(WatchId(2), vec![p_a_whole]);
@@ -197,13 +189,7 @@ mod tests {
         assert_eq!(ws.match_diff(&diff_a1), vec![WatchId(1), WatchId(2)]);
 
         let diff_sec0 = FieldDiff::new(vec![FieldEdit::set(
-            FieldPath::new(vec![
-                PathStep {
-                    field_number: 2,
-                    subscript: Some(Subscript::Key(MapKey::String("sec_000".into()))),
-                },
-                PathStep::field(1),
-            ]),
+            FieldPath::new(vec![PathStep::key(2, "sec_000"), PathStep::field(1)]),
             FieldValue::Scalar(Scalar::Uint64(2)),
         )]);
         assert_eq!(ws.match_diff(&diff_sec0), vec![WatchId(3)]);
@@ -217,10 +203,7 @@ mod tests {
         let base = sample_arc();
         let mut ws = WatchSet::new();
         let p_a1 = FieldPath::new(vec![PathStep::field(1), PathStep::field(1)]);
-        let p_sec1 = FieldPath::new(vec![PathStep {
-            field_number: 2,
-            subscript: Some(Subscript::Key(MapKey::String("sec_001".into()))),
-        }]);
+        let p_sec1 = FieldPath::new(vec![PathStep::key(2, "sec_001")]);
         ws.watch(WatchId(10), vec![p_a1.clone()]);
         ws.watch(WatchId(20), vec![p_sec1]);
 

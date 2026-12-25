@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use protoarc_rule::{FieldPath, HasherAlg, PathStep, TreeHash};
+use protoarc_rule::{ByteRange, FieldByteRangeProof, FieldPath, HasherAlg, PathStep, TreeHash};
 
 use crate::mask_tree::{MaskAnnotation, MaskTree, RegionMask};
 use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode};
@@ -90,13 +90,18 @@ impl MaskAnnotation for DisclosureStats {
     }
 }
 
-/// Multi-plane Level 1 + Level 2 disclosure exposure tracker.
+/// Multi-plane Level 1 + Level 2 + Quantitative Three-Region Byte-Level disclosure tracker.
 #[derive(Debug, Default, Clone)]
 pub struct ExposureTracker {
     /// Level 1: per-plane monotonic path exposure history.
     by_plane: BTreeMap<String, MaskTree<DisclosureStats>>,
     /// Level 2: per-plane set of already-disclosed value/subtree digests.
     disclosed_digests: BTreeMap<String, BTreeSet<TreeHash>>,
+    /// Byte-granular cumulative opened region already disclosed to each plane (exact union of
+    /// `opened_region`s from all recorded proofs/releases).
+    disclosed_regions: BTreeMap<String, RegionMask>,
+    /// Cumulative quantitative disclosure metrics per plane.
+    quant_totals: BTreeMap<String, DisclosureQuant>,
 }
 
 impl ExposureTracker {
@@ -215,6 +220,232 @@ impl ExposureTracker {
         let empty = BTreeSet::new();
         let known = self.disclosed_digests.get(plane).unwrap_or(&empty);
         novel_region_for_value(arc, requested, known, alg)
+    }
+}
+
+/// Cumulative quantitative three-region disclosure metrics for a plane.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DisclosureQuant {
+    /// Total proofs audited and recorded on this plane.
+    pub proof_count: u64,
+    /// Cumulative carrier bytes (exact value bytes requested).
+    pub carrier_bytes: u64,
+    /// Cumulative framing bytes (`read \ carrier`).
+    pub framing_bytes: u64,
+    /// Cumulative collateral bytes (`opened \ read`) leaked purely by chunk rounding.
+    pub collateral_bytes: u64,
+    /// Cumulative collateral bytes intersecting a declared sensitive region (must be 0 under
+    /// strict non-leakage policies).
+    pub collateral_sensitive_bytes: u64,
+    /// Cumulative novel bytes (never previously disclosed to this plane, or mutated since the
+    /// prior cut) — an exact upper bound (`novel_bytes * 8`) on newly disclosed information bits.
+    pub novel_bytes: u64,
+}
+
+/// Quantitative three-region disclosure audit for one or more [`FieldByteRangeProof`]s.
+///
+/// Explicitly distinguishes the three concentric regions:
+/// - **Carrier** (`carrier_region`): bytes that encode the logical value.
+/// - **Read** (`read_region`): bytes that determine the value's interpretation (carrier + framing).
+/// - **Disclosure / Opened** (`opened_region`): every chunk-aligned byte the recipient actually
+///   receives inside the cryptographic proof.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProofDisclosureAudit {
+    pub carrier_region: RegionMask,
+    pub read_region: RegionMask,
+    pub opened_region: RegionMask,
+    pub framing_region: RegionMask,
+    pub collateral_region: RegionMask,
+    pub opened_sensitive_region: RegionMask,
+    pub collateral_sensitive_region: RegionMask,
+    pub requested_sensitive_region: RegionMask,
+    pub novel_region: RegionMask,
+    pub carrier_bytes: u64,
+    pub framing_bytes: u64,
+    pub read_bytes: u64,
+    pub opened_bytes: u64,
+    pub collateral_bytes: u64,
+    pub opened_sensitive_bytes: u64,
+    pub collateral_sensitive_bytes: u64,
+    pub requested_sensitive_bytes: u64,
+    pub novel_bytes: u64,
+    /// Ratio `opened_bytes / carrier_bytes.max(1)` measuring chunk-rounding amplification.
+    pub overhead_ratio: f64,
+}
+
+impl ProofDisclosureAudit {
+    /// Returns `true` when the proof opens at least 1 byte of a declared sensitive region
+    /// outside the requested `carrier_region` (collateral disclosure in transmitted chunks).
+    pub fn has_collateral_sensitive_leak(&self) -> bool {
+        self.collateral_sensitive_bytes > 0
+    }
+
+    /// Returns `true` when ANY byte of `sensitive_region` is opened in plaintext inside the
+    /// transmitted proof chunks (`opened_sensitive_bytes > 0`).
+    pub fn has_opened_sensitive_exposure(&self) -> bool {
+        self.opened_sensitive_bytes > 0
+    }
+
+    /// Exact information-theoretic upper bound (in bits) on newly disclosed information
+    /// (`novel_bytes * 8`).
+    pub fn max_novel_entropy_bits(&self) -> u64 {
+        self.novel_bytes.saturating_mul(8)
+    }
+}
+
+/// Build the exact chunk-aligned opened [`RegionMask`] and leaf byte-length map from a slice of
+/// [`FieldByteRangeProof`]s.
+pub fn opened_region_from_proofs(
+    proofs: &[FieldByteRangeProof<TreeHash>],
+) -> (RegionMask, BTreeMap<FieldPath, u64>) {
+    let mut opened = RegionMask::empty();
+    let mut lengths = BTreeMap::new();
+    for p in proofs {
+        let base_path = p.field_proof.path.clone();
+        let total = p.range_proof.total_len;
+        lengths.insert(base_path.clone(), total);
+        let br = p.range_proof.opened;
+        let end = br.end.unwrap_or(total).min(total);
+        if br.start < end {
+            let mut steps = base_path.steps().to_vec();
+            if let Some(last) = steps.last_mut() {
+                last.byte_range = Some(ByteRange::bounded(br.start, end));
+            }
+            opened = opened.union(&RegionMask::from_path(&FieldPath::new(steps)));
+        }
+    }
+    (opened, lengths)
+}
+
+/// Compute the exact number of bytes covered by `region` across the given concrete leaf
+/// `(FieldPath -> total_byte_len)` map (evaluating exact Möbius byte intervals, including
+/// exclusions and whole-leaf coverage).
+pub fn region_byte_count(region: &RegionMask, leaf_lengths: &BTreeMap<FieldPath, u64>) -> u64 {
+    let mut total = 0u64;
+    for (path, &leaf_len) in leaf_lengths {
+        if leaf_len == 0 {
+            continue;
+        }
+        let ranges = region.byte_ranges_for(path);
+        for r in ranges {
+            let start = r.start.min(leaf_len);
+            let end = r.end.unwrap_or(leaf_len).min(leaf_len);
+            if start < end {
+                total = total.saturating_add(end - start);
+            }
+        }
+    }
+    total
+}
+
+impl ExposureTracker {
+    /// Cumulative quantitative disclosure metrics recorded on `plane`.
+    pub fn quant_totals(&self, plane: &str) -> DisclosureQuant {
+        self.quant_totals.get(plane).copied().unwrap_or_default()
+    }
+
+    /// Cumulative byte-granular opened [`RegionMask`] already disclosed to `plane`.
+    pub fn disclosed_region(&self, plane: &str) -> RegionMask {
+        self.disclosed_regions
+            .get(plane)
+            .cloned()
+            .unwrap_or_else(RegionMask::empty)
+    }
+
+    /// Audit one or more [`FieldByteRangeProof`]s BEFORE releasing them to `plane`, quantifying
+    /// exact **Carrier**, **Read**, **Opened (Disclosure)**, **Collateral**,
+    /// **Collateral-Sensitive**, and **Novel** byte counts (and upper-bound novel entropy bits).
+    ///
+    /// Pass `changed_since_prior_cut` (for example [`crate::PatchTree::write_mask`]) when
+    /// auditing across cuts so bytes that changed since `plane`'s last release are counted as
+    /// novel even if those byte offsets were previously opened at an earlier cut.
+    pub fn audit_byte_range_proofs(
+        &self,
+        plane: &str,
+        carrier_region: &RegionMask,
+        read_region: &RegionMask,
+        proofs: &[FieldByteRangeProof<TreeHash>],
+        sensitive_region: &RegionMask,
+        changed_since_prior_cut: Option<&RegionMask>,
+    ) -> ProofDisclosureAudit {
+        let (opened_region, leaf_lengths) = opened_region_from_proofs(proofs);
+        let framing_region = read_region.difference(carrier_region);
+        let collateral_region = opened_region.difference(read_region);
+        let opened_sensitive_region = opened_region.intersect(sensitive_region);
+        let collateral_sensitive_region = opened_region
+            .difference(carrier_region)
+            .intersect(sensitive_region);
+        let requested_sensitive_region = carrier_region.intersect(sensitive_region);
+
+        let prior = self.disclosed_region(plane);
+        let unseen = opened_region.difference(&prior);
+        let novel_region = match changed_since_prior_cut {
+            Some(changed) => unseen.union(&opened_region.intersect(changed)),
+            None => unseen,
+        };
+
+        let carrier_bytes = region_byte_count(carrier_region, &leaf_lengths);
+        let framing_bytes = region_byte_count(&framing_region, &leaf_lengths);
+        let read_bytes = region_byte_count(read_region, &leaf_lengths);
+        let opened_bytes = region_byte_count(&opened_region, &leaf_lengths);
+        let collateral_bytes = region_byte_count(&collateral_region, &leaf_lengths);
+        let opened_sensitive_bytes = region_byte_count(&opened_sensitive_region, &leaf_lengths);
+        let collateral_sensitive_bytes =
+            region_byte_count(&collateral_sensitive_region, &leaf_lengths);
+        let requested_sensitive_bytes =
+            region_byte_count(&requested_sensitive_region, &leaf_lengths);
+        let novel_bytes = region_byte_count(&novel_region, &leaf_lengths);
+        let overhead_ratio = opened_bytes as f64 / carrier_bytes.max(1) as f64;
+
+        ProofDisclosureAudit {
+            carrier_region: carrier_region.clone(),
+            read_region: read_region.clone(),
+            opened_region,
+            framing_region,
+            collateral_region,
+            opened_sensitive_region,
+            collateral_sensitive_region,
+            requested_sensitive_region,
+            novel_region,
+            carrier_bytes,
+            framing_bytes,
+            read_bytes,
+            opened_bytes,
+            collateral_bytes,
+            opened_sensitive_bytes,
+            collateral_sensitive_bytes,
+            requested_sensitive_bytes,
+            novel_bytes,
+            overhead_ratio,
+        }
+    }
+
+    /// Record an audited proof release on `plane`, updating both cumulative byte-level
+    /// `disclosed_regions` (charging the FULL `opened_region`, not merely `carrier_region`) and
+    /// `quant_totals` + Level 1 path exposure stats.
+    pub fn record_byte_range_proof_audit(
+        &mut self,
+        plane: &str,
+        audit: &ProofDisclosureAudit,
+        epoch: u64,
+        cost: u64,
+    ) {
+        let _ = self.record_positive_region_release(plane, &audit.opened_region, epoch, cost);
+        let entry = self
+            .disclosed_regions
+            .entry(plane.to_owned())
+            .or_insert_with(RegionMask::empty);
+        *entry = entry.union(&audit.opened_region);
+
+        let q = self.quant_totals.entry(plane.to_owned()).or_default();
+        q.proof_count = q.proof_count.saturating_add(1);
+        q.carrier_bytes = q.carrier_bytes.saturating_add(audit.carrier_bytes);
+        q.framing_bytes = q.framing_bytes.saturating_add(audit.framing_bytes);
+        q.collateral_bytes = q.collateral_bytes.saturating_add(audit.collateral_bytes);
+        q.collateral_sensitive_bytes = q
+            .collateral_sensitive_bytes
+            .saturating_add(audit.collateral_sensitive_bytes);
+        q.novel_bytes = q.novel_bytes.saturating_add(audit.novel_bytes);
     }
 }
 
