@@ -651,9 +651,31 @@ pub fn check_cross_cut_differencing(
 ) -> Result<CrossCutDiffReport, ArcError> {
     let total_changed_region = diff_region_between_cuts(cut1, cut2, alg)?;
     let exposed_delta_region = total_changed_region.intersect(input_mask);
-    let exposed_delta_paths = exposed_delta_region.positive_paths().unwrap_or_default();
-    let count = exposed_delta_paths.len();
-    let differencing_risk = count > 0 && count < min_cohort_delta;
+    let (exposed_delta_paths, differencing_risk) = if exposed_delta_region.is_empty() {
+        (Vec::new(), false)
+    } else if let Some(paths) = exposed_delta_region.positive_paths() {
+        let count = paths.len();
+        (paths, count > 0 && count < min_cohort_delta)
+    } else {
+        // `exposed_delta_region` is non-empty and carries Möbius exclusions (e.g., byte-range or
+        // sub-field exclusions inside a changed leaf/message). Filter `total_changed_region`'s
+        // concrete changed paths by non-disjointness with `input_mask`, and fail closed if the
+        // non-empty intersection still cannot be enumerated into >= min_cohort_delta paths.
+        let mut paths = Vec::new();
+        if let Some(changed_paths) = total_changed_region.positive_paths() {
+            for p in changed_paths {
+                if !RegionMask::from_path(&p).is_disjoint(input_mask) {
+                    paths.push(p);
+                }
+            }
+        }
+        let risk = if paths.is_empty() {
+            min_cohort_delta > 0
+        } else {
+            paths.len() < min_cohort_delta
+        };
+        (paths, risk)
+    };
     Ok(CrossCutDiffReport {
         total_changed_region,
         exposed_delta_region,
@@ -718,6 +740,86 @@ fn diff_values_rec(
             for k in keys {
                 match (m1.get(&k), m2.get(&k)) {
                     (Some(a), Some(b)) => {
+                        let sub = diff_single_entry(a, b, alg)?;
+                        out = out.union(&sub.wrap_under_key(fnum, k));
+                    }
+                    _ => {
+                        out = out.union(&RegionMask::from_path(&FieldPath::new(vec![
+                            PathStep::key(fnum, k),
+                        ])));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        (FieldValue::MerkleMap(mm1), FieldValue::MerkleMap(mm2)) => {
+            if mm1.promoted_root_hash(alg)? == mm2.promoted_root_hash(alg)? {
+                return Ok(RegionMask::empty());
+            }
+            let mut entries1 = BTreeMap::new();
+            mm1.try_for_each_entry(|k, v| {
+                entries1.insert(k.clone(), v);
+                Ok(())
+            })?;
+            let mut entries2 = BTreeMap::new();
+            mm2.try_for_each_entry(|k, v| {
+                entries2.insert(k.clone(), v);
+                Ok(())
+            })?;
+            let mut keys: BTreeSet<_> = entries1.keys().cloned().collect();
+            keys.extend(entries2.keys().cloned());
+            let mut out = RegionMask::empty();
+            for k in keys {
+                match (entries1.get(&k), entries2.get(&k)) {
+                    (Some(a), Some(b)) => {
+                        let sub = diff_single_entry(a, b, alg)?;
+                        out = out.union(&sub.wrap_under_key(fnum, k));
+                    }
+                    _ => {
+                        out = out.union(&RegionMask::from_path(&FieldPath::new(vec![
+                            PathStep::key(fnum, k),
+                        ])));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        (FieldValue::Map(m1), FieldValue::MerkleMap(mm2)) => {
+            let mut entries2 = BTreeMap::new();
+            mm2.try_for_each_entry(|k, v| {
+                entries2.insert(k.clone(), v);
+                Ok(())
+            })?;
+            let mut keys: BTreeSet<_> = m1.keys().cloned().collect();
+            keys.extend(entries2.keys().cloned());
+            let mut out = RegionMask::empty();
+            for k in keys {
+                match (m1.get(&k), entries2.get(&k)) {
+                    (Some(a), Some(&b)) => {
+                        let sub = diff_single_entry(a, b, alg)?;
+                        out = out.union(&sub.wrap_under_key(fnum, k));
+                    }
+                    _ => {
+                        out = out.union(&RegionMask::from_path(&FieldPath::new(vec![
+                            PathStep::key(fnum, k),
+                        ])));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        (FieldValue::MerkleMap(mm1), FieldValue::Map(m2)) => {
+            let mut entries1 = BTreeMap::new();
+            mm1.try_for_each_entry(|k, v| {
+                entries1.insert(k.clone(), v);
+                Ok(())
+            })?;
+            let mut keys: BTreeSet<_> = entries1.keys().cloned().collect();
+            keys.extend(m2.keys().cloned());
+            let mut out = RegionMask::empty();
+            for k in keys {
+                match (entries1.get(&k), m2.get(&k)) {
+                    (Some(&a), Some(b)) => {
                         let sub = diff_single_entry(a, b, alg)?;
                         out = out.union(&sub.wrap_under_key(fnum, k));
                     }

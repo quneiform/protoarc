@@ -246,6 +246,7 @@ impl FieldKindTable {
 struct Source<'a> {
     store: Option<(&'a dyn BlockStore, &'a DecodeOptions)>,
     chunk_config: ChunkTreeConfig,
+    map_scheme: protoarc_rule::MapScheme,
     /// The redaction mode of the arc being read: loaded blocks must be of it, and the
     /// output keeps it.
     mode: RedactionMode,
@@ -641,6 +642,7 @@ fn apply_root(
         source: Source {
             store,
             chunk_config: *arc.root().chunk_config(),
+            map_scheme: arc.map_scheme(),
             mode,
         },
         algs,
@@ -829,9 +831,10 @@ impl Walk<'_> {
                 kept.insert(field_number, stub);
             }
         }
-        Ok(Arc::new(ProtoNode::with_chunk_config(
+        Ok(Arc::new(ProtoNode::with_config_and_scheme(
             node.kind(),
             node.mode(),
+            node.map_scheme(),
             kept,
             unknown,
             *node.chunk_config(),
@@ -945,7 +948,7 @@ impl Walk<'_> {
         }
         if matches!(sel, FieldSel::Whole) && drops.is_empty() {
             return self
-                .whole_field(value, FieldKind::List(vk), field_number)
+                .whole_field(owner, value, FieldKind::List(vk), field_number)
                 .map(Walked::Keep);
         }
         let Some(items) = self.source.list(value)? else {
@@ -1049,6 +1052,23 @@ impl Walk<'_> {
         }
     }
 
+    fn pack_map_output(
+        &self,
+        owner: &ProtoNode,
+        entries: BTreeMap<MapKey, FieldValue>,
+    ) -> Result<FieldValue, ArcError> {
+        if let protoarc_rule::MapScheme::Radix16V1 { threshold } = owner.map_scheme()
+            && entries.len() > threshold as usize
+        {
+            let mm = crate::merkle_collection::MerkleMap::from_entries_with_chunk_config(
+                entries,
+                *owner.chunk_config(),
+            )?;
+            return Ok(FieldValue::MerkleMap(Arc::new(mm)));
+        }
+        Ok(FieldValue::map(entries))
+    }
+
     /// Applies `sel` and `drops` to a map field, by key.
     fn map(
         &self,
@@ -1065,15 +1085,15 @@ impl Walk<'_> {
         }
         if matches!(sel, FieldSel::Whole) && drops.is_empty() {
             return self
-                .whole_field(value, FieldKind::Map(vk), field_number)
+                .whole_field(owner, value, FieldKind::Map(vk), field_number)
                 .map(Walked::Keep);
         }
-        let FieldValue::Map(entries) = value else {
+        if !matches!(value, FieldValue::Map(_) | FieldValue::MerkleMap(_)) {
             return Err(match sel {
                 FieldSel::Whole => ArcError::FieldKindMismatch { field_number },
                 FieldSel::Paths(_) => ArcError::NotAMap { field_number },
             });
-        };
+        }
         let on_map = |p: &&[PathStep]| match &p[0].subscript {
             Some(Subscript::Key(_) | Subscript::Wildcard) => Ok(()),
             Some(Subscript::Index(_) | Subscript::Range(_)) | None => {
@@ -1089,6 +1109,120 @@ impl Walk<'_> {
             _ => true,
         };
 
+        if let FieldValue::MerkleMap(mm) = value {
+            if self.mode() == RedactionMode::PlainHash {
+                return Err(ArcError::UnsupportedInMode {
+                    mode: RedactionMode::PlainHash,
+                    operation: "sub-key select/drop on Radix16V1 MapCollection",
+                });
+            }
+            let mut kept: BTreeMap<MapKey, FieldValue> = BTreeMap::new();
+            let specific_keys: Option<BTreeSet<MapKey>> = match sel {
+                FieldSel::Paths(paths)
+                    if paths
+                        .iter()
+                        .all(|p| matches!(p[0].subscript, Some(Subscript::Key(_)))) =>
+                {
+                    let mut set = BTreeSet::new();
+                    for p in paths {
+                        if let Some(Subscript::Key(k)) = &p[0].subscript {
+                            set.insert(k.clone());
+                        }
+                    }
+                    Some(set)
+                }
+                _ => None,
+            };
+
+            if let Some(target_keys) = specific_keys {
+                for key in target_keys {
+                    let hydrated_mm;
+                    let item_opt = if let Some((store, opts)) = self.source.store {
+                        hydrated_mm = mm.hydrate_key_path(&key, &Sha256Alg::new(), store, opts)?;
+                        hydrated_mm.get_checked(&key)?
+                    } else {
+                        mm.get_checked(&key)?
+                    };
+                    let Some(item) = item_opt else {
+                        continue;
+                    };
+                    let FieldSel::Paths(paths) = sel else {
+                        unreachable!()
+                    };
+                    let tails: Vec<&[PathStep]> = paths
+                        .iter()
+                        .filter(|p| reaches(p, &key))
+                        .map(|p| &p[1..])
+                        .collect();
+                    if tails.is_empty() {
+                        continue;
+                    }
+                    let entry_sel = if tails.iter().any(|t| t.is_empty()) {
+                        Sel::All
+                    } else {
+                        Sel::Paths(tails)
+                    };
+                    let entry_drops: Vec<&[PathStep]> = drops
+                        .iter()
+                        .filter(|p| reaches(p, &key))
+                        .map(|p| &p[1..])
+                        .collect();
+                    let walked = self.at(At::Key(key.clone()), || {
+                        self.value(item, vk, field_number, &entry_sel, &entry_drops)
+                    })?;
+                    if let Walked::Keep(v) = walked {
+                        kept.insert(key, v);
+                    }
+                }
+            } else {
+                let entries = if let Some((store, opts)) = self.source.store {
+                    mm.hydrate_all(&Sha256Alg::new(), store, opts)?
+                        .collect_entries_checked()?
+                } else {
+                    mm.collect_entries_checked()?
+                };
+                for (key, item) in entries.iter() {
+                    let entry_sel = match sel {
+                        FieldSel::Whole => Sel::All,
+                        FieldSel::Paths(paths) => {
+                            let tails: Vec<&[PathStep]> = paths
+                                .iter()
+                                .filter(|p| reaches(p, key))
+                                .map(|p| &p[1..])
+                                .collect();
+                            if tails.is_empty() {
+                                continue;
+                            }
+                            if tails.iter().any(|t| t.is_empty()) {
+                                Sel::All
+                            } else {
+                                Sel::Paths(tails)
+                            }
+                        }
+                    };
+                    let entry_drops: Vec<&[PathStep]> = drops
+                        .iter()
+                        .filter(|p| reaches(p, key))
+                        .map(|p| &p[1..])
+                        .collect();
+                    let walked = self.at(At::Key(key.clone()), || {
+                        self.value(item, vk, field_number, &entry_sel, &entry_drops)
+                    })?;
+                    if let Walked::Keep(v) = walked {
+                        kept.insert(key.clone(), v);
+                    }
+                }
+            }
+
+            if kept.is_empty() {
+                return Ok(Walked::Hide);
+            }
+            return Ok(Walked::Keep(self.pack_map_output(owner, kept)?));
+        }
+
+        let FieldValue::Map(entries) = value else {
+            unreachable!()
+        };
         let mut kept: BTreeMap<MapKey, FieldValue> = BTreeMap::new();
         for (key, item) in entries.iter() {
             let entry_sel = match sel {
@@ -1128,7 +1262,7 @@ impl Walk<'_> {
             if kept.is_empty() {
                 return Ok(Walked::Hide);
             }
-            return Ok(Walked::Keep(FieldValue::map(kept)));
+            return Ok(Walked::Keep(self.pack_map_output(owner, kept)?));
         }
         let digests = self.entry_digests(owner)?;
         let mut out = BTreeMap::new();
@@ -1303,6 +1437,7 @@ impl Walk<'_> {
     /// A field's value kept whole, checked against the field's declared kind.
     fn whole_field(
         &self,
+        owner: &ProtoNode,
         value: &FieldValue,
         kind: FieldKind,
         field_number: u32,
@@ -1328,18 +1463,49 @@ impl Walk<'_> {
                 }
                 Ok(FieldValue::repeated(out))
             }
-            FieldKind::Map(vk) => {
-                let FieldValue::Map(entries) = value else {
-                    return Err(ArcError::FieldKindMismatch { field_number });
-                };
-                let mut out = BTreeMap::new();
-                for (k, v) in entries.iter() {
-                    let whole =
-                        self.at(At::Key(k.clone()), || self.whole_value(v, vk, field_number))?;
-                    out.insert(k.clone(), whole);
+            FieldKind::Map(vk) => match value {
+                FieldValue::Map(entries) => {
+                    let mut out = BTreeMap::new();
+                    for (k, v) in entries.iter() {
+                        let whole =
+                            self.at(At::Key(k.clone()), || self.whole_value(v, vk, field_number))?;
+                        out.insert(k.clone(), whole);
+                    }
+                    self.pack_map_output(owner, out)
                 }
-                Ok(FieldValue::map(out))
-            }
+                FieldValue::MerkleMap(mm) => {
+                    let hydrated_mm;
+                    let active_mm: &crate::merkle_collection::MerkleMap =
+                        if let Some((store, opts)) = self.source.store {
+                            hydrated_mm = mm.hydrate_all(&Sha256Alg::new(), store, opts)?;
+                            &hydrated_mm
+                        } else {
+                            mm
+                        };
+                    let entries = active_mm.collect_entries_checked()?;
+                    let mut changed = self.source.store.is_some();
+                    let mut out = BTreeMap::new();
+                    for (k, v) in entries.iter() {
+                        let whole =
+                            self.at(At::Key(k.clone()), || self.whole_value(v, vk, field_number))?;
+                        if !same_value(v, &whole) {
+                            changed = true;
+                        }
+                        out.insert(k.clone(), whole);
+                    }
+                    if !changed
+                        && matches!(
+                            owner.map_scheme(),
+                            protoarc_rule::MapScheme::Radix16V1 { threshold }
+                                if out.len() > threshold as usize
+                        )
+                    {
+                        return Ok(FieldValue::MerkleMap(Arc::clone(mm)));
+                    }
+                    self.pack_map_output(owner, out)
+                }
+                _ => Err(ArcError::FieldKindMismatch { field_number }),
+            },
         }
     }
 
@@ -1386,7 +1552,7 @@ impl Walk<'_> {
         for (&field_number, value) in node.fields() {
             let kind = self.kinds.kind_of(message, field_number)?;
             let resolved = self.at(At::Field(field_number), || {
-                self.whole_field(value, kind, field_number)
+                self.whole_field(node, value, kind, field_number)
             })?;
             if !same_value(value, &resolved) {
                 changed = true;
@@ -1408,9 +1574,10 @@ impl Walk<'_> {
             Unknown::Keep => node.unknown().to_vec(),
             Unknown::Drop => Vec::new(),
         };
-        Ok(Arc::new(ProtoNode::with_chunk_config(
+        Ok(Arc::new(ProtoNode::with_config_and_scheme(
             node.kind(),
             node.mode(),
+            node.map_scheme(),
             fields,
             unknown_fields,
             *node.chunk_config(),
@@ -1494,6 +1661,7 @@ fn same_value(a: &FieldValue, b: &FieldValue) -> bool {
                     .zip(y.iter())
                     .all(|((kp, p), (kq, q))| kp == kq && same_value(p, q))
         }
+        (FieldValue::MerkleMap(x), FieldValue::MerkleMap(y)) => Arc::ptr_eq(x, y),
         (FieldValue::Scalar(_), FieldValue::Scalar(_))
         | (FieldValue::Bytes(_), FieldValue::Bytes(_))
         | (FieldValue::String(_), FieldValue::String(_))
@@ -1511,9 +1679,10 @@ fn placeholder(vk: ValueKind, source: &Source<'_>) -> Result<FieldValue, ArcErro
         // `FieldKindTable::field` only accepts ids the table handed out, so the id needs no
         // check here.
         ValueKind::Message(_) => {
-            FieldValue::Message(NodeRef::Hot(Arc::new(ProtoNode::with_chunk_config(
+            FieldValue::Message(NodeRef::Hot(Arc::new(ProtoNode::with_config_and_scheme(
                 protoarc_rule::NodeKind::Message,
                 source.mode,
+                source.map_scheme,
                 BTreeMap::new(),
                 Vec::new(),
                 source.chunk_config,

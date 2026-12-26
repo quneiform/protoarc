@@ -332,6 +332,34 @@ impl MaskGroup for i8 {
     }
 }
 
+impl MaskAnnotation for i32 {
+    fn zero() -> Self {
+        0
+    }
+
+    fn is_zero(&self) -> bool {
+        *self == 0
+    }
+
+    fn combine(&self, other: &Self) -> Self {
+        self.wrapping_add(*other)
+    }
+
+    fn combine_assign(&mut self, other: &Self) {
+        *self = self.wrapping_add(*other);
+    }
+}
+
+impl MaskGroup for i32 {
+    fn negate(&self) -> Self {
+        self.wrapping_neg()
+    }
+
+    fn sub_assign(&mut self, other: &Self) {
+        *self = self.wrapping_sub(*other);
+    }
+}
+
 impl MaskAnnotation for u32 {
     fn zero() -> Self {
         0
@@ -1071,8 +1099,8 @@ fn sum_byte_range<A: MaskAnnotation>(nodes: &[&MaskNode<A>], elem: ByteRange) ->
     acc
 }
 
-fn sum_byte_range_i8(nodes: &[&MaskNode<i8>], elem: ByteRange) -> i8 {
-    let mut acc = 0i8;
+fn sum_byte_range_i32(nodes: &[&MaskNode<i32>], elem: ByteRange) -> i32 {
+    let mut acc = 0i32;
     for n in nodes {
         for (r, a) in &n.byte_ranges {
             if r.covers(elem) {
@@ -2029,6 +2057,20 @@ fn partition_slot_list_regions(b_slots: &[&FieldSlot<Presence>]) -> Vec<IndexRan
     out
 }
 
+fn coalesce_index_runs(ranges: impl IntoIterator<Item = IndexRange>) -> Vec<IndexRange> {
+    let mut runs: Vec<_> = ranges.into_iter().filter(|r| !r.is_empty()).collect();
+    runs.sort_unstable_by_key(|r| r.start);
+    runs.dedup_by(|next, prev| {
+        let Some(end) = prev.end else { return true };
+        if next.start > end {
+            return false;
+        }
+        prev.end = next.end.map(|e| end.max(e));
+        true
+    });
+    runs
+}
+
 /// Return the parts of `range` not covered by the sorted disjoint intervals `covered`.
 fn subtract_intervals(range: IndexRange, covered: &[IndexRange]) -> Vec<IndexRange> {
     if range.is_empty() {
@@ -2585,7 +2627,7 @@ impl<A: MaskGroup> MaskTree<A> {
 // ── Canonical Boolean Region Algebra via Möbius Inversion (`RegionMask`) ────
 
 /// Canonical boolean region over the protobuf [`FieldPath`] poset backed by signed
-/// Möbius-inversion indicator weights (`MaskTree<i8>`), with a `u128` bitmask fast path for
+/// Möbius-inversion indicator weights (`MaskTree<i32>`), with a `u128` bitmask fast path for
 /// shallow whole-field masks covering field numbers `1..=128`.
 ///
 /// For every path `p`, the effective indicator is the sum of weights along all covering
@@ -2598,7 +2640,7 @@ impl<A: MaskGroup> MaskTree<A> {
 /// equal regions always compare equal via `==`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionMask {
-    tree: MaskTree<i8>,
+    tree: MaskTree<i32>,
     /// Derived fast-path bitmask: `Some(bits)` iff `tree` is purely top-level whole fields in
     /// `1..=128` with weight `1` (no root weight, no subscripts, no child fields).
     dense_bits: Option<u128>,
@@ -2610,7 +2652,7 @@ impl Default for RegionMask {
     }
 }
 
-fn compute_dense_bits(root: &MaskNode<i8>) -> Option<u128> {
+fn compute_dense_bits(root: &MaskNode<i32>) -> Option<u128> {
     if root.local != 0 || !root.byte_ranges.is_empty() {
         return None;
     }
@@ -2661,7 +2703,7 @@ fn region_from_dense_bits(bits: u128) -> RegionMask {
 }
 
 impl RegionMask {
-    fn from_root(root: MaskNode<i8>) -> Self {
+    fn from_root(root: MaskNode<i32>) -> Self {
         let dense_bits = compute_dense_bits(&root);
         Self {
             tree: MaskTree { root },
@@ -2734,6 +2776,50 @@ impl RegionMask {
         Self { tree, dense_bits }
     }
 
+    /// Union whole elements of one repeated field in O(n log n) time for a
+    /// fixed parent, independent of the number of elements in each interval.
+    /// Coalesce before inserting weights so duplicate indices count once.
+    pub fn from_index_ranges(
+        parent: &FieldPath,
+        field_number: u32,
+        ranges: impl IntoIterator<Item = IndexRange>,
+    ) -> Self {
+        let mut tree = MaskTree::new();
+        for run in coalesce_index_runs(ranges) {
+            tree.insert_index_range(parent, field_number, run, 1);
+        }
+        Self::from_root(tree.root)
+    }
+
+    /// Return selected runs and the gaps in their shortest covering prefix
+    /// for a top-level repeated field. Refuse wildcards or partial elements.
+    /// Other fields are ignored. Neither side enumerates individual elements.
+    pub fn index_partition(&self, field_number: u32) -> Option<(Vec<IndexRange>, Vec<IndexRange>)> {
+        if self.covers_root() {
+            return None;
+        }
+        let Some(slot) = self.tree.root.fields.get(&field_number) else {
+            return Some((vec![], vec![]));
+        };
+        if slot.whole.is_some() || !slot.keys.is_empty() {
+            return None;
+        }
+        let whole =
+            |n: &MaskNode<i32>| n.local == 1 && n.fields.is_empty() && n.byte_ranges.is_empty();
+        if !slot.indices.values().all(whole) || !slot.index_ranges.iter().all(|(_, n)| whole(n)) {
+            return None;
+        }
+        let selected = coalesce_index_runs(
+            slot.index_ranges.iter().map(|(r, _)| *r).chain(
+                slot.indices
+                    .keys()
+                    .map(|&i| IndexRange::new(i, i.checked_add(1))),
+            ),
+        );
+        let preceding = subtract_intervals(IndexRange::new(0, selected.last()?.end), &selected);
+        Some((selected, preceding))
+    }
+
     /// Construct a canonical [`RegionMask`] from a [`crate::Mask`] (`select \ drop`).
     ///
     /// Matches [`crate::Mask`] semantics: an empty `select` selects the entire root message,
@@ -2754,8 +2840,8 @@ impl RegionMask {
         selected
     }
 
-    /// Borrow the underlying canonical Möbius-weight [`MaskTree<i8>`].
-    pub fn as_mask_tree(&self) -> &MaskTree<i8> {
+    /// Borrow the underlying canonical Möbius-weight [`MaskTree<i32>`].
+    pub fn as_mask_tree(&self) -> &MaskTree<i32> {
         &self.tree
     }
 
@@ -2833,8 +2919,8 @@ impl RegionMask {
     }
 }
 
-fn sum_local_i8(nodes: &[&MaskNode<i8>]) -> i8 {
-    nodes.iter().fold(0i8, |acc, n| acc.wrapping_add(n.local))
+fn sum_local_i32(nodes: &[&MaskNode<i32>]) -> i32 {
+    nodes.iter().fold(0i32, |acc, n| acc.wrapping_add(n.local))
 }
 
 fn sum_local<A: MaskAnnotation>(nodes: &[&MaskNode<A>]) -> A {
@@ -3017,29 +3103,29 @@ fn collect_interval_nodes<'a, A>(
 /// `out_ancestors` carries the already-emitted `whole`-slot output nodes along strict
 /// subscript ancestors (e.g. `field[*]` when evaluating `field["alice"]` or `field[i]`),
 /// so the emitted delta `w_out = fout - acc_out` cancels any inherited `whole` weight
-/// automatically and keeps the resulting `MaskTree<i8>` exact and canonical.
+/// automatically and keeps the resulting `MaskTree<i32>` exact and canonical.
 fn mobius_pointwise(
-    a_nodes: &[&MaskNode<i8>],
-    b_nodes: &[&MaskNode<i8>],
-    out_ancestors: &[&MaskNode<i8>],
-    acc_a: i8,
-    acc_b: i8,
-    acc_out: i8,
+    a_nodes: &[&MaskNode<i32>],
+    b_nodes: &[&MaskNode<i32>],
+    out_ancestors: &[&MaskNode<i32>],
+    acc_a: i32,
+    acc_b: i32,
+    acc_out: i32,
     op: impl Fn(bool, bool) -> bool + Copy,
-) -> MaskNode<i8> {
-    let fa_sum = acc_a.wrapping_add(sum_local_i8(a_nodes));
-    let fb_sum = acc_b.wrapping_add(sum_local_i8(b_nodes));
-    let inherited_out = acc_out.wrapping_add(sum_local_i8(out_ancestors));
+) -> MaskNode<i32> {
+    let fa_sum = acc_a.wrapping_add(sum_local_i32(a_nodes));
+    let fb_sum = acc_b.wrapping_add(sum_local_i32(b_nodes));
+    let inherited_out = acc_out.wrapping_add(sum_local_i32(out_ancestors));
     let fout = op(fa_sum != 0, fb_sum != 0);
-    let local = i8::from(fout).wrapping_sub(inherited_out);
-    let next_out = inherited_out.wrapping_add(local); // == i8::from(fout)
+    let local = i32::from(fout).wrapping_sub(inherited_out);
+    let next_out = inherited_out.wrapping_add(local); // == i32::from(fout)
 
     let mut all_fields = BTreeSet::new();
     collect_field_numbers(a_nodes, &mut all_fields);
     collect_field_numbers(b_nodes, &mut all_fields);
     collect_field_numbers(out_ancestors, &mut all_fields);
 
-    let mut fields: BTreeMap<u32, FieldSlot<i8>> = BTreeMap::new();
+    let mut fields: BTreeMap<u32, FieldSlot<i32>> = BTreeMap::new();
     for field_num in all_fields {
         let a_whole = collect_whole(a_nodes, field_num);
         let b_whole = collect_whole(b_nodes, field_num);
@@ -3101,7 +3187,7 @@ fn mobius_pointwise(
                 elementary.push(IndexRange::from(last));
             }
 
-            let mut coalesced: Vec<(IndexRange, MaskNode<i8>)> = Vec::new();
+            let mut coalesced: Vec<(IndexRange, MaskNode<i32>)> = Vec::new();
             for elem in elementary {
                 let ai = collect_interval_nodes(a_nodes, field_num, elem);
                 let bi = collect_interval_nodes(b_nodes, field_num, elem);
@@ -3155,10 +3241,10 @@ fn mobius_pointwise(
     let mut byte_ranges = Vec::new();
     if !byte_pts.is_empty() {
         for elem in elementary_byte_ranges(byte_pts, byte_unbounded) {
-            let fa_b = fa_sum.wrapping_add(sum_byte_range_i8(a_nodes, elem));
-            let fb_b = fb_sum.wrapping_add(sum_byte_range_i8(b_nodes, elem));
-            let anc_b = next_out.wrapping_add(sum_byte_range_i8(out_ancestors, elem));
-            let target_b = i8::from(op(fa_b != 0, fb_b != 0));
+            let fa_b = fa_sum.wrapping_add(sum_byte_range_i32(a_nodes, elem));
+            let fb_b = fb_sum.wrapping_add(sum_byte_range_i32(b_nodes, elem));
+            let anc_b = next_out.wrapping_add(sum_byte_range_i32(out_ancestors, elem));
+            let target_b = i32::from(op(fa_b != 0, fb_b != 0));
             let delta = target_b.wrapping_sub(anc_b);
             push_coalesced_byte_range(&mut byte_ranges, elem, delta);
         }
@@ -3178,14 +3264,14 @@ fn mobius_pointwise(
 /// `target(p) = if region(p) != 0 { value(p) } else { A::zero() }`.
 fn mobius_restrict<A: MaskGroup>(
     a_nodes: &[&MaskNode<A>],
-    r_nodes: &[&MaskNode<i8>],
+    r_nodes: &[&MaskNode<i32>],
     out_ancestors: &[&MaskNode<A>],
     acc_a: &A,
-    acc_r: i8,
+    acc_r: i32,
     acc_out: &A,
 ) -> MaskNode<A> {
     let fa_sum = acc_a.combine(&sum_local(a_nodes));
-    let fr_sum = acc_r.wrapping_add(sum_local_i8(r_nodes));
+    let fr_sum = acc_r.wrapping_add(sum_local_i32(r_nodes));
     let inherited_out = acc_out.combine(&sum_local(out_ancestors));
     let target = if fr_sum != 0 {
         fa_sum.clone()
@@ -3343,7 +3429,7 @@ fn mobius_restrict<A: MaskGroup>(
     if !byte_pts.is_empty() {
         for elem in elementary_byte_ranges(byte_pts, byte_unbounded) {
             let fa_b = fa_sum.combine(&sum_byte_range(a_nodes, elem));
-            let fr_b = fr_sum.wrapping_add(sum_byte_range_i8(r_nodes, elem));
+            let fr_b = fr_sum.wrapping_add(sum_byte_range_i32(r_nodes, elem));
             let anc_b = next_out.combine(&sum_byte_range(out_ancestors, elem));
             let target_b = if fr_b != 0 { fa_b } else { A::zero() };
             let mut delta = target_b;
@@ -3522,16 +3608,16 @@ impl<A: MaskAnnotation> MaskTree<A> {
 
 fn support_region_node<A: MaskAnnotation>(
     a_nodes: &[&MaskNode<A>],
-    out_ancestors: &[&MaskNode<i8>],
+    out_ancestors: &[&MaskNode<i32>],
     fa_inherited: &A,
-    out_inherited: i8,
+    out_inherited: i32,
     pred: impl Fn(&A) -> bool + Copy,
-) -> MaskNode<i8> {
+) -> MaskNode<i32> {
     let mut fa_sum = fa_inherited.clone();
     fa_sum.combine_assign(&sum_local(a_nodes));
 
-    let inherited_out = out_inherited.wrapping_add(sum_local_i8(out_ancestors));
-    let target = i8::from(pred(&fa_sum));
+    let inherited_out = out_inherited.wrapping_add(sum_local_i32(out_ancestors));
+    let target = i32::from(pred(&fa_sum));
     let local = target.wrapping_sub(inherited_out);
     let next_out = target;
 
@@ -3539,7 +3625,7 @@ fn support_region_node<A: MaskAnnotation>(
     collect_field_numbers(a_nodes, &mut all_fields);
     collect_field_numbers(out_ancestors, &mut all_fields);
 
-    let mut fields: BTreeMap<u32, FieldSlot<i8>> = BTreeMap::new();
+    let mut fields: BTreeMap<u32, FieldSlot<i32>> = BTreeMap::new();
     for field_num in all_fields {
         let a_whole = collect_whole(a_nodes, field_num);
         let anc_whole = collect_whole(out_ancestors, field_num);
@@ -3590,7 +3676,7 @@ fn support_region_node<A: MaskAnnotation>(
             if has_unbounded && let Some(&last) = pt_vec.last() {
                 elementary.push(IndexRange::from(last));
             }
-            let mut coalesced: Vec<(IndexRange, MaskNode<i8>)> = Vec::new();
+            let mut coalesced: Vec<(IndexRange, MaskNode<i32>)> = Vec::new();
             for elem in elementary {
                 let ai = collect_interval_nodes(a_nodes, field_num, elem);
                 let mut oi = sub_out_anc.clone();
@@ -3643,8 +3729,8 @@ fn support_region_node<A: MaskAnnotation>(
     if !byte_pts.is_empty() {
         for elem in elementary_byte_ranges(byte_pts, byte_unbounded) {
             let fa_b = fa_sum.combine(&sum_byte_range(a_nodes, elem));
-            let anc_b = next_out.wrapping_add(sum_byte_range_i8(out_ancestors, elem));
-            let target_b = i8::from(pred(&fa_b));
+            let anc_b = next_out.wrapping_add(sum_byte_range_i32(out_ancestors, elem));
+            let target_b = i32::from(pred(&fa_b));
             let delta = target_b.wrapping_sub(anc_b);
             push_coalesced_byte_range(&mut byte_ranges, elem, delta);
         }
@@ -3903,7 +3989,7 @@ impl<A: MaskGroup> MaskTree<A> {
         if ann.is_zero() || region.is_empty() {
             return;
         }
-        let scaled = scale_node_by_i8(&region.tree.root, ann);
+        let scaled = scale_node_by_i32(&region.tree.root, ann);
         self.root.add_assign(&scaled);
     }
 
@@ -3913,7 +3999,7 @@ impl<A: MaskGroup> MaskTree<A> {
     }
 }
 
-fn scale_group_by_i8<A: MaskGroup>(ann: &A, weight: i8) -> A {
+fn scale_group_by_i32<A: MaskGroup>(ann: &A, weight: i32) -> A {
     if weight == 0 || ann.is_zero() {
         return A::zero();
     }
@@ -3925,39 +4011,46 @@ fn scale_group_by_i8<A: MaskGroup>(ann: &A, weight: i8) -> A {
     }
     let neg = weight < 0;
     let base = if neg { ann.negate() } else { ann.clone() };
-    let count = weight.unsigned_abs();
+    let mut rem = weight.unsigned_abs();
+    let mut power = base;
     let mut acc = A::zero();
-    for _ in 0..count {
-        acc.combine_assign(&base);
+    while rem > 0 {
+        if (rem & 1) != 0 {
+            acc.combine_assign(&power);
+        }
+        rem >>= 1;
+        if rem > 0 {
+            power = power.combine(&power);
+        }
     }
     acc
 }
 
-fn scale_node_by_i8<A: MaskGroup>(node: &MaskNode<i8>, ann: &A) -> MaskNode<A> {
-    let local = scale_group_by_i8(ann, node.local);
+fn scale_node_by_i32<A: MaskGroup>(node: &MaskNode<i32>, ann: &A) -> MaskNode<A> {
+    let local = scale_group_by_i32(ann, node.local);
     let mut fields = BTreeMap::new();
     for (&field_num, slot) in &node.fields {
         let mut out_slot = FieldSlot::default();
         if let Some(w) = &slot.whole {
-            let sw = scale_node_by_i8(w, ann);
+            let sw = scale_node_by_i32(w, ann);
             if !sw.is_empty() {
                 out_slot.whole = Some(Box::new(sw));
             }
         }
         for (&idx, child) in &slot.indices {
-            let sc = scale_node_by_i8(child, ann);
+            let sc = scale_node_by_i32(child, ann);
             if !sc.is_empty() {
                 out_slot.indices.insert(idx, sc);
             }
         }
         for (r, child) in &slot.index_ranges {
-            let sc = scale_node_by_i8(child, ann);
+            let sc = scale_node_by_i32(child, ann);
             if !sc.is_empty() {
                 out_slot.index_ranges.push((*r, sc));
             }
         }
         for (k, child) in &slot.keys {
-            let sc = scale_node_by_i8(child, ann);
+            let sc = scale_node_by_i32(child, ann);
             if !sc.is_empty() {
                 out_slot.keys.insert(k.clone(), sc);
             }
@@ -3968,7 +4061,7 @@ fn scale_node_by_i8<A: MaskGroup>(node: &MaskNode<i8>, ann: &A) -> MaskNode<A> {
     }
     let mut byte_ranges = Vec::new();
     for (r, w) in &node.byte_ranges {
-        let scaled = scale_group_by_i8(ann, *w);
+        let scaled = scale_group_by_i32(ann, *w);
         push_coalesced_byte_range(&mut byte_ranges, *r, scaled);
     }
     MaskNode {
@@ -4383,7 +4476,7 @@ impl RegionMask {
             .fields
             .get(&field_number)
             .and_then(|s| s.whole.as_deref());
-        let nodes: Vec<&MaskNode<i8>> = whole_node.into_iter().collect();
+        let nodes: Vec<&MaskNode<i32>> = whole_node.into_iter().collect();
         let root = project_mobius_reroot(&nodes, base_local, 0);
         RegionMask::from_root(root)
     }
@@ -4392,7 +4485,7 @@ impl RegionMask {
     /// combining root weight, `whole`, `indices[index]`, and any covering `index_ranges`.
     pub fn project_index(&self, field_number: u32, index: usize) -> RegionMask {
         let base_local = self.tree.root.local;
-        let mut nodes: Vec<&MaskNode<i8>> = Vec::new();
+        let mut nodes: Vec<&MaskNode<i32>> = Vec::new();
         if let Some(slot) = self.tree.root.fields.get(&field_number) {
             if let Some(w) = &slot.whole {
                 nodes.push(w.as_ref());
@@ -4414,7 +4507,7 @@ impl RegionMask {
     /// combining root weight, `whole`, and `keys[key]`.
     pub fn project_key(&self, field_number: u32, key: &MapKey) -> RegionMask {
         let base_local = self.tree.root.local;
-        let mut nodes: Vec<&MaskNode<i8>> = Vec::new();
+        let mut nodes: Vec<&MaskNode<i32>> = Vec::new();
         if let Some(slot) = self.tree.root.fields.get(&field_number) {
             if let Some(w) = &slot.whole {
                 nodes.push(w.as_ref());
@@ -4519,7 +4612,7 @@ impl RegionMask {
         collect_byte_breakpoints(&[&self.tree.root], &mut pts, &mut has_unbounded);
         let mut out: Vec<ByteRange> = Vec::new();
         for elem in elementary_byte_ranges(pts, has_unbounded) {
-            let eff = base.wrapping_add(sum_byte_range_i8(&[&self.tree.root], elem));
+            let eff = base.wrapping_add(sum_byte_range_i32(&[&self.tree.root], elem));
             if eff != 0 {
                 if let Some(prev) = out.last_mut()
                     && prev.end == Some(elem.start)
@@ -4593,7 +4686,7 @@ fn node_has_byte_ranges<A>(node: &MaskNode<A>) -> bool {
     false
 }
 
-fn node_has_negative_weight(node: &MaskNode<i8>) -> bool {
+fn node_has_negative_weight(node: &MaskNode<i32>) -> bool {
     if node.local < 0 || node.byte_ranges.iter().any(|(_, w)| *w < 0) {
         return true;
     }
@@ -4617,12 +4710,12 @@ fn node_has_negative_weight(node: &MaskNode<i8>) -> bool {
 }
 
 fn project_mobius_reroot(
-    nodes: &[&MaskNode<i8>],
-    inherited_in: i8,
-    inherited_out: i8,
-) -> MaskNode<i8> {
-    let f_in = inherited_in.wrapping_add(sum_local_i8(nodes));
-    let target = i8::from(f_in != 0);
+    nodes: &[&MaskNode<i32>],
+    inherited_in: i32,
+    inherited_out: i32,
+) -> MaskNode<i32> {
+    let f_in = inherited_in.wrapping_add(sum_local_i32(nodes));
+    let target = i32::from(f_in != 0);
     let local = target.wrapping_sub(inherited_out);
     let next_out = target;
 
@@ -4663,7 +4756,7 @@ fn project_mobius_reroot(
             if has_unbounded && let Some(&last) = pt_vec.last() {
                 elementary.push(IndexRange::from(last));
             }
-            let mut coalesced: Vec<(IndexRange, MaskNode<i8>)> = Vec::new();
+            let mut coalesced: Vec<(IndexRange, MaskNode<i32>)> = Vec::new();
             for elem in elementary {
                 let inodes = collect_interval_nodes(nodes, field_num, elem);
                 let rn = project_mobius_reroot(&inodes, f_in, sub_out);
@@ -4699,8 +4792,8 @@ fn project_mobius_reroot(
     let mut byte_ranges = Vec::new();
     if !byte_pts.is_empty() {
         for elem in elementary_byte_ranges(byte_pts, byte_unbounded) {
-            let f_in_b = f_in.wrapping_add(sum_byte_range_i8(nodes, elem));
-            let target_b = i8::from(f_in_b != 0);
+            let f_in_b = f_in.wrapping_add(sum_byte_range_i32(nodes, elem));
+            let target_b = i32::from(f_in_b != 0);
             let delta = target_b.wrapping_sub(next_out);
             push_coalesced_byte_range(&mut byte_ranges, elem, delta);
         }
@@ -4714,7 +4807,7 @@ fn project_mobius_reroot(
 }
 
 fn collect_positive_paths(
-    node: &MaskNode<i8>,
+    node: &MaskNode<i32>,
     prefix: &mut Vec<PathStep>,
     out: &mut Vec<FieldPath>,
 ) {
@@ -4920,9 +5013,15 @@ impl<A: MaskAnnotation> MaskTree<A> {
 
 impl RegionMask {
     /// Commit this canonical [`RegionMask`] into a content-addressed [`crate::ProtoArc`]
-    /// (`protoarc.CommittedMaskTree`) encoding each non-zero Möbius weight as 1-byte `i8`.
+    /// (`protoarc.CommittedMaskTree`), encoding weights in `[-128, 127]` as 1-byte `i8` (for
+    /// bit-identical v0.6/v0.7 `TreeHash` compatibility) and larger deep-poset weights as 4-byte
+    /// little-endian `i32`.
     pub fn to_proto_arc(&self, meta: &CommittedMaskTreeMeta) -> crate::ProtoArc {
-        self.tree.to_proto_arc(meta, &|w: &i8| vec![*w as u8])
+        self.tree
+            .to_proto_arc(meta, &|w: &i32| match i8::try_from(*w) {
+                Ok(b) => vec![b as u8],
+                Err(_) => w.to_le_bytes().to_vec(),
+            })
     }
 
     /// Compute the deterministic [`crate::TreeHash`] of this canonical [`RegionMask`].
@@ -4939,11 +5038,20 @@ impl RegionMask {
     pub fn from_proto_arc(
         arc: &crate::ProtoArc,
     ) -> Result<(Self, CommittedMaskTreeMeta), MaskCodecError> {
-        let (tree, meta) = MaskTree::<i8>::from_proto_arc(arc, &|bytes| match bytes {
+        let (tree, meta) = MaskTree::<i32>::from_proto_arc(arc, &|bytes| match bytes {
             [] => Ok(0),
-            [b] => Ok(*b as i8),
+            [b] => Ok(i32::from(*b as i8)),
+            [b0, b1, b2, b3] => {
+                let v = i32::from_le_bytes([*b0, *b1, *b2, *b3]);
+                if i8::try_from(v).is_ok() {
+                    return Err(MaskCodecError::AnnotationDecode(
+                        "non-canonical 4-byte i32 weight fits in 1-byte i8".into(),
+                    ));
+                }
+                Ok(v)
+            }
             other => Err(MaskCodecError::AnnotationDecode(format!(
-                "expected 1-byte i8 weight, got {} bytes",
+                "expected 1-byte i8 or 4-byte i32 weight, got {} bytes",
                 other.len()
             ))),
         })?;

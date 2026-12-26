@@ -1,0 +1,26 @@
+[package]
+name = "protoarc-der"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Strict DER to and from a protoarc tree, under a proto schema and a lowering"
+build = "build.rs"
+
+[dependencies]
+protoarc-arcstar.workspace = true
+protoarc-tree.workspace = true
+protoarc-view.workspace = true
+protoarc-wire.workspace = true
+buffa.workspace = true
+buffa-descriptor.workspace = true
+der = { version = "0.8.3", features = ["oid", "alloc"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+protoarc-rule.workspace = true
+x509-parser = "0.18.1"
+
+[build-dependencies]
+protoc-bin-vendored = "3.3.0"

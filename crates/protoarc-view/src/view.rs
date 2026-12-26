@@ -195,3 +195,79 @@ pub fn put_patch(
     }
     Ok((out, patch))
 }
+
+/// Cold-capable counterpart to [`put_patch`]: decodes `value` lazily through
+/// [`crate::ColdInTree`] (reading only the 4 KiB chunks touched by `decode`), applies the
+/// minimal [`protoarc_tree::PatchTree`] directly against cold chunk trees in `store` via
+/// [`ProtoArc::fork_patch_hydrating`], and verifies that re-decoding the patched cold tree
+/// changes ONLY `field`.
+pub fn put_patch_hydrating<S: protoarc_tree::BlockStore + ?Sized>(
+    tree: &ProtoArc,
+    store: &S,
+    value: &FieldPath,
+    decode: impl Fn(&crate::ColdInTree<'_, S>) -> Read<View>,
+    field: &FieldPath,
+    new: &[u8],
+) -> Result<(ProtoArc, protoarc_tree::PatchTree), PutError> {
+    let bytes = crate::ColdInTree::new(tree, store, value)?.ok_or(PutError::NoBytes)?;
+    let before = decode(&bytes).outcome.map_err(PutError::Before)?;
+    let carrier = before.parts.get(field).map(|part| part.carrier.iter());
+    let mut carrier = carrier.ok_or(PutError::NotInOnePiece)?;
+    let (Some((at, bits)), None) = (carrier.next(), carrier.next()) else {
+        return Err(PutError::NotInOnePiece);
+    };
+    if at != value || bits.start % 8 != 0 || bits.end % 8 != 0 {
+        return Err(PutError::NotInOnePiece);
+    }
+    let start = bits.start / 8;
+    let end = bits.end / 8;
+    let mut patch = protoarc_tree::PatchTree::new();
+    if new.len() as u64 == end - start && !new.is_empty() {
+        patch
+            .insert_byte_overwrite(
+                value.clone(),
+                start,
+                protoarc_tree::Bytes::copy_from_slice(new),
+            )
+            .map_err(|_| PutError::NotInOnePiece)?;
+    } else if start != end || !new.is_empty() {
+        patch
+            .insert_byte_splice(
+                value.clone(),
+                start,
+                end,
+                protoarc_tree::Bytes::copy_from_slice(new),
+            )
+            .map_err(|_| PutError::NotInOnePiece)?;
+    }
+    let out = tree
+        .fork_patch_hydrating(&patch, store)
+        .map_err(|e| match e {
+            protoarc_tree::PatchError::Arc(a) => PutError::Tree(a),
+            _ => PutError::NotInOnePiece,
+        })?;
+
+    let bytes = crate::ColdInTree::new(&out, store, value)?.ok_or(PutError::NoBytes)?;
+    let after = decode(&bytes).outcome.map_err(PutError::After)?;
+    if after.parts.keys().ne(before.parts.keys()) {
+        return Err(PutError::ChangesMore);
+    }
+    let (was, is) = (
+        ProtoArc::from_node(before.node.into()),
+        ProtoArc::from_node(after.node.into()),
+    );
+    for path in before.parts.keys() {
+        let same = was.get(path)? == is.get(path)?;
+        let wanted = path == field;
+        let holds_new = match is.get(path)? {
+            Some(FieldValue::Bytes(bytes)) => bytes[..] == *new,
+            Some(FieldValue::String(text)) => text.as_bytes() == new,
+            None => new.is_empty(),
+            _ => false,
+        };
+        if (wanted && !holds_new) || (!wanted && !same) {
+            return Err(PutError::ChangesMore);
+        }
+    }
+    Ok((out, patch))
+}

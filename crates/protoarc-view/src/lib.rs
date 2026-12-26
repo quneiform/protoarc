@@ -34,5 +34,5 @@ pub mod ssz;
 mod view;
 
 pub use region::ByteRegion;
-pub use source::{Bytes, Derived, InTree, Pages, Piece, Refusal, Traced};
-pub use view::{Part, PutError, Read, View, put, put_patch};
+pub use source::{Bytes, ColdInTree, Derived, InTree, Pages, Piece, Refusal, Traced};
+pub use view::{Part, PutError, Read, View, put, put_patch, put_patch_hydrating};

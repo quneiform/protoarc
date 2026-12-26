@@ -1,0 +1,24 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+
+package sample;
+
+import "protoarc/arcstar.proto";
+
+message Pte {
+  uint64 frame = 5 [(protoarc.arcstar.v0.facts).int = { bits: 36 }];
+  fixed64 next = 6 [(protoarc.arcstar.v0.facts).pointer = { target: "sample.Pte", space: "kernel", adjust: -8 }];
+  uint64 plain = 7;
+}
+
+message Flags {
+  option (protoarc.arcstar.v0.bit_unit) = 32;
+  uint64 low = 1 [(protoarc.arcstar.v0.facts).int = { bits: 3 }];
+}
+
+message Lists {
+  repeated uint64 levels = 1 [(protoarc.arcstar.v0.facts) = { int: { bits: 12 } fixed_count: 4 }];
+  repeated uint64 words = 2 [(protoarc.arcstar.v0.facts).fixed_count = 8];
+}

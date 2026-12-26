@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 pub use protoarc_rule::{
     ByteRange, ByteRangeProof, ChunkLevelSiblings, CollectionLevel, CollectionPath,
-    CollectionProof, CollectionSiblings, FieldByteRangeProof, FieldProof, KeyedMapAbsenceProof,
-    KeyedMapInclusionProof, KeyedMapPath, KeyedMapSiblingProof, KeyedMapStep,
-    KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue, UpdateWitness,
-    WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
+    CollectionProof, CollectionSiblings, FieldByteRangeProof, FieldByteRangeUpdateWitness,
+    FieldProof, KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapPath, KeyedMapSiblingProof,
+    KeyedMapStep, KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue,
+    UpdateWitness, WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
 };
 use protoarc_rule::{
     COLLECTION_THRESHOLD, ChunkTreeConfig, EntryDigests, FieldKindTag, HasherAlg, MapKey,
@@ -44,6 +44,21 @@ pub fn verify_field_byte_range_proof(
     mode: RedactionMode,
 ) -> bool {
     protoarc_rule::verify_field_byte_range_proof(root, proof, &provisional_chunk_config(), mode)
+}
+
+/// Verify a [`FieldByteRangeUpdateWitness`] against `old_root` under [`provisional_chunk_config`]
+/// and return the authenticated post-overwrite root [`TreeHash`].
+pub fn verify_and_update_field_byte_range(
+    old_root: TreeHash,
+    witness: &FieldByteRangeUpdateWitness<TreeHash>,
+    mode: RedactionMode,
+) -> Result<TreeHash, protoarc_rule::RuleError> {
+    protoarc_rule::verify_and_update_field_byte_range(
+        old_root,
+        witness,
+        &provisional_chunk_config(),
+        mode,
+    )
 }
 
 /// A stub [`ProofValue`] for a value of `kind` with value digest `digest`; a message is its

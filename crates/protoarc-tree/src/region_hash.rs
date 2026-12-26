@@ -842,18 +842,15 @@ fn hash_byte_slice_list(
     alg.hash_parts(&[TAG_REGION_HASH, &[kind], &buf])
 }
 
-/// Selectively read ONLY the chunks overlapping `ranges` from a `ColdBytes` / `ColdString`
-/// chunk tree in `store` (`O(log_arity(N) + |covered_chunks|)` store reads).
-fn read_cold_chunk_ranges<S: BlockStore + ?Sized>(
+/// Read and verify ONLY the `ByteChunkRoot` header of a `ColdBytes` / `ColdString` value in `store`,
+/// returning `(total_len, inner_root)` in a single block read.
+pub(crate) fn read_cold_chunk_root_header<S: BlockStore + ?Sized>(
     target: TreeHash,
     is_string: bool,
     alg: &dyn HasherAlg,
     store: &S,
     opts: &DecodeOptions,
-    chunk_config: &ChunkTreeConfig,
-    ranges: &[ByteRange],
-) -> Result<Vec<(usize, Vec<u8>)>, ArcError> {
-    chunk_config.validate()?;
+) -> Result<(usize, TreeHash), ArcError> {
     let alg_id = alg.algorithm_id();
     if target.algorithm_id() != alg_id {
         return Err(ArcError::MissingAlgorithmHash { algorithm: alg_id });
@@ -885,6 +882,181 @@ fn read_cold_chunk_ranges<S: BlockStore + ?Sized>(
             });
         }
     }
+    Ok((total_len, inner_root))
+}
+
+/// Construct a [`protoarc_rule::ByteRangeProof`] directly from a cold chunk tree in `store`
+/// in `O(log_arity(N) + |opened_chunks|)` block reads without loading untouched chunks.
+pub(crate) fn prove_cold_chunk_range<S: BlockStore + ?Sized>(
+    target: TreeHash,
+    is_string: bool,
+    requested: ByteRange,
+    alg: &dyn HasherAlg,
+    store: &S,
+    opts: &DecodeOptions,
+    chunk_config: &ChunkTreeConfig,
+) -> Result<protoarc_rule::ByteRangeProof<TreeHash>, ArcError> {
+    chunk_config.validate()?;
+    let (total_len, inner_root) = read_cold_chunk_root_header(target, is_string, alg, store, opts)?;
+    let chunk_size = chunk_config.chunk_size;
+    let arity = chunk_config.arity;
+    let num_leaves = if total_len == 0 {
+        1usize
+    } else {
+        total_len.div_ceil(chunk_size)
+    };
+    let req = requested.resolve(total_len);
+    let (first_chunk, last_chunk_excl) = if req.is_empty() {
+        let idx = (req.start / chunk_size).min(num_leaves - 1);
+        (idx, idx + 1)
+    } else {
+        let first = req.start / chunk_size;
+        let last_excl = req.end.div_ceil(chunk_size);
+        (first, last_excl)
+    };
+
+    let mut level_counts = vec![num_leaves];
+    while *level_counts.last().expect("non-empty") > 1 {
+        let next = level_counts.last().expect("non-empty").div_ceil(arity);
+        level_counts.push(next);
+    }
+    let height = level_counts.len() - 1;
+    if let Some(limit) = opts.max_depth
+        && height >= limit
+    {
+        return Err(ArcError::DecodeBlock(format!(
+            "chunk tree depth exceeded limit ({limit})"
+        )));
+    }
+
+    let mut win_starts = Vec::with_capacity(height + 1);
+    let mut win_ends = Vec::with_capacity(height + 1);
+    let mut group_starts = Vec::with_capacity(height);
+    let mut group_ends = Vec::with_capacity(height);
+    let mut ws = first_chunk;
+    let mut we = last_chunk_excl;
+    for &lvl_count in &level_counts[..height] {
+        win_starts.push(ws);
+        win_ends.push(we);
+        let gs = (ws / arity) * arity;
+        let ge = (((we - 1) / arity) * arity + arity).min(lvl_count);
+        group_starts.push(gs);
+        group_ends.push(ge);
+        ws = gs / arity;
+        we = (ge - 1) / arity + 1;
+    }
+    win_starts.push(ws);
+    win_ends.push(we);
+
+    let alg_id = alg.algorithm_id();
+    let mut cur_hashes = vec![inner_root];
+    let mut level_sibs_rev = Vec::with_capacity(height);
+
+    for p_lvl in (1..=height).rev() {
+        let child_lvl = p_lvl - 1;
+        let expected_group_len = group_ends[child_lvl] - group_starts[child_lvl];
+        let mut group_digests = Vec::with_capacity(expected_group_len);
+
+        for &node_hash in &cur_hashes {
+            let bytes = store
+                .get(&node_hash)
+                .map_err(|e| ArcError::Store(e.to_string()))?
+                .ok_or(ArcError::MissingBlock(node_hash))?;
+            let mut cur = expect_block(&bytes, BlockKind::ByteChunkNode)?;
+            let count = protoarc_rule::varint::read_varint_usize(&mut cur)
+                .map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
+            let min_children = if p_lvl == height { 2 } else { 1 };
+            if cur.len() != count.saturating_mul(32) || count > arity || count < min_children {
+                return Err(ArcError::DecodeBlock("chunk node length mismatch".into()));
+            }
+            let mut children = Vec::with_capacity(count);
+            for &arr in cur.as_chunks::<32>().0 {
+                children.push(TreeHash::with_algorithm_id(alg_id, arr));
+            }
+            if opts.verify_hash {
+                let actual = alg.hash_chunk_node(is_string, &children);
+                if actual != node_hash {
+                    return Err(ArcError::CorruptBlock {
+                        expected: node_hash,
+                        actual,
+                    });
+                }
+            }
+            group_digests.extend_from_slice(&children);
+        }
+
+        if group_digests.len() != expected_group_len {
+            return Err(ArcError::DecodeBlock(
+                "chunk node child count disagrees with canonical chunk-tree shape".into(),
+            ));
+        }
+
+        let left_len = win_starts[child_lvl] - group_starts[child_lvl];
+        let mid_len = win_ends[child_lvl] - win_starts[child_lvl];
+        let left = group_digests[..left_len].to_vec();
+        let next_hashes = group_digests[left_len..left_len + mid_len].to_vec();
+        let right = group_digests[left_len + mid_len..].to_vec();
+        level_sibs_rev.push(protoarc_rule::ChunkLevelSiblings { left, right });
+        cur_hashes = next_hashes;
+    }
+
+    level_sibs_rev.reverse();
+
+    let mut chunks = Vec::with_capacity(last_chunk_excl - first_chunk);
+    for (offset, &leaf_hash) in cur_hashes.iter().enumerate() {
+        let c_idx = first_chunk + offset;
+        let c_start = c_idx * chunk_size;
+        let c_end = (c_start + chunk_size).min(total_len);
+        let expected_len = c_end - c_start;
+
+        let bytes = store
+            .get(&leaf_hash)
+            .map_err(|e| ArcError::Store(e.to_string()))?
+            .ok_or(ArcError::MissingBlock(leaf_hash))?;
+        let mut cur = expect_block(&bytes, BlockKind::ByteChunkLeaf)?;
+        let len = protoarc_rule::varint::read_varint_usize(&mut cur)
+            .map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
+        if cur.len() != len || len != expected_len {
+            return Err(ArcError::DecodeBlock("chunk leaf length mismatch".into()));
+        }
+        if opts.verify_hash {
+            let actual = alg.hash_chunk_leaf(is_string, cur);
+            if actual != leaf_hash {
+                return Err(ArcError::CorruptBlock {
+                    expected: leaf_hash,
+                    actual,
+                });
+            }
+        }
+        chunks.push(cur.to_vec());
+    }
+
+    let opened_start = (first_chunk * chunk_size) as u64;
+    let opened_end = (last_chunk_excl * chunk_size).min(total_len) as u64;
+    Ok(protoarc_rule::ByteRangeProof {
+        is_string,
+        total_len: total_len as u64,
+        requested,
+        opened: ByteRange::bounded(opened_start, opened_end),
+        inline: false,
+        chunks,
+        levels: level_sibs_rev,
+    })
+}
+
+/// Selectively read ONLY the chunks overlapping `ranges` from a `ColdBytes` / `ColdString`
+/// chunk tree in `store` (`O(log_arity(N) + |covered_chunks|)` store reads).
+pub(crate) fn read_cold_chunk_ranges<S: BlockStore + ?Sized>(
+    target: TreeHash,
+    is_string: bool,
+    alg: &dyn HasherAlg,
+    store: &S,
+    opts: &DecodeOptions,
+    chunk_config: &ChunkTreeConfig,
+    ranges: &[ByteRange],
+) -> Result<Vec<(usize, Vec<u8>)>, ArcError> {
+    chunk_config.validate()?;
+    let (total_len, inner_root) = read_cold_chunk_root_header(target, is_string, alg, store, opts)?;
 
     let resolved: Vec<Range<usize>> = ranges
         .iter()
@@ -1011,7 +1183,11 @@ fn read_chunk_subtree_ranges<S: BlockStore + ?Sized>(
             }
             let count = protoarc_rule::varint::read_varint_usize(&mut cur)
                 .map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
-            if cur.len() != count.saturating_mul(32) || count > chunk_config.arity {
+            let min_children = if depth == 0 { 2 } else { 1 };
+            if cur.len() != count.saturating_mul(32)
+                || count > chunk_config.arity
+                || count < min_children
+            {
                 return Err(ArcError::DecodeBlock("chunk node length mismatch".into()));
             }
             let mut children = Vec::with_capacity(count);

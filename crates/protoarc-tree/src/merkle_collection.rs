@@ -1446,6 +1446,9 @@ impl MerkleMap {
 
     /// Visit every hot `(key, value)` entry in this `MerkleMap` without allocating an
     /// intermediate `BTreeMap`.
+    ///
+    /// Note: skips unhydrated `Cold` buckets; use [`Self::try_for_each_entry`] when encountering
+    /// a `Cold` node must fail closed with [`ArcError::ColdNode`].
     pub fn for_each_entry(&self, mut f: impl FnMut(&MapKey, &FieldValue)) {
         fn walk(tree: &MapTree, f: &mut impl FnMut(&MapKey, &FieldValue)) {
             match tree {
@@ -1465,6 +1468,210 @@ impl MerkleMap {
         }
         if let MapRoot::Tree(root) = &self.root {
             walk(root, &mut f);
+        }
+    }
+
+    /// Visit every `(key, value)` entry in this `MerkleMap`, failing closed with
+    /// [`ArcError::ColdNode`] if the root or any radix bucket along the traversal is cold.
+    pub fn try_for_each_entry<'a>(
+        &'a self,
+        mut f: impl FnMut(&'a MapKey, &'a FieldValue) -> Result<(), ArcError>,
+    ) -> Result<(), ArcError> {
+        fn walk<'a>(
+            tree: &'a MapTree,
+            f: &mut impl FnMut(&'a MapKey, &'a FieldValue) -> Result<(), ArcError>,
+        ) -> Result<(), ArcError> {
+            match tree {
+                MapTree::Cold(h) => Err(ArcError::ColdNode(*h)),
+                MapTree::SingleLeaf { key, value, .. } => f(key, value),
+                MapTree::MultiLeaf { entries, .. } => {
+                    for (k, v) in entries {
+                        f(k, v)?;
+                    }
+                    Ok(())
+                }
+                MapTree::Internal { children, .. } => {
+                    for (_, child) in children.iter() {
+                        walk(child, f)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        match &self.root {
+            MapRoot::Empty => Ok(()),
+            MapRoot::ColdRoot { promoted_hash } => Err(ArcError::ColdNode(*promoted_hash)),
+            MapRoot::Tree(root) => walk(root, &mut f),
+        }
+    }
+
+    /// Visit ONLY entries that differ between `self` and `other` in $O(|\Delta| \log_{16} N)$
+    /// time, short-circuiting pointer-identical [`Arc`] subtrees and digest-identical `Cold`
+    /// buckets without traversing untouched entries.
+    ///
+    /// Invokes `f(key, old_val, new_val)` for each inserted (`(None, Some)`), removed
+    /// (`(Some, None)`), or modified (`(Some, Some)`) entry. Fails closed with
+    /// [`ArcError::ColdNode`] if a differing branch contains an unhydrated `Cold` bucket.
+    pub fn try_diff_entries<'a>(
+        &'a self,
+        other: &'a Self,
+        mut f: impl FnMut(
+            &'a MapKey,
+            Option<&'a FieldValue>,
+            Option<&'a FieldValue>,
+        ) -> Result<(), ArcError>,
+    ) -> Result<(), ArcError> {
+        fn emit_all<'a>(
+            tree: &'a MapTree,
+            as_old: bool,
+            f: &mut impl FnMut(
+                &'a MapKey,
+                Option<&'a FieldValue>,
+                Option<&'a FieldValue>,
+            ) -> Result<(), ArcError>,
+        ) -> Result<(), ArcError> {
+            match tree {
+                MapTree::Cold(h) => Err(ArcError::ColdNode(*h)),
+                MapTree::SingleLeaf { key, value, .. } => {
+                    if as_old {
+                        f(key, Some(value), None)
+                    } else {
+                        f(key, None, Some(value))
+                    }
+                }
+                MapTree::MultiLeaf { entries, .. } => {
+                    for (k, v) in entries {
+                        if as_old {
+                            f(k, Some(v), None)?;
+                        } else {
+                            f(k, None, Some(v))?;
+                        }
+                    }
+                    Ok(())
+                }
+                MapTree::Internal { children, .. } => {
+                    for (_, child) in children.iter() {
+                        emit_all(child, as_old, f)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn collect_hot<'a>(
+            tree: &'a MapTree,
+            out: &mut BTreeMap<&'a MapKey, &'a FieldValue>,
+        ) -> Result<(), ArcError> {
+            match tree {
+                MapTree::Cold(h) => Err(ArcError::ColdNode(*h)),
+                MapTree::SingleLeaf { key, value, .. } => {
+                    out.insert(key, value);
+                    Ok(())
+                }
+                MapTree::MultiLeaf { entries, .. } => {
+                    for (k, v) in entries {
+                        out.insert(k, v);
+                    }
+                    Ok(())
+                }
+                MapTree::Internal { children, .. } => {
+                    for (_, child) in children.iter() {
+                        collect_hot(child, out)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn diff_trees<'a>(
+            a: &'a Arc<MapTree>,
+            b: &'a Arc<MapTree>,
+            f: &mut impl FnMut(
+                &'a MapKey,
+                Option<&'a FieldValue>,
+                Option<&'a FieldValue>,
+            ) -> Result<(), ArcError>,
+        ) -> Result<(), ArcError> {
+            if Arc::ptr_eq(a, b) {
+                return Ok(());
+            }
+            match (a.as_ref(), b.as_ref()) {
+                (MapTree::Cold(ha), MapTree::Cold(hb)) if ha == hb => Ok(()),
+                (MapTree::Cold(ha), _) => Err(ArcError::ColdNode(*ha)),
+                (_, MapTree::Cold(hb)) => Err(ArcError::ColdNode(*hb)),
+                (
+                    MapTree::SingleLeaf {
+                        key: ka, value: va, ..
+                    },
+                    MapTree::SingleLeaf {
+                        key: kb, value: vb, ..
+                    },
+                ) => {
+                    if ka == kb {
+                        if va != vb {
+                            f(ka, Some(va), Some(vb))?;
+                        }
+                    } else if ka < kb {
+                        f(ka, Some(va), None)?;
+                        f(kb, None, Some(vb))?;
+                    } else {
+                        f(kb, None, Some(vb))?;
+                        f(ka, Some(va), None)?;
+                    }
+                    Ok(())
+                }
+                (
+                    MapTree::Internal { children: ca, .. },
+                    MapTree::Internal { children: cb, .. },
+                ) => {
+                    for nib in 0..16u8 {
+                        match (ca.get(nib), cb.get(nib)) {
+                            (None, None) => {}
+                            (Some(sa), None) => emit_all(sa, true, f)?,
+                            (None, Some(sb)) => emit_all(sb, false, f)?,
+                            (Some(sa), Some(sb)) => diff_trees(sa, sb, f)?,
+                        }
+                    }
+                    Ok(())
+                }
+                _ => {
+                    let mut left = BTreeMap::new();
+                    let mut right = BTreeMap::new();
+                    collect_hot(a, &mut left)?;
+                    collect_hot(b, &mut right)?;
+                    for (k, &va) in &left {
+                        match right.get(k) {
+                            None => f(k, Some(va), None)?,
+                            Some(&vb) if va != vb => f(k, Some(va), Some(vb))?,
+                            Some(_) => {}
+                        }
+                    }
+                    for (k, &vb) in &right {
+                        if !left.contains_key(k) {
+                            f(k, None, Some(vb))?;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        if self.ptr_eq(other) {
+            return Ok(());
+        }
+        match (&self.root, &other.root) {
+            (MapRoot::Empty, MapRoot::Empty) => Ok(()),
+            (MapRoot::ColdRoot { promoted_hash: ha }, MapRoot::ColdRoot { promoted_hash: hb })
+                if ha == hb =>
+            {
+                Ok(())
+            }
+            (MapRoot::ColdRoot { promoted_hash }, _) | (_, MapRoot::ColdRoot { promoted_hash }) => {
+                Err(ArcError::ColdNode(*promoted_hash))
+            }
+            (MapRoot::Tree(a), MapRoot::Empty) => emit_all(a, true, &mut f),
+            (MapRoot::Empty, MapRoot::Tree(b)) => emit_all(b, false, &mut f),
+            (MapRoot::Tree(a), MapRoot::Tree(b)) => diff_trees(a, b, &mut f),
         }
     }
 

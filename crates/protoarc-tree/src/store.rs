@@ -817,6 +817,313 @@ fn put_chunk_root<S: BlockStore + ?Sized>(
     batch.push(hash, sink.0)
 }
 
+/// Persist a chunked `bytes` or `string` value directly into `store` and return its root [`TreeHash`].
+pub(crate) fn dehydrate_chunk_value_to_store<S: BlockStore + ?Sized>(
+    bytes: &[u8],
+    is_string: bool,
+    cfg: &ChunkTreeConfig,
+    alg: &dyn HasherAlg,
+    store: &S,
+) -> Result<TreeHash, ArcError> {
+    let mut batch = DehydrateBatch::new(store);
+    let root = dehydrate_chunk_tree_into(bytes, is_string, cfg, alg, &mut batch)?;
+    let _ = batch.flush()?;
+    Ok(root)
+}
+
+pub(crate) enum ColdChunkPatchOutcome {
+    Patched {
+        new_root: TreeHash,
+        old_slices: Vec<Vec<u8>>,
+    },
+    OutOfBounds {
+        len: u64,
+        start: u64,
+        end: u64,
+    },
+    InvalidUtf8,
+    /// A UTF-8 overwrite touched a multi-byte scalar straddling a chunk boundary; caller
+    /// should hydrate the string leaf to validate cross-chunk UTF-8.
+    NeedsFullStringHydration,
+}
+
+/// Apply sorted disjoint same-length `(start, bytes)` overwrites directly to a cold
+/// `ByteChunkRoot` tree in `store` in `O(log_arity(N) + |touched_chunks|)` block reads and
+/// writes, leaving untouched sibling subtrees and 4 KiB leaf chunks unread.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patch_cold_chunk_overwrites<S: BlockStore + ?Sized>(
+    target: TreeHash,
+    is_string: bool,
+    overwrites: &[(u64, &[u8])],
+    build_inverse: bool,
+    alg: &dyn HasherAlg,
+    store: &S,
+    opts: &DecodeOptions,
+    chunk_config: &ChunkTreeConfig,
+) -> Result<ColdChunkPatchOutcome, ArcError> {
+    chunk_config.validate()?;
+    let (total_len, inner_root) =
+        crate::region_hash::read_cold_chunk_root_header(target, is_string, alg, store, opts)?;
+    let total_u64 = total_len as u64;
+
+    for &(start, rep) in overwrites {
+        let end = start.saturating_add(rep.len() as u64);
+        if start.checked_add(rep.len() as u64).is_none() || end > total_u64 {
+            return Ok(ColdChunkPatchOutcome::OutOfBounds {
+                len: total_u64,
+                start,
+                end,
+            });
+        }
+    }
+    if overwrites.is_empty() {
+        return Ok(ColdChunkPatchOutcome::Patched {
+            new_root: target,
+            old_slices: Vec::new(),
+        });
+    }
+
+    let num_chunks = if total_len == 0 {
+        1usize
+    } else {
+        total_len.div_ceil(chunk_config.chunk_size)
+    };
+    let mut height = 0usize;
+    let mut capacity = 1usize;
+    while capacity < num_chunks {
+        capacity = capacity.saturating_mul(chunk_config.arity);
+        height += 1;
+    }
+
+    let mut inv_buffers = if build_inverse {
+        overwrites
+            .iter()
+            .map(|(_, rep)| vec![0u8; rep.len()])
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut batch = DehydrateBatch::new(store);
+    let sub = patch_cold_chunk_subtree(
+        inner_root,
+        is_string,
+        alg,
+        store,
+        opts,
+        chunk_config,
+        total_len,
+        height,
+        0,
+        0,
+        overwrites,
+        build_inverse,
+        &mut inv_buffers,
+        &mut batch,
+    )?;
+
+    let new_inner_root = match sub {
+        SubtreePatchRes::Hash(h) => h,
+        SubtreePatchRes::InvalidUtf8 => return Ok(ColdChunkPatchOutcome::InvalidUtf8),
+        SubtreePatchRes::NeedsFullStringHydration => {
+            return Ok(ColdChunkPatchOutcome::NeedsFullStringHydration);
+        }
+    };
+
+    let new_root = alg.hash_chunk_root(is_string, total_len, new_inner_root);
+    put_chunk_root(new_root, total_len, new_inner_root, &mut batch)?;
+    let _ = batch.flush()?;
+    Ok(ColdChunkPatchOutcome::Patched {
+        new_root,
+        old_slices: inv_buffers,
+    })
+}
+
+enum SubtreePatchRes {
+    Hash(TreeHash),
+    InvalidUtf8,
+    NeedsFullStringHydration,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_cold_chunk_subtree<S: BlockStore + ?Sized>(
+    hash: TreeHash,
+    is_string: bool,
+    alg: &dyn HasherAlg,
+    store: &S,
+    opts: &DecodeOptions,
+    chunk_config: &ChunkTreeConfig,
+    total_len: usize,
+    level: usize,
+    node_index: usize,
+    depth: usize,
+    overwrites: &[(u64, &[u8])],
+    build_inverse: bool,
+    inv_buffers: &mut [Vec<u8>],
+    batch: &mut DehydrateBatch<'_, S>,
+) -> Result<SubtreePatchRes, ArcError> {
+    if let Some(limit) = opts.max_depth
+        && depth >= limit
+    {
+        return Err(ArcError::DecodeBlock(format!(
+            "chunk tree depth exceeded limit ({limit})"
+        )));
+    }
+
+    let chunks_per_node = (chunk_config.arity as u128).saturating_pow(level as u32);
+    let span = chunks_per_node.saturating_mul(chunk_config.chunk_size as u128);
+    let byte_start_u128 = (node_index as u128).saturating_mul(span);
+    if byte_start_u128 >= total_len as u128 {
+        return Ok(SubtreePatchRes::Hash(hash));
+    }
+    let byte_start = byte_start_u128 as usize;
+    let byte_end = byte_start_u128.saturating_add(span).min(total_len as u128) as usize;
+
+    let overlaps = overwrites.iter().any(|&(s, rep)| {
+        let s = s as usize;
+        let e = s + rep.len();
+        s < byte_end && byte_start < e
+    });
+    if !overlaps {
+        return Ok(SubtreePatchRes::Hash(hash));
+    }
+
+    let bytes = store
+        .get(&hash)
+        .map_err(|e| ArcError::Store(e.to_string()))?
+        .ok_or(ArcError::MissingBlock(hash))?;
+    let (kind, mut cur) = BlockKind::split(&bytes).map_err(decode_error)?;
+
+    match kind {
+        BlockKind::ByteChunkLeaf => {
+            if level != 0 {
+                return Err(ArcError::DecodeBlock(
+                    "unexpected chunk leaf at non-zero chunk-tree level".into(),
+                ));
+            }
+            let len = varint::read_varint_usize(&mut cur)
+                .map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
+            if cur.len() != len || len != byte_end - byte_start {
+                return Err(ArcError::DecodeBlock("chunk leaf length mismatch".into()));
+            }
+            if opts.verify_hash {
+                let actual = alg.hash_chunk_leaf(is_string, cur);
+                if actual != hash {
+                    return Err(ArcError::CorruptBlock {
+                        expected: hash,
+                        actual,
+                    });
+                }
+            }
+
+            let mut new_buf = cur.to_vec();
+            for (op_idx, &(s_u64, rep)) in overwrites.iter().enumerate() {
+                let s = s_u64 as usize;
+                let e = s + rep.len();
+                let ov_lo = s.max(byte_start);
+                let ov_hi = e.min(byte_end);
+                if ov_lo < ov_hi {
+                    if build_inverse {
+                        inv_buffers[op_idx][(ov_lo - s)..(ov_hi - s)]
+                            .copy_from_slice(&cur[(ov_lo - byte_start)..(ov_hi - byte_start)]);
+                    }
+                    new_buf[(ov_lo - byte_start)..(ov_hi - byte_start)]
+                        .copy_from_slice(&rep[(ov_lo - s)..(ov_hi - s)]);
+                }
+            }
+
+            if is_string {
+                let k = if byte_start == 0 {
+                    0
+                } else {
+                    cur.iter()
+                        .take(3)
+                        .take_while(|&&b| (b & 0xC0) == 0x80)
+                        .count()
+                };
+                let valid_end = match std::str::from_utf8(&cur[k..]) {
+                    Ok(_) => cur.len(),
+                    Err(e) if byte_end < total_len && e.error_len().is_none() => {
+                        k + e.valid_up_to()
+                    }
+                    Err(e) => {
+                        return Err(ArcError::DecodeBlock(format!(
+                            "invalid utf-8 in chunked string leaf: {e}"
+                        )));
+                    }
+                };
+                if new_buf[..k] != cur[..k] || new_buf[valid_end..] != cur[valid_end..] {
+                    return Ok(SubtreePatchRes::NeedsFullStringHydration);
+                }
+                if std::str::from_utf8(&new_buf[k..valid_end]).is_err() {
+                    return Ok(SubtreePatchRes::InvalidUtf8);
+                }
+            }
+
+            let new_leaf_hash = alg.hash_chunk_leaf(is_string, &new_buf);
+            put_chunk_leaf(new_leaf_hash, &new_buf, batch)?;
+            Ok(SubtreePatchRes::Hash(new_leaf_hash))
+        }
+        BlockKind::ByteChunkNode => {
+            if level == 0 {
+                return Err(ArcError::DecodeBlock(
+                    "unexpected internal chunk node at leaf level".into(),
+                ));
+            }
+            let count = varint::read_varint_usize(&mut cur)
+                .map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
+            let min_children = if depth == 0 { 2 } else { 1 };
+            if cur.len() != count.saturating_mul(32)
+                || count > chunk_config.arity
+                || count < min_children
+            {
+                return Err(ArcError::DecodeBlock("chunk node length mismatch".into()));
+            }
+            let mut children = Vec::with_capacity(count);
+            for &arr in cur.as_chunks::<32>().0 {
+                children.push(TreeHash::with_algorithm_id(hash.algorithm_id(), arr));
+            }
+            if opts.verify_hash {
+                let actual = alg.hash_chunk_node(is_string, &children);
+                if actual != hash {
+                    return Err(ArcError::CorruptBlock {
+                        expected: hash,
+                        actual,
+                    });
+                }
+            }
+            let mut new_children = Vec::with_capacity(count);
+            for (offset, child_hash) in children.into_iter().enumerate() {
+                let child_index = node_index * chunk_config.arity + offset;
+                match patch_cold_chunk_subtree(
+                    child_hash,
+                    is_string,
+                    alg,
+                    store,
+                    opts,
+                    chunk_config,
+                    total_len,
+                    level - 1,
+                    child_index,
+                    depth + 1,
+                    overwrites,
+                    build_inverse,
+                    inv_buffers,
+                    batch,
+                )? {
+                    SubtreePatchRes::Hash(h) => new_children.push(h),
+                    other => return Ok(other),
+                }
+            }
+            let new_node_hash = alg.hash_chunk_node(is_string, &new_children);
+            put_chunk_node(new_node_hash, &new_children, batch)?;
+            Ok(SubtreePatchRes::Hash(new_node_hash))
+        }
+        other => Err(ArcError::DecodeBlock(format!(
+            "unexpected block kind {other:?} inside byte chunk tree"
+        ))),
+    }
+}
+
 /// Load a single `ProtoNode` from `store` under `alg` using [`provisional_chunk_config`].
 ///
 /// When `opts.verify_hash` is `true`, verifies `alg.hash_body(kind, &bytes[4..]) == hash`
@@ -1002,8 +1309,17 @@ fn load_chunk_tree(
     }
 
     let mut out = Vec::with_capacity(total_len.min(1024 * 1024));
+    let mut remaining_blocks = total_len.saturating_mul(2).saturating_add(64);
     load_chunk_subtree(
-        inner_root, is_string, alg, store, opts, 0, total_len, &mut out,
+        inner_root,
+        is_string,
+        alg,
+        store,
+        opts,
+        0,
+        total_len,
+        &mut remaining_blocks,
+        &mut out,
     )?;
     if out.len() != total_len {
         return Err(ArcError::DecodeBlock(format!(
@@ -1023,8 +1339,16 @@ fn load_chunk_subtree(
     opts: &DecodeOptions,
     depth: usize,
     max_total_len: usize,
+    remaining_blocks: &mut usize,
     out: &mut Vec<u8>,
 ) -> Result<(), ArcError> {
+    if *remaining_blocks == 0 {
+        return Err(ArcError::DecodeBlock(
+            "chunk tree block visitation budget exceeded (non-canonical DAG or zero-byte leaves)"
+                .into(),
+        ));
+    }
+    *remaining_blocks -= 1;
     if let Some(limit) = opts.max_depth
         && depth >= limit
     {
@@ -1043,6 +1367,11 @@ fn load_chunk_subtree(
         if cur.len() != len {
             return Err(ArcError::DecodeBlock("chunk leaf length mismatch".into()));
         }
+        if len == 0 && (depth > 0 || max_total_len > 0) {
+            return Err(ArcError::DecodeBlock(
+                "non-canonical zero-length ByteChunkLeaf inside non-empty chunk tree".into(),
+            ));
+        }
         if opts.verify_hash {
             let actual = alg.hash_chunk_leaf(is_string, cur);
             if actual != hash {
@@ -1060,12 +1389,28 @@ fn load_chunk_subtree(
         out.extend_from_slice(cur);
         Ok(())
     } else if kind == BlockKind::ByteChunkNode {
+        if max_total_len == 0 {
+            return Err(ArcError::DecodeBlock(
+                "non-canonical ByteChunkNode inside empty chunk tree".into(),
+            ));
+        }
         let count = varint::read_varint_usize(&mut cur)
             .map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
+        const MAX_CHUNK_NODE_ARITY: usize = 1024;
+        // Root `ByteChunkNode` (`depth == 0`) always has `>= 2` children (a 1-chunk value's
+        // `inner_root` is directly a `ByteChunkLeaf`), whereas non-root trailing sibling nodes
+        // (`depth > 0`) have `1..=arity` children when `level_len % arity == 1` (e.g. 5 chunks
+        // under `arity = 4`).
+        let min_children = if depth == 0 { 2 } else { 1 };
+        if !(min_children..=MAX_CHUNK_NODE_ARITY).contains(&count) {
+            return Err(ArcError::DecodeBlock(format!(
+                "non-canonical ByteChunkNode child count ({count}); expected {min_children}..={MAX_CHUNK_NODE_ARITY}"
+            )));
+        }
         if cur.len() != count.saturating_mul(32) {
             return Err(ArcError::DecodeBlock("chunk node length mismatch".into()));
         }
-        let mut children = Vec::with_capacity(count.min(1024));
+        let mut children = Vec::with_capacity(count);
         for &arr in cur.as_chunks::<32>().0 {
             children.push(TreeHash::with_algorithm_id(hash.algorithm_id(), arr));
         }
@@ -1087,6 +1432,7 @@ fn load_chunk_subtree(
                 opts,
                 depth + 1,
                 max_total_len,
+                remaining_blocks,
                 out,
             )?;
         }

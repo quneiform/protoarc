@@ -14,6 +14,7 @@ pub mod cache;
 pub mod chunk_view;
 #[cfg(any(feature = "conformance", test))]
 pub mod conformance;
+pub mod derived_index;
 pub mod diff;
 pub mod diff_codec;
 pub mod digest;
@@ -59,6 +60,10 @@ pub use cache::{CacheStats, CachedBlockStore, NodeCache};
 pub use chunk_view::{
     ChunkReader, ColdView, ReaderStore, TREE_DESC_MAX_LEN, TREE_DESC_VERSION, TREE_DESC_VERSION_V3,
     TreeDesc, ViewBytes, ViewError, borrow_contiguous,
+};
+pub use derived_index::{
+    CommittedDerivedIndex, DeclaredDerivedIndexKind, DeclaredDerivedIndexSpec,
+    TAG_DERIVED_INDEX_SPEC_V1, specs_computation_digest,
 };
 pub use diff::{EditOp, FieldDiff, FieldEdit};
 pub use diff_codec::{DiffCodecError, FIELD_DIFF_MAGIC, FIELD_DIFF_VERSION, FIELD_DIFF_VERSION_V2};
@@ -116,27 +121,38 @@ pub use persistent::{PersistentMap, PersistentVec};
 pub use profile::ProfiledRoots;
 pub use proof::{
     ByteRangeProof, ChunkLevelSiblings, CollectionLevel, CollectionPath, CollectionProof,
-    CollectionSiblings, FieldByteRangeProof, FieldProof, KeyedMapAbsenceProof,
-    KeyedMapInclusionProof, KeyedMapPath, KeyedMapSiblingProof, KeyedMapStep,
+    CollectionSiblings, FieldByteRangeProof, FieldByteRangeUpdateWitness, FieldProof,
+    KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapPath, KeyedMapSiblingProof, KeyedMapStep,
     KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue, UpdateWitness,
     WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp,
-    verify_and_update_batch, verify_and_update_keyed_map, verify_and_update_root,
-    verify_byte_range_proof, verify_collection_proof, verify_field_byte_range_proof,
-    verify_keyed_map_absence, verify_keyed_map_inclusion, verify_map_field_absence, verify_proof,
+    verify_and_update_batch, verify_and_update_field_byte_range, verify_and_update_keyed_map,
+    verify_and_update_root, verify_byte_range_proof, verify_collection_proof,
+    verify_field_byte_range_proof, verify_keyed_map_absence, verify_keyed_map_inclusion,
+    verify_map_field_absence, verify_proof,
 };
 pub use protoarc_rule::{
-    BlockKind, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, CollectionLevels, CollectionShape,
-    FieldKindTag, LeafKind, MAP_COLLECTION_THRESHOLD, MAX_PROFILE_ALGORITHMS, MapScheme,
-    PROFILE_MAGIC, PROFILE_MAX_LEN, PROFILE_VERSION, PROFILE_VERSION_V2, ProtoArcProfile,
-    RedactionMode, TAG_MAP_RADIX16_V1, TAG_PROFILE_ALGS, TAG_PROFILE_FULL,
-    verify_radix16_v1_absence_with, verify_radix16_v1_inclusion_with,
+    BlockKind, COLLECTION_CHUNK_SIZE, COLLECTION_THRESHOLD, CONCEPT_ENTRY_COUNT_FIELD,
+    CONCEPT_ENTRY_INTERVALS_FIELD, CONCEPT_ENTRY_MAX_ORDINAL_FIELD,
+    CONCEPT_ENTRY_MIN_ORDINAL_FIELD, CollectionLevels, CollectionShape, CutCommitment,
+    CutWindowedWashoutProof, DERIVED_INDEX_DIR_FIELD, DERIVED_INDEX_ENTRIES_FIELD, FieldKindTag,
+    LeafKind, MAP_COLLECTION_THRESHOLD, MAX_PROFILE_ALGORITHMS, MapScheme, PROFILE_MAGIC,
+    PROFILE_MAX_LEN, PROFILE_VERSION, PROFILE_VERSION_V2, ProtoArcProfile, RedactionMode,
+    TAG_CUT_V1, TAG_MAP_RADIX16_V1, TAG_PROFILE_ALGS, TAG_PROFILE_FULL, compute_cut_commitment,
+    compute_cut_commitment_with, derived_index_count_path, derived_index_entries_map_path,
+    derived_index_intervals_path, validate_packed_intervals,
+    verify_cut_derived_index_transition_sha256, verify_cut_indexed_absence,
+    verify_cut_indexed_absence_with, verify_cut_indexed_inclusion,
+    verify_cut_indexed_inclusion_with, verify_cut_windowed_washout,
+    verify_cut_windowed_washout_with, verify_radix16_v1_absence_with,
+    verify_radix16_v1_inclusion_with,
 };
 pub use provider::{
     BlockReader, BlockStoreBridge, BlockWriter, BorrowedBlock, BorrowedBlockReader,
     BulkIngestWriter, CachedSnapshot, CommitReceipt, DynBorrowedBlockReader, LocalityHint,
     MemBlockGuard, MemProvider, MemSnapshot, MemWriteTx, ProviderError, PublishedManifest,
-    ReaderAsBlockStore, ReclaimOptions, ReclaimReport, SnapshotId, SnapshotView, StorageProvider,
-    SyncMode, VerifyMode, VerifyReport, WriteTransaction, dehydrate_into_tx,
+    ReaderAsBlockStore, ReclaimOptions, ReclaimReport, SharedBlockPool, SharedPoolStats,
+    SnapshotId, SnapshotView, StorageProvider, SyncMode, VerifyMode, VerifyReport,
+    WriteTransaction, dehydrate_into_tx,
 };
 pub use region_hash::TAG_REGION_HASH;
 pub use remote::StoreBackedTree;

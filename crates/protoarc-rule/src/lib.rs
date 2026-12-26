@@ -15,6 +15,7 @@ extern crate alloc;
 pub mod chunk;
 pub mod codec;
 pub mod collection;
+pub mod cut_index;
 pub mod error;
 pub mod hasher;
 pub mod profile;
@@ -55,6 +56,20 @@ pub use collection::{
     TAG_LIST_CHUNK, TAG_LIST_NODE, TAG_LIST_ROOT, TAG_PH_HIDDEN_CHUNK, TAG_PH_LIST_CHUNK,
     TAG_PH_LIST_NODE, TAG_PH_LIST_ROOT, list_chunk_tag, list_node_tag, list_root_tag,
 };
+pub use cut_index::{
+    CONCEPT_ENTRY_COUNT_FIELD, CONCEPT_ENTRY_INTERVALS_FIELD, CONCEPT_ENTRY_MAX_ORDINAL_FIELD,
+    CONCEPT_ENTRY_MIN_ORDINAL_FIELD, CutCommitment, DERIVED_INDEX_DIR_FIELD,
+    DERIVED_INDEX_ENTRIES_FIELD, TAG_CUT_V1, compute_cut_commitment, compute_cut_commitment_with,
+};
+#[cfg(feature = "alloc")]
+pub use cut_index::{
+    CutWindowedWashoutProof, derived_index_count_path, derived_index_entries_map_path,
+    derived_index_intervals_path, validate_packed_intervals,
+    verify_cut_derived_index_transition_sha256, verify_cut_indexed_absence,
+    verify_cut_indexed_absence_with, verify_cut_indexed_inclusion,
+    verify_cut_indexed_inclusion_with, verify_cut_windowed_washout,
+    verify_cut_windowed_washout_with,
+};
 pub use error::RuleError;
 pub use hasher::{
     Blake3Alg, Blake3Hasher, HasherAlg, HasherSink, Keccak256Alg, Keccak256Hasher, RuleHasher,
@@ -70,11 +85,12 @@ pub use profile::{
 #[cfg(feature = "alloc")]
 pub use proof::{
     ByteRangeProof, ChunkLevelSiblings, CollectionLevel, CollectionPath, CollectionProof,
-    CollectionSiblings, FieldByteRangeProof, FieldProof, KeyedMapAbsenceProof,
-    KeyedMapInclusionProof, KeyedMapPath, KeyedMapSiblingProof, KeyedMapStep,
+    CollectionSiblings, FieldByteRangeProof, FieldByteRangeUpdateWitness, FieldProof,
+    KeyedMapAbsenceProof, KeyedMapInclusionProof, KeyedMapPath, KeyedMapSiblingProof, KeyedMapStep,
     KeyedMapUpdateWitness, MapFieldAbsenceProof, ProofStep, ProofValue, UpdateWitness,
     WitnessElementEdit, WitnessFieldEdit, WitnessMapEdit, WitnessNode, WitnessOp, keyed_map_radix,
     keyed_map_radix_sha256, verify_and_update_batch, verify_and_update_batch_sha256,
+    verify_and_update_field_byte_range, verify_and_update_field_byte_range_with,
     verify_and_update_keyed_map, verify_and_update_keyed_map_sha256, verify_and_update_root,
     verify_and_update_root_sha256, verify_byte_range_proof, verify_byte_range_proof_with,
     verify_collection_proof, verify_collection_proof_with, verify_field_byte_range_proof,

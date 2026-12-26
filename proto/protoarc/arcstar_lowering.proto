@@ -1,0 +1,130 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// ArcStar lowerings: how one schema appears as bytes, as DER or as a C structure layout under an
+// ABI or with placements given field by field.
+//
+// A schema does not import this file, so an addition here changes the root of no schema.
+syntax = "proto3";
+
+package protoarc.arcstar.v0;
+
+// How one schema appears as bytes.
+message Lowering {
+  // The root of the schema: the 32 bytes of the SHA-256 protoarc structure root of the
+  // google.protobuf.FileDescriptorSet that holds it, in the normal form of schema_root in the
+  // crate protoarc-arcstar. The root of this message then names the schema too. Decoders do not
+  // look at it. The root of a lowering without it is refused.
+  bytes schema = 1;
+  oneof how {
+    Der der = 2;
+    Layout layout = 3;
+  }
+}
+
+// Every field of a described message has one entry.
+message Der {
+  repeated DerField fields = 1;
+}
+
+// How one element of a SEQUENCE, arm of a CHOICE or list is encoded.
+message DerField {
+  // Full name of the message.
+  string message = 1;
+  // The field in it. Number 0, which no field has, is the message itself: the entry states its
+  // form where no field does, as the root of a value and as an entry of a list. The form is then
+  // SEQUENCE or CHOICE and untagged, and without the entry it is SEQUENCE.
+  uint32 number = 2;
+  Tagging tagging = 3;
+  // Number of the context-specific tag. Not set for UNIVERSAL.
+  uint32 tag = 4;
+  // Unspecified on a field whose BytesKind states the type, and on the arm of a held message
+  // that takes the octets no case selects.
+  DerForm form = 5;
+  // The content octets of the element's ASN.1 DEFAULT, without tag and length: 00 for a BOOLEAN
+  // DEFAULT FALSE. DER leaves such an element out, so one that is there with this content is
+  // refused. Only on an OPTIONAL element, whose field has explicit presence, and not with the
+  // forms CHOICE and ANY, whose content does not say which type it is of.
+  optional bytes default = 6;
+}
+
+enum Tagging {
+  UNIVERSAL = 0;
+  IMPLICIT = 1;
+  EXPLICIT = 2;
+}
+
+enum DerForm {
+  DER_FORM_UNSPECIFIED = 0;
+  SEQUENCE = 1;
+  SEQUENCE_OF = 2;
+  SET_OF = 3;
+  // The arms are the fields of the message's one oneof. A message whose only field is repeated
+  // can be a CHOICE too: a type with one alternative, the list, which adds nothing to the bytes.
+  // It states a list of lists, and an OPTIONAL list, since a repeated field has no presence.
+  CHOICE = 4;
+  BOOLEAN = 5;
+  INTEGER = 6;
+  OCTET_STRING = 7;
+  // Any one value, as its tag, length and content. As the last arm of a CHOICE, without a tag of its
+  // own, it takes every tag that no other arm takes.
+  ANY = 8;
+  // Strings. The form is the type that encodes the text; the text itself is the value. Those on
+  // `string` have one spelling for each text, and content outside their characters is refused.
+  UTF8_STRING = 9;
+  NUMERIC_STRING = 10;
+  PRINTABLE_STRING = 11;
+  IA5_STRING = 12;
+  VISIBLE_STRING = 13;
+  // On `bytes`: the content octets as they are, not converted to text.
+  TELETEX_STRING = 14;
+  UNIVERSAL_STRING = 15;
+  BMP_STRING = 16;
+}
+
+message Layout {
+  oneof source {
+    Abi abi = 1;
+    Placement placed = 2;
+  }
+}
+
+// What is not stated is an error where a layout needs it: a number that is 0, an order that is
+// unspecified.
+message Abi {
+  ByteOrder byte_order = 1;
+  uint32 pointer_bytes = 2;
+  uint32 long_bytes = 3;
+  uint32 int64_align = 4;
+  uint32 wide_unit = 5;
+  BitOrder bit_field_order = 6;
+}
+
+enum ByteOrder {
+  BYTE_ORDER_UNSPECIFIED = 0;
+  LITTLE = 1;
+  BIG = 2;
+}
+
+enum BitOrder {
+  BIT_ORDER_UNSPECIFIED = 0;
+  LOW_FIRST = 1;
+  HIGH_FIRST = 2;
+}
+
+message Placement {
+  repeated Placed fields = 1;
+  repeated Sized messages = 2;
+}
+
+message Placed {
+  string message = 1;
+  uint32 number = 2;
+  uint64 bit_offset = 3;
+  uint64 bit_size = 4;
+}
+
+message Sized {
+  string message = 1;
+  uint64 bytes = 2;
+}

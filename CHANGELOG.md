@@ -2,6 +2,36 @@
 
 All notable changes to `protoarc` are documented in this file.
 
+## [0.8.0] - 2026-12-26
+
+### Cold Sub-Value Byte Ranges and no-std Update Witnesses
+- **Cold byte-range reads and PatchTree mutations (protoarc-tree, protoarc-view):**
+  Added `get_bytes_slice`, `get_bytes_slice_hydrating`, `get_bytes_len_hydrating`, `fork_patch_hydrating`, `fork_patch_with_inverse_hydrating`, and `prove_byte_range_hydrating` on `ProtoArc`, plus `ColdInTree` and `put_patch_hydrating` in protoarc-view. Reads, proofs, and fixed-width sub-chunk overwrites over cold chunked bytes or string leaves now touch only the ancestor spine and dirty 4 KiB chunks without hydrating untouched chunks.
+- **no-std byte-range update witnesses (protoarc-rule, protoarc-tree):**
+  Added `FieldByteRangeUpdateWitness`, `verify_and_update_field_byte_range`, and `witness_byte_range_overwrite` (hot and cold-hydrating) across SHA-256, BLAKE3, Keccak-256, None/PlainHash redaction modes, and Radix-16 map paths, with chunk-boundary-safe UTF-8 validation on string leaves.
+
+### Unified Codegen Structural Sharing and Radix-16 Select Parity
+- **Sub-record structural sharing in generated Merkle wrappers (protoarc-codegen):**
+  Upgraded generated `<Msg>Merkle` wrappers to preserve unchanged nested sub-message nodes, Radix-16 Merkle maps, byte buffers, and cached 4 KiB leaf digests across mutations. Completed incremental `patch_cached_arc` across nested, map, repeated, oneof, and unknown-field deltas, and added zero-wire `from_arc`, typed copy-on-write editors (`edit_sub_*`, `edit_map_*`, `edit_vec_*`), `apply_patch_tree`, `select_arc`, `region_hash`, and `witness_byte_range_overwrite`.
+- **Radix-16 projection parity (protoarc-tree):**
+  Completed native `MerkleMap` support across `select`, `drop`, `apply`, and `select_hydrating`, preserving `MapScheme::Radix16V1` and hydrating only the O(k log_16 N) requested key paths on cold projections.
+
+### First-Class ArcStar Crates
+- **Workspace and facade promotion (protoarc-arcstar, protoarc-der, protoarc-layout):**
+  Promoted the descriptor-driven non-protobuf binary commitment stack — including `arcstar.proto` (options 50871 and 50872), `arcstar_lowering.proto`, and `docs/arcstar-spec.md` — to top-level workspace crates and optional root features (`arcstar`, `der`, `layout`). Added bidirectional `RangeProof::from_protoarc_byte_range_proof` conversion and a 36-certificate MIT/Apache-2.0 synthetic X.509 v3 DER test corpus for clean public builds.
+
+### Declarative Cut-Bound Derived Indexes and Cross-Worker Shared Block Pool
+- **Declarative derived secondary indexes (proto/protoarc/derived_index.proto, protoarc-rule, protoarc-tree, protoarc-wire):**
+  Added protobuf field option 50403 (`protoarc.derived_index`) for cumulative counts, windowed interval sets, and concept-group rollups; descriptor extraction via `extract_derived_index_specs`; O(|delta| log_16 N) structural map diffing (`MerkleMap::try_diff_entries`); incremental `CommittedDerivedIndex` maintenance with zero-count pruning, exact interval un-coalescing on deletion, and a bridge into `CutBoundDerivedIndex`; and no-std `protoarc.cut.v1` `CutCommitment` verifiers for inclusion, matched absence, chunked windowed washout (opening 16 to 32 bracketing bytes), and cut-to-cut transitions.
+- **Cross-worker shared block pool and O(1) branching (protoarc-tree):**
+  Added a 64-shard content-addressed `SharedBlockPool`, `MemProvider::new_pooled`, `branch_head`, `import_pooled_closure`, `dehydrate_pooled`, and `sweep_retained` so parallel branched workers share newly computed subtrees without duplicating block buffers while keeping per-worker manifests, snapshots, and garbage collection isolated.
+
+### Formal Verification and Library Hardening
+- **TLC-verified 6-model TLA+ suite and runtime fixes (proofs/tla, protoarc-tree):**
+  Landed cut-pinned LRU protection in `RegionMemoStore`, `pending_unreclaimed` checkpoint WAL draining in `ProtectedSlabProvider`, and a 24-check TLC suite (6 positive models across 19.57 million distinct states plus 18 bug-injection negative controls).
+- **Six P0 library hardening fixes (protoarc-codegen, protoarc-tree):**
+  Fixed proto3 zero-reset diffing in generated Merkle wrappers, fail-closed cold-bucket handling in `IncrementalMapFold` and `MerkleMap::try_for_each_entry`, 32-bit Möbius weights in `RegionMask` past 127 overlapping masks, Möbius exclusion safety and `MerkleMap` traversal in cross-cut differencing, non-canonical chunk-tree DAG amplification guards (while allowing canonical trailing singleton non-root chunk nodes), and OS-evictable file slab defaults plus closed-epoch guards in `CasArena`.
+
 ## [0.7.1] - 2026-12-25
 
 ### Canonical `ProtoArc::region_hash` & Singleflight Region-Hash Memoization

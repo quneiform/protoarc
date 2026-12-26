@@ -78,6 +78,8 @@ pub enum CasError {
     },
     #[error("cannot close {0:?}: active PromotionPin or live fork still holds epoch slots")]
     EpochBusy(EpochId),
+    #[error("cannot mutate or retain into closed {0:?}")]
+    EpochClosed(EpochId),
     #[error("CasArena lock poisoned")]
     Poisoned,
     #[error("slab allocation failed: {0}")]
@@ -252,6 +254,10 @@ struct ArenaInner<B: CasSlabBacking> {
     epoch_slots: HashMap<EpochId, Vec<SlotId>>,
     /// External PromotionPins currently holding slots in each non-general epoch.
     epoch_promo_pins: HashMap<EpochId, usize>,
+    /// Live `ForkHandle`s currently open against each non-general epoch.
+    epoch_live_forks: HashMap<EpochId, usize>,
+    /// Currently open non-general `EpochScope`s (prevents orphaned writes after `finish()`).
+    open_epochs: HashSet<EpochId>,
     live_slots: usize,
     live_bytes: usize,
     dedup_hits: u64,
@@ -355,6 +361,9 @@ impl<B: CasSlabBacking> ArenaInner<B> {
         eph_children: &[SlotId],
         epoch: EpochId,
     ) -> Result<SlotId, CasError> {
+        if epoch != EpochId::GENERAL && !self.open_epochs.contains(&epoch) {
+            return Err(CasError::EpochClosed(epoch));
+        }
         // Dedup check under write lock.
         if let Some(existing) = self.lookup_visible(hash, epoch) {
             self.retain_slot(existing)?;
@@ -503,6 +512,7 @@ impl<B: CasSlabBacking> ArenaInner<B> {
         if self.epoch_promo_pins.get(&epoch).copied().unwrap_or(0) > 0 {
             return Err(CasError::EpochBusy(epoch));
         }
+        self.open_epochs.remove(&epoch);
 
         let ep_slots = self.epoch_slots.remove(&epoch).unwrap_or_default();
         let mut reclaimed = 0usize;
@@ -627,6 +637,8 @@ impl<B: CasSlabBacking> CasArena<B> {
                 index: HashMap::new(),
                 epoch_slots: HashMap::new(),
                 epoch_promo_pins: HashMap::new(),
+                epoch_live_forks: HashMap::new(),
+                open_epochs: HashSet::new(),
                 live_slots: 0,
                 live_bytes: 0,
                 dedup_hits: 0,
@@ -664,6 +676,9 @@ impl<B: CasSlabBacking> CasArena<B> {
     /// height or search generation) whose losing forks reclaim in O(slabs).
     pub fn begin_epoch(self: &Arc<Self>) -> EpochScope<B> {
         let id = EpochId(self.next_epoch.fetch_add(1, Ordering::Relaxed));
+        if let Ok(mut g) = self.inner.write() {
+            g.open_epochs.insert(id);
+        }
         EpochScope {
             arena: Arc::clone(self),
             epoch: id,
@@ -701,12 +716,21 @@ pub struct ForkHandle<S: SnapshotView, B: CasSlabBacking = VecSlabBacking> {
 
 impl<S: SnapshotView, B: CasSlabBacking> Drop for ForkHandle<S, B> {
     fn drop(&mut self) {
-        if self.owned.is_empty() {
-            return;
-        }
-        let ids: Vec<SlotId> = self.owned.values().copied().collect();
-        if let Ok(mut g) = self.arena.inner.write() {
-            g.release_slots(&self.arena.backing, &ids);
+        if self.epoch != EpochId::GENERAL || !self.owned.is_empty() {
+            let ids: Vec<SlotId> = self.owned.values().copied().collect();
+            if let Ok(mut g) = self.arena.inner.write() {
+                if self.epoch != EpochId::GENERAL
+                    && let Some(cnt) = g.epoch_live_forks.get_mut(&self.epoch)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        g.epoch_live_forks.remove(&self.epoch);
+                    }
+                }
+                if !ids.is_empty() {
+                    g.release_slots(&self.arena.backing, &ids);
+                }
+            }
         }
     }
 }
@@ -750,6 +774,9 @@ impl<S: SnapshotView, B: CasSlabBacking> ForkHandle<S, B> {
             return Ok(true);
         }
         let mut g = self.arena.inner.write().map_err(|_| CasError::Poisoned)?;
+        if self.epoch != EpochId::GENERAL && !g.open_epochs.contains(&self.epoch) {
+            return Err(CasError::EpochClosed(self.epoch));
+        }
         if let Some(slot_id) = g.lookup_visible(*hash, self.epoch) {
             g.retain_slot(slot_id)?;
             g.dedup_hits += 1;
@@ -1501,6 +1528,9 @@ impl<B: CasSlabBacking> EpochScope<B> {
 
     /// Open a speculative [`ForkHandle`] scoped to this epoch.
     pub fn open_fork<S: SnapshotView>(&self, base_hold: Arc<S>) -> ForkHandle<S, B> {
+        if let Ok(mut g) = self.arena.inner.write() {
+            *g.epoch_live_forks.entry(self.epoch).or_insert(0) += 1;
+        }
         ForkHandle {
             arena: Arc::clone(&self.arena),
             base_hold,
@@ -1508,6 +1538,16 @@ impl<B: CasSlabBacking> EpochScope<B> {
             owned: HashMap::new(),
             roots: Vec::new(),
         }
+    }
+
+    /// Number of currently live [`ForkHandle`]s opened in this epoch.
+    pub fn live_fork_count(&self) -> usize {
+        self.arena
+            .inner
+            .read()
+            .ok()
+            .and_then(|g| g.epoch_live_forks.get(&self.epoch).copied())
+            .unwrap_or(0)
     }
 
     /// Promote a winning epoch fork's blocks directly into a persistent [`WriteTransaction`]
@@ -1582,8 +1622,22 @@ impl<B: CasSlabBacking> EpochScope<B> {
     /// Explicitly close this epoch and recycle all epoch slabs in O(slabs).
     ///
     /// Returns [`CasError::EpochBusy`] if an active [`PromotionPin`] still holds epoch slots.
+    /// Any lingering [`ForkHandle`]s from this epoch have their slots invalidated immediately and
+    /// fail closed with [`CasError::EpochClosed`] on subsequent writes.
     pub fn finish(mut self) -> Result<EpochDropReport, CasError> {
         let mut g = self.arena.inner.write().map_err(|_| CasError::Poisoned)?;
+        let report = g.drop_epoch(&self.arena.backing, self.epoch)?;
+        self.closed = true;
+        Ok(report)
+    }
+
+    /// Close this epoch strictly, returning [`CasError::EpochBusy`] if either an active
+    /// [`PromotionPin`] or any live [`ForkHandle`] still references this epoch.
+    pub fn finish_strict(mut self) -> Result<EpochDropReport, CasError> {
+        let mut g = self.arena.inner.write().map_err(|_| CasError::Poisoned)?;
+        if g.epoch_live_forks.get(&self.epoch).copied().unwrap_or(0) > 0 {
+            return Err(CasError::EpochBusy(self.epoch));
+        }
         let report = g.drop_epoch(&self.arena.backing, self.epoch)?;
         self.closed = true;
         Ok(report)

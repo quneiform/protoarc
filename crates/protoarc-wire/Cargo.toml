@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Descriptor-guided protobuf wire decoding, encoding schemes, and one-pass ProtoArc v2 rooting"
+description = "Descriptor-guided protobuf wire decoding, encoding schemes, and one-pass ProtoArc v3 rooting"
 build = "build.rs"
 
 [features]
@@ -28,4 +28,5 @@ protoc-bin-vendored = "3.3.0"
 
 [dev-dependencies]
 buffa-descriptor = { version = "0.9.2", features = ["reflect", "views"] }
+protoc-bin-vendored = "3.3.0"
 sha2 = "0.11"

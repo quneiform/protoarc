@@ -1,0 +1,121 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// protoarc: field paths, subscripts and masks over protobuf values.
+//
+// Owned by protoarc. Generated in
+// protoarc-wire (crates/protoarc-wire/build.rs); the in-memory form is protoarc-rule's
+// FieldPath / PathStep / Subscript.
+//
+// Wire compatibility. FieldPath.elements (1) and FieldPathElement fields 1-10 keep
+// buf.validate's numbers, types and explicit presence, and field_type / key_type / value_type
+// keep the closed proto2 enum google.protobuf.FieldDescriptorProto.Type. Bytes written under
+// buf.validate decode to the same values here and re-encode byte-identically, so the
+// canonical-encoding vectors V1-V6 and stored records are unchanged
+// (crates/protoarc-wire/tests/path_proto.rs checks this). Fields 11 and 12 are new.
+//
+// Wildcards and ranges are for reading and Masks. A Diff edit that names either is refused, and so is every other
+// operation that resolves exactly one target.
+
+edition = "2023";
+package protoarc;
+
+// Explicit presence is the edition 2023 default; it matches buf.validate's proto2 `optional`.
+
+import "google/protobuf/descriptor.proto";
+
+message FieldPath {
+  repeated FieldPathElement elements = 1;
+}
+
+message FieldPathElement {
+  int32 field_number = 1;
+  string field_name = 2;
+  google.protobuf.FieldDescriptorProto.Type field_type = 3;
+  google.protobuf.FieldDescriptorProto.Type key_type = 4;
+  google.protobuf.FieldDescriptorProto.Type value_type = 5;
+  oneof subscript {
+    uint64 index = 6;
+    bool bool_key = 7;
+    int64 int_key = 8;
+    uint64 uint_key = 9;
+    string string_key = 10;
+    // Every element of a list, or every entry of a map (AIP-161's `*`). Text form: `#3[*]`.
+    Wildcard wildcard = 11;
+    // A run of list positions. Text form: `#3[2..5]`, `#3[2..=4]`, `#3[-10..]`.
+    IndexRange range = 12;
+  }
+  // Optional half-open or open-ended byte slice within a `bytes` or `string` value reached by
+  // this step (either a direct bytes/string field, a repeated bytes/string element, or a map
+  // value). Allowed only on the terminal element of a FieldPath. Text form: `[bytes 64..128]`
+  // or `[bytes 64..]`.
+  ByteRange byte_range = 13;
+}
+
+message Wildcard {}
+
+// Half-open `[start, end)` or open-ended `[start, ∞)` byte slice within a `bytes` or `string`
+// value. When `end` is absent, the range extends through EOF (and any bytes appended by a
+// length-extending edit). When `end` is present and `end <= start`, the range is empty.
+message ByteRange {
+  uint64 start = 1 [features.field_presence = IMPLICIT];
+  uint64 end = 2;
+}
+
+// Positions of a list of length len. An absent start is 0 and an absent end is len. A negative
+// start or end counts from the end (offset + len), as in Python; both are then clamped to
+// [0, len]. The range covers start up to end, including end when inclusive is set. start >= end
+// after resolution (or start > end with inclusive) is an empty range, not an error.
+//   start = -10, no end        the last ten (fewer when len < 10)
+//   start = -1, no end         the latest element
+//   start = 2, end = 4         positions 2 and 3
+//   start = 2, end = 4, incl.  positions 2, 3 and 4
+// Positions always refer to the list as stored, so a range applied to an arc that already has
+// stubs indexes the original positions (spec section 4, "Select and drop").
+//
+// start and end keep explicit presence (absent differs from 0). inclusive has implicit
+// presence, so inclusive = false is never written. Some position sets still have more than one
+// encoding: inclusive with no end is the same set as no end, and 2..=3 is the same set as 2..4.
+// Those encodings differ as values and as bytes; nothing here normalises them.
+message IndexRange {
+  int64 start = 1;
+  int64 end = 2;
+  bool inclusive = 3 [features.field_presence = IMPLICIT];
+}
+
+// One pass over one tree. `select` keeps only what these paths reach (an empty list keeps the
+// whole message, so a drop-only Mask works; a caller that means "nothing" does not send an empty `select`); `drop` then hides what these
+// paths reach inside what `select` kept. What "hide" means depends on the arc's redaction
+// mode: omitted under NONE, a digest stub under PLAIN_HASH and SALTED_HASH.
+message Mask {
+  repeated FieldPath select = 1;
+  repeated FieldPath drop = 2;
+}
+
+// The redaction modes protoarc supports, fixed when a ProtoArc is created and part of its root
+// format (the mode is in each node's domain tag and in TreeDesc).
+enum RedactionMode {
+  REDACTION_MODE_UNSPECIFIED = 0;
+  // No stubs. Hidden values are omitted; the result has a root of its own.
+  NONE = 1;
+  // Every field, list element, collection chunk and map entry has a digest; a hidden value
+  // becomes its digest and the root is unchanged. Integrity and deduplication; not privacy for
+  // low-entropy values, whose digest can be searched.
+  PLAIN_HASH = 2;
+  // As PLAIN_HASH, but each leaf digest covers a per-leaf salt held in the stored node and
+  // revealed only for kept leaves (the SD-JWT approach). Root-preserving and private for hidden
+  // leaves; equal content no longer gives equal roots across salt sources.
+  SALTED_HASH = 3;
+}
+
+// Schema-declared use-class sieve metadata attached to protobuf fields.
+// A single field may belong to multiple use classes (for example, `age_band` in both
+// `cohort_key` and `study_audit`) and may require epoch-keyed leaf salting on external cuts.
+message FieldSieveOptions {
+  repeated string use_classes = 1;
+  bool require_epoch_salt = 2 [features.field_presence = IMPLICIT];
+}
+
+extend google.protobuf.FieldOptions {
+  FieldSieveOptions sieve = 50401;
+}

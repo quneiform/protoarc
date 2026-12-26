@@ -220,6 +220,7 @@ impl<V> InFlightSlot<V> {
 struct RegionMemoInner<V> {
     entries: HashMap<TreeHash, (Arc<V>, u64)>,
     inflight: HashMap<TreeHash, Arc<InFlightSlot<V>>>,
+    pinned: HashMap<TreeHash, usize>,
     clock: u64,
     max_entries: Option<usize>,
 }
@@ -229,6 +230,7 @@ impl<V> RegionMemoInner<V> {
         Self {
             entries: HashMap::new(),
             inflight: HashMap::new(),
+            pinned: HashMap::new(),
             clock: 0,
             max_entries,
         }
@@ -248,7 +250,7 @@ impl<V> RegionMemoInner<V> {
             let victim = self
                 .entries
                 .iter()
-                .filter(|&(&k, _)| k != protect)
+                .filter(|&(&k, _)| k != protect && !self.pinned.contains_key(&k))
                 .min_by_key(|(_, (_, tick))| *tick)
                 .map(|(&k, _)| k);
             let Some(victim_key) = victim else {
@@ -337,8 +339,28 @@ impl<V> RegionMemoStore<V> {
         inner.entries.remove(&region_hash).map(|(v, _)| v)
     }
 
+    fn pin(&self, root: TreeHash) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        *inner.pinned.entry(root).or_insert(0) += 1;
+    }
+
+    fn decrement_pins(&self, roots: &BTreeSet<TreeHash>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for &r in roots {
+            if let Some(count) = inner.pinned.get_mut(&r) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    inner.pinned.remove(&r);
+                }
+            }
+        }
+    }
+
     fn retain_excluding(&self, excluded: &BTreeSet<TreeHash>) -> usize {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for r in excluded {
+            inner.pinned.remove(r);
+        }
         let before = inner.entries.len();
         inner.entries.retain(|k, _| !excluded.contains(k));
         let evicted = before - inner.entries.len();
@@ -508,6 +530,7 @@ impl<V> Clone for RegionMemoStore<V> {
                 .map(|(&k, (v, tick))| (k, (Arc::clone(v), *tick)))
                 .collect(),
             inflight: HashMap::new(),
+            pinned: inner.pinned.clone(),
             clock: inner.clock,
             max_entries: inner.max_entries,
         };
@@ -635,6 +658,7 @@ impl<V> DerivedCache<V> {
         let roots = self.cut_pins.entry(cut_id).or_default();
         if roots.insert(root) {
             *self.root_pin_counts.entry(root).or_insert(0) += 1;
+            self.region_store.pin(root);
         }
     }
 
@@ -645,15 +669,16 @@ impl<V> DerivedCache<V> {
             return 0;
         };
         let mut unpinned_roots = BTreeSet::new();
-        for r in roots {
-            if let Some(count) = self.root_pin_counts.get_mut(&r) {
+        for r in &roots {
+            if let Some(count) = self.root_pin_counts.get_mut(r) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
-                    self.root_pin_counts.remove(&r);
-                    unpinned_roots.insert(r);
+                    self.root_pin_counts.remove(r);
+                    unpinned_roots.insert(*r);
                 }
             }
         }
+        self.region_store.decrement_pins(&roots);
         if unpinned_roots.is_empty() {
             return 0;
         }
@@ -1051,7 +1076,7 @@ impl IncrementalMapFold {
             FieldValue::MerkleMap(mm) => {
                 if let Some(keys) = read_region.explicit_map_keys(field_number) {
                     for k in keys {
-                        if let Some(v) = mm.get(&k) {
+                        if let Some(v) = mm.get_checked(&k)? {
                             let ranges =
                                 read_region.project_key(field_number, &k).root_byte_ranges();
                             if !ranges.is_empty() {
@@ -1061,13 +1086,14 @@ impl IncrementalMapFold {
                         }
                     }
                 } else {
-                    mm.for_each_entry(|k, v| {
+                    mm.try_for_each_entry(|k, v| {
                         let ranges = read_region.project_key(field_number, k).root_byte_ranges();
                         if !ranges.is_empty() {
                             acc.combine_assign(&extract(k, v, &ranges));
                             visited += 1;
                         }
-                    });
+                        Ok(())
+                    })?;
                 }
             }
             _ => return Err(ArcError::NotAMap { field_number }),
@@ -1099,7 +1125,7 @@ impl IncrementalMapFold {
             match arc.root().get_field(field_number) {
                 None => Ok(None),
                 Some(FieldValue::Map(m)) => Ok(m.get(k)),
-                Some(FieldValue::MerkleMap(mm)) => Ok(mm.get(k)),
+                Some(FieldValue::MerkleMap(mm)) => mm.get_checked(k),
                 Some(_) => Err(ArcError::NotAMap { field_number }),
             }
         }

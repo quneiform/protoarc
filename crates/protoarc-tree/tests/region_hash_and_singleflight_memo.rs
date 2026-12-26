@@ -1113,3 +1113,47 @@ fn region_hash_multi_range_bytes_and_string_hot_cold_parity() {
         .unwrap();
     assert_eq!(hot2.region_hash(&mask).unwrap(), h_hot);
 }
+
+#[test]
+fn bounded_region_memo_preserves_cut_pinned_entries_under_lru_overflow() {
+    let sha = Sha256Alg::new();
+    let rh1 = sha.hash_parts(&[b"region-1"]);
+    let rh2 = sha.hash_parts(&[b"region-2"]);
+    let rh3 = sha.hash_parts(&[b"region-3"]);
+
+    let mut cache: DerivedCache<u64> = DerivedCache::with_max_entries(2);
+    cache.pin_cut(10, rh1);
+    cache.pin_cut(20, rh1);
+
+    let (v1, hit1) = cache
+        .get_or_compute_by_region(rh1, || Ok::<u64, ()>(111))
+        .unwrap();
+    assert_eq!((*v1, hit1), (111, false));
+
+    let (v2, hit2) = cache
+        .get_or_compute_by_region(rh2, || Ok::<u64, ()>(222))
+        .unwrap();
+    assert_eq!((*v2, hit2), (222, false));
+
+    // Inserting a 3rd entry overflows capacity 2: `rh1` is oldest by LRU clock,
+    // but Cut 10 and Cut 20 pin `rh1`, so unpinned `rh2` MUST be evicted instead!
+    let (v3, hit3) = cache
+        .get_or_compute_by_region(rh3, || Ok::<u64, ()>(333))
+        .unwrap();
+    assert_eq!((*v3, hit3), (333, false));
+    assert_eq!(cache.get_by_region(rh1).as_deref(), Some(&111));
+    assert_eq!(cache.get_by_region(rh2), None);
+    assert_eq!(cache.get_by_region(rh3).as_deref(), Some(&333));
+
+    // Releasing only Cut 10 keeps `rh1` pinned by Cut 20 across another capacity insertion.
+    assert_eq!(cache.release_cut(10), 0);
+    let rh4 = sha.hash_parts(&[b"region-4"]);
+    cache.insert_by_region(rh4, Arc::new(444));
+    assert_eq!(cache.get_by_region(rh1).as_deref(), Some(&111));
+    assert_eq!(cache.get_by_region(rh3), None);
+    assert_eq!(cache.get_by_region(rh4).as_deref(), Some(&444));
+
+    // Releasing Cut 20 drops `rh1`'s pin count to 0 and reclaims `rh1` immediately.
+    assert_eq!(cache.release_cut(20), 1);
+    assert_eq!(cache.get_by_region(rh1), None);
+}

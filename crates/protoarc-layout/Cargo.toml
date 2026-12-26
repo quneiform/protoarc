@@ -1,0 +1,25 @@
+[package]
+name = "protoarc-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Decodes C structure bytes into a protoarc tree under an ABI or stated offsets"
+build = "build.rs"
+
+[dependencies]
+protoarc-arcstar.workspace = true
+protoarc-tree.workspace = true
+protoarc-view.workspace = true
+buffa.workspace = true
+buffa-descriptor.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+protoarc-der.workspace = true
+protoarc-wire.workspace = true
+object = "0.36"
+
+[build-dependencies]
+protoc-bin-vendored = "3.3.0"

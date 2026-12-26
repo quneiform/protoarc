@@ -254,8 +254,11 @@ impl ProtectedSlabProvider {
             .meta
             .write()
             .map_err(|_| ProviderError::Poisoned)?;
+        let commit_seq = meta.commit_seq;
+        for hash in std::mem::take(&mut meta.pending_unreclaimed) {
+            self.shared.store.mark_reclaimed_reborn(hash, commit_seq)?;
+        }
         if !meta.buffered_blocks.is_empty() {
-            let commit_seq = meta.commit_seq;
             let buffered_items: Vec<(TreeHash, Arc<[u8]>)> =
                 Arc::make_mut(&mut meta.buffered_blocks).drain().collect();
             for (hash, bytes) in buffered_items {
@@ -297,8 +300,11 @@ impl ProtectedSlabProvider {
 }
 
 fn flush_and_persist_meta(shared: &SealedShared, meta: &mut SealedMeta) -> Result<(), StoreError> {
+    let commit_seq = meta.commit_seq;
+    for hash in std::mem::take(&mut meta.pending_unreclaimed) {
+        shared.store.mark_reclaimed_reborn(hash, commit_seq)?;
+    }
     if !meta.buffered_blocks.is_empty() {
-        let commit_seq = meta.commit_seq;
         let buffered_items: Vec<(TreeHash, Arc<[u8]>)> =
             Arc::make_mut(&mut meta.buffered_blocks).drain().collect();
         for (hash, bytes) in buffered_items {

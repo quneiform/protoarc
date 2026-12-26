@@ -96,6 +96,87 @@ impl Bytes for InTree<'_> {
     }
 }
 
+/// One `bytes` or `string` value of a cold or partially hydrated tree backed by a `BlockStore`.
+///
+/// Reads only the 1-block `ByteChunkRoot` header on construction and loads only the overlapping
+/// 4 KiB `ByteChunkLeaf` blocks on [`Bytes::read`].
+pub struct ColdInTree<'a, S: protoarc_tree::BlockStore + ?Sized> {
+    tree: &'a ProtoArc,
+    store: &'a S,
+    alg: &'a dyn protoarc_tree::HasherAlg,
+    opts: protoarc_tree::DecodeOptions,
+    value: FieldPath,
+    len: u64,
+}
+
+impl<'a, S: protoarc_tree::BlockStore + ?Sized> ColdInTree<'a, S> {
+    /// Construct a cold byte-slice reader over `value` (SHA-256). Returns `Ok(None)` if the
+    /// field is absent.
+    pub fn new(
+        tree: &'a ProtoArc,
+        store: &'a S,
+        value: &FieldPath,
+    ) -> Result<Option<Self>, ArcError> {
+        static SHA256: protoarc_tree::Sha256Alg = protoarc_tree::Sha256Alg::new();
+        let opts = protoarc_tree::DecodeOptions::untrusted().with_map_scheme(tree.map_scheme());
+        Self::new_with(tree, store, &SHA256, opts, value)
+    }
+
+    /// Construct a cold byte-slice reader over `value` under explicit `alg` and `opts`.
+    pub fn new_with(
+        tree: &'a ProtoArc,
+        store: &'a S,
+        alg: &'a dyn protoarc_tree::HasherAlg,
+        opts: protoarc_tree::DecodeOptions,
+        value: &FieldPath,
+    ) -> Result<Option<Self>, ArcError> {
+        let Some(len) = tree.get_bytes_len_hydrating_with(value, alg, store, &opts)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            tree,
+            store,
+            alg,
+            opts,
+            value: value.clone(),
+            len,
+        }))
+    }
+}
+
+impl<S: protoarc_tree::BlockStore + ?Sized> Bytes for ColdInTree<'_, S> {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read(&self, range: Range<u64>) -> Result<Cow<'_, [u8]>, Refusal> {
+        let _ = within(&range, self.len)?;
+        if range.start == range.end {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        let mut steps = self.value.steps().to_vec();
+        if let Some(last) = steps.last_mut() {
+            last.byte_range = Some(protoarc_tree::ByteRange::bounded(range.start, range.end));
+        }
+        let ranged = FieldPath::new(steps);
+        match self
+            .tree
+            .get_bytes_slice_hydrating_with(&ranged, self.alg, self.store, &self.opts)
+        {
+            Ok(Some(b)) if b.len() as u64 == range.end - range.start => Ok(Cow::Owned(b.to_vec())),
+            Ok(Some(_)) | Ok(None) => Err(Refusal::new(
+                range.start,
+                "cold byte slice vanished or changed length",
+            )),
+            Err(err) => Err(Refusal::new(range.start, err.to_string())),
+        }
+    }
+
+    fn carrier(&self, bits: Range<u64>) -> ByteRegion {
+        ByteRegion::of(&self.value, bits)
+    }
+}
+
 /// Pages of one size in a `map<uint64, bytes>`, by number, seen as one run of bytes. A page that the
 /// map does not have is zero.
 #[derive(Clone, Debug)]
