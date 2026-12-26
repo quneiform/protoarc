@@ -1,0 +1,14 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Presence in an edition: a feature says whether an element is OPTIONAL.
+edition = "2023";
+
+package der.edition;
+
+message Labels {
+  Empty may = 1;
+  Empty must = 2 [features.field_presence = LEGACY_REQUIRED];
+}
+
+message Empty {}

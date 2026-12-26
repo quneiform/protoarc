@@ -683,3 +683,68 @@ fn hash_demand_dynamic_algorithms_materialize_and_evict_per_region() {
     let hold_b3 = project_regional_hold_with(root_b3, &reg_b, &store, &b3).unwrap();
     assert_eq!(hold_b3.held_subtree_roots.len(), 1);
 }
+
+#[test]
+fn bulk_index_partition_matches_pointwise_union_and_difference() {
+    let parent = p(&[]);
+    let field = 3;
+    let range = MaskIndexRange::half_open;
+    for a in 0..6 {
+        for b in 0..6 {
+            for c in 0..6 {
+                let input = [range(a, b), range(c, c + 1), range(b, 5), range(c, c + 1)];
+                let mask = RegionMask::from_index_ranges(&parent, field, input);
+                let naive = input.into_iter().fold(RegionMask::empty(), |acc, r| {
+                    acc.union(&RegionMask::from_index_range(&parent, field, r))
+                });
+                let (runs, gaps) = mask.index_partition(field).unwrap();
+                let prefix = RegionMask::from_index_range(
+                    &parent,
+                    field,
+                    range(0, runs.last().unwrap().end.unwrap()),
+                );
+                let missing = prefix.difference(&naive);
+                for i in 0..7 {
+                    let path = FieldPath::new(vec![PathStep::index(field, i)]);
+                    assert_eq!(mask.contains(&path), naive.contains(&path));
+                    assert_eq!(
+                        runs.iter().any(|r| r.contains(i)),
+                        input.iter().any(|r| r.contains(i))
+                    );
+                    assert_eq!(gaps.iter().any(|r| r.contains(i)), missing.contains(&path));
+                }
+            }
+        }
+    }
+    let max = usize::MAX;
+    let tail = MaskIndexRange::from(max);
+    let all = RegionMask::from_index_ranges(&parent, field, [tail, range(0, max)]);
+    assert_eq!(
+        all.index_partition(field),
+        Some((vec![MaskIndexRange::from(0)], vec![]))
+    );
+    assert_eq!(
+        RegionMask::from_index_range(&parent, field, tail).index_partition(field),
+        Some((vec![tail], vec![range(0, max)]))
+    );
+    assert!(RegionMask::all().index_partition(field).is_none());
+    assert!(
+        RegionMask::from_path(&p(&[field]))
+            .index_partition(field)
+            .is_none()
+    );
+    let bytes = FieldPath::new(vec![
+        PathStep::index(field, 2).with_byte_range(protoarc_tree::ByteRange::bounded(1, 2)),
+    ]);
+    assert!(
+        RegionMask::from_path(&bytes)
+            .index_partition(field)
+            .is_none()
+    );
+    let partial = FieldPath::new(vec![PathStep::index(field, 2), PathStep::field(1)]);
+    assert!(
+        RegionMask::from_path(&partial)
+            .index_partition(field)
+            .is_none()
+    );
+}

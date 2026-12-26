@@ -10,6 +10,7 @@
 pub mod any;
 pub mod buffa_backend;
 pub mod compiled_schema;
+pub mod derived_index;
 pub mod descriptor_path;
 pub mod lazy;
 pub mod mask;
@@ -35,6 +36,7 @@ pub use compiled_schema::{
     CompiledSchemaRegistry, CompiledValueKind, from_wire_compiled, from_wire_compiled_observed,
     to_wire_compiled, to_wire_compiled_declared,
 };
+pub use derived_index::{DERIVED_INDEX_FIELD_OPTION_TAG, extract_derived_index_specs};
 pub use descriptor_path::ByteRange;
 pub use lazy::LazyProtoArc;
 pub use mask::{

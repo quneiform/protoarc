@@ -161,16 +161,11 @@ pub enum SlabBacking {
 }
 
 impl Default for SlabBacking {
-    /// `Memfd` on Linux, `File` elsewhere.
+    /// Page-cache-backed `File` on all platforms so sealed `0444` slabs remain evictable by the OS
+    /// rather than pinning anonymous `shmem` RAM; opt into `SlabBacking::Memfd` explicitly on
+    /// Linux when `F_SEAL_WRITE` memfd isolation is required.
     fn default() -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            Self::Memfd
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Self::File
-        }
+        Self::File
     }
 }
 

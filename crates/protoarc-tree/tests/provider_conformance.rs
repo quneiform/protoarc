@@ -325,3 +325,72 @@ fn projected_manifest_export_to_sealed_slab_omits_hidden_subtrees() {
         Some(&FieldValue::Scalar(Scalar::Uint64(42)))
     );
 }
+
+#[test]
+fn memory_branch_uses_the_snapshot_and_isolates_writes() {
+    use protoarc_tree::{SyncMode, WriteTransaction};
+    fn put(provider: &MemProvider, data: &[u8]) -> TreeHash {
+        let hash = Sha256Alg::new().hash_parts(&[data]);
+        let mut tx = provider.begin_write().unwrap();
+        tx.put_block(BorrowedBlock::new(hash, data)).unwrap();
+        tx.commit(SyncMode::Buffered).unwrap();
+        hash
+    }
+    let parent = MemProvider::new();
+    let first = put(&parent, b"first");
+    let basis = parent.snapshot().unwrap();
+    let payload = basis.get(&first).unwrap().unwrap();
+    let refs = Arc::strong_count(&payload);
+    let sibling_view = parent.snapshot().unwrap();
+    let child = basis.fork_blocks();
+    // Sharing the index root leaves even the payload reference count unchanged.
+    assert_eq!(Arc::strong_count(&payload), refs);
+    drop(sibling_view);
+    let later = put(&parent, b"later");
+    let other = put(&child, b"other");
+    assert!(!basis.contains(&later).unwrap());
+    assert!(!child.snapshot().unwrap().contains(&later).unwrap());
+    assert!(!parent.snapshot().unwrap().contains(&other).unwrap());
+    assert!(!basis.contains(&other).unwrap());
+    drop(parent);
+    drop(basis);
+    let view = child.snapshot().unwrap();
+    assert!(view.contains(&first).unwrap());
+    assert!(view.contains(&other).unwrap());
+}
+
+#[test]
+fn fork_reopens_at_snapshot_with_edges_until_child_syncs() {
+    use protoarc_tree::provider::{ReclaimOptions, SyncMode, WriteTransaction};
+    let parent = MemProvider::new();
+    let root = Sha256Alg::new().hash_parts(&[b"root"]);
+    let leaf = Sha256Alg::new().hash_parts(&[b"leaf"]);
+    let later = Sha256Alg::new().hash_parts(&[b"later"]);
+    let mut tx = parent.begin_write().unwrap();
+    tx.put_block(BorrowedBlock::new(leaf, b"leaf")).unwrap();
+    tx.put_block(BorrowedBlock::new(root, b"root").with_children(&[leaf]))
+        .unwrap();
+    tx.commit(SyncMode::Buffered).unwrap();
+    let child = parent.snapshot().unwrap().fork_blocks();
+    let mut tx = child.begin_write().unwrap();
+    tx.put_block(BorrowedBlock::new(later, b"later")).unwrap();
+    tx.commit(SyncMode::Buffered).unwrap();
+
+    let crash = |p: &MemProvider| {
+        p.simulate_crash_reopen(VerifyMode::TrustedMetadata)
+            .unwrap()
+    };
+    assert!(!crash(&parent).snapshot().unwrap().contains(&root).unwrap());
+    let reopened = crash(&child);
+    assert!(reopened.snapshot().unwrap().contains(&root).unwrap());
+    assert!(!reopened.snapshot().unwrap().contains(&later).unwrap());
+    reopened
+        .reclaim_unreachable(ReclaimOptions {
+            extra_retained_roots: vec![root],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(reopened.snapshot().unwrap().contains(&leaf).unwrap());
+    child.sync().unwrap();
+    assert!(crash(&child).snapshot().unwrap().contains(&later).unwrap());
+}

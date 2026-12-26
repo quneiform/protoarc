@@ -12,6 +12,9 @@ members = [
     "crates/protoarc-codegen/conformance",
     "crates/protoarc-sim",
     "crates/protoarc-view",
+    "crates/protoarc-arcstar",
+    "crates/protoarc-der",
+    "crates/protoarc-layout",
 ]
 exclude = ["bench/protoarc-paper-bench", "bench/protoarc-05-suite"]
 default-members = [
@@ -25,10 +28,13 @@ default-members = [
     "crates/protoarc-codegen",
     "crates/protoarc-codegen/conformance",
     "crates/protoarc-view",
+    "crates/protoarc-arcstar",
+    "crates/protoarc-der",
+    "crates/protoarc-layout",
 ]
 
 [workspace.package]
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
@@ -36,10 +42,13 @@ repository = "https://github.com/quneiform/protoarc"
 
 [workspace.dependencies]
 blake3 = { version = "1.8", default-features = false }
-protoarc-rule = { version = "0.7.1", path = "crates/protoarc-rule" }
-protoarc-tree = { version = "0.7.1", path = "crates/protoarc-tree" }
-protoarc-view = { version = "0.7.1", path = "crates/protoarc-view" }
-protoarc-wire = { version = "0.7.1", path = "crates/protoarc-wire" }
+protoarc-rule = { version = "0.8.0", path = "crates/protoarc-rule" }
+protoarc-tree = { version = "0.8.0", path = "crates/protoarc-tree" }
+protoarc-view = { version = "0.8.0", path = "crates/protoarc-view" }
+protoarc-wire = { version = "0.8.0", path = "crates/protoarc-wire" }
+protoarc-arcstar = { version = "0.8.0", path = "crates/protoarc-arcstar" }
+protoarc-der = { version = "0.8.0", path = "crates/protoarc-der" }
+protoarc-layout = { version = "0.8.0", path = "crates/protoarc-layout" }
 buffa = { version = "0.9.2", default-features = false }
 buffa-descriptor = { version = "0.9.2", features = ["reflect"] }
 buffa-types = "0.9.2"
@@ -78,6 +87,9 @@ include = [
 default = []
 conformance = ["protoarc-tree/conformance"]
 view = ["dep:protoarc-view"]
+arcstar = ["dep:protoarc-arcstar"]
+der = ["arcstar", "view", "dep:protoarc-der"]
+layout = ["arcstar", "view", "dep:protoarc-layout"]
 mmap = ["protoarc-tree/mmap", "protoarc-wire/mmap"]
 mmap-protected-slab = ["mmap", "protoarc-tree/mmap-protected-slab"]
 # Deprecated compatibility alias; prefer `mmap-protected-slab`.
@@ -87,15 +99,18 @@ mmap-sealed = ["mmap-protected-slab"]
 protoarc-rule.workspace = true
 protoarc-tree.workspace = true
 protoarc-view = { workspace = true, optional = true }
+protoarc-arcstar = { workspace = true, optional = true }
+protoarc-der = { workspace = true, optional = true }
+protoarc-layout = { workspace = true, optional = true }
 protoarc-wire.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]
 buffa.workspace = true
 buffa-descriptor = { version = "0.9.2", features = ["reflect", "views"] }
-protoarc-store-fjall = { version = "0.7.1", path = "crates/protoarc-store-fjall" }
-protoarc-store-redb = { version = "0.7.1", path = "crates/protoarc-store-redb" }
-protoarc-store-sqlite = { version = "0.7.1", path = "crates/protoarc-store-sqlite" }
+protoarc-store-fjall = { version = "0.8.0", path = "crates/protoarc-store-fjall" }
+protoarc-store-redb = { version = "0.8.0", path = "crates/protoarc-store-redb" }
+protoarc-store-sqlite = { version = "0.8.0", path = "crates/protoarc-store-sqlite" }
 sha2 = "0.11"
 
 [[example]]

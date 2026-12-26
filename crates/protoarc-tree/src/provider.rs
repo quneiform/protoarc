@@ -1139,11 +1139,19 @@ fn collect_decoded_value_children(
 pub fn compute_reachable_closure<F>(
     roots: impl IntoIterator<Item = TreeHash>,
     explicit_edges: &HashMap<TreeHash, Vec<TreeHash>>,
-    mut load_bytes: F,
+    load_bytes: F,
 ) -> Result<HashSet<TreeHash>, StoreError>
 where
     F: FnMut(&TreeHash) -> Result<Option<Arc<[u8]>>, StoreError>,
 {
+    reachable_with_edges(roots, |hash| explicit_edges.get(hash), load_bytes)
+}
+
+fn reachable_with_edges<'a>(
+    roots: impl IntoIterator<Item = TreeHash>,
+    edges_for: impl Fn(&TreeHash) -> Option<&'a Vec<TreeHash>>,
+    mut load_bytes: impl FnMut(&TreeHash) -> Result<Option<Arc<[u8]>>, StoreError>,
+) -> Result<HashSet<TreeHash>, StoreError> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     for r in roots {
@@ -1155,7 +1163,7 @@ where
     let mut children_buf = Vec::new();
     while let Some(hash) = queue.pop_front() {
         children_buf.clear();
-        if let Some(edges) = explicit_edges.get(&hash) {
+        if let Some(edges) = edges_for(&hash) {
             children_buf.extend_from_slice(edges);
         }
         if let Some(bytes) = load_bytes(&hash)? {
@@ -1499,24 +1507,316 @@ fn read_hash_vec(cur: &mut &[u8]) -> Result<Vec<TreeHash>, ProviderError> {
 }
 
 // ---------------------------------------------------------------------------
-// MemProvider — Reference In-Memory StorageProvider (#![forbid(unsafe_code)])
+// SharedBlockPool & MemProvider — Reference In-Memory StorageProvider (#![forbid(unsafe_code)])
 // ---------------------------------------------------------------------------
+
+const SHARED_POOL_SHARDS: usize = 64;
+
+#[derive(Clone, Debug)]
+struct SharedPoolEntry {
+    bytes: Arc<[u8]>,
+    edges: Vec<TreeHash>,
+}
+
+/// Snapshot metrics of a cross-worker [`SharedBlockPool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SharedPoolStats {
+    /// Total distinct `TreeHash` blocks currently resident in the pool.
+    pub unique_blocks: usize,
+    /// Total unique encoded payload bytes across all blocks in the pool.
+    pub unique_bytes: u64,
+    /// Cumulative number of cross-worker block deduplication / reuse hits.
+    pub dedup_hits: u64,
+}
+
+/// Concurrent 64-shard content-addressed block pool (`#![forbid(unsafe_code)]`) shared across
+/// sibling [`MemProvider`] workers (`MemProvider::new_pooled`, `MemProvider::branch_head`).
+///
+/// Newly computed subtrees committed or dehydrated on any attached worker are deduplicated into a
+/// single `Arc<[u8]>` allocation in `SharedBlockPool` and can be linked into sibling workers via
+/// [`MemProvider::import_pooled_closure`] or [`MemProvider::dehydrate_pooled`] with zero block
+/// re-encoding or byte copying, while keeping each worker's manifests, snapshot holds, and
+/// [`StorageProvider::reclaim_unreachable`] strictly isolated.
+pub struct SharedBlockPool {
+    shards: Box<[RwLock<HashMap<TreeHash, SharedPoolEntry>>; SHARED_POOL_SHARDS]>,
+    dedup_hits: AtomicU64,
+}
+
+impl std::fmt::Debug for SharedBlockPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedBlockPool")
+            .field("stats", &self.stats())
+            .finish()
+    }
+}
+
+impl Default for SharedBlockPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedBlockPool {
+    /// Construct an empty 64-shard `SharedBlockPool`.
+    pub fn new() -> Self {
+        let shards: Vec<RwLock<HashMap<TreeHash, SharedPoolEntry>>> = (0..SHARED_POOL_SHARDS)
+            .map(|_| RwLock::new(HashMap::new()))
+            .collect();
+        let boxed: Box<[RwLock<HashMap<TreeHash, SharedPoolEntry>>; SHARED_POOL_SHARDS]> = shards
+            .into_boxed_slice()
+            .try_into()
+            .expect("64 pool shards");
+        Self {
+            shards: boxed,
+            dedup_hits: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_for(&self, hash: &TreeHash) -> &RwLock<HashMap<TreeHash, SharedPoolEntry>> {
+        let b = hash.as_bytes();
+        let idx = (usize::from(b[0]) ^ (usize::from(b[17]) << 1)) & (SHARED_POOL_SHARDS - 1);
+        &self.shards[idx]
+    }
+
+    /// Insert `(hash, bytes, edges)` if absent, or return the existing pooled `Arc<[u8]>` (and
+    /// merge any explicit `edges`) while incrementing `dedup_hits`.
+    pub fn intern_block(
+        &self,
+        hash: TreeHash,
+        bytes: Arc<[u8]>,
+        edges: &[TreeHash],
+    ) -> Result<Arc<[u8]>, StoreError> {
+        let shard = self.shard_for(&hash);
+        if let Some(existing) = shard
+            .read()
+            .map_err(|_| ProviderError::Poisoned)?
+            .get(&hash)
+            .map(|e| Arc::clone(&e.bytes))
+            && edges.is_empty()
+        {
+            self.dedup_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(existing);
+        }
+        let mut guard = shard.write().map_err(|_| ProviderError::Poisoned)?;
+        match guard.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                self.dedup_hits.fetch_add(1, Ordering::Relaxed);
+                if !edges.is_empty() {
+                    for &c in edges {
+                        if !occ.get().edges.contains(&c) {
+                            occ.get_mut().edges.push(c);
+                        }
+                    }
+                }
+                Ok(Arc::clone(&occ.get().bytes))
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                let out = Arc::clone(&bytes);
+                vac.insert(SharedPoolEntry {
+                    bytes,
+                    edges: edges.to_vec(),
+                });
+                Ok(out)
+            }
+        }
+    }
+
+    fn get_entry(&self, hash: &TreeHash) -> Result<Option<SharedPoolEntry>, StoreError> {
+        let guard = self
+            .shard_for(hash)
+            .read()
+            .map_err(|_| ProviderError::Poisoned)?;
+        Ok(guard.get(hash).cloned())
+    }
+
+    /// Snapshot current pool block count, unique payload bytes, and deduplication hits.
+    pub fn stats(&self) -> SharedPoolStats {
+        let mut unique_blocks = 0usize;
+        let mut unique_bytes = 0u64;
+        for s in self.shards.iter() {
+            if let Ok(g) = s.read() {
+                unique_blocks += g.len();
+                for e in g.values() {
+                    unique_bytes += e.bytes.len() as u64;
+                }
+            }
+        }
+        SharedPoolStats {
+            unique_blocks,
+            unique_bytes,
+            dedup_hits: self.dedup_hits.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Reclaim blocks from `SharedBlockPool` that are not present in ANY of `providers` (across
+    /// each provider's live blocks, synced blocks, published manifests, and active snapshot
+    /// holds) nor reachable from `extra_retained_roots`.
+    pub fn sweep_retained(
+        &self,
+        providers: &[&MemProvider],
+        extra_retained_roots: &[TreeHash],
+    ) -> Result<ReclaimReport, StoreError> {
+        let mut keep: HashSet<TreeHash> = HashSet::new();
+        for p in providers {
+            let st = p.shared.state.read().map_err(|_| ProviderError::Poisoned)?;
+            for (&h, _) in st.blocks.iter() {
+                keep.insert(h);
+            }
+            drop(st);
+            let sy = p
+                .shared
+                .synced
+                .read()
+                .map_err(|_| ProviderError::Poisoned)?;
+            for (&h, _) in sy.blocks.iter() {
+                keep.insert(h);
+            }
+            drop(sy);
+            let holds = p
+                .shared
+                .active_snapshots
+                .lock()
+                .map_err(|_| ProviderError::Poisoned)?;
+            let mut hold_roots = Vec::new();
+            for m_map in holds.values() {
+                for m in m_map.values() {
+                    hold_roots.extend(m.all_held_roots());
+                }
+            }
+            drop(holds);
+            if !hold_roots.is_empty() {
+                let closure = self.trace_pool_closure(hold_roots)?;
+                keep.extend(closure);
+            }
+        }
+        if !extra_retained_roots.is_empty() {
+            let closure = self.trace_pool_closure(extra_retained_roots.iter().copied())?;
+            keep.extend(closure);
+        }
+
+        let mut blocks_retained = 0usize;
+        let mut blocks_reclaimed = 0usize;
+        let mut bytes_reclaimed = 0u64;
+        for shard in self.shards.iter() {
+            let mut guard = shard.write().map_err(|_| ProviderError::Poisoned)?;
+            guard.retain(|h, e| {
+                if keep.contains(h) {
+                    blocks_retained += 1;
+                    true
+                } else {
+                    blocks_reclaimed += 1;
+                    bytes_reclaimed += e.bytes.len() as u64;
+                    false
+                }
+            });
+        }
+        Ok(ReclaimReport {
+            blocks_retained,
+            blocks_reclaimed,
+            bytes_reclaimed,
+        })
+    }
+
+    fn trace_pool_closure(
+        &self,
+        roots: impl IntoIterator<Item = TreeHash>,
+    ) -> Result<HashSet<TreeHash>, StoreError> {
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        for r in roots {
+            if visited.insert(r) {
+                queue.push_back(r);
+            }
+        }
+        let mut children_buf = Vec::new();
+        while let Some(h) = queue.pop_front() {
+            let Some(entry) = self.get_entry(&h)? else {
+                visited.remove(&h);
+                continue;
+            };
+            children_buf.clear();
+            children_buf.extend_from_slice(&entry.edges);
+            extract_protoarc_children(h, &entry.bytes, &mut children_buf);
+            for child in children_buf.drain(..) {
+                if visited.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+        Ok(visited)
+    }
+}
+
+impl BlockStore for SharedBlockPool {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+        Ok(self.get_entry(hash)?.map(|e| e.bytes))
+    }
+
+    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+        let _ = self.intern_block(hash, bytes, &[])?;
+        Ok(())
+    }
+
+    fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
+        Ok(self
+            .shard_for(hash)
+            .read()
+            .map_err(|_| ProviderError::Poisoned)?
+            .contains_key(hash))
+    }
+}
+
+impl BlockReader for SharedBlockPool {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+        BlockStore::get(self, hash)
+    }
+
+    fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
+        BlockStore::contains(self, hash)
+    }
+}
+
+impl DynBorrowedBlockReader for SharedBlockPool {
+    fn get_with(&self, hash: &TreeHash, f: &mut dyn FnMut(&[u8])) -> Result<bool, StoreError> {
+        let guard = self
+            .shard_for(hash)
+            .read()
+            .map_err(|_| ProviderError::Poisoned)?;
+        if let Some(entry) = guard.get(hash) {
+            f(entry.bytes.as_ref());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+impl BlockWriter for SharedBlockPool {
+    fn put_borrowed(&self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
+        let _ = self.intern_block(block.hash, Arc::from(block.bytes), block.children)?;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct MemState {
     commit_seq: u64,
-    blocks: HashMap<TreeHash, Arc<[u8]>>,
-    edges: HashMap<TreeHash, Vec<TreeHash>>,
-    manifests: BTreeMap<String, PublishedManifest>,
+    blocks: crate::persistent::PersistentMap<TreeHash, Arc<[u8]>>,
+    edges: crate::persistent::PersistentMap<TreeHash, Vec<TreeHash>>,
+    manifests: MemManifests,
 }
+
+type MemManifests = Arc<BTreeMap<String, PublishedManifest>>;
 
 struct MemShared {
     verify_mode: VerifyMode,
+    pool: Option<Arc<SharedBlockPool>>,
     next_snap_id: AtomicU64,
     writer_lock: Mutex<()>,
     state: RwLock<MemState>,
     synced: RwLock<MemState>,
-    active_snapshots: Mutex<HashMap<SnapshotId, BTreeMap<String, PublishedManifest>>>,
+    active_snapshots: Mutex<HashMap<SnapshotId, MemManifests>>,
 }
 
 /// Safe, in-memory reference [`StorageProvider`] implementing atomic manifests, `Buffered`/`Synced`
@@ -1546,11 +1846,19 @@ impl MemProvider {
         Self::with_verify_mode(VerifyMode::TrustedMetadata)
     }
 
-    /// Construct a fresh `MemProvider` with an explicit read verification mode.
-    pub fn with_verify_mode(verify_mode: VerifyMode) -> Self {
+    /// Construct a fresh `MemProvider` attached to a new cross-worker [`SharedBlockPool`].
+    pub fn new_pooled() -> (Self, Arc<SharedBlockPool>) {
+        let pool = Arc::new(SharedBlockPool::new());
+        let provider = Self::with_shared_pool(Arc::clone(&pool), VerifyMode::TrustedMetadata);
+        (provider, pool)
+    }
+
+    /// Construct a fresh `MemProvider` attached to an existing cross-worker [`SharedBlockPool`].
+    pub fn with_shared_pool(pool: Arc<SharedBlockPool>, verify_mode: VerifyMode) -> Self {
         Self {
             shared: Arc::new(MemShared {
                 verify_mode,
+                pool: Some(pool),
                 next_snap_id: AtomicU64::new(1),
                 writer_lock: Mutex::new(()),
                 state: RwLock::new(MemState::default()),
@@ -1558,6 +1866,245 @@ impl MemProvider {
                 active_snapshots: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Borrow the attached cross-worker [`SharedBlockPool`], if any.
+    pub fn shared_pool(&self) -> Option<&Arc<SharedBlockPool>> {
+        self.shared.pool.as_ref()
+    }
+
+    /// Construct a fresh `MemProvider` with an explicit read verification mode.
+    pub fn with_verify_mode(verify_mode: VerifyMode) -> Self {
+        Self {
+            shared: Arc::new(MemShared {
+                verify_mode,
+                pool: None,
+                next_snap_id: AtomicU64::new(1),
+                writer_lock: Mutex::new(()),
+                state: RwLock::new(MemState::default()),
+                synced: RwLock::new(MemState::default()),
+                active_snapshots: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Fork this `MemProvider` at its current committed head in $O(1)$ time, sharing committed
+    /// blocks, explicit edges, published manifests, and any attached [`SharedBlockPool`] while
+    /// isolating all subsequent writes, manifest updates, snapshot holds, and garbage collection.
+    pub fn branch_head(&self) -> Result<Self, StoreError> {
+        let state = self
+            .shared
+            .state
+            .read()
+            .map_err(|_| ProviderError::Poisoned)?
+            .clone();
+        Ok(Self {
+            shared: Arc::new(MemShared {
+                verify_mode: self.shared.verify_mode,
+                pool: self.shared.pool.clone(),
+                next_snap_id: AtomicU64::new(1),
+                writer_lock: Mutex::new(()),
+                state: RwLock::new(state.clone()),
+                synced: RwLock::new(state),
+                active_snapshots: Mutex::new(HashMap::new()),
+            }),
+        })
+    }
+
+    /// Link the transitive DAG closure of `roots` from the attached [`SharedBlockPool`] into this
+    /// worker's local block index without copying block bytes, short-circuiting any subtree
+    /// already present in this worker. Returns the number of newly linked blocks.
+    ///
+    /// Fails closed with [`ArcError::MissingBlock`] (wrapped in [`StoreError`]) if `self` has no
+    /// [`SharedBlockPool`] or any reachable block in `roots` is absent from both `self` and the
+    /// pool.
+    pub fn import_pooled_closure(
+        &self,
+        roots: &[TreeHash],
+        sync: SyncMode,
+    ) -> Result<usize, StoreError> {
+        let pool = self.shared.pool.as_ref().ok_or_else(|| {
+            Box::new(ProviderError::CorruptManifestStore(
+                "import_pooled_closure requires a MemProvider attached to a SharedBlockPool".into(),
+            )) as StoreError
+        })?;
+        let _writer_guard = self
+            .shared
+            .writer_lock
+            .lock()
+            .map_err(|_| ProviderError::Poisoned)?;
+        let mut state = self
+            .shared
+            .state
+            .write()
+            .map_err(|_| ProviderError::Poisoned)?;
+
+        let mut visited: HashSet<TreeHash> = HashSet::new();
+        let mut queue: VecDeque<TreeHash> = VecDeque::new();
+        for &r in roots {
+            if !state.blocks.contains_key(&r) && visited.insert(r) {
+                queue.push_back(r);
+            }
+        }
+        let mut imported: Vec<(TreeHash, Arc<[u8]>, Vec<TreeHash>)> = Vec::new();
+        let mut children_buf = Vec::new();
+        while let Some(hash) = queue.pop_front() {
+            let Some(entry) = pool.get_entry(&hash)? else {
+                return Err(Box::new(ArcError::MissingBlock(hash)));
+            };
+            pool.dedup_hits.fetch_add(1, Ordering::Relaxed);
+            children_buf.clear();
+            children_buf.extend_from_slice(&entry.edges);
+            extract_protoarc_children(hash, &entry.bytes, &mut children_buf);
+            for child in children_buf.drain(..) {
+                if !state.blocks.contains_key(&child) && visited.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+            imported.push((hash, entry.bytes, entry.edges));
+        }
+        let count = imported.len();
+        if count > 0 {
+            for (h, b, edges) in imported {
+                state.blocks.insert(h, b);
+                if !edges.is_empty() {
+                    state.edges.insert(h, edges);
+                }
+            }
+            state.commit_seq += 1;
+            if sync == SyncMode::Synced {
+                let mut synced = self
+                    .shared
+                    .synced
+                    .write()
+                    .map_err(|_| ProviderError::Poisoned)?;
+                *synced = state.clone();
+            }
+        } else if sync == SyncMode::Synced {
+            let mut synced = self
+                .shared
+                .synced
+                .write()
+                .map_err(|_| ProviderError::Poisoned)?;
+            *synced = state.clone();
+        }
+        Ok(count)
+    }
+
+    /// Dehydrate `arc` under `alg` into this worker AND any attached [`SharedBlockPool`],
+    /// short-circuiting subtrees already committed on a sibling worker in the shared pool (linking
+    /// their transitive closures without re-encoding `PA3*` blocks).
+    pub fn dehydrate_pooled(
+        &self,
+        arc: &ProtoArc,
+        alg: &dyn HasherAlg,
+        sync: SyncMode,
+    ) -> Result<TreeHash, ArcError> {
+        let snap = self
+            .snapshot()
+            .map_err(|e| ArcError::Store(e.to_string()))?;
+        let pool_opt = self.shared.pool.clone();
+
+        struct PooledCapture<'a> {
+            snap: &'a MemSnapshot,
+            pool: Option<&'a SharedBlockPool>,
+            staged: Mutex<Vec<(TreeHash, Arc<[u8]>)>>,
+            staged_set: Mutex<HashSet<TreeHash>>,
+            pool_import_roots: Mutex<Vec<TreeHash>>,
+        }
+
+        impl BlockStore for PooledCapture<'_> {
+            fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+                if let Some(b) = self.snap.get(hash)? {
+                    return Ok(Some(b));
+                }
+                if let Some(p) = self.pool {
+                    return BlockStore::get(p, hash);
+                }
+                Ok(None)
+            }
+
+            fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+                let mut set = self
+                    .staged_set
+                    .lock()
+                    .map_err(|_| ProviderError::Poisoned)?;
+                if set.insert(hash) {
+                    let bytes = if let Some(p) = self.pool {
+                        p.intern_block(hash, bytes, &[])?
+                    } else {
+                        bytes
+                    };
+                    self.staged
+                        .lock()
+                        .map_err(|_| ProviderError::Poisoned)?
+                        .push((hash, bytes));
+                }
+                Ok(())
+            }
+
+            fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
+                if self
+                    .staged_set
+                    .lock()
+                    .map_err(|_| ProviderError::Poisoned)?
+                    .contains(hash)
+                {
+                    return Ok(true);
+                }
+                if self.snap.contains(hash)? {
+                    return Ok(true);
+                }
+                if let Some(p) = self.pool
+                    && BlockStore::contains(p, hash)?
+                {
+                    self.pool_import_roots
+                        .lock()
+                        .map_err(|_| ProviderError::Poisoned)?
+                        .push(*hash);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+        }
+
+        let (root, import_roots, staged) = {
+            let capture = PooledCapture {
+                snap: &snap,
+                pool: pool_opt.as_deref(),
+                staged: Mutex::new(Vec::new()),
+                staged_set: Mutex::new(HashSet::new()),
+                pool_import_roots: Mutex::new(Vec::new()),
+            };
+            let root = dehydrate_node_with(arc.root(), alg, &capture)?;
+            let import_roots = capture
+                .pool_import_roots
+                .into_inner()
+                .map_err(|_| ArcError::Store("pooled capture lock poisoned".into()))?;
+            let staged = capture
+                .staged
+                .into_inner()
+                .map_err(|_| ArcError::Store("pooled capture lock poisoned".into()))?;
+            (root, import_roots, staged)
+        };
+        drop(snap);
+
+        if !import_roots.is_empty() {
+            self.import_pooled_closure(&import_roots, SyncMode::Buffered)
+                .map_err(|e| ArcError::Store(e.to_string()))?;
+        }
+        if !staged.is_empty() || sync == SyncMode::Synced {
+            let mut tx = self
+                .begin_write()
+                .map_err(|e| ArcError::Store(e.to_string()))?;
+            for (h, b) in &staged {
+                tx.put_block(BorrowedBlock::new(*h, b.as_ref()))
+                    .map_err(|e| ArcError::Store(e.to_string()))?;
+            }
+            tx.commit(sync)
+                .map_err(|e| ArcError::Store(e.to_string()))?;
+        }
+        Ok(root)
     }
 
     /// Simulate a crash and reopen: discards all uncommitted/buffered state and volatile snapshot
@@ -1572,6 +2119,7 @@ impl MemProvider {
         let reopened = Self {
             shared: Arc::new(MemShared {
                 verify_mode,
+                pool: self.shared.pool.clone(),
                 next_snap_id: AtomicU64::new(1),
                 writer_lock: Mutex::new(()),
                 state: RwLock::new(synced.clone()),
@@ -1618,9 +2166,10 @@ impl AsRef<[u8]> for MemBlockGuard {
 pub struct MemSnapshot {
     id: SnapshotId,
     shared: Arc<MemShared>,
-    manifests: BTreeMap<String, PublishedManifest>,
-    /// Point-in-time block view captured at snapshot creation (cheap `Arc<[u8]>` clones).
-    blocks: HashMap<TreeHash, Arc<[u8]>>,
+    manifests: MemManifests,
+    /// Persistent roots. Capturing a snapshot never walks the block index.
+    edges: crate::persistent::PersistentMap<TreeHash, Vec<TreeHash>>,
+    blocks: crate::persistent::PersistentMap<TreeHash, Arc<[u8]>>,
 }
 
 impl std::fmt::Debug for MemSnapshot {
@@ -1629,6 +2178,32 @@ impl std::fmt::Debug for MemSnapshot {
             .field("id", &self.id)
             .field("manifests", &self.manifests.len())
             .finish_non_exhaustive()
+    }
+}
+
+impl MemSnapshot {
+    /// Start an independent volatile writer over this exact block view.
+    /// The captured blocks and edges form the child's initial crash-recovery
+    /// baseline, even if the parent has not synced. Parent manifests and sync
+    /// state stay local to the parent. Publish the desired roots before GC.
+    /// All blocks remain readable by hash, so this is not an access boundary.
+    pub fn fork_blocks(&self) -> MemProvider {
+        let state = MemState {
+            blocks: self.blocks.clone(),
+            edges: self.edges.clone(),
+            ..MemState::default()
+        };
+        MemProvider {
+            shared: Arc::new(MemShared {
+                verify_mode: self.shared.verify_mode,
+                pool: self.shared.pool.clone(),
+                next_snap_id: AtomicU64::new(1),
+                writer_lock: Mutex::new(()),
+                state: RwLock::new(state.clone()),
+                synced: RwLock::new(state),
+                active_snapshots: Mutex::new(HashMap::new()),
+            }),
+        }
     }
 }
 
@@ -1702,7 +2277,7 @@ pub struct MemWriteTx<'a> {
     _writer_guard: std::sync::MutexGuard<'a, ()>,
     staged_blocks: Vec<(TreeHash, Arc<[u8]>, Vec<TreeHash>)>,
     staged_manifests: BTreeMap<String, Option<PublishedManifest>>,
-    base_manifests: BTreeMap<String, PublishedManifest>,
+    base_manifests: MemManifests,
 }
 
 impl WriteTransaction for MemWriteTx<'_> {
@@ -1755,8 +2330,16 @@ impl WriteTransaction for MemWriteTx<'_> {
         let blocks_written = self.staged_blocks.len();
         let manifests_changed = self.staged_manifests.len();
 
+        let pool_opt = self.provider.shared.pool.as_deref();
         for (hash, bytes, children) in self.staged_blocks {
-            state.blocks.entry(hash).or_insert(bytes);
+            let bytes = if let Some(pool) = pool_opt {
+                pool.intern_block(hash, bytes, &children)?
+            } else {
+                bytes
+            };
+            if !state.blocks.contains_key(&hash) {
+                state.blocks.insert(hash, bytes);
+            }
             if !children.is_empty() {
                 state.edges.insert(hash, children);
             }
@@ -1764,10 +2347,10 @@ impl WriteTransaction for MemWriteTx<'_> {
         for (name, opt) in self.staged_manifests {
             match opt {
                 Some(m) => {
-                    state.manifests.insert(name, m);
+                    Arc::make_mut(&mut state.manifests).insert(name, m);
                 }
                 None => {
-                    state.manifests.remove(&name);
+                    Arc::make_mut(&mut state.manifests).remove(&name);
                 }
             }
         }
@@ -1806,6 +2389,7 @@ impl StorageProvider for MemProvider {
         let id = SnapshotId(self.shared.next_snap_id.fetch_add(1, Ordering::Relaxed));
         let manifests = state.manifests.clone();
         let blocks = state.blocks.clone();
+        let edges = state.edges.clone();
         drop(state);
 
         let mut holds = self
@@ -1819,6 +2403,7 @@ impl StorageProvider for MemProvider {
             id,
             shared: Arc::clone(&self.shared),
             manifests,
+            edges,
             blocks,
         })
     }
@@ -1892,21 +2477,23 @@ impl StorageProvider for MemProvider {
         roots.extend(options.extra_retained_roots);
         drop(holds);
 
-        let reachable =
-            compute_reachable_closure(roots, &state.edges, |h| Ok(state.blocks.get(h).cloned()))?;
+        let reachable = reachable_with_edges(
+            roots,
+            |h| state.edges.get(h),
+            |h| Ok(state.blocks.get(h).cloned()),
+        )?;
 
         let mut blocks_reclaimed = 0usize;
         let mut bytes_reclaimed = 0u64;
-        state.blocks.retain(|h, bytes| {
-            if reachable.contains(h) {
-                true
-            } else {
+        let previous = state.blocks.clone();
+        for (hash, bytes) in previous.iter() {
+            if !reachable.contains(hash) {
                 blocks_reclaimed += 1;
                 bytes_reclaimed += bytes.len() as u64;
-                false
+                state.blocks.remove(hash);
+                state.edges.remove(hash);
             }
-        });
-        state.edges.retain(|h, _| reachable.contains(h));
+        }
         let blocks_retained = state.blocks.len();
 
         if options.sync.unwrap_or(SyncMode::Synced) == SyncMode::Synced {
@@ -1934,7 +2521,7 @@ impl StorageProvider for MemProvider {
         let manifests_checked = state.manifests.len();
         let mut blocks_checked = 0usize;
         if mode == VerifyMode::FullScan {
-            for (&hash, bytes) in &state.blocks {
+            for (&hash, bytes) in state.blocks.iter() {
                 verify_block_digest(hash, bytes)?;
                 blocks_checked += 1;
             }

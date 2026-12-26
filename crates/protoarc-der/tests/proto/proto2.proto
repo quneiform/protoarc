@@ -1,0 +1,14 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Presence in proto2: the label says whether an element is OPTIONAL.
+syntax = "proto2";
+
+package der.proto2;
+
+message Labels {
+  optional Empty may = 1;
+  required Empty must = 2;
+}
+
+message Empty {}

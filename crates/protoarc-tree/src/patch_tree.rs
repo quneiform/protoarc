@@ -29,8 +29,12 @@ use crate::diff_codec::{
     encode_path, encode_value, put_len_bytes, put_varint, take, take_len_bytes, take_u8,
 };
 use crate::mask_tree::{IndexRange as MaskIndexRange, RegionMask};
-use crate::node::{ArcError, ProtoArc};
+use crate::node::{ArcError, ColdRef, ProtoArc, hydrate_spine_to_target};
 use crate::path::{FieldPath, PathStep};
+use crate::store::{
+    BlockStore, ColdChunkPatchOutcome, DecodeOptions, dehydrate_chunk_value_to_store,
+    hydrate_bytes_from_store, hydrate_string_from_store, patch_cold_chunk_overwrites,
+};
 use crate::value::FieldValue;
 
 const PFD2_OP_REMOVE: u8 = 0;
@@ -463,6 +467,43 @@ impl PatchTree {
         self.apply_internal(arc, true)
     }
 
+    /// Apply this [`PatchTree`] to a cold or partially hydrated `arc` backed by `store` (SHA-256),
+    /// hydrating only the touched routing spines and updating cold 4 KiB chunk trees in
+    /// `O(log_arity(N) + |touched_chunks|)` block reads and writes on same-length overwrites.
+    pub fn apply_to_hydrating(
+        &self,
+        arc: &ProtoArc,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<ProtoArc, PatchError> {
+        let opts = DecodeOptions::untrusted().with_map_scheme(arc.map_scheme());
+        self.apply_to_hydrating_with(arc, &protoarc_rule::Sha256Alg::new(), store, &opts)
+    }
+
+    /// Apply this [`PatchTree`] to a cold or partially hydrated `arc` under explicit `alg` and
+    /// `opts`.
+    pub fn apply_to_hydrating_with(
+        &self,
+        arc: &ProtoArc,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<ProtoArc, PatchError> {
+        let (forked, _) = self.apply_internal_hydrating(arc, false, alg, store, opts)?;
+        Ok(forked)
+    }
+
+    /// Apply this [`PatchTree`] to a cold or partially hydrated `arc` under explicit `alg` and
+    /// `opts`, returning `(new_arc, inverse_patch)`.
+    pub fn apply_with_inverse_hydrating_with(
+        &self,
+        arc: &ProtoArc,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<(ProtoArc, PatchTree), PatchError> {
+        self.apply_internal_hydrating(arc, true, alg, store, opts)
+    }
+
     /// Apply same-length `BytePatches` on `leaf_path` into an existing [`BytesChunkLevels`]
     /// in-place, rehashing only the touched 4 KiB chunks. Returns `Ok(true)` if updated
     /// in-place, or `Ok(false)` if `leaf_path` had a length-changing splice or whole-value edit
@@ -558,6 +599,258 @@ impl PatchTree {
         }
 
         let forked = arc.fork(&FieldDiff::new(edits))?;
+        Ok((forked, inverse))
+    }
+
+    fn apply_internal_hydrating(
+        &self,
+        arc: &ProtoArc,
+        build_inverse: bool,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<(ProtoArc, PatchTree), PatchError> {
+        if self.is_empty() {
+            return Ok((arc.clone(), PatchTree::new()));
+        }
+        let chunk_config = *arc.root().chunk_config();
+        let mut spine_root = std::sync::Arc::clone(arc.root());
+        for (path, op) in &self.entries {
+            let for_remove = matches!(op, PatchOp::Remove);
+            spine_root = hydrate_spine_to_target(
+                &spine_root,
+                path.steps(),
+                for_remove,
+                alg,
+                store,
+                opts,
+                chunk_config,
+            )?;
+        }
+        let working = ProtoArc::from_node(spine_root);
+        let alg_id = alg.algorithm_id();
+        let mut edits = Vec::with_capacity(self.entries.len());
+        let mut inverse = PatchTree::new();
+
+        for (path, op) in &self.entries {
+            match op {
+                PatchOp::Set(val) => {
+                    if build_inverse {
+                        match working.get(path)? {
+                            Some(prev) => {
+                                inverse
+                                    .entries
+                                    .insert(path.clone(), PatchOp::Set(prev.clone()));
+                            }
+                            None => {
+                                inverse.entries.insert(path.clone(), PatchOp::Remove);
+                            }
+                        }
+                    }
+                    edits.push(FieldEdit::set(path.clone(), val.clone()));
+                }
+                PatchOp::Remove => {
+                    if build_inverse && let Some(prev) = working.get(path)? {
+                        inverse
+                            .entries
+                            .insert(path.clone(), PatchOp::Set(prev.clone()));
+                    }
+                    edits.push(FieldEdit::remove(path.clone()));
+                }
+                PatchOp::BytePatches(ops) => {
+                    let prev = working.get(path)?.ok_or(PatchError::NotBytesOrString)?;
+                    let all_overwrites = ops
+                        .iter()
+                        .all(|o| matches!(o, BytePatchOp::Overwrite { .. }));
+                    match prev {
+                        FieldValue::Bytes(old) => {
+                            let (patched, inv_ops) = apply_byte_patches_to_slice(old, ops)?;
+                            if build_inverse && !inv_ops.is_empty() {
+                                inverse
+                                    .entries
+                                    .insert(path.clone(), PatchOp::BytePatches(inv_ops));
+                            }
+                            edits.push(FieldEdit::set(path.clone(), FieldValue::Bytes(patched)));
+                        }
+                        FieldValue::String(old) => {
+                            let (patched, inv_ops) =
+                                apply_byte_patches_to_slice(old.as_bytes(), ops)?;
+                            let new_str = std::str::from_utf8(&patched)
+                                .map_err(|_| PatchError::NonUtf8StringPatch)?;
+                            if build_inverse && !inv_ops.is_empty() {
+                                inverse
+                                    .entries
+                                    .insert(path.clone(), PatchOp::BytePatches(inv_ops));
+                            }
+                            edits.push(FieldEdit::set(path.clone(), FieldValue::string(new_str)));
+                        }
+                        FieldValue::ColdBytes(cold) => {
+                            let target = cold
+                                .get(alg_id)
+                                .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                            if all_overwrites && cold.hashes().len() == 1 {
+                                let pairs: Vec<(u64, &[u8])> =
+                                    ops.iter().map(|o| (o.start(), o.bytes())).collect();
+                                match patch_cold_chunk_overwrites(
+                                    target,
+                                    false,
+                                    &pairs,
+                                    build_inverse,
+                                    alg,
+                                    store,
+                                    opts,
+                                    &chunk_config,
+                                )? {
+                                    ColdChunkPatchOutcome::Patched {
+                                        new_root,
+                                        old_slices,
+                                    } => {
+                                        if build_inverse {
+                                            let mut inv_ops = Vec::with_capacity(old_slices.len());
+                                            for ((start, _), old_slice) in
+                                                pairs.iter().zip(old_slices)
+                                            {
+                                                if let Ok(inv) =
+                                                    BytePatchOp::overwrite(*start, old_slice)
+                                                {
+                                                    inv_ops.push(inv);
+                                                }
+                                            }
+                                            if !inv_ops.is_empty() {
+                                                inverse.entries.insert(
+                                                    path.clone(),
+                                                    PatchOp::BytePatches(inv_ops),
+                                                );
+                                            }
+                                        }
+                                        edits.push(FieldEdit::set(
+                                            path.clone(),
+                                            FieldValue::ColdBytes(ColdRef::single(new_root)),
+                                        ));
+                                    }
+                                    ColdChunkPatchOutcome::OutOfBounds { len, start, end } => {
+                                        return Err(PatchError::OutOfBounds { len, start, end });
+                                    }
+                                    ColdChunkPatchOutcome::InvalidUtf8
+                                    | ColdChunkPatchOutcome::NeedsFullStringHydration => {
+                                        unreachable!("bytes chunk tree does not validate UTF-8")
+                                    }
+                                }
+                            } else {
+                                let old = hydrate_bytes_from_store(target, alg, store, opts)?;
+                                let (patched, inv_ops) = apply_byte_patches_to_slice(&old, ops)?;
+                                if build_inverse && !inv_ops.is_empty() {
+                                    inverse
+                                        .entries
+                                        .insert(path.clone(), PatchOp::BytePatches(inv_ops));
+                                }
+                                let fv = if patched.len() > chunk_config.inline_bytes_threshold
+                                    && cold.hashes().len() == 1
+                                {
+                                    let new_root = dehydrate_chunk_value_to_store(
+                                        &patched,
+                                        false,
+                                        &chunk_config,
+                                        alg,
+                                        store,
+                                    )?;
+                                    FieldValue::ColdBytes(ColdRef::single(new_root))
+                                } else {
+                                    FieldValue::Bytes(patched)
+                                };
+                                edits.push(FieldEdit::set(path.clone(), fv));
+                            }
+                        }
+                        FieldValue::ColdString(cold) => {
+                            let target = cold
+                                .get(alg_id)
+                                .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                            let mut handled_cold = false;
+                            if all_overwrites && cold.hashes().len() == 1 {
+                                let pairs: Vec<(u64, &[u8])> =
+                                    ops.iter().map(|o| (o.start(), o.bytes())).collect();
+                                match patch_cold_chunk_overwrites(
+                                    target,
+                                    true,
+                                    &pairs,
+                                    build_inverse,
+                                    alg,
+                                    store,
+                                    opts,
+                                    &chunk_config,
+                                )? {
+                                    ColdChunkPatchOutcome::Patched {
+                                        new_root,
+                                        old_slices,
+                                    } => {
+                                        if build_inverse {
+                                            let mut inv_ops = Vec::with_capacity(old_slices.len());
+                                            for ((start, _), old_slice) in
+                                                pairs.iter().zip(old_slices)
+                                            {
+                                                if let Ok(inv) =
+                                                    BytePatchOp::overwrite(*start, old_slice)
+                                                {
+                                                    inv_ops.push(inv);
+                                                }
+                                            }
+                                            if !inv_ops.is_empty() {
+                                                inverse.entries.insert(
+                                                    path.clone(),
+                                                    PatchOp::BytePatches(inv_ops),
+                                                );
+                                            }
+                                        }
+                                        edits.push(FieldEdit::set(
+                                            path.clone(),
+                                            FieldValue::ColdString(ColdRef::single(new_root)),
+                                        ));
+                                        handled_cold = true;
+                                    }
+                                    ColdChunkPatchOutcome::OutOfBounds { len, start, end } => {
+                                        return Err(PatchError::OutOfBounds { len, start, end });
+                                    }
+                                    ColdChunkPatchOutcome::InvalidUtf8 => {
+                                        return Err(PatchError::NonUtf8StringPatch);
+                                    }
+                                    ColdChunkPatchOutcome::NeedsFullStringHydration => {}
+                                }
+                            }
+                            if !handled_cold {
+                                let old = hydrate_string_from_store(target, alg, store, opts)?;
+                                let (patched, inv_ops) =
+                                    apply_byte_patches_to_slice(old.as_bytes(), ops)?;
+                                let new_str = std::str::from_utf8(&patched)
+                                    .map_err(|_| PatchError::NonUtf8StringPatch)?;
+                                if build_inverse && !inv_ops.is_empty() {
+                                    inverse
+                                        .entries
+                                        .insert(path.clone(), PatchOp::BytePatches(inv_ops));
+                                }
+                                let fv = if new_str.len() > chunk_config.inline_bytes_threshold
+                                    && cold.hashes().len() == 1
+                                {
+                                    let new_root = dehydrate_chunk_value_to_store(
+                                        new_str.as_bytes(),
+                                        true,
+                                        &chunk_config,
+                                        alg,
+                                        store,
+                                    )?;
+                                    FieldValue::ColdString(ColdRef::single(new_root))
+                                } else {
+                                    FieldValue::string(new_str)
+                                };
+                                edits.push(FieldEdit::set(path.clone(), fv));
+                            }
+                        }
+                        _ => return Err(PatchError::NotBytesOrString),
+                    }
+                }
+            }
+        }
+
+        let forked = working.fork(&FieldDiff::new(edits))?;
         Ok((forked, inverse))
     }
 

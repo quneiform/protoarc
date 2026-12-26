@@ -234,6 +234,21 @@ pub struct FieldByteRangeProof<D = TreeHash> {
     pub range_proof: ByteRangeProof<D>,
 }
 
+/// Self-contained `#![no_std]` update witness for a same-length byte overwrite inside a
+/// committed `bytes` or `string` field (either inline or chunk-tree backed).
+///
+/// Authenticates `old_root` via `proof`, verifies that
+/// `[overwrite_start .. overwrite_start + new_bytes.len())` lies within
+/// `proof.range_proof.opened` (and preserves UTF-8 when `is_string`), and recomputes the
+/// post-write root in `O(|opened_chunks| + log N)` hashes without disclosing untouched chunks.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FieldByteRangeUpdateWitness<D = TreeHash> {
+    pub proof: FieldByteRangeProof<D>,
+    pub overwrite_start: u64,
+    pub new_bytes: Vec<u8>,
+}
+
 /// One level of a Merkle field-inclusion proof, corresponding to one node along `FieldPath`.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -781,30 +796,42 @@ pub fn verify_proof_with<H: RuleHasher>(
 where
     H::Digest: AsRef<[u8]> + Copy,
 {
-    if proof.steps.is_empty() || proof.path.steps().len() != proof.steps.len() {
-        return false;
+    recompute_proof_root_with::<H>(proof.value.clone(), &proof.path, &proof.steps, cfg, mode)
+        == Some(root)
+}
+
+fn recompute_proof_root_with<H: RuleHasher>(
+    mut current: ProofValue<H::Digest>,
+    path: &FieldPath,
+    steps: &[ProofStep<H::Digest>],
+    cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
+) -> Option<H::Digest>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if steps.is_empty() || path.steps().len() != steps.len() {
+        return None;
     }
 
-    for (path_step, proof_step) in proof.path.steps().iter().zip(proof.steps.iter()) {
+    for (path_step, proof_step) in path.steps().iter().zip(steps.iter()) {
         if path_step != &proof_step.step {
-            return false;
+            return None;
         }
     }
 
-    let mut current = proof.value.clone();
-
-    for pstep in proof.steps.iter().rev() {
+    for pstep in steps.iter().rev() {
         if pstep.step.field_number == 0
             || pstep.sibling_fields.contains_key(&pstep.step.field_number)
         {
-            return false;
+            return None;
         }
 
         let reconstructed = match (&pstep.step.subscript, &pstep.collection_siblings) {
             (None, CollectionSiblings::None) => current,
             (Some(Subscript::Index(idx)), CollectionSiblings::Repeated { prefix, suffix }) => {
                 if prefix.len() != *idx {
-                    return false;
+                    return None;
                 }
                 let mut vec = Vec::with_capacity(prefix.len() + 1 + suffix.len());
                 vec.extend(prefix.iter().cloned());
@@ -814,19 +841,17 @@ where
             }
             (Some(Subscript::Key(k)), CollectionSiblings::Map { entries }) => {
                 if entries.contains_key(k) {
-                    return false;
+                    return None;
                 }
                 let mut map = entries.clone();
                 map.insert(k.clone(), current);
                 if !has_uniform_map_keys(&map) {
-                    return false;
+                    return None;
                 }
                 ProofValue::Map(map)
             }
             (Some(Subscript::Index(idx)), CollectionSiblings::Collection(path)) => {
-                let Ok(digest) = list_root_from_path::<H>(*idx, current, path, cfg, mode) else {
-                    return false;
-                };
+                let digest = list_root_from_path::<H>(*idx, current, path, cfg, mode).ok()?;
                 ProofValue::Collection {
                     len: path.len,
                     digest,
@@ -835,55 +860,46 @@ where
             (Some(Subscript::Key(k)), CollectionSiblings::MapEntries { before, after })
                 if mode == RedactionMode::PlainHash =>
             {
-                let Ok(stub) = ph_map_from_entries::<H>(k, current, before, after, cfg) else {
-                    return false;
-                };
-                stub
+                ph_map_from_entries::<H>(k, current, before, after, cfg).ok()?
             }
             (Some(Subscript::Key(k)), CollectionSiblings::MapCollection(km_path)) => {
                 if km_path.len == 0 || km_path.sibling_entries.contains_key(k) {
-                    return false;
+                    return None;
                 }
                 let rk = keyed_map_radix_sha256(k);
                 if !validate_km_steps(&rk, &km_path.steps) {
-                    return false;
+                    return None;
                 }
                 let mut entries = km_path.sibling_entries.clone();
                 entries.insert(k.clone(), current);
                 if !has_uniform_map_keys(&entries) {
-                    return false;
+                    return None;
                 }
                 let mut leaf_fields = BTreeMap::new();
                 leaf_fields.insert(1u32, ProofValue::Map(entries));
-                let Ok(leaf_hash) = hash_proof_node::<H>(NodeKind::Bucket, &leaf_fields, &[], cfg)
-                else {
-                    return false;
-                };
-                let Some(inner_root) = walk_km_steps_up::<H>(leaf_hash, &km_path.steps, cfg) else {
-                    return false;
-                };
-                let Ok(digest) = hash_map_radix16_root_with::<H>(km_path.len, Some(inner_root))
-                else {
-                    return false;
-                };
+                let leaf_hash =
+                    hash_proof_node::<H>(NodeKind::Bucket, &leaf_fields, &[], cfg).ok()?;
+                let inner_root = walk_km_steps_up::<H>(leaf_hash, &km_path.steps, cfg)?;
+                let digest = hash_map_radix16_root_with::<H>(km_path.len, Some(inner_root)).ok()?;
                 ProofValue::MapCollection {
                     len: km_path.len,
                     digest,
                 }
             }
-            _ => return false,
+            _ => return None,
         };
 
         let mut fields = pstep.sibling_fields.clone();
         fields.insert(pstep.step.field_number, reconstructed);
-        let Ok(node_hash) = hash_proof_node_in::<H>(pstep.kind, &fields, &pstep.unknown, cfg, mode)
-        else {
-            return false;
-        };
+        let node_hash =
+            hash_proof_node_in::<H>(pstep.kind, &fields, &pstep.unknown, cfg, mode).ok()?;
         current = ProofValue::MessageDigest(node_hash);
     }
 
-    matches!(current, ProofValue::MessageDigest(h) if h == root)
+    match current {
+        ProofValue::MessageDigest(h) => Some(h),
+        _ => None,
+    }
 }
 
 /// Verify a SHA-256 [`CollectionProof`] against an expected `MerkleCollection` root.
@@ -1394,6 +1410,196 @@ where
         }
         _ => false,
     }
+}
+
+/// Verify a [`FieldByteRangeUpdateWitness`] against `old_root` (SHA-256, BLAKE3, or Keccak-256)
+/// and compute the authenticated post-overwrite `ProtoArc` root [`TreeHash`].
+pub fn verify_and_update_field_byte_range(
+    old_root: TreeHash,
+    witness: &FieldByteRangeUpdateWitness<TreeHash>,
+    cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
+) -> Result<TreeHash, RuleError> {
+    let alg = old_root.algorithm_id();
+    let value = try_convert_proof_value_for(&witness.proof.field_proof.value, alg)?;
+    let steps = witness
+        .proof
+        .field_proof
+        .steps
+        .iter()
+        .map(|s| try_convert_proof_step_for(s, alg))
+        .collect::<Result<Vec<_>, _>>()?;
+    let range_proof = try_convert_byte_range_proof_for(&witness.proof.range_proof, alg)?;
+    let converted = FieldByteRangeUpdateWitness {
+        proof: FieldByteRangeProof {
+            field_proof: FieldProof {
+                path: witness.proof.field_proof.path.clone(),
+                value,
+                steps,
+            },
+            range_proof,
+        },
+        overwrite_start: witness.overwrite_start,
+        new_bytes: witness.new_bytes.clone(),
+    };
+    let root_bytes = *old_root.as_bytes();
+    let next = if alg == AlgorithmId::SHA256 {
+        verify_and_update_field_byte_range_with::<Sha256Hasher>(root_bytes, &converted, cfg, mode)?
+    } else if alg == AlgorithmId::BLAKE3 {
+        verify_and_update_field_byte_range_with::<Blake3Hasher>(root_bytes, &converted, cfg, mode)?
+    } else if alg == AlgorithmId::KECCAK256 {
+        verify_and_update_field_byte_range_with::<Keccak256Hasher>(
+            root_bytes, &converted, cfg, mode,
+        )?
+    } else {
+        return Err(RuleError::InvalidAlgorithmId(alg.as_u8()));
+    };
+    Ok(TreeHash::with_algorithm_id(alg, next))
+}
+
+/// Verify a [`FieldByteRangeUpdateWitness`] against `old_root` under `H` and compute the new root.
+pub fn verify_and_update_field_byte_range_with<H: RuleHasher>(
+    old_root: H::Digest,
+    witness: &FieldByteRangeUpdateWitness<H::Digest>,
+    cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
+) -> Result<H::Digest, RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if !verify_field_byte_range_proof_with::<H>(old_root, &witness.proof, cfg, mode) {
+        return Err(RuleError::WitnessMismatch);
+    }
+    let rp = &witness.proof.range_proof;
+    let open_start = rp.opened.start;
+    let open_end = rp.opened.end.ok_or(RuleError::WitnessMismatch)?;
+    let overwrite_end = witness
+        .overwrite_start
+        .checked_add(witness.new_bytes.len() as u64)
+        .ok_or(RuleError::WitnessMismatch)?;
+    if witness.overwrite_start < open_start || overwrite_end > open_end {
+        return Err(RuleError::WitnessMismatch);
+    }
+    if witness.new_bytes.is_empty() {
+        return Ok(old_root);
+    }
+
+    let rel_start = usize::try_from(witness.overwrite_start - open_start)
+        .map_err(|_| RuleError::WitnessMismatch)?;
+    let rel_end = rel_start
+        .checked_add(witness.new_bytes.len())
+        .ok_or(RuleError::WitnessMismatch)?;
+
+    let new_leaf_pv = if rp.inline {
+        let mut buf = rp.chunks[0].clone();
+        if rel_end > buf.len() {
+            return Err(RuleError::WitnessMismatch);
+        }
+        buf[rel_start..rel_end].copy_from_slice(&witness.new_bytes);
+        if rp.is_string {
+            let s = core::str::from_utf8(&buf).map_err(|_| RuleError::WitnessMismatch)?;
+            ProofValue::StringInline(String::from(s))
+        } else {
+            ProofValue::BytesInline(buf)
+        }
+    } else {
+        let total_usize = usize::try_from(rp.total_len).map_err(|_| RuleError::WitnessMismatch)?;
+        let opened_len =
+            usize::try_from(open_end - open_start).map_err(|_| RuleError::WitnessMismatch)?;
+        let mut old_opened = Vec::with_capacity(opened_len);
+        for chunk in &rp.chunks {
+            old_opened.extend_from_slice(chunk);
+        }
+        if old_opened.len() != opened_len || rel_end > old_opened.len() {
+            return Err(RuleError::WitnessMismatch);
+        }
+        let mut new_opened = old_opened.clone();
+        new_opened[rel_start..rel_end].copy_from_slice(&witness.new_bytes);
+
+        if rp.is_string {
+            let k = if open_start == 0 {
+                0
+            } else {
+                old_opened
+                    .iter()
+                    .take(3)
+                    .take_while(|&&b| (b & 0xC0) == 0x80)
+                    .count()
+            };
+            let valid_end = match core::str::from_utf8(&old_opened[k..]) {
+                Ok(_) => old_opened.len(),
+                Err(e) if open_end < rp.total_len && e.error_len().is_none() => k + e.valid_up_to(),
+                Err(_) => return Err(RuleError::WitnessMismatch),
+            };
+            if new_opened[..k] != old_opened[..k]
+                || new_opened[valid_end..] != old_opened[valid_end..]
+                || core::str::from_utf8(&new_opened[k..valid_end]).is_err()
+            {
+                return Err(RuleError::WitnessMismatch);
+            }
+        }
+
+        let chunk_size = cfg.chunk_size as u64;
+        let arity = cfg.arity as u64;
+        let num_leaves = rp.total_len.div_ceil(chunk_size);
+        let first_chunk = open_start / chunk_size;
+        let last_chunk_excl = first_chunk + rp.chunks.len() as u64;
+
+        let mut cur_window = Vec::with_capacity(rp.chunks.len());
+        let mut cursor = 0usize;
+        for chunk in &rp.chunks {
+            let next_cursor = cursor + chunk.len();
+            cur_window.push(hash_chunk_leaf_generic::<H>(
+                rp.is_string,
+                &new_opened[cursor..next_cursor],
+            ));
+            cursor = next_cursor;
+        }
+
+        let mut level_count = num_leaves;
+        let mut win_start = first_chunk;
+        let mut win_end = last_chunk_excl;
+        for sibs in &rp.levels {
+            let group_start = (win_start / arity) * arity;
+            let group_end = (((win_end - 1) / arity) * arity + arity).min(level_count);
+            let mut combined =
+                Vec::with_capacity(sibs.left.len() + cur_window.len() + sibs.right.len());
+            combined.extend_from_slice(&sibs.left);
+            combined.extend_from_slice(&cur_window);
+            combined.extend_from_slice(&sibs.right);
+
+            let mut next_window = Vec::with_capacity(combined.len().div_ceil(cfg.arity));
+            for group in combined.chunks(cfg.arity) {
+                next_window.push(hash_chunk_node_generic::<H>(rp.is_string, group));
+            }
+            cur_window = next_window;
+            win_start = group_start / arity;
+            win_end = (group_end - 1) / arity + 1;
+            level_count = level_count.div_ceil(arity);
+        }
+
+        if cur_window.len() != 1 {
+            return Err(RuleError::WitnessMismatch);
+        }
+        let new_digest = hash_chunk_root_generic::<H>(rp.is_string, total_usize, cur_window[0]);
+        ProofValue::Stub {
+            kind: if rp.is_string {
+                FieldKindTag::StringTree
+            } else {
+                FieldKindTag::BytesTree
+            },
+            digest: new_digest,
+        }
+    };
+
+    recompute_proof_root_with::<H>(
+        new_leaf_pv,
+        &witness.proof.field_proof.path,
+        &witness.proof.field_proof.steps,
+        cfg,
+        mode,
+    )
+    .ok_or(RuleError::WitnessMismatch)
 }
 
 // ── Keyed Map Inclusion / Absence / Update Verifiers (Provisional) ─────────

@@ -1813,6 +1813,202 @@ impl ProtoArc {
         get_in_node(&self.root, path.steps())
     }
 
+    /// Read a byte slice from an in-memory `bytes` or `string` leaf addressed by `path`.
+    ///
+    /// `path`'s terminal step may optionally carry a [`protoarc_rule::ByteRange`] (defaulting to
+    /// the whole leaf when `None`). Fails closed with [`ArcError::ByteRangeNotSupported`] if any
+    /// non-terminal step carries a `byte_range`, [`ArcError::InexactSubscript`] on wildcards or
+    /// index ranges, and [`ArcError::ColdBytes`] / [`ArcError::ColdNode`] if the path reaches
+    /// dehydrated storage.
+    pub fn get_bytes_slice(&self, path: &FieldPath) -> Result<Option<bytes::Bytes>, ArcError> {
+        let (base_path, range_opt, terminal_field) = split_terminal_byte_range_path(path)?;
+        let range = range_opt.unwrap_or_else(|| protoarc_rule::ByteRange::from(0));
+        let Some(val) = get_in_node(&self.root, base_path.steps())? else {
+            return Ok(None);
+        };
+        match val {
+            FieldValue::Bytes(b) => {
+                let r = range.resolve(b.len());
+                Ok(Some(b.slice(r)))
+            }
+            FieldValue::String(s) => {
+                let r = range.resolve(s.len());
+                Ok(Some(bytes::Bytes::copy_from_slice(&s.as_bytes()[r])))
+            }
+            FieldValue::ColdBytes(c) | FieldValue::ColdString(c) => {
+                Err(ArcError::ColdBytes(c.primary()))
+            }
+            FieldValue::Stub(_) => Err(ArcError::HiddenValue {
+                field_number: terminal_field,
+            }),
+            _ => Err(ArcError::DecodeBlock(format!(
+                "field {terminal_field} does not hold a bytes or string value"
+            ))),
+        }
+    }
+
+    /// Read a byte slice from a `bytes` or `string` leaf addressed by `path` (which may carry a
+    /// terminal [`protoarc_rule::ByteRange`]), hydrating only the ancestor spine and overlapping
+    /// 4 KiB chunks from `store` (`O(depth + log_arity(N) + |covered_chunks|)` block reads).
+    pub fn get_bytes_slice_hydrating(
+        &self,
+        path: &FieldPath,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<Option<bytes::Bytes>, ArcError> {
+        let opts = DecodeOptions::untrusted().with_map_scheme(self.map_scheme());
+        self.get_bytes_slice_hydrating_with(path, &Sha256Alg::new(), store, &opts)
+    }
+
+    /// Read a byte slice from a `bytes` or `string` leaf addressed by `path`, verifying cold
+    /// blocks under explicit `alg` and `opts`.
+    pub fn get_bytes_slice_hydrating_with(
+        &self,
+        path: &FieldPath,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<Option<bytes::Bytes>, ArcError> {
+        let (base_path, range_opt, terminal_field) = split_terminal_byte_range_path(path)?;
+        let range = range_opt.unwrap_or_else(|| protoarc_rule::ByteRange::from(0));
+        let spine_root = hydrate_spine_to_target(
+            &self.root,
+            base_path.steps(),
+            false,
+            alg,
+            store,
+            opts,
+            self.root.chunk_config,
+        )?;
+        let Some(val) = get_in_node(&spine_root, base_path.steps())? else {
+            return Ok(None);
+        };
+        let alg_id = alg.algorithm_id();
+        match val {
+            FieldValue::Bytes(b) => {
+                let r = range.resolve(b.len());
+                Ok(Some(b.slice(r)))
+            }
+            FieldValue::String(s) => {
+                let r = range.resolve(s.len());
+                Ok(Some(bytes::Bytes::copy_from_slice(&s.as_bytes()[r])))
+            }
+            FieldValue::ColdBytes(cold) => {
+                let target = cold
+                    .get(alg_id)
+                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                let mut slices = crate::region_hash::read_cold_chunk_ranges(
+                    target,
+                    false,
+                    alg,
+                    store,
+                    opts,
+                    &self.root.chunk_config,
+                    &[range],
+                )?;
+                Ok(Some(
+                    slices
+                        .pop()
+                        .map(|(_, data)| bytes::Bytes::from(data))
+                        .unwrap_or_default(),
+                ))
+            }
+            FieldValue::ColdString(cold) => {
+                let target = cold
+                    .get(alg_id)
+                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                let mut slices = crate::region_hash::read_cold_chunk_ranges(
+                    target,
+                    true,
+                    alg,
+                    store,
+                    opts,
+                    &self.root.chunk_config,
+                    &[range],
+                )?;
+                Ok(Some(
+                    slices
+                        .pop()
+                        .map(|(_, data)| bytes::Bytes::from(data))
+                        .unwrap_or_default(),
+                ))
+            }
+            FieldValue::Stub(_) => Err(ArcError::HiddenValue {
+                field_number: terminal_field,
+            }),
+            _ => Err(ArcError::DecodeBlock(format!(
+                "field {terminal_field} does not hold a bytes or string value"
+            ))),
+        }
+    }
+
+    /// Return the total byte length of a `bytes` or `string` leaf at `path`, reading at most the
+    /// ancestor spine plus the 1-block `ByteChunkRoot` header when the leaf is cold.
+    pub fn get_bytes_len_hydrating(
+        &self,
+        path: &FieldPath,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<Option<u64>, ArcError> {
+        let opts = DecodeOptions::untrusted().with_map_scheme(self.map_scheme());
+        self.get_bytes_len_hydrating_with(path, &Sha256Alg::new(), store, &opts)
+    }
+
+    /// Return the total byte length of a `bytes` or `string` leaf at `path` under explicit `alg`
+    /// and `opts`.
+    pub fn get_bytes_len_hydrating_with(
+        &self,
+        path: &FieldPath,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<Option<u64>, ArcError> {
+        if path.is_empty() {
+            return Err(ArcError::EmptyPath);
+        }
+        require_exact(path)?;
+        let terminal_field = path.steps().last().expect("non-empty").field_number;
+        let spine_root = hydrate_spine_to_target(
+            &self.root,
+            path.steps(),
+            false,
+            alg,
+            store,
+            opts,
+            self.root.chunk_config,
+        )?;
+        let Some(val) = get_in_node(&spine_root, path.steps())? else {
+            return Ok(None);
+        };
+        let alg_id = alg.algorithm_id();
+        match val {
+            FieldValue::Bytes(b) => Ok(Some(b.len() as u64)),
+            FieldValue::String(s) => Ok(Some(s.len() as u64)),
+            FieldValue::ColdBytes(cold) => {
+                let target = cold
+                    .get(alg_id)
+                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                let (total_len, _) = crate::region_hash::read_cold_chunk_root_header(
+                    target, false, alg, store, opts,
+                )?;
+                Ok(Some(total_len as u64))
+            }
+            FieldValue::ColdString(cold) => {
+                let target = cold
+                    .get(alg_id)
+                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                let (total_len, _) = crate::region_hash::read_cold_chunk_root_header(
+                    target, true, alg, store, opts,
+                )?;
+                Ok(Some(total_len as u64))
+            }
+            FieldValue::Stub(_) => Err(ArcError::HiddenValue {
+                field_number: terminal_field,
+            }),
+            _ => Err(ArcError::DecodeBlock(format!(
+                "field {terminal_field} does not hold a bytes or string value"
+            ))),
+        }
+    }
+
     /// Observed variant of [`ProtoArc::get`] notifying `observer` without altering tree state.
     #[inline]
     pub fn get_observed(
@@ -1877,6 +2073,53 @@ impl ProtoArc {
         patch: &crate::patch_tree::PatchTree,
     ) -> Result<(Self, crate::patch_tree::PatchTree), crate::patch_tree::PatchError> {
         patch.apply_with_inverse(self)
+    }
+
+    /// Apply a [`crate::PatchTree`] against a cold or partially hydrated tree backed by `store`,
+    /// hydrating only the touched routing spines and updating cold 4 KiB chunk trees in
+    /// `O(log_arity(N) + |touched_chunks|)` block reads and writes on same-length overwrites.
+    pub fn fork_patch_hydrating(
+        &self,
+        patch: &crate::patch_tree::PatchTree,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<Self, crate::patch_tree::PatchError> {
+        let opts = DecodeOptions::untrusted().with_map_scheme(self.map_scheme());
+        patch.apply_to_hydrating_with(self, &Sha256Alg::new(), store, &opts)
+    }
+
+    /// Apply a [`crate::PatchTree`] against a cold or partially hydrated tree under explicit
+    /// `alg` and `opts`.
+    pub fn fork_patch_hydrating_with(
+        &self,
+        patch: &crate::patch_tree::PatchTree,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<Self, crate::patch_tree::PatchError> {
+        patch.apply_to_hydrating_with(self, alg, store, opts)
+    }
+
+    /// Apply a [`crate::PatchTree`] against a cold or partially hydrated tree backed by `store`,
+    /// returning `(forked_arc, inverse_patch)`.
+    pub fn fork_patch_with_inverse_hydrating(
+        &self,
+        patch: &crate::patch_tree::PatchTree,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<(Self, crate::patch_tree::PatchTree), crate::patch_tree::PatchError> {
+        let opts = DecodeOptions::untrusted().with_map_scheme(self.map_scheme());
+        patch.apply_with_inverse_hydrating_with(self, &Sha256Alg::new(), store, &opts)
+    }
+
+    /// Apply a [`crate::PatchTree`] against a cold or partially hydrated tree under explicit
+    /// `alg` and `opts`, returning `(forked_arc, inverse_patch)`.
+    pub fn fork_patch_with_inverse_hydrating_with(
+        &self,
+        patch: &crate::patch_tree::PatchTree,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<(Self, crate::patch_tree::PatchTree), crate::patch_tree::PatchError> {
+        patch.apply_with_inverse_hydrating_with(self, alg, store, opts)
     }
 
     /// Observed variant of [`ProtoArc::fork`] notifying `observer` without altering tree state.
@@ -2089,6 +2332,243 @@ impl ProtoArc {
     ) -> Result<protoarc_rule::FieldByteRangeProof<TreeHash>, ArcError> {
         require_exact(value_path)?;
         crate::proof::prove_field_byte_range(&self.root, value_path, range, alg)
+    }
+
+    /// Construct a composed SHA-256 [`protoarc_rule::FieldByteRangeProof`] over a cold or
+    /// partially hydrated tree backed by `store`, reading only the ancestor spine and the
+    /// `O(log_arity(N) + |opened_chunks|)` chunk blocks needed for `range`.
+    pub fn prove_byte_range_hydrating(
+        &self,
+        value_path: &FieldPath,
+        range: protoarc_rule::ByteRange,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<protoarc_rule::FieldByteRangeProof<TreeHash>, ArcError> {
+        let opts = DecodeOptions::untrusted().with_map_scheme(self.map_scheme());
+        self.prove_byte_range_hydrating_with(value_path, range, &Sha256Alg::new(), store, &opts)
+    }
+
+    /// Construct a composed [`protoarc_rule::FieldByteRangeProof`] over a cold or partially
+    /// hydrated tree under explicit `alg` and `opts`.
+    pub fn prove_byte_range_hydrating_with(
+        &self,
+        value_path: &FieldPath,
+        range: protoarc_rule::ByteRange,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<protoarc_rule::FieldByteRangeProof<TreeHash>, ArcError> {
+        if value_path.is_empty() {
+            return Err(ArcError::EmptyPath);
+        }
+        require_exact(value_path)?;
+        let spine_root = hydrate_spine_to_target(
+            &self.root,
+            value_path.steps(),
+            false,
+            alg,
+            store,
+            opts,
+            self.root.chunk_config,
+        )?;
+        let target_val = get_in_node(&spine_root, value_path.steps())?;
+        let alg_id = alg.algorithm_id();
+        match target_val {
+            Some(FieldValue::ColdBytes(cold)) => {
+                let target = cold
+                    .get(alg_id)
+                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                let field_proof = prove_path(&spine_root, value_path, alg)?;
+                let range_proof = crate::region_hash::prove_cold_chunk_range(
+                    target,
+                    false,
+                    range,
+                    alg,
+                    store,
+                    opts,
+                    &self.root.chunk_config,
+                )?;
+                Ok(protoarc_rule::FieldByteRangeProof {
+                    field_proof,
+                    range_proof,
+                })
+            }
+            Some(FieldValue::ColdString(cold)) => {
+                let target = cold
+                    .get(alg_id)
+                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                let field_proof = prove_path(&spine_root, value_path, alg)?;
+                let range_proof = crate::region_hash::prove_cold_chunk_range(
+                    target,
+                    true,
+                    range,
+                    alg,
+                    store,
+                    opts,
+                    &self.root.chunk_config,
+                )?;
+                Ok(protoarc_rule::FieldByteRangeProof {
+                    field_proof,
+                    range_proof,
+                })
+            }
+            _ => crate::proof::prove_field_byte_range(&spine_root, value_path, range, alg),
+        }
+    }
+
+    /// Construct a `#![no_std]`-verifiable [`protoarc_rule::FieldByteRangeUpdateWitness`] (SHA-256)
+    /// for overwriting `[start .. start + new_bytes.len())` inside the `bytes` or `string` leaf
+    /// at `value_path`.
+    pub fn witness_byte_range_overwrite(
+        &self,
+        value_path: &FieldPath,
+        start: u64,
+        new_bytes: bytes::Bytes,
+    ) -> Result<protoarc_rule::FieldByteRangeUpdateWitness<TreeHash>, ArcError> {
+        self.witness_byte_range_overwrite_with(value_path, start, new_bytes, &Sha256Alg::new())
+    }
+
+    /// Construct a `#![no_std]`-verifiable [`protoarc_rule::FieldByteRangeUpdateWitness`] under
+    /// `alg` for overwriting `[start .. start + new_bytes.len())` at `value_path`.
+    pub fn witness_byte_range_overwrite_with(
+        &self,
+        value_path: &FieldPath,
+        start: u64,
+        new_bytes: bytes::Bytes,
+        alg: &dyn HasherAlg,
+    ) -> Result<protoarc_rule::FieldByteRangeUpdateWitness<TreeHash>, ArcError> {
+        require_exact(value_path)?;
+        let end = start.checked_add(new_bytes.len() as u64).ok_or_else(|| {
+            ArcError::DecodeBlock("byte-range overwrite offset overflow".to_string())
+        })?;
+        let mut proof = self.prove_byte_range_with(
+            value_path,
+            protoarc_rule::ByteRange::bounded(start, end),
+            alg,
+        )?;
+        if end > proof.range_proof.total_len {
+            return Err(ArcError::DecodeBlock(format!(
+                "byte-range overwrite {start}..{end} exceeds value length {}",
+                proof.range_proof.total_len
+            )));
+        }
+        let mut witness = protoarc_rule::FieldByteRangeUpdateWitness {
+            proof: proof.clone(),
+            overwrite_start: start,
+            new_bytes: new_bytes.to_vec(),
+        };
+        let old_root = self.root_hash(alg)?;
+        if proof.range_proof.is_string
+            && !proof.range_proof.inline
+            && protoarc_rule::verify_and_update_field_byte_range(
+                old_root,
+                &witness,
+                &self.root.chunk_config,
+                self.mode(),
+            )
+            .is_err()
+        {
+            let wide_lo = start.saturating_sub(3);
+            let wide_hi = end.saturating_add(3).min(proof.range_proof.total_len);
+            proof = self.prove_byte_range_with(
+                value_path,
+                protoarc_rule::ByteRange::bounded(wide_lo, wide_hi),
+                alg,
+            )?;
+            witness.proof = proof;
+        }
+        let _ = protoarc_rule::verify_and_update_field_byte_range(
+            old_root,
+            &witness,
+            &self.root.chunk_config,
+            self.mode(),
+        )?;
+        Ok(witness)
+    }
+
+    /// Construct a `#![no_std]`-verifiable [`protoarc_rule::FieldByteRangeUpdateWitness`] (SHA-256)
+    /// over a cold or partially hydrated tree backed by `store` without hydrating untouched chunks.
+    pub fn witness_byte_range_overwrite_hydrating(
+        &self,
+        value_path: &FieldPath,
+        start: u64,
+        new_bytes: bytes::Bytes,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<protoarc_rule::FieldByteRangeUpdateWitness<TreeHash>, ArcError> {
+        let opts = DecodeOptions::untrusted().with_map_scheme(self.map_scheme());
+        self.witness_byte_range_overwrite_hydrating_with(
+            value_path,
+            start,
+            new_bytes,
+            &Sha256Alg::new(),
+            store,
+            &opts,
+        )
+    }
+
+    /// Construct a `#![no_std]`-verifiable [`protoarc_rule::FieldByteRangeUpdateWitness`] under
+    /// explicit `alg` and `opts` over a cold or partially hydrated tree backed by `store`.
+    pub fn witness_byte_range_overwrite_hydrating_with(
+        &self,
+        value_path: &FieldPath,
+        start: u64,
+        new_bytes: bytes::Bytes,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<protoarc_rule::FieldByteRangeUpdateWitness<TreeHash>, ArcError> {
+        require_exact(value_path)?;
+        let end = start.checked_add(new_bytes.len() as u64).ok_or_else(|| {
+            ArcError::DecodeBlock("byte-range overwrite offset overflow".to_string())
+        })?;
+        let mut proof = self.prove_byte_range_hydrating_with(
+            value_path,
+            protoarc_rule::ByteRange::bounded(start, end),
+            alg,
+            store,
+            opts,
+        )?;
+        if end > proof.range_proof.total_len {
+            return Err(ArcError::DecodeBlock(format!(
+                "byte-range overwrite {start}..{end} exceeds value length {}",
+                proof.range_proof.total_len
+            )));
+        }
+        let mut witness = protoarc_rule::FieldByteRangeUpdateWitness {
+            proof: proof.clone(),
+            overwrite_start: start,
+            new_bytes: new_bytes.to_vec(),
+        };
+        let old_root = self.root_hash(alg)?;
+        if proof.range_proof.is_string
+            && !proof.range_proof.inline
+            && protoarc_rule::verify_and_update_field_byte_range(
+                old_root,
+                &witness,
+                &self.root.chunk_config,
+                self.mode(),
+            )
+            .is_err()
+        {
+            // A valid multi-byte UTF-8 overwrite may straddle a chunk boundary; widen the
+            // requested range by 3 bytes on each side so both straddling chunks are opened.
+            let wide_lo = start.saturating_sub(3);
+            let wide_hi = end.saturating_add(3).min(proof.range_proof.total_len);
+            proof = self.prove_byte_range_hydrating_with(
+                value_path,
+                protoarc_rule::ByteRange::bounded(wide_lo, wide_hi),
+                alg,
+                store,
+                opts,
+            )?;
+            witness.proof = proof;
+        }
+        let _ = protoarc_rule::verify_and_update_field_byte_range(
+            old_root,
+            &witness,
+            &self.root.chunk_config,
+            self.mode(),
+        )?;
+        Ok(witness)
     }
 
     /// Construct a composed [`protoarc_rule::FieldByteRangeProof`] from a [`FieldPath`] whose
@@ -3198,6 +3678,194 @@ pub(crate) fn hydrate_map_key_structure(
         node,
         fields,
         Vec::new(),
+        alg,
+        chunk_config,
+    ))
+}
+
+fn split_terminal_byte_range_path(
+    path: &FieldPath,
+) -> Result<(FieldPath, Option<protoarc_rule::ByteRange>, u32), ArcError> {
+    let steps = path.steps();
+    if steps.is_empty() {
+        return Err(ArcError::EmptyPath);
+    }
+    if let Some((field_number, kind)) = path.first_inexact() {
+        return Err(ArcError::InexactSubscript { field_number, kind });
+    }
+    for step in &steps[..steps.len() - 1] {
+        if step.byte_range.is_some() {
+            return Err(ArcError::ByteRangeNotSupported {
+                field_number: step.field_number,
+            });
+        }
+    }
+    let last = steps.last().expect("non-empty steps");
+    Ok((
+        path.without_byte_range(),
+        last.byte_range,
+        last.field_number,
+    ))
+}
+
+/// Hydrate ONLY the ancestor routing spine (cold messages, cold repeated list structure, and
+/// `Radix16V1` `MerkleMap` key/remove paths) down to `steps`, leaving the terminal leaf value
+/// (such as `ColdBytes`, `ColdString`, or a replaced/removed `Cold` message) dehydrated.
+pub(crate) fn hydrate_spine_to_target(
+    node: &Arc<ProtoNode>,
+    steps: &[PathStep],
+    for_remove: bool,
+    alg: &dyn HasherAlg,
+    store: &(impl BlockStore + ?Sized),
+    opts: &DecodeOptions,
+    chunk_config: ChunkTreeConfig,
+) -> Result<Arc<ProtoNode>, ArcError> {
+    let (head, tail) = steps.split_first().ok_or(ArcError::EmptyPath)?;
+    let Some(val) = node.fields.get(&head.field_number) else {
+        return Ok(Arc::clone(node));
+    };
+
+    if tail.is_empty() {
+        let mut fields = node.fields.clone();
+        let mut hydrated_levels = Vec::new();
+        match (&head.subscript, val) {
+            (None, _) => return Ok(Arc::clone(node)),
+            (Some(Subscript::Index(_)), FieldValue::ColdRepeated(cold)) => {
+                let (items, levels) = hydrate_list(cold, alg, store, opts, node.mode)?;
+                hydrated_levels.push((head.field_number, levels));
+                fields.insert(head.field_number, FieldValue::Repeated(items));
+                return Ok(rebuilt_after_hydration(
+                    node,
+                    fields,
+                    hydrated_levels,
+                    alg,
+                    chunk_config,
+                ));
+            }
+            (Some(Subscript::Key(k)), FieldValue::MerkleMap(mm)) => {
+                let hydrated_mm = if for_remove {
+                    mm.hydrate_remove_path(k, alg, store, opts)?
+                } else {
+                    mm.hydrate_key_path(k, alg, store, opts)?
+                };
+                fields.insert(
+                    head.field_number,
+                    FieldValue::MerkleMap(Arc::new(hydrated_mm)),
+                );
+                return Ok(rebuilt_after_hydration(
+                    node,
+                    fields,
+                    hydrated_levels,
+                    alg,
+                    chunk_config,
+                ));
+            }
+            (Some(s @ (Subscript::Wildcard | Subscript::Range(_))), _) => {
+                return Err(ArcError::inexact(head.field_number, s));
+            }
+            _ => return Ok(Arc::clone(node)),
+        }
+    }
+
+    let alg_id = alg.algorithm_id();
+    let hydrate_child_msg = |item: &FieldValue| -> Result<Option<Arc<ProtoNode>>, ArcError> {
+        match item {
+            FieldValue::Message(NodeRef::Hot(child)) => Ok(Some(hydrate_spine_to_target(
+                child,
+                tail,
+                for_remove,
+                alg,
+                store,
+                opts,
+                chunk_config,
+            )?)),
+            FieldValue::Message(NodeRef::Cold(cold)) => {
+                let target = cold
+                    .get(alg_id)
+                    .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
+                let loaded =
+                    load_arc_node_cached(target, alg, store, opts, chunk_config, node.mode, None)?;
+                Ok(Some(hydrate_spine_to_target(
+                    &loaded,
+                    tail,
+                    for_remove,
+                    alg,
+                    store,
+                    opts,
+                    chunk_config,
+                )?))
+            }
+            _ => Ok(None),
+        }
+    };
+
+    let mut fields = node.fields.clone();
+    let mut hydrated_levels = Vec::new();
+    match &head.subscript {
+        None => {
+            if let Some(updated) = hydrate_child_msg(val)? {
+                fields.insert(
+                    head.field_number,
+                    FieldValue::Message(NodeRef::Hot(updated)),
+                );
+            } else {
+                return Ok(Arc::clone(node));
+            }
+        }
+        Some(Subscript::Index(idx)) => {
+            let hydrated_list;
+            let items = match val {
+                FieldValue::Repeated(items) => items,
+                FieldValue::ColdRepeated(cold) => {
+                    let (items, levels) = hydrate_list(cold, alg, store, opts, node.mode)?;
+                    hydrated_levels.push((head.field_number, levels));
+                    hydrated_list = items;
+                    &hydrated_list
+                }
+                _ => return Ok(Arc::clone(node)),
+            };
+            let mut vec = items.to_vec();
+            if let Some(item) = vec.get(*idx)
+                && let Some(updated) = hydrate_child_msg(item)?
+            {
+                vec[*idx] = FieldValue::Message(NodeRef::Hot(updated));
+            }
+            fields.insert(head.field_number, FieldValue::repeated(vec));
+        }
+        Some(Subscript::Key(k)) => match val {
+            FieldValue::Map(entries) => {
+                if let Some(item) = entries.get(k)
+                    && let Some(updated) = hydrate_child_msg(item)?
+                {
+                    let mut map = entries.as_ref().clone();
+                    map.insert(k.clone(), FieldValue::Message(NodeRef::Hot(updated)));
+                    fields.insert(head.field_number, FieldValue::map(map));
+                } else {
+                    return Ok(Arc::clone(node));
+                }
+            }
+            FieldValue::MerkleMap(mm) => {
+                let hydrated_mm = mm.hydrate_key_path(k, alg, store, opts)?;
+                let final_mm = if let Some(item) = hydrated_mm.get_checked(k)?
+                    && let Some(updated) = hydrate_child_msg(item)?
+                {
+                    hydrated_mm.insert(k.clone(), FieldValue::Message(NodeRef::Hot(updated)))?
+                } else {
+                    hydrated_mm
+                };
+                fields.insert(head.field_number, FieldValue::MerkleMap(Arc::new(final_mm)));
+            }
+            _ => return Ok(Arc::clone(node)),
+        },
+        Some(s @ (Subscript::Wildcard | Subscript::Range(_))) => {
+            return Err(ArcError::inexact(head.field_number, s));
+        }
+    }
+
+    Ok(rebuilt_after_hydration(
+        node,
+        fields,
+        hydrated_levels,
         alg,
         chunk_config,
     ))

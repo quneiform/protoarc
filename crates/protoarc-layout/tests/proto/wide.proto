@@ -1,0 +1,70 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Integers above 64 bits, for the root of a value in a C layout, in DER and in proto wire: without
+// presence and with it.
+syntax = "proto3";
+
+package layout.test;
+
+import "protoarc/arcstar.proto";
+
+message U65 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 65 }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 65 }];
+}
+
+message I65 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 65 signed: true }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 65 signed: true }];
+}
+
+message U127 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 127 }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 127 }];
+}
+
+message I127 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 127 signed: true }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 127 signed: true }];
+}
+
+message U128 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 128 }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 128 }];
+}
+
+message I128 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 128 signed: true }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 128 signed: true }];
+}
+
+message U200 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 200 }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 200 }];
+}
+
+message I200 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 200 signed: true }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 200 signed: true }];
+}
+
+message U255 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 255 }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 255 }];
+}
+
+message I255 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 255 signed: true }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 255 signed: true }];
+}
+
+message U256 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 256 }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 256 }];
+}
+
+message I256 {
+  bytes plain = 1 [(protoarc.arcstar.v0.facts).int = { bits: 256 signed: true }];
+  optional bytes maybe = 2 [(protoarc.arcstar.v0.facts).int = { bits: 256 signed: true }];
+}

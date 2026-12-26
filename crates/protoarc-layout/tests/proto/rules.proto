@@ -1,0 +1,124 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Small messages for the decoding rules and the refusals. Those from `BareBytes` on have no
+// layout under an ABI.
+syntax = "proto3";
+
+package layout.test;
+
+import "protoarc/arcstar.proto";
+
+message Signed {
+  sint64 narrow = 1 [(protoarc.arcstar.v0.facts).int = { bits: 12 signed: true }];
+  bytes wide = 2 [(protoarc.arcstar.v0.facts).int = { bits: 65 signed: true }];
+}
+
+message SignedWidths {
+  sint64 s8 = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 signed: true }];
+  sint64 s32 = 2 [(protoarc.arcstar.v0.facts).int = { bits: 32 signed: true }];
+  sint64 s64 = 3 [(protoarc.arcstar.v0.facts).int = { bits: 64 signed: true }];
+  sint64 long = 4 [(protoarc.arcstar.v0.facts).int = { c_long: true signed: true }];
+  sint64 s40 = 5 [(protoarc.arcstar.v0.facts).int = { bits: 40 signed: true }];
+}
+
+message Unsigned {
+  uint64 narrow = 1 [(protoarc.arcstar.v0.facts).int = { bits: 12 }];
+}
+
+message OneByte {
+  uint64 value = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+}
+
+message PartUnit {
+  option (protoarc.arcstar.v0.bit_unit) = 32;
+  uint64 low = 1 [(protoarc.arcstar.v0.facts).int = { bits: 3 }];
+  sint64 next = 2 [(protoarc.arcstar.v0.facts).int = { bits: 5 signed: true }];
+}
+
+message Entries {
+  uint64 lead = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  repeated Entry entries = 2 [(protoarc.arcstar.v0.facts).fixed_count = 2];
+}
+
+message Entry {
+  uint64 key = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  uint64 value = 2 [(protoarc.arcstar.v0.facts).int = { bits: 16 }];
+}
+
+// 2^32 - 1 bytes.
+message Large {
+  repeated uint64 items = 1 [(protoarc.arcstar.v0.facts) = { int: { bits: 8 } fixed_count: 4294967295 }];
+}
+
+message BareBytes { bytes value = 1; }
+
+// A size that does not fit in 64 bits, one factor of 2^31 a level.
+message Huge {
+  repeated Huge1 parts = 1 [(protoarc.arcstar.v0.facts).fixed_count = 2147483648];
+}
+message Huge1 {
+  repeated Huge2 parts = 1 [(protoarc.arcstar.v0.facts).fixed_count = 2147483648];
+}
+message Huge2 {
+  repeated uint64 parts = 1 [(protoarc.arcstar.v0.facts) = { int: { bits: 64 } fixed_count: 2147483648 }];
+}
+
+message BareString { string value = 1; }
+message BareInteger { uint64 value = 1; }
+message BareFixed { fixed64 value = 1; }
+message BareEnum {
+  enum Kind { NONE = 0; }
+  Kind value = 1;
+}
+message Mapped { map<uint64, uint64> value = 1; }
+message Empty {}
+message HoldsEmpty { Empty value = 1; }
+message Recursive {
+  uint64 value = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  Recursive again = 2;
+}
+message Choice {
+  oneof kind {
+    uint64 a = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+    uint64 b = 2 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  }
+}
+message CountedBy {
+  uint64 count = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  repeated uint64 items = 2 [(protoarc.arcstar.v0.facts) = { int: { bits: 8 } counted_by: 1 }];
+}
+message Uncounted {
+  repeated uint64 items = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+}
+message CountZero {
+  repeated uint64 items = 1 [(protoarc.arcstar.v0.facts) = { int: { bits: 8 } fixed_count: 0 }];
+}
+message CountOnSingular {
+  uint64 item = 1 [(protoarc.arcstar.v0.facts) = { int: { bits: 8 } fixed_count: 2 }];
+}
+message CountTooLarge {
+  repeated uint64 items = 1 [(protoarc.arcstar.v0.facts) = { int: { bits: 8 } fixed_count: 18446744073709551615 }];
+}
+message NoWidth { uint64 value = 1 [(protoarc.arcstar.v0.facts).int = {}]; }
+message TooWideForUint64 { uint64 value = 1 [(protoarc.arcstar.v0.facts).int = { bits: 65 }]; }
+message TooNarrowForBytes { bytes value = 1 [(protoarc.arcstar.v0.facts).int = { bits: 64 }]; }
+message TooWide { bytes value = 1 [(protoarc.arcstar.v0.facts).int = { bits: 257 }]; }
+message SignMismatch { uint64 value = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 signed: true }]; }
+message LongWithBits { uint64 value = 1 [(protoarc.arcstar.v0.facts).int = { bits: 32 c_long: true }]; }
+message PointerOnUint64 { uint64 value = 1 [(protoarc.arcstar.v0.facts).pointer = { target: "layout.test.Rec" }]; }
+message Time { bytes value = 1 [(protoarc.arcstar.v0.facts).bytes_kind = TIME_UTC]; }
+message Held { Entry value = 1 [(protoarc.arcstar.v0.facts).holds = { selected_by: 2 }]; }
+message UnitOf64 {
+  option (protoarc.arcstar.v0.bit_unit) = 64;
+  uint64 a = 1 [(protoarc.arcstar.v0.facts).int = { bits: 3 }];
+}
+message UnitTooFull {
+  option (protoarc.arcstar.v0.bit_unit) = 32;
+  uint64 a = 1 [(protoarc.arcstar.v0.facts).int = { bits: 30 }];
+  uint64 b = 2 [(protoarc.arcstar.v0.facts).int = { bits: 3 }];
+}
+message UnitWithPointer {
+  option (protoarc.arcstar.v0.bit_unit) = 32;
+  fixed64 a = 1 [(protoarc.arcstar.v0.facts).pointer = { target: "layout.test.Rec" }];
+}

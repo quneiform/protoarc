@@ -1,0 +1,310 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Small schemas, each for one rule of the decoder.
+syntax = "proto3";
+
+package der.test;
+
+import "protoarc/arcstar.proto";
+
+// A CHOICE with one arm per kind of value.
+message Value {
+  oneof kind {
+    bool boolean = 1;
+    uint64 u8 = 2 [(protoarc.arcstar.v0.facts).int = {bits: 8}];
+    sint64 i16 = 3 [(protoarc.arcstar.v0.facts).int = {bits: 16, signed: true}];
+    uint64 u64 = 4 [(protoarc.arcstar.v0.facts).int = {bits: 64}];
+    sint64 i64 = 5 [(protoarc.arcstar.v0.facts).int = {bits: 64, signed: true}];
+    bytes u72 = 6 [(protoarc.arcstar.v0.facts).int = {bits: 72}];
+    bytes i72 = 7 [(protoarc.arcstar.v0.facts).int = {bits: 72, signed: true}];
+    bytes integer = 8;
+    bytes octets = 9;
+    bytes object_id = 10 [(protoarc.arcstar.v0.facts).bytes_kind = OBJECT_ID];
+    bytes bits = 11 [(protoarc.arcstar.v0.facts).bytes_kind = BIT_STRING];
+    bytes utc = 12 [(protoarc.arcstar.v0.facts).bytes_kind = TIME_UTC];
+    bytes general = 13 [(protoarc.arcstar.v0.facts).bytes_kind = TIME_GENERALIZED];
+    bytes any = 14;
+  }
+}
+
+// A type and any value.
+message Attribute {
+  bytes type = 1 [(protoarc.arcstar.v0.facts).bytes_kind = OBJECT_ID];
+  bytes value = 2;
+}
+
+message Attributes {
+  repeated Attribute entries = 1;
+}
+
+// A CHOICE of every string type and anything else.
+message Strings {
+  oneof kind {
+    string utf8 = 1;
+    string numeric = 2;
+    string printable = 3;
+    string ia5 = 4;
+    string visible = 5;
+    bytes teletex = 6;
+    bytes universal = 7;
+    bytes bmp = 8;
+    bytes other = 9;
+  }
+}
+
+message Texts {
+  string plain = 1;
+  optional string maybe = 2;
+}
+
+// Arms with the forms the test gives them.
+message Arms {
+  oneof kind {
+    bytes a = 1;
+    bytes b = 2;
+    bytes c = 3;
+  }
+}
+
+message ArmsInArm {
+  oneof kind {
+    bytes number = 1;
+    Arms rest = 2;
+  }
+}
+
+// `inner` can hold an arm that takes every tag.
+message ArmsFirst {
+  oneof kind {
+    Arms inner = 1;
+    bytes other = 2;
+  }
+}
+
+message OptionalThenArms {
+  optional bytes first = 1;
+  Arms arms = 2;
+}
+
+message ArmsThenOptional {
+  optional Arms arms = 1;
+  optional bytes last = 2;
+}
+
+message ArmsLast {
+  bytes first = 1;
+  optional Arms arms = 2;
+}
+
+message HeldByArms {
+  Arms id = 1;
+  HeldOctets value = 2 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 1
+    cases: { key: "a" arm: 1 }
+    cases: { key: "b" arm: 2 }
+  }];
+}
+
+message HeldByText {
+  string id = 1;
+  HeldOctets value = 2 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 1
+    cases: { key: "a" arm: 1 }
+    cases: { key: "b" arm: 2 }
+  }];
+}
+
+message HeldByBytes {
+  bytes id = 1;
+  HeldOctets value = 2 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 1
+    cases: { key: "a" arm: 1 }
+    cases: { key: "b" arm: 2 }
+  }];
+}
+
+// Integers of a stated width above 64 bits, with unused high bits in the tree at 65.
+message WideIntegers {
+  bytes u65 = 1 [(protoarc.arcstar.v0.facts).int = {bits: 65}];
+  bytes i65 = 2 [(protoarc.arcstar.v0.facts).int = {bits: 65, signed: true}];
+  optional bytes u128 = 3 [(protoarc.arcstar.v0.facts).int = {bits: 128}];
+  optional bytes i128 = 4 [(protoarc.arcstar.v0.facts).int = {bits: 128, signed: true}];
+}
+
+// Selected by an integer above 64 bits.
+message HeldByWide {
+  bytes id = 1 [(protoarc.arcstar.v0.facts).int = {bits: 72}];
+  HeldOctets value = 2 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 1
+    cases: { key: "\0\0\0\0\0\0\0\0\x05" arm: 1 }
+    cases: { key: "\0\0\0\0\0\0\0\0\x00" arm: 2 }
+  }];
+}
+
+// The key is the content of the INTEGER, not the value in the tree.
+message HeldByContent {
+  bytes id = 1 [(protoarc.arcstar.v0.facts).int = {bits: 72}];
+  HeldOctets value = 2 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 1
+    cases: { key: "\x05" arm: 1 }
+    cases: { key: "\x06" arm: 2 }
+  }];
+}
+
+// One entry, tagged by the test's lowering.
+message Set {
+  repeated uint64 entries = 1 [(protoarc.arcstar.v0.facts).int = {bits: 64}];
+}
+
+// Every element is required, and all but the message can hold a default.
+message Required {
+  bool flag = 1;
+  uint64 number = 2 [(protoarc.arcstar.v0.facts).int = {bits: 64}];
+  bytes octets = 3;
+  repeated uint64 list = 4 [(protoarc.arcstar.v0.facts).int = {bits: 64}];
+  Empty empty = 5;
+  sint64 signed = 6 [(protoarc.arcstar.v0.facts).int = {bits: 64, signed: true}];
+}
+
+message Empty {}
+
+message Optional {
+  optional bool flag = 1;
+  optional uint64 number = 2 [(protoarc.arcstar.v0.facts).int = {bits: 64}];
+  optional bytes octets = 3;
+  optional Set list = 4;
+  optional Empty empty = 5;
+}
+
+message Nested {
+  optional Nested inner = 1;
+}
+
+message NestedList {
+  repeated NestedList entries = 1;
+}
+
+message NestedHeld {
+  bytes id = 1;
+  HeldChoice value = 2 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 1
+    cases: { key: "a" arm: 1 }
+  }];
+}
+
+message HeldChoice {
+  oneof kind {
+    NestedHeld again = 1;
+  }
+}
+
+// The empty id selects an arm too.
+message HeldByEmpty {
+  bytes id = 1;
+  HeldOctets value = 2 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 1
+    cases: { key: "" arm: 1 }
+    cases: { key: "a" arm: 2 }
+  }];
+}
+
+message HeldOctets {
+  oneof kind {
+    bytes unnamed = 1;
+    bytes named = 2;
+  }
+}
+
+message OptionalHeld {
+  bytes id = 1;
+  optional HeldPair value = 2 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 1
+    cases: { key: "a" arm: 1 }
+    cases: { key: "b" arm: 2 }
+  }];
+}
+
+message HeldPair {
+  oneof kind {
+    bool flag = 1;
+    bytes octets = 2;
+  }
+}
+
+// Schemas that have no DER form.
+
+message Loop {
+  oneof kind {
+    Loop again = 1;
+  }
+}
+
+message Unspecified {
+  bytes value = 1 [(protoarc.arcstar.v0.facts).bytes_kind = BYTES_KIND_UNSPECIFIED];
+}
+
+message NoWidth {
+  uint64 value = 1;
+}
+
+message Text {
+  string value = 1;
+}
+
+message BareBytes {
+  bytes value = 1;
+}
+
+message Counted {
+  repeated uint64 value = 1 [
+    (protoarc.arcstar.v0.facts).int = {bits: 8},
+    (protoarc.arcstar.v0.facts).fixed_count = 2
+  ];
+}
+
+message ByteLists {
+  repeated bytes value = 1;
+}
+
+message OneofInSequence {
+  oneof kind {
+    bytes value = 1;
+  }
+}
+
+message SameTags {
+  optional bytes first = 1;
+  bytes second = 2;
+}
+
+message MissingArm {
+  bytes id = 1;
+  HeldChoice value = 2 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 1
+    cases: { key: "a" arm: 1 }
+    cases: { key: "b" arm: 7 }
+  }];
+}
+
+message SameKey {
+  bytes id = 1;
+  HeldChoice value = 2 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 1
+    cases: { key: "a" arm: 1 }
+    cases: { key: "a" arm: 1 }
+  }];
+}
+
+message LateSelector {
+  HeldChoice value = 1 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 2
+    cases: { key: "a" arm: 1 }
+  }];
+  bytes id = 2;
+}
+
+message UnselectedArm {
+  bytes id = 1;
+  HeldChoice value = 2 [(protoarc.arcstar.v0.facts).holds = { selected_by: 1 }];
+}

@@ -354,7 +354,11 @@ fn unknown_fields_are_refused_by_the_rust_conversion() {
 #[test]
 fn bundled_path_proto_matches_workspace_root() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for rel in ["protoarc/path.proto", "protoarc/mask_algebra.proto"] {
+    for rel in [
+        "protoarc/path.proto",
+        "protoarc/mask_algebra.proto",
+        "protoarc/derived_index.proto",
+    ] {
         let local = manifest_dir.join("proto").join(rel);
         let root = manifest_dir.join("../../proto").join(rel);
         assert!(

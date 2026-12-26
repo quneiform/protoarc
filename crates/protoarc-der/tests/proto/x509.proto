@@ -1,0 +1,106 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The X.509 certificate of RFC 5280. ASN.1 has no field numbers, so this schema assigns them.
+// An OPTIONAL or DEFAULT element is an `optional` field.
+syntax = "proto3";
+
+package x509.test;
+
+import "protoarc/arcstar.proto";
+
+message Certificate {
+  TbsCertificate tbs_certificate = 1;
+  AlgorithmIdentifier signature_algorithm = 2;
+  bytes signature_value = 3 [(protoarc.arcstar.v0.facts).bytes_kind = BIT_STRING];
+}
+
+message TbsCertificate {
+  optional uint64 version = 1 [(protoarc.arcstar.v0.facts).int = {bits: 64}];
+  // Up to 20 octets, and some issuers exceed that, so no width is stated.
+  bytes serial_number = 2;
+  AlgorithmIdentifier signature = 3;
+  repeated RelativeDistinguishedName issuer = 4;
+  Validity validity = 5;
+  repeated RelativeDistinguishedName subject = 6;
+  SubjectPublicKeyInfo subject_public_key_info = 7;
+  optional bytes issuer_unique_id = 8 [(protoarc.arcstar.v0.facts).bytes_kind = BIT_STRING];
+  optional bytes subject_unique_id = 9 [(protoarc.arcstar.v0.facts).bytes_kind = BIT_STRING];
+  optional Extensions extensions = 10;
+}
+
+message AlgorithmIdentifier {
+  bytes algorithm = 1 [(protoarc.arcstar.v0.facts).bytes_kind = OBJECT_ID];
+  optional bytes parameters = 2;
+}
+
+// SET OF. A message because proto has no list of lists.
+message RelativeDistinguishedName {
+  repeated AttributeTypeAndValue attributes = 1;
+}
+
+message AttributeTypeAndValue {
+  bytes type = 1 [(protoarc.arcstar.v0.facts).bytes_kind = OBJECT_ID];
+  AttributeValue value = 2;
+}
+
+// DirectoryString of X.520, the IA5String of a mail address or domain component, and any other type.
+message AttributeValue {
+  oneof kind {
+    bytes teletex_string = 1;
+    string printable_string = 2;
+    bytes universal_string = 3;
+    string utf8_string = 4;
+    bytes bmp_string = 5;
+    string ia5_string = 6;
+    // Tag, length and content.
+    bytes other = 7;
+  }
+}
+
+message Validity {
+  Time not_before = 1;
+  Time not_after = 2;
+}
+
+message Time {
+  oneof time {
+    bytes utc_time = 1 [(protoarc.arcstar.v0.facts).bytes_kind = TIME_UTC];
+    bytes general_time = 2 [(protoarc.arcstar.v0.facts).bytes_kind = TIME_GENERALIZED];
+  }
+}
+
+message SubjectPublicKeyInfo {
+  AlgorithmIdentifier algorithm = 1;
+  bytes subject_public_key = 2 [(protoarc.arcstar.v0.facts).bytes_kind = BIT_STRING];
+}
+
+// SEQUENCE OF. A message because a repeated field cannot say whether the list is there.
+message Extensions {
+  repeated Extension entries = 1;
+}
+
+message Extension {
+  bytes extn_id = 1 [(protoarc.arcstar.v0.facts).bytes_kind = OBJECT_ID];
+  optional bool critical = 2;
+  ExtensionValue extn_value = 3 [(protoarc.arcstar.v0.facts).holds = {
+    selected_by: 1
+    cases: { key: "\x55\x1d\x13" arm: 1 }
+    cases: { key: "\x55\x1d\x0f" arm: 2 }
+    cases: { key: "\x55\x1d\x0e" arm: 3 }
+  }];
+}
+
+message ExtensionValue {
+  oneof kind {
+    BasicConstraints basic_constraints = 1;
+    bytes key_usage = 2 [(protoarc.arcstar.v0.facts).bytes_kind = BIT_STRING];
+    bytes subject_key_identifier = 3;
+    bytes unrecognized = 15;
+  }
+}
+
+message BasicConstraints {
+  optional bool ca = 1;
+  optional uint64 path_len_constraint = 2 [(protoarc.arcstar.v0.facts).int = {bits: 64}];
+}

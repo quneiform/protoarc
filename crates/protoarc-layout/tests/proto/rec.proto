@@ -1,0 +1,90 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The structures of the fixtures: `struct rec` and `struct wide`, member for member.
+syntax = "proto3";
+
+package layout.test;
+
+import "protoarc/arcstar.proto";
+
+message Rec {
+  uint64 kind = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  uint64 flags = 2 [(protoarc.arcstar.v0.facts).int = { bits: 16 }];
+  Bits bits = 3;
+  fixed64 next = 4 [(protoarc.arcstar.v0.facts).pointer = { target: "layout.test.Rec" }];
+  uint64 count = 5 [(protoarc.arcstar.v0.facts).int = { c_long: true }];
+  Inner in = 6;
+  repeated uint64 name = 7 [(protoarc.arcstar.v0.facts) = { int: { bits: 8 } fixed_count: 5 }];
+  uint64 tail = 8 [(protoarc.arcstar.v0.facts).int = { bits: 32 }];
+}
+
+message Bits {
+  option (protoarc.arcstar.v0.bit_unit) = 32;
+  uint64 a = 1 [(protoarc.arcstar.v0.facts).int = { bits: 3 }];
+  uint64 b = 2 [(protoarc.arcstar.v0.facts).int = { bits: 5 }];
+  uint64 c = 3 [(protoarc.arcstar.v0.facts).int = { bits: 24 }];
+}
+
+message Inner {
+  uint64 tag = 1 [(protoarc.arcstar.v0.facts).int = { bits: 16 }];
+  uint64 wide = 2 [(protoarc.arcstar.v0.facts).int = { bits: 64 }];
+}
+
+message Wide {
+  uint64 lead = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  uint64 w1 = 2 [(protoarc.arcstar.v0.facts).int = { bits: 1 }];
+  uint64 w24 = 3 [(protoarc.arcstar.v0.facts).int = { bits: 24 }];
+  bytes w65 = 4 [(protoarc.arcstar.v0.facts).int = { bits: 65 }];
+  uint64 mid = 5 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  bytes w128 = 6 [(protoarc.arcstar.v0.facts).int = { bits: 128 }];
+  uint64 end = 7 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+}
+
+// `struct wide` compiled with WIDE256.
+message Wide256 {
+  uint64 lead = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  uint64 w1 = 2 [(protoarc.arcstar.v0.facts).int = { bits: 1 }];
+  uint64 w24 = 3 [(protoarc.arcstar.v0.facts).int = { bits: 24 }];
+  bytes w65 = 4 [(protoarc.arcstar.v0.facts).int = { bits: 65 }];
+  uint64 mid = 5 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  bytes w128 = 6 [(protoarc.arcstar.v0.facts).int = { bits: 128 }];
+  uint64 mid2 = 7 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  bytes w200 = 8 [(protoarc.arcstar.v0.facts).int = { bits: 200 }];
+  bytes w256 = 9 [(protoarc.arcstar.v0.facts).int = { bits: 256 }];
+  uint64 end = 10 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+}
+
+// The same structures with every singular scalar `optional`.
+message RecOptional {
+  optional uint64 kind = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  optional uint64 flags = 2 [(protoarc.arcstar.v0.facts).int = { bits: 16 }];
+  BitsOptional bits = 3;
+  optional fixed64 next = 4 [(protoarc.arcstar.v0.facts).pointer = { target: "layout.test.Rec" }];
+  optional uint64 count = 5 [(protoarc.arcstar.v0.facts).int = { c_long: true }];
+  InnerOptional in = 6;
+  repeated uint64 name = 7 [(protoarc.arcstar.v0.facts) = { int: { bits: 8 } fixed_count: 5 }];
+  optional uint64 tail = 8 [(protoarc.arcstar.v0.facts).int = { bits: 32 }];
+}
+
+message BitsOptional {
+  option (protoarc.arcstar.v0.bit_unit) = 32;
+  optional uint64 a = 1 [(protoarc.arcstar.v0.facts).int = { bits: 3 }];
+  optional uint64 b = 2 [(protoarc.arcstar.v0.facts).int = { bits: 5 }];
+  optional uint64 c = 3 [(protoarc.arcstar.v0.facts).int = { bits: 24 }];
+}
+
+message InnerOptional {
+  optional uint64 tag = 1 [(protoarc.arcstar.v0.facts).int = { bits: 16 }];
+  optional uint64 wide = 2 [(protoarc.arcstar.v0.facts).int = { bits: 64 }];
+}
+
+message WideOptional {
+  optional uint64 lead = 1 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  optional uint64 w1 = 2 [(protoarc.arcstar.v0.facts).int = { bits: 1 }];
+  optional uint64 w24 = 3 [(protoarc.arcstar.v0.facts).int = { bits: 24 }];
+  optional bytes w65 = 4 [(protoarc.arcstar.v0.facts).int = { bits: 65 }];
+  optional uint64 mid = 5 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+  optional bytes w128 = 6 [(protoarc.arcstar.v0.facts).int = { bits: 128 }];
+  optional uint64 end = 7 [(protoarc.arcstar.v0.facts).int = { bits: 8 }];
+}

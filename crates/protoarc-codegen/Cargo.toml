@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Descriptor-driven ProtoArc v0.5 compiler emitting specialized Flat, Persistent, and Committed Protobuf implementations over Buffa types"
+description = "Descriptor-driven ProtoArc compiler emitting specialized Flat, Persistent, and Committed Protobuf implementations over Buffa types"
 
 [dependencies]
 buffa.workspace = true
