@@ -1,12 +1,13 @@
 // Copyright 2026 Brian Retford (Quneiform)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Commitment format v3 [`ProtoArcProfile`] descriptor.
+//! Commitment format v3 [`ProtoArcProfile`] descriptor (`PARC3` v1 and v2).
 //!
 //! Pairs with **bare** v3 [`TreeHash`] roots (`(AlgorithmId, TreeHash)`, one per declared
 //! algorithm) rather than wrapping node bytes or root hashes. Committing only the algorithm set
-//! (`Q21`) via [`ProtoArcProfile::algorithm_set_digest`] preserves bare root invariance when extra
-//! algorithms (e.g. BLAKE3 alongside SHA-256) are added (`Q20`).
+//! via [`ProtoArcProfile::algorithm_set_digest`] preserves bare root invariance when extra
+//! algorithms (e.g. BLAKE3 or Keccak-256 alongside SHA-256) are added; callers needing a digest
+//! over the full commitment profile can use [`ProtoArcProfile::full_profile_digest`].
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
@@ -442,7 +443,9 @@ impl ProtoArcProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hasher::{Blake3Alg, Blake3Hasher, Sha256Alg, Sha256Hasher};
+    #[cfg(feature = "blake3")]
+    use crate::hasher::{Blake3Alg, Blake3Hasher};
+    use crate::hasher::{Sha256Alg, Sha256Hasher};
 
     fn test_cfg() -> ChunkTreeConfig {
         ChunkTreeConfig::new(64, 4096, 4).unwrap()
@@ -476,6 +479,7 @@ mod tests {
             profile.algorithm_set_digest::<Sha256Hasher>(),
             profile.algorithm_set_digest_with(&Sha256Alg::new())
         );
+        #[cfg(feature = "blake3")]
         assert_eq!(
             profile.algorithm_set_digest::<Blake3Hasher>(),
             profile.algorithm_set_digest_with(&Blake3Alg::new())
@@ -655,7 +659,8 @@ mod tests {
         assert_eq!(d1, p_none.algorithm_set_digest_with(&Sha256Alg::new()));
         assert_ne!(d1, d3);
 
-        // Also works under BLAKE3.
+        // Also works under BLAKE3 when enabled.
+        #[cfg(feature = "blake3")]
         assert_eq!(
             p_none.algorithm_set_digest::<Blake3Hasher>(),
             p_none.algorithm_set_digest_with(&Blake3Alg::new())

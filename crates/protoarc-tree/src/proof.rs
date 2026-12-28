@@ -947,13 +947,31 @@ pub(crate) fn diff_nodes_to_witness(
 
     for (&field_number, orig_val) in orig.fields() {
         let Some(next_val) = next.fields().get(&field_number) else {
-            edited_fields.insert(
-                field_number,
-                WitnessFieldEdit::Leaf {
-                    old: Some(field_proof_value(orig, field_number, orig_val, alg)?),
-                    new: None,
-                },
-            );
+            if let FieldValue::MerkleMap(a) = orig_val
+                && !a.is_empty()
+            {
+                let mut keys: Vec<MapKey> = Vec::with_capacity(a.len());
+                a.try_for_each_entry(|k, _| {
+                    keys.push(k.clone());
+                    Ok(())
+                })?;
+                keys.sort();
+                let mut cur = (**a).clone();
+                let mut updates = Vec::with_capacity(keys.len());
+                for k in keys {
+                    updates.push(cur.witness_update(&k, None, alg)?);
+                    cur = cur.try_remove(&k)?;
+                }
+                edited_fields.insert(field_number, WitnessFieldEdit::MapCollection { updates });
+            } else {
+                edited_fields.insert(
+                    field_number,
+                    WitnessFieldEdit::Leaf {
+                        old: Some(field_proof_value(orig, field_number, orig_val, alg)?),
+                        new: None,
+                    },
+                );
+            }
             continue;
         };
 
@@ -1036,6 +1054,57 @@ pub(crate) fn diff_nodes_to_witness(
                     edited_fields.insert(field_number, WitnessFieldEdit::Map { untouched, edits });
                 }
             }
+            (FieldValue::MerkleMap(a), FieldValue::MerkleMap(b))
+                if !a.is_empty() && !b.is_empty() =>
+            {
+                if Arc::ptr_eq(a, b) || a.ptr_eq(b) {
+                    untouched_fields.insert(
+                        field_number,
+                        field_proof_value(orig, field_number, orig_val, alg)?,
+                    );
+                    continue;
+                }
+                let old_root = a.promoted_root_hash(alg)?;
+                let new_root = b.promoted_root_hash(alg)?;
+                if old_root == new_root {
+                    untouched_fields.insert(
+                        field_number,
+                        field_proof_value(orig, field_number, orig_val, alg)?,
+                    );
+                    continue;
+                }
+                let mut changes: Vec<(MapKey, Option<FieldValue>)> = Vec::new();
+                a.try_diff_entries(b, |k, _old, new_v| {
+                    changes.push((k.clone(), new_v.cloned()));
+                    Ok(())
+                })?;
+                // Deterministic order: inserts/replacements first, then removals, sorted by key.
+                changes.sort_by(|x, y| {
+                    x.1.is_none()
+                        .cmp(&y.1.is_none())
+                        .then_with(|| x.0.cmp(&y.0))
+                });
+                let mut cur = (**a).clone();
+                let mut updates = Vec::with_capacity(changes.len());
+                for (k, nv) in changes {
+                    updates.push(cur.witness_update(&k, nv.as_ref(), alg)?);
+                    cur = match nv {
+                        Some(v) => cur.insert(k, v)?,
+                        None => cur.try_remove(&k)?,
+                    };
+                }
+                if !updates.is_empty() && cur.promoted_root_hash(alg)? == new_root {
+                    edited_fields.insert(field_number, WitnessFieldEdit::MapCollection { updates });
+                } else {
+                    edited_fields.insert(
+                        field_number,
+                        WitnessFieldEdit::Leaf {
+                            old: Some(field_proof_value(orig, field_number, orig_val, alg)?),
+                            new: Some(field_proof_value(next, field_number, next_val, alg)?),
+                        },
+                    );
+                }
+            }
             (FieldValue::Repeated(a), FieldValue::Repeated(b))
                 if a.len() == b.len() && a.len() <= COLLECTION_THRESHOLD =>
             {
@@ -1104,13 +1173,34 @@ pub(crate) fn diff_nodes_to_witness(
 
     for (&field_number, next_val) in next.fields() {
         if !orig.fields().contains_key(&field_number) {
-            edited_fields.insert(
-                field_number,
-                WitnessFieldEdit::Leaf {
-                    old: None,
-                    new: Some(field_proof_value(next, field_number, next_val, alg)?),
-                },
-            );
+            if let FieldValue::MerkleMap(b) = next_val
+                && !b.is_empty()
+            {
+                let mut entries: Vec<(MapKey, FieldValue)> = Vec::with_capacity(b.len());
+                b.try_for_each_entry(|k, v| {
+                    entries.push((k.clone(), v.clone()));
+                    Ok(())
+                })?;
+                entries.sort_by(|x, y| x.0.cmp(&y.0));
+                let mut cur = crate::merkle_collection::MerkleMap::from_entries_with_chunk_config(
+                    core::iter::empty(),
+                    b.chunk_config(),
+                )?;
+                let mut updates = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    updates.push(cur.witness_update(&k, Some(&v), alg)?);
+                    cur = cur.insert(k, v)?;
+                }
+                edited_fields.insert(field_number, WitnessFieldEdit::MapCollection { updates });
+            } else {
+                edited_fields.insert(
+                    field_number,
+                    WitnessFieldEdit::Leaf {
+                        old: None,
+                        new: Some(field_proof_value(next, field_number, next_val, alg)?),
+                    },
+                );
+            }
         }
     }
 
@@ -1130,12 +1220,22 @@ pub fn verify_and_update_root(
     protoarc_rule::verify_and_update_root_sha256(old_root, witness, &provisional_chunk_config())
 }
 
-/// Default convenience SHA-256 helper validating a [`WitnessNode`] under [`provisional_chunk_config`].
+/// Multi-algorithm convenience helper validating a [`WitnessNode`] under
+/// [`provisional_chunk_config`] (SHA-256, BLAKE3, or Keccak-256, selected by `old_root`).
 pub fn verify_and_update_batch(
     old_root: TreeHash,
     witness: &WitnessNode<TreeHash>,
 ) -> Result<TreeHash, protoarc_rule::RuleError> {
-    protoarc_rule::verify_and_update_batch_sha256(old_root, witness, &provisional_chunk_config())
+    protoarc_rule::verify_and_update_batch_tree(old_root, witness, &provisional_chunk_config())
+}
+
+/// Convenience helper validating a `PARC3` v2 `Radix16V1` [`KeyedMapUpdateWitness`] under
+/// [`provisional_chunk_config`] (SHA-256, BLAKE3, or Keccak-256, selected by `old_root`).
+pub fn verify_and_update_radix16_v1(
+    old_root: TreeHash,
+    witness: &KeyedMapUpdateWitness<TreeHash>,
+) -> Result<(TreeHash, Option<TreeHash>, usize), protoarc_rule::RuleError> {
+    protoarc_rule::verify_and_update_radix16_v1(old_root, witness, &provisional_chunk_config())
 }
 
 /// Convenience helper validating a [`MapFieldAbsenceProof`] under [`provisional_chunk_config`].

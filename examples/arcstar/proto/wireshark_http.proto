@@ -1,0 +1,103 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package example.net;
+
+import "protoarc/arc.proto";
+
+message EthernetHeader {
+  option (arc.proto) = {
+    abbrev: "eth"
+    name: "Ethernet II"
+    next: {
+      field_path: [3]
+      cases: [{ key: 0x0800, target: "example.net.Ipv4Header" }]
+    }
+  };
+  repeated uint32 dst_mac = 1 [(arc.bits) = 8, (arc.count) = 6, (arc.ws) = { filter: "eth.dst", label: "Destination MAC", base: MAC }];
+  repeated uint32 src_mac = 2 [(arc.bits) = 8, (arc.count) = 6, (arc.ws) = { filter: "eth.src", label: "Source MAC", base: MAC }];
+  uint32 ethertype        = 3 [(arc.bits) = 16,                 (arc.ws) = { filter: "eth.type", label: "EtherType", base: HEX }];
+}
+
+message Ipv4Word0 {
+  option (arc.unit) = 32;
+  uint32 version   = 1 [(arc.bits) = 4,  (arc.ws) = { filter: "ip.version", label: "Version", base: DEC }];
+  uint32 ihl       = 2 [(arc.bits) = 4,  (arc.ws) = { filter: "ip.hdr_len", label: "Header Length (words)", base: DEC }];
+  uint32 dscp      = 3 [(arc.bits) = 6,  (arc.ws) = { filter: "ip.dsfield.dscp", label: "DSCP", base: HEX }];
+  uint32 ecn       = 4 [(arc.bits) = 2,  (arc.ws) = { filter: "ip.dsfield.ecn", label: "ECN", base: BIN }];
+  uint32 total_len = 5 [(arc.bits) = 16, (arc.ws) = { filter: "ip.len", label: "Total Length", base: DEC }];
+}
+
+message Ipv4Word1 {
+  option (arc.unit) = 32;
+  uint32 identification = 1 [(arc.bits) = 16, (arc.ws) = { filter: "ip.id", label: "Identification", base: HEX }];
+  uint32 flags          = 2 [(arc.bits) = 3,  (arc.ws) = {
+    filter: "ip.flags"
+    label: "Flags"
+    base: BITMASK
+    flags: [{ bit: 1, name: "DF" }, { bit: 0, name: "MF" }]
+  }];
+  uint32 frag_offset    = 3 [(arc.bits) = 13, (arc.ws) = { filter: "ip.frag_offset", label: "Fragment Offset", base: DEC }];
+}
+
+message Ipv4Header {
+  option (arc.proto) = {
+    abbrev: "ip"
+    name: "Internet Protocol Version 4"
+    header_length: { field_path: [1, 2], scale: 4 }
+    next: {
+      field_path: [4]
+      cases: [{ key: 6, target: "example.net.TcpHeader" }]
+    }
+  };
+  Ipv4Word0 word0     = 1;
+  Ipv4Word1 word1     = 2;
+  uint32 ttl          = 3 [(arc.bits) = 8,  (arc.ws) = { filter: "ip.ttl", label: "Time to Live", base: DEC }];
+  uint32 protocol     = 4 [(arc.bits) = 8,  (arc.ws) = { filter: "ip.proto", label: "Protocol", base: DEC }];
+  uint32 checksum     = 5 [(arc.bits) = 16, (arc.ws) = { filter: "ip.checksum", label: "Header Checksum", base: HEX }];
+  repeated uint32 src = 6 [(arc.bits) = 8, (arc.count) = 4, (arc.ws) = { filter: "ip.src", label: "Source Address", base: IPV4 }];
+  repeated uint32 dst = 7 [(arc.bits) = 8, (arc.count) = 4, (arc.ws) = { filter: "ip.dst", label: "Destination Address", base: IPV4 }];
+}
+
+message TcpWord3 {
+  option (arc.unit) = 32;
+  uint32 data_offset = 1 [(arc.bits) = 4,  (arc.ws) = { filter: "tcp.hdr_len", label: "Header Length (words)", base: DEC }];
+  uint32 reserved    = 2 [(arc.bits) = 3,  (arc.ws) = { filter: "tcp.reserved", label: "Reserved", base: HEX }];
+  uint32 flags       = 3 [(arc.bits) = 9,  (arc.ws) = {
+    filter: "tcp.flags"
+    label: "Flags"
+    base: BITMASK
+    flags: [
+      { bit: 0, name: "FIN" },
+      { bit: 1, name: "SYN" },
+      { bit: 2, name: "RST" },
+      { bit: 3, name: "PSH" },
+      { bit: 4, name: "ACK" },
+      { bit: 5, name: "URG" }
+    ]
+  }];
+  uint32 window      = 4 [(arc.bits) = 16, (arc.ws) = { filter: "tcp.window_size", label: "Window", base: DEC }];
+}
+
+message TcpHeader {
+  option (arc.proto) = {
+    abbrev: "tcp"
+    name: "Transmission Control Protocol"
+    header_length: { field_path: [5, 1], scale: 4 }
+    next: {
+      field_path: [2]
+      cases: [
+        { key: 80, target: "view:http/1.1" },
+        { key: 8080, target: "view:http/1.1" }
+      ]
+    }
+  };
+  uint32 src_port   = 1 [(arc.bits) = 16, (arc.ws) = { filter: "tcp.srcport", label: "Source Port", base: DEC }];
+  uint32 dst_port   = 2 [(arc.bits) = 16, (arc.ws) = { filter: "tcp.dstport", label: "Destination Port", base: DEC }];
+  uint32 seq        = 3 [(arc.ws) = { filter: "tcp.seq", label: "Sequence Number", base: DEC }];
+  uint32 ack        = 4 [(arc.ws) = { filter: "tcp.ack", label: "Acknowledgment", base: DEC }];
+  TcpWord3 word3    = 5;
+  uint32 checksum   = 6 [(arc.bits) = 16, (arc.ws) = { filter: "tcp.checksum", label: "Checksum", base: HEX }];
+  uint32 urgent_ptr = 7 [(arc.bits) = 16, (arc.ws) = { filter: "tcp.urgent_pointer", label: "Urgent Pointer", base: DEC }];
+}

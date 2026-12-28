@@ -2152,18 +2152,14 @@ impl MerkleMap {
         }
     }
 
-    /// Construct a provisional single-key update witness for setting/removing `key`.
+    /// Construct a single-key update witness for setting/removing `key` under `alg` (using fixed
+    /// SHA-256 trie routing under `MapScheme::Radix16V1`).
     pub fn witness_update(
         &self,
         key: &MapKey,
         new_value: Option<&FieldValue>,
         alg: &dyn HasherAlg,
     ) -> Result<KeyedMapUpdateWitness<TreeHash>, ArcError> {
-        if alg.algorithm_id() != AlgorithmId::SHA256 {
-            return Err(ArcError::MissingAlgorithmHash {
-                algorithm: alg.algorithm_id(),
-            });
-        }
         let new_pv = match new_value {
             Some(v) => Some(proof_value_from_field(v, None, &self.chunk_config, alg)?),
             None => None,

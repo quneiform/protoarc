@@ -558,6 +558,48 @@ impl OrderedProtoMap {
     }
 }
 
+impl<R: crate::provider::BlockReader + ?Sized> crate::ordered::ColdOrderedView<'_, R> {
+    /// Construct a cryptographic inclusion + completeness proof for all points in `query` directly
+    /// from cold `PA3B` blocks (or a [`crate::ordered::FoldedBlockReader`] across splits) without
+    /// hydrating untouched subtrees.
+    pub fn prove_morton_box<const D: usize>(
+        &self,
+        query: &MortonBox<D>,
+        max_ranges: usize,
+    ) -> Result<MortonBoxProof<D>, ArcError> {
+        let budget = max_ranges.max(1);
+        let ranges = query.decompose_ranges(budget);
+        let mut range_proofs = Vec::with_capacity(ranges.len());
+        for r in &ranges {
+            let (start, end_opt) = r.range_bounds();
+            let end_bound = match end_opt.as_deref() {
+                Some(upper) => Bound::Excluded(upper),
+                None => Bound::Unbounded,
+            };
+            range_proofs.push(self.prove_range(Bound::Included(&start), end_bound)?);
+        }
+        Ok(MortonBoxProof {
+            max_ranges: budget,
+            range_proofs,
+        })
+    }
+}
+
+/// Construct a cryptographic `D`-dimensional [`MortonBoxProof`] directly from a cold (or folded
+/// multi-split) `PA3B` root over any [`crate::provider::BlockReader`], verifiable offline via
+/// [`verify_morton_box_proof`].
+pub fn prove_cold_morton_box<const D: usize, R: crate::provider::BlockReader + ?Sized>(
+    root: TreeHash,
+    query: &MortonBox<D>,
+    max_ranges: usize,
+    reader: &R,
+    alg: &dyn HasherAlg,
+    opts: &crate::store::DecodeOptions,
+) -> Result<MortonBoxProof<D>, ArcError> {
+    let view = crate::ordered::ColdOrderedView::new(root, alg, reader, *opts);
+    view.prove_morton_box(query, max_ranges)
+}
+
 /// Verify a [`MortonBoxProof`] against `expected_root` for `query` under `alg`.
 ///
 /// Re-derives the canonical Z-ranges deterministically from `(query, proof.max_ranges)`, checks

@@ -4,9 +4,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[cfg(feature = "blake3")]
+use protoarc_rule::Blake3Alg;
+#[cfg(feature = "keccak256")]
+use protoarc_rule::Keccak256Alg;
 use protoarc_rule::{
-    AlgorithmId, Blake3Alg, ChunkTreeConfig, FieldProof, HasherAlg, Keccak256Alg,
-    MapFieldAbsenceProof, MapKey, RedactionMode, Sha256Alg, TreeHash, UpdateWitness, WitnessNode,
+    AlgorithmId, ChunkTreeConfig, FieldProof, HasherAlg, MapFieldAbsenceProof, MapKey,
+    RedactionMode, Sha256Alg, TreeHash, UpdateWitness, WitnessNode,
 };
 
 use crate::diff::{EditOp, FieldDiff};
@@ -114,11 +118,15 @@ impl<S: BlockStore + ?Sized> StoreBackedTree<S> {
 
     fn alg_for_root(&self) -> Result<&'static dyn HasherAlg, ArcError> {
         static SHA256: Sha256Alg = Sha256Alg::new();
+        #[cfg(feature = "blake3")]
         static BLAKE3: Blake3Alg = Blake3Alg::new();
+        #[cfg(feature = "keccak256")]
         static KECCAK256: Keccak256Alg = Keccak256Alg::new();
         match self.root.algorithm_id() {
             AlgorithmId::SHA256 => Ok(&SHA256),
+            #[cfg(feature = "blake3")]
             AlgorithmId::BLAKE3 => Ok(&BLAKE3),
+            #[cfg(feature = "keccak256")]
             AlgorithmId::KECCAK256 => Ok(&KECCAK256),
             other => Err(ArcError::MissingAlgorithmHash { algorithm: other }),
         }
@@ -435,7 +443,7 @@ impl<'a, S: BlockStore + ?Sized, O: crate::observer::ProtoArcObserver + ?Sized>
     }
 
     #[inline]
-    fn record_get(&self, out: &Option<Arc<[u8]>>) {
+    fn record_get(&self, out: &Option<bytes::Bytes>) {
         match out {
             Some(bytes) => {
                 self.observer.on_cold_fetch(bytes.len(), true);
@@ -452,14 +460,14 @@ impl<S: BlockStore + ?Sized, O: crate::observer::ProtoArcObserver + ?Sized> Bloc
     for ObservedBlockStore<'_, S, O>
 {
     #[inline]
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, crate::store::StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<bytes::Bytes>, crate::store::StoreError> {
         let out = self.inner.get(hash)?;
         self.record_get(&out);
         Ok(out)
     }
 
     #[inline]
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), crate::store::StoreError> {
+    fn put(&self, hash: TreeHash, bytes: bytes::Bytes) -> Result<(), crate::store::StoreError> {
         self.inner.put(hash, bytes)
     }
 
@@ -472,7 +480,7 @@ impl<S: BlockStore + ?Sized, O: crate::observer::ProtoArcObserver + ?Sized> Bloc
     fn get_many(
         &self,
         hashes: &[TreeHash],
-    ) -> Result<Vec<Option<Arc<[u8]>>>, crate::store::StoreError> {
+    ) -> Result<Vec<Option<bytes::Bytes>>, crate::store::StoreError> {
         let outs = self.inner.get_many(hashes)?;
         for out in &outs {
             self.record_get(out);
@@ -481,7 +489,10 @@ impl<S: BlockStore + ?Sized, O: crate::observer::ProtoArcObserver + ?Sized> Bloc
     }
 
     #[inline]
-    fn put_many(&self, blocks: &[(TreeHash, Arc<[u8]>)]) -> Result<(), crate::store::StoreError> {
+    fn put_many(
+        &self,
+        blocks: &[(TreeHash, bytes::Bytes)],
+    ) -> Result<(), crate::store::StoreError> {
         self.inner.put_many(blocks)
     }
 

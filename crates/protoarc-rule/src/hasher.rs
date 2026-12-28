@@ -53,9 +53,11 @@ impl RuleHasher for Sha256Hasher {
 ///
 /// The id is proposed on `quneiform/protoarc#3`; vectors use it until that issue
 /// records the assignment.
+#[cfg(feature = "blake3")]
 #[derive(Debug, Clone, Default)]
 pub struct Blake3Hasher(blake3::Hasher);
 
+#[cfg(feature = "blake3")]
 impl RuleHasher for Blake3Hasher {
     type Digest = [u8; 32];
     const ALGORITHM_ID: AlgorithmId = AlgorithmId::BLAKE3;
@@ -81,9 +83,11 @@ impl RuleHasher for Blake3Hasher {
 /// Uses original Keccak-256 padding (domain `0x01`), matching Ethereum and Binary Jolt's
 /// Keccak-256 precompile. ProtoArc provides the hash primitive only; Ethereum MPT / RLP
 /// encoding belongs in the chain layer.
+#[cfg(feature = "keccak256")]
 #[derive(Debug, Clone, Default)]
 pub struct Keccak256Hasher(sha3::Keccak256);
 
+#[cfg(feature = "keccak256")]
 impl RuleHasher for Keccak256Hasher {
     type Digest = [u8; 32];
     const ALGORITHM_ID: AlgorithmId = AlgorithmId::KECCAK256;
@@ -271,9 +275,11 @@ impl<H> RuleHasherAlg<H> {
 pub type Sha256Alg = RuleHasherAlg<Sha256Hasher>;
 
 /// BLAKE3 [`HasherAlg`] instance ([`AlgorithmId::BLAKE3`]).
+#[cfg(feature = "blake3")]
 pub type Blake3Alg = RuleHasherAlg<Blake3Hasher>;
 
 /// Keccak-256 [`HasherAlg`] instance ([`AlgorithmId::KECCAK256`]).
+#[cfg(feature = "keccak256")]
 pub type Keccak256Alg = RuleHasherAlg<Keccak256Hasher>;
 
 impl<H> HasherAlg for RuleHasherAlg<H>
@@ -328,7 +334,7 @@ pub(crate) fn encode_varint_stack(v: u64, buf: &mut [u8; 10]) -> usize {
     s.pos
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "keccak256"))]
 mod tests {
     use super::*;
     use crate::types::HashAlgorithm;

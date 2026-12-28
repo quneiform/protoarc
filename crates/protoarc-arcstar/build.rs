@@ -11,10 +11,17 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const PROTO_FILES: &[&str] = &["protoarc/arcstar.proto", "protoarc/arcstar_lowering.proto"];
+const PROTO_FILES: &[&str] = &[
+    "protoarc/arcstar.proto",
+    "protoarc/arcstar_lowering.proto",
+    "protoarc/arcstar_dissect.proto",
+    "protoarc/arc.proto",
+];
 const ROOT_POOL_PROTO_FILES: &[&str] = &[
     "protoarc/arcstar.proto",
     "protoarc/arcstar_lowering.proto",
+    "protoarc/arcstar_dissect.proto",
+    "protoarc/arc.proto",
     "protoarc/path.proto",
     "protoarc/mask_algebra.proto",
     "protoarc/derived_index.proto",

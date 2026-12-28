@@ -1,0 +1,37 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+edition = "2023";
+package stdarc.json;
+
+// Canonical schemaless JSON-in-Proto value (`CrepKind::JsonValue`).
+//
+// When serialized in ProtoArc's canonical representation (or `CanonicalScheme` Protobuf wire),
+// every pair of equivalent RFC 8259 JSON documents produces the exact same canonical `TreeHash`
+// regardless of whitespace, object key order, `\uXXXX` escape spelling, or equivalent decimal
+// number notation (`1`, `1.0`, `1e0`, `-0.0` -> `"0"`), while preserving arbitrary decimal
+// precision and keeping `null`, `false`, `0`, `""`, `[]`, and `{}` structurally distinct.
+message Value {
+  oneof kind {
+    // Present (`true`) iff this JSON value is `null`.
+    bool null_value = 1;
+    // JSON boolean (`true` or `false`).
+    bool bool_value = 2;
+    // Exact canonicalized decimal string (e.g. `"0"`, `"1"`, `"0.5"`, `"9007199254740993"`).
+    string number_value = 3;
+    // Unescaped UTF-8 JSON string.
+    string string_value = 4;
+    // Ordered JSON array (nested message so `[]` is distinct from `null` and `{}`).
+    Array array_value = 5;
+    // Canonical sorted-key JSON object (nested message so `{}` is distinct from `[]`).
+    Object object_value = 6;
+  }
+}
+
+message Array {
+  repeated Value elements = 1;
+}
+
+message Object {
+  map<string, Value> members = 1;
+}

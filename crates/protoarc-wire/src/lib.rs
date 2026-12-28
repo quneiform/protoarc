@@ -1,9 +1,10 @@
 // Copyright 2026 Brian Retford (Quneiform)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `protoarc-wire` — Descriptor-guided protobuf wire decoding, encoding schemes,
-//! one-pass raw-bytes v3 rooting, `buffa` `MessageView` extensions, descriptor-guided
-//! field paths over `DynamicMessage`, and `google.protobuf.Any` packing.
+//! `protoarc-wire` — Descriptor-guided binary Protocol Buffers, strict RFC 8259 ProtoJSON,
+//! Draft 2020-12 JSON Schema generation, direct `DynamicMessage` reflection, one-pass raw-bytes
+//! v3 rooting, `buffa` `MessageView` extensions, descriptor-guided field paths, ProtoArc custom
+//! option extractors (`50401`–`50403`), and `google.protobuf.Any` helpers.
 
 #![forbid(unsafe_code)]
 
@@ -12,15 +13,20 @@ pub mod buffa_backend;
 pub mod compiled_schema;
 pub mod derived_index;
 pub mod descriptor_path;
+pub mod json;
+pub mod json_schema;
 pub mod lazy;
 pub mod mask;
 pub mod mask_algebra;
+pub mod reflect;
 pub mod scheme;
 pub mod sieve;
 pub mod wire;
 
-/// protoarc's own messages, generated from `proto/protoarc/*.proto` at the repository root:
-/// `FieldPath`, `FieldPathElement`, `Wildcard`, `IndexRange`, `Mask` and `RedactionMode`.
+/// ProtoArc's own edition 2023 messages generated from `proto/protoarc/{path,mask_algebra,derived_index,proof}.proto`:
+/// `FieldPath`, `FieldPathElement`, `ByteRange`, `Wildcard`, `IndexRange`, `Mask`, `RedactionMode`,
+/// `FieldSieveOptions`, `FieldAlgebraOptions`, `CommittedMaskTree`, `DerivedIndexOptions`, and
+/// canonical proof wire types.
 pub mod proto {
     #![allow(clippy::all)]
     include!(concat!(env!("OUT_DIR"), "/mod.rs"));
@@ -59,6 +65,24 @@ pub use descriptor_path::{
     CanonicalFieldPath, CanonicalMapKey, CanonicalStep, CanonicalSubscript, OverlapKind,
     PathElement, PathError, SchemaDigestIndex, SharedSchemaDigestMap, format_named_field_path,
     parse_field_path, parse_named_field_path,
+};
+pub use json::{
+    JsonDecodeOptions, JsonEmitStats, JsonEncodeOptions, JsonError, JsonReuseMode, JsonScheme,
+    JsonValue, MAX_JSON_DEPTH, canonicalize_json_number, decode_base64, encode_base64_into,
+    encode_json_value, from_json, from_json_multirep, from_json_node, from_json_value_crep,
+    from_json_value_multirep, json_crep_field, json_crep_number_path, json_crep_object_path,
+    json_crep_string_path, json_object_member_span, parse_json_value, schema_fingerprint, to_json,
+    to_json_multirep, to_json_value_crep, to_json_value_multirep, to_json_with_options,
+    write_json_string, write_json_value,
+};
+pub use json_schema::{
+    JsonSchemaOptions, SourceComments, message_to_json_schema, message_to_json_schema_string,
+    message_to_json_schema_string_with_fds, message_to_json_schema_with_comments,
+    message_to_json_schema_with_fds,
+};
+pub use reflect::{
+    ProtoNodeReflectExt, active_oneof_field, dynamic_to_proto_arc, dynamic_to_proto_node,
+    proto_arc_to_dynamic, proto_node_to_dynamic,
 };
 pub use scheme::{
     CanonicalScheme, CosmosAdr027Scheme, DeclaredScheme, EncodingScheme, ExactScheme,
@@ -139,7 +163,7 @@ impl ProtoArcWireExt for ProtoArc {
 }
 
 /// The schema-only codec decodes into a mode `NONE` arc, the profile the schema-only
-/// `BuffaTree` and `ProstTree` codecs hash with; use [`from_wire`] with a mode for another.
+/// `BuffaTree` codec hashes with; use [`from_wire`] with a mode for another.
 impl WireCodec<ProtoSchema> for ProtoArc {
     type Error = WireError;
 

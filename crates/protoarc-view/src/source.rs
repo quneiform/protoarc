@@ -3,9 +3,14 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 
-use protoarc_tree::{ArcError, FieldPath, FieldValue, MapKey, PathStep, ProtoArc};
+use protoarc_tree::{
+    ArcError, Bytes as TreeBytes, ChunkTreeConfig, FieldPath, FieldValue, MapKey, MapScheme,
+    MerkleMap, NodeKind, PathStep, ProtoArc, ProtoNode, RedactionMode,
+};
 
 use crate::ByteRegion;
 
@@ -79,6 +84,33 @@ impl<'a> InTree<'a> {
             }),
             _ => None,
         })
+    }
+
+    /// Build a single-field `ProtoArc` holding `raw` at `field` with default chunking.
+    pub fn build_bytes(field: u32, raw: impl Into<TreeBytes>) -> ProtoArc {
+        ProtoArc::from_node(Arc::new(ProtoNode::new(
+            RedactionMode::None,
+            BTreeMap::from([(field, FieldValue::Bytes(raw.into()))]),
+            Vec::new(),
+        )))
+    }
+
+    /// Build a single-field `ProtoArc` holding `raw` at `field` with an explicit byte-chunk size
+    /// (`inline_bytes_threshold = 0`, `arity = 4`), enabling sub-blob selective-disclosure proofs.
+    pub fn build_chunked(
+        field: u32,
+        chunk_size: usize,
+        raw: impl Into<TreeBytes>,
+    ) -> Result<ProtoArc, ArcError> {
+        let cfg = ChunkTreeConfig::new(0, chunk_size, 4)?;
+        let node = ProtoNode::with_chunk_config(
+            NodeKind::Message,
+            RedactionMode::None,
+            BTreeMap::from([(field, FieldValue::Bytes(raw.into()))]),
+            Vec::new(),
+            cfg,
+        )?;
+        Ok(ProtoArc::from_node(Arc::new(node)))
     }
 }
 
@@ -196,6 +228,111 @@ impl<'a> Pages<'a> {
             page_bytes,
             len,
         }
+    }
+
+    /// Build a `Radix16V1` `ProtoArc` with `num_pages` zero-filled pages of `page_bytes` bytes
+    /// each at `field`. All initial pages share one underlying zero buffer via `Bytes::clone`.
+    pub fn build_empty(
+        field: u32,
+        page_bytes: usize,
+        num_pages: u64,
+    ) -> Result<ProtoArc, ArcError> {
+        assert!(page_bytes > 0, "pages of no size");
+        let zero = TreeBytes::from(vec![0u8; page_bytes]);
+        let entries =
+            (0..num_pages).map(|pid| (MapKey::Uint(pid), FieldValue::Bytes(zero.clone())));
+        let mm = MerkleMap::from_entries(entries)?;
+        Ok(ProtoArc::from_node(Arc::new(
+            ProtoNode::new_with_map_scheme(
+                RedactionMode::None,
+                MapScheme::Radix16V1 { threshold: 0 },
+                BTreeMap::from([(field, FieldValue::MerkleMap(Arc::new(mm)))]),
+                Vec::new(),
+            ),
+        )))
+    }
+
+    /// Build a `Radix16V1` `ProtoArc` with `num_pages` zero-filled pages of `page_bytes` bytes
+    /// each at `field`, using `chunk_size`-byte Merkle chunks inside each page for sub-page
+    /// copy-on-write storage and sub-page selective-disclosure proofs.
+    pub fn build_empty_chunked(
+        field: u32,
+        page_bytes: usize,
+        chunk_size: usize,
+        num_pages: u64,
+    ) -> Result<ProtoArc, ArcError> {
+        assert!(page_bytes > 0, "pages of no size");
+        let cfg = ChunkTreeConfig::new(0, chunk_size, 4)?;
+        let zero = TreeBytes::from(vec![0u8; page_bytes]);
+        let entries =
+            (0..num_pages).map(|pid| (MapKey::Uint(pid), FieldValue::Bytes(zero.clone())));
+        let mm = MerkleMap::from_entries_with_chunk_config(entries, cfg)?;
+        let node = ProtoNode::with_config_and_scheme(
+            NodeKind::Message,
+            RedactionMode::None,
+            MapScheme::Radix16V1 { threshold: 0 },
+            BTreeMap::from([(field, FieldValue::MerkleMap(Arc::new(mm)))]),
+            Vec::new(),
+            cfg,
+        )?;
+        Ok(ProtoArc::from_node(Arc::new(node)))
+    }
+
+    /// Split `raw` into `page_bytes`-sized pages (zero-padding the tail page if needed) inside a
+    /// `Radix16V1` `ProtoArc` at `field`.
+    pub fn build_from_bytes(
+        field: u32,
+        page_bytes: usize,
+        raw: &[u8],
+    ) -> Result<ProtoArc, ArcError> {
+        assert!(page_bytes > 0, "pages of no size");
+        let entries = raw.chunks(page_bytes).enumerate().map(|(pid, chunk)| {
+            let mut page = vec![0u8; page_bytes];
+            page[..chunk.len()].copy_from_slice(chunk);
+            (
+                MapKey::Uint(pid as u64),
+                FieldValue::Bytes(TreeBytes::from(page)),
+            )
+        });
+        let mm = MerkleMap::from_entries(entries)?;
+        Ok(ProtoArc::from_node(Arc::new(
+            ProtoNode::new_with_map_scheme(
+                RedactionMode::None,
+                MapScheme::Radix16V1 { threshold: 0 },
+                BTreeMap::from([(field, FieldValue::MerkleMap(Arc::new(mm)))]),
+                Vec::new(),
+            ),
+        )))
+    }
+
+    /// Split `raw` into `page_bytes`-sized pages with `chunk_size`-byte Merkle chunks inside each
+    /// page for sub-page storage and selective-disclosure proofs.
+    pub fn build_from_bytes_chunked(
+        field: u32,
+        page_bytes: usize,
+        chunk_size: usize,
+        raw: &[u8],
+    ) -> Result<ProtoArc, ArcError> {
+        assert!(page_bytes > 0, "pages of no size");
+        let cfg = ChunkTreeConfig::new(0, chunk_size, 4)?;
+        let entries = raw.chunks(page_bytes).enumerate().map(|(pid, chunk)| {
+            let mut page = vec![0u8; page_bytes];
+            page[..chunk.len()].copy_from_slice(chunk);
+            (
+                MapKey::Uint(pid as u64),
+                FieldValue::Bytes(TreeBytes::from(page)),
+            )
+        });
+        let mm = MerkleMap::from_entries_with_chunk_config(entries, cfg)?;
+        let node = ProtoNode::with_config_and_scheme(
+            NodeKind::Message,
+            RedactionMode::None,
+            MapScheme::Radix16V1 { threshold: 0 },
+            BTreeMap::from([(field, FieldValue::MerkleMap(Arc::new(mm)))]),
+            Vec::new(),
+            cfg,
+        )?;
+        Ok(ProtoArc::from_node(Arc::new(node)))
     }
 
     fn page(&self, number: u64) -> FieldPath {

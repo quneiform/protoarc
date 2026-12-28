@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+use bytes::Bytes;
+
 use protoarc_rule::sim::{Canary, CanaryGuard};
 use protoarc_rule::varint::read_varint_u64;
 use protoarc_rule::{
@@ -56,7 +58,7 @@ impl SimRng {
 /// In-memory `BlockStore` + snapshot `ChunkReader` with zero filesystem/OS interaction.
 #[derive(Default)]
 pub struct SimStore {
-    blocks: RwLock<BTreeMap<TreeHash, Arc<[u8]>>>,
+    blocks: RwLock<BTreeMap<TreeHash, Bytes>>,
 }
 
 impl SimStore {
@@ -88,18 +90,18 @@ impl SimStore {
 }
 
 impl BlockStore for SimStore {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         Ok(self.blocks.read().unwrap().get(hash).cloned())
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
         self.blocks.write().unwrap().insert(hash, bytes);
         Ok(())
     }
 }
 
 pub struct SimReader {
-    blocks: BTreeMap<TreeHash, Arc<[u8]>>,
+    blocks: BTreeMap<TreeHash, Bytes>,
 }
 
 impl ChunkReader for SimReader {
@@ -505,7 +507,7 @@ pub fn run_seed(seed: u64) -> Result<(), String> {
             digest[0] = i.wrapping_add(seed as u8);
             digest[1] = i.wrapping_mul(37);
             let h = TreeHash::sha256(digest);
-            let payload: Arc<[u8]> = Arc::from(vec![i; 24].into_boxed_slice());
+            let payload = Bytes::from(vec![i; 24]);
             cached
                 .put(h, payload)
                 .map_err(|e| format!("seed {seed}: cache put: {e}"))?;
@@ -1053,7 +1055,7 @@ pub fn beam_search_fork_churn_once(
                 let h = forked
                     .try_tree_hash()
                     .map_err(|e| format!("fork hash: {e}"))?;
-                let payload: Arc<[u8]> = Arc::from(h.as_bytes().to_vec().into_boxed_slice());
+                let payload = Bytes::copy_from_slice(h.as_bytes());
                 cache
                     .put(h, payload)
                     .map_err(|e| format!("cache put: {e}"))?;

@@ -7,10 +7,14 @@
 </p>
 
 <p align="center">
+  <a href="docs/protoarc-tour.html">Interactive Tour</a> &middot;
+  <a href="CORE-ALGORITHMS.md">Core Algorithms</a> &middot;
   <a href="docs/README.md">Docs</a> &middot;
-  <a href="docs/protoarc-08-guide.md">0.8 Guide</a> &middot;
+  <a href="docs/protoarc-09-guide.md">0.9 Guide</a> &middot;
+  <a href="stdarc/README.md">StdArc</a> &middot;
+  <a href="docs/protobuf-compatibility.md">Protobuf Compatibility</a> &middot;
   <a href="docs/arcstar-spec.md">ArcStar Spec</a> &middot;
-  <a href="docs/protoarc-07-algebra-spec.md">Mask &amp; Disclosure Spec</a> &middot;
+  <a href="crates/protoarc-wasm/README.md">WASM Verifier</a> &middot;
   <a href="crates/protoarc-view/README.md">Views</a> &middot;
   <a href="crates/protoarc-rule/SPEC.md">Wire &amp; Hash Grammar</a> &middot;
   <a href="CHANGELOG.md">Changelog</a> &middot;
@@ -21,22 +25,39 @@
 
 ---
 
-ProtoArc 0.8.0 is a Rust toolkit for versioned Protocol Buffers that need structural sharing, incremental updates, selective disclosure, or cryptographic proofs. It builds on [buffa](https://github.com/anthropics/buffa) with a no-std verification core (protoarc-rule), a copy-on-write field tree runtime (protoarc-tree), pluggable storage providers (Redb, SQLite, Fjall, mmapped protected slabs, and a cross-worker shared block pool), descriptor-driven code generation (protoarc-codegen), traced binary views (protoarc-view), and DER and C memory layout commitments (protoarc-arcstar, protoarc-der, and protoarc-layout).
+ProtoArc 0.9.2 is a Rust toolkit for versioned Protocol Buffers that need structural sharing, incremental updates, selective disclosure, or cryptographic proofs. It builds on [buffa](https://github.com/anthropics/buffa) with a no-std verification core (protoarc-rule), a copy-on-write field tree, cold-spine ordered index, demand-driven cache, and multi-representation runtime (protoarc-tree), pluggable storage providers (Redb, SQLite, Fjall, mmapped protected slabs, configurable sharded block pools, and streaming HTTP CAS transport), a lightweight WebAssembly verifier (protoarc-wasm), descriptor-driven code generation (protoarc-codegen), strict ProtoJSON and Draft 2020-12 JSON Schema reflection (protoarc-wire), traced binary views (protoarc-view), and DER, C layout, and bundled protocol descriptors (protoarc-arcstar, protoarc-der, protoarc-layout, and protoarc-stdarc).
 
 Its design rests on a simple idea: the cost of maintaining, storing, selectively disclosing, and proving computations over structured data is governed by how explicitly the representation exposes unchanged substructure. Rather than forcing every workload into flat wire buffers or mandatory per-write Merkle trees, ProtoArc separates four independent choices — version everything, propagate what changes, share what makes sense and is permitted, and prove what matters.
 
 ---
 
-## Highlights in 0.8.0
+## Highlights in 0.9.2
 
-- **Cold sub-value byte ranges and no-std update witnesses.** Read, prove, and overwrite sub-slices inside large cold bytes or string leaves without hydrating untouched 4 KiB chunks. `FieldByteRangeUpdateWitness` verifies sub-chunk overwrites directly in no-std across SHA-256, BLAKE3, and Keccak-256, with chunk-boundary-safe UTF-8 checks and matching cold patch support in protoarc-view (`ColdInTree` and `put_patch_hydrating`).
-- **Unified codegen structural sharing and Radix-16 projection parity.** Generated Merkle wrappers now share unchanged sub-message nodes, Radix-16 maps, byte buffers, and cached 4 KiB chunk digests across edits; support full nested, map, repeated, oneof, and unknown-field incremental patching; reconstruct zero-wire from any tree via `from_arc`; and pair with native Radix-16 map support across `select`, `drop`, `apply`, and selective key-path hydration.
-- **First-class ArcStar crates for DER and C layouts.** The non-protobuf descriptor and commitment stack — protoarc-arcstar, protoarc-der, and protoarc-layout — is now promoted to top-level workspace crates (and optional root crate features `arcstar`, `der`, and `layout`) for schema-committed ASN.1 DER (such as X.509 certificates) and C struct or page-table selective disclosure.
-- **Declarative cut-bound derived indexes.** Annotate map or repeated message fields in protobuf with option 50403 (`protoarc.derived_index`) to maintain cumulative counts, coalesced windowed interval sets, or concept rollups incrementally across cuts. The no-std verifier authenticates O(log_16 C) inclusion, O(log_16 C) matched absence without scanning raw collections, and chunked windowed washout proofs that open only 16 to 32 bracketing bytes.
-- **Cross-worker shared block pool and whole-frontier branching.** Fork an in-memory provider in O(1) via `branch_head` while sharing newly computed subtrees across concurrent workers through a 64-shard content-addressed `SharedBlockPool`, keeping per-worker manifests, snapshots, and garbage collection isolated.
-- **Hardening and formal verification.** Includes six P0 library hardening fixes and a 24-check TLC TLA+ verification suite covering six positive models (19.57 million distinct states) and 18 bug-injection negative controls, alongside region-hash singleflight memoization from 0.7.1.
+- **Cold-spine ordered mutations, split-invariant folding, and demand-driven index catalogs.** `OrderedDelta::apply_cold_into_tx`, `commit_cold_into_tx`, and `plan_cold_patch_with_leaf_children` update only the modified PA3B spine directly from `prev_root` (mirroring deltas atomically into native Redb, SQLite, and Fjall ordered indexes) without holding a hot index in RAM. `OrderedBucketCache` accelerates repeated cold reads through a zero-copy streaming PA3B decoder, `fold_cold_roots` folds disjoint dynamic splits into bit-for-bit canonical unsplit roots with offline `prove_cold_range` and `prove_cold_morton_box` proofs, and `OrderedIndexCatalog` wires secondary index maintenance directly onto `FunctorDemand`.
+- **Logarithmic demand-driven generic caching.** `DerivedCache` now supports multi-derivation `(region_hash, DerivationId)` memoization, a zero-hashing volatile fast path (`memoize_for_arc` with transparent promotion once hashed), split `BTreeMap` LRU eviction scaling at ~550–590 ns/op across 1M churn ops at 250k resident entries, separate guaranteed Cut-pinned retention vs. unpinned eviction budgets (`DerivedCachePolicy`, `CacheBudgetScope`, `DerivedCacheStats`, configurable `dead_sweep_probe`), and representation demand bridging (`RepId::ProtoWireExact`, `DerivationId::for_proto_wire*`, `FunctorDemand::register_rep`).
+- **One-call fail-closed structural block and closure verification.** `verify_protoarc_block`, `verify_closure`, `verify_closure_with`, and `verify_closure_allowing_missing` validate all 15 v3/v3.1 block kinds across SHA-256, BLAKE3, and Keccak-256 in one operation — enforcing block magic, redaction mode consistency, structural body decoding, exact digests, typed child expectations (including `MapRoot`, `Bytes` vs. `String` chunks, `Message` vs. `Bucket`, and `PH3H` hidden chunk markers), and fail-closed rejection of v2 blocks, opaque blobs, and malformed bodies.
+- **Zero-serde Cut transition witness kit for zkVMs and WebAssembly.** `CutTransitionWitness`, `CutTransitionJournal`, `ProofEnvelope::CutTransition`, `WitnessFieldEdit::MapCollection`, and `verify_cut_transition_wire_with_rule` prove sparse S0 to S1 state and derived-index transitions inside no-std guests with zero serde, postcard, or Buffa — exported in protoarc-wasm (`protoarc_verify_cut_transition`) and demonstrated end-to-end in [examples/zk-transition](examples/zk-transition/README.md).
+- **Runtime indexing profiles, opt-in multi-hash, zero-clone proof walks, and scoped encrypted storage.** `IndexingProfile` provides non-hash-defining runtime presets (`stateless_verifier`, `beam_explorer`, `reactive_indexed`, `protected_slab`) while `DerivedCache` materializes its LRU and Cut-pin secondary indexes lazily. Default builds compile single-hash SHA-256 only (with BLAKE3 and Keccak-256 behind opt-in `blake3`, `keccak256`, and `multihash` Cargo features), proof verifiers in protoarc-rule walk zero-allocation borrowed merged views without cloning sibling maps or slices, and `EncryptedBlockStore` (`wrap_scoped_class_key`, `unwrap_scoped_class_key`) names scoped encrypted-at-rest disclosure domains accurately.
+- **Linear batch mask and hydration-demand updates, core algorithms guide, and interactive WebAssembly tour.** `RegionMask::from_paths` and `HydrationDemand::{apply_path_deltas, apply_region_delta}` eliminate quadratic mask-union scaling across multi-branch rollout schedulers. [CORE-ALGORITHMS.md](CORE-ALGORITHMS.md) documents the end-to-end algorithms, and the [Interactive ProtoArc Tour](docs/protoarc-tour.html) runs real compiled Rust ProtoArc 0.9.2 in the browser via [examples/tour-wasm](examples/tour-wasm/README.md).
+- **PaDB refactored onto 0.9.2 primitives.** [examples/padb](examples/padb/README.md) eliminates hand-rolled hot index mirrors and custom cold folding in favor of core `OrderedIndexCatalog`, `ColdOrderedPatch`, `OrderedBucketCache`, `fold_cold_roots`, and `prove_cold_morton_box` with dynamic on-demand algorithm registration across 2D Morton splits.
 
-See the [ProtoArc 0.8 Developer Guide](docs/protoarc-08-guide.md), the [ArcStar Specification](docs/arcstar-spec.md), and the [Changelog](CHANGELOG.md) for API walkthroughs and full details.
+## Highlights in 0.9.1
+
+- **Standard ArcStar descriptor library (stdarc and protoarc-stdarc).** Bundled proto3 and edition 2023 schemas for network headers (Ethernet II, 802.1Q VLAN, ARP, IPv4, IPv6, ICMP, ICMPv6, TCP, TLS, UDP, and DNS with Wireshark-style dissection chains), POSIX and ELF64 C ABI structs, X.509 DER building blocks, and canonical JSON-in-Proto (`stdarc.json.Value`), re-exported behind the `stdarc` feature.
+- **Strict ProtoJSON, standard well-known types, and schemaless JSON-in-Proto.** Zero-dependency RFC 8259 JSON parsing and encoding in protoarc-wire supports both schema-typed ProtoJSON (matching canonical binary wire tree hashes across camelCase/snake_case, 64-bit integer strings, enums, real oneofs, strict base64, maps, and standard well-known types including `Value`, `Struct`, `ListValue`, `Empty`, `Timestamp`, `Duration`, `FieldMask`, scalar wrappers, and `Any`) and schemaless canonical `stdarc.json.Value` trees with exact decimal canonicalization.
+- **Mask-aware Draft 2020-12 JSON Schema and source comments.** Derive JSON Schemas directly from compiled Protobuf descriptors with `$defs`/`$ref` cycle handling, optional inline mode, edition 2023 required-field overrides, recursive `ProjectionMask` disclosure filtering, and extracted `.proto` comments across messages, fields, enums, services, and RPC methods.
+- **Storage-backed bipartite MultiRep index.** Link one physical PARM-framed buffer to multiple canonical identities and keep multiple parameterized spellings per canonical node inside `RepArena` and `MultiRepArc`. Links persist incrementally via `OrderedProtoMap` and a nibble-radix GC pin tree (`RepArena::stage_into_tx`) alongside any Cut transaction and splice untouched JSON subtrees verbatim across copy-on-write edits.
+- **Pure-ProtoArc MCP server example.** [examples/mcp-server](examples/mcp-server/README.md) demonstrates a zero-serde-json, zero-tokio stdio JSON-RPC 2.0 MCP server deriving disclosure-filtered tool schemas from `.proto` files, interning raw JSON arguments in `RepArena`, committing Cuts and representation indexes atomically, and serving speculative patch previews, WatchSet subscriptions, and offline proof verification.
+
+## Highlights in 0.9.0
+
+- **Zero-copy bytes::Bytes block buffers and unified configurable sharded pool.** `BlockStore` and `BlockReader` return `bytes::Bytes`, letting protected mmap slabs and Fjall hand back zero-copy slices via `Bytes::from_owner`. `SharedBlockPool` unifies directly onto `ShardedBlockStore<MemStore>` with configurable shard counts (default 64).
+- **Canonical proof wire format and lightweight WebAssembly verifier.** [proto/protoarc/proof.proto](proto/protoarc/proof.proto) defines a deterministic Protobuf wire format for every proof and transition witness type, paired with a zero-dependency no-std codec in protoarc-rule and a standalone protoarc-wasm verifier (430.7 KiB raw, 113.6 KiB gzipped in 0.9.2 including sparse Cut transition verifiers).
+- **Curated prelude, build-script helper, direct reflection, and Protobuf compatibility matrix.** Everyday imports live under `protoarc::prelude`; `protoarc_codegen::Build` collapses `protoc`, buffa-build, built-in `protoarc/*.proto` includes, and wrapper codegen into one builder call; `ProtoNodeReflectExt` converts hot trees directly to and from `DynamicMessage` without wire round-trips; and [docs/protobuf-compatibility.md](docs/protobuf-compatibility.md) documents and tests the full compatibility matrix and prost interop.
+- **Streaming remote cold-block transport.** `RemoteBlockStore` and zero-dependency HTTP/1.1 `HttpCasTransport` front remote CAS gateways with a local sharded cache, fail-closed digest verification on every fetch, per-hash singleflight coalescing, batched `get_many`, and chunked-transfer streaming `prefetch_closure`.
+- **ArcStar ergonomics and foreign-struct sharing examples.** Short `arc.*` annotations, native 32-bit/64-bit scalar defaults, `ignore_padding`, layout patching (`to_layout`, `patch_field`), layered packet dissection (`dissect_layers`), and four runnable examples under [examples/arcstar](examples/arcstar/README.md).
+
+See the [ProtoArc 0.9 Developer Guide](docs/protoarc-09-guide.md), the [Protobuf Compatibility Guide](docs/protobuf-compatibility.md), the [ArcStar Specification](docs/arcstar-spec.md), the [WASM Verifier README](crates/protoarc-wasm/README.md), and the [Changelog](CHANGELOG.md) for full details.
 
 ---
 
@@ -76,18 +97,15 @@ Add ProtoArc to your project:
 
 ```toml
 [dependencies]
-protoarc = "0.8"
-# Optional features: "view", "arcstar", "der", "layout", "mmap", "mmap-protected-slab"
+protoarc = "0.9"
+# Optional features: "view", "arcstar", "der", "layout", "stdarc", "mmap", "mmap-protected-slab", "blake3", "keccak256", "multihash"
 ```
 
 ### 1. Forking, cold storage, selective hydration, and Merkle proofs
 
 ```rust
 use std::collections::BTreeMap;
-use protoarc::{
-    EditOp, FieldDiff, FieldEdit, FieldPath, FieldValue, MemStore, NodeRef,
-    ProtoArc, ProtoNode, RedactionMode, Scalar, verify_proof,
-};
+use protoarc::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut shipping = BTreeMap::new();
@@ -136,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### 2. Region masks and algebraic mask trees
 
 ```rust
-use protoarc_tree::{FieldPath, MaskTree, RegionMask, ZSet};
+use protoarc::{FieldPath, MaskTree, RegionMask, ZSet};
 
 let patient = RegionMask::from_path(&FieldPath::fields(&[1]));
 let address = RegionMask::from_path(&FieldPath::fields(&[1, 4]));
@@ -156,36 +174,44 @@ assert_eq!(restricted.effective_at(&FieldPath::fields(&[1, 4])).weight(&42), 0);
 
 ### 3. Selective disclosure modes
 
-Projecting a tree with `select`, `drop`, or `apply` traverses wildcards, index ranges, and Radix-16 maps in a single pass, with cold-hydrating variants for dehydrated storage:
+Projecting a tree with `select`, `drop`, or `apply` traverses wildcards, index ranges, and Radix-16 maps in a single pass, with cold-hydrating variants for dehydrated storage. The core PARC3 commitment layer defines two node redaction modes (`RedactionMode::None` and `RedactionMode::PlainHash`; a native salted node mode is reserved):
 
 | Redaction mode | Withheld value becomes | Resulting root | Lists |
 |---|---|---|---|
 | None (PA3M) | Physically omitted | Projected selection root (invariant to hidden edits) | Original indices with placeholders before last kept item |
 | PlainHash (PH3M) | Typed digest stub | Unchanged canonical root | Original length preserved; stubs at hidden indices |
-| SaltedHash (PHS3) | Per-leaf salted stub | Root-preserving and hiding against low-entropy guessing | Original length preserved; salted stubs |
+
+For low-entropy fields (such as booleans, dates, or medical codes) that must resist offline dictionary probing against a committed root, ProtoArc provides plane-and-epoch PRF salting as a separate disclosure layer in protoarc-tree (`UseClassSieve`, `EpochSaltKey`, and `SaltedRecordTree` with PFS1 proofs). Each field or map entry is committed under a deterministic per-plane, per-epoch salt derived from `EpochSaltKey`, keeping hidden values indistinguishable while allowing independent plane key rotation or crypto-shredding.
 
 ---
 
 ## Workspace Layout
 
-ProtoArc enforces strict bottom-up crate layering (`cargo test --test layering_invariants`) and forbids unsafe code across every pure-Rust crate, confining unsafe memory mapping strictly to optional mmap slabs.
+ProtoArc enforces repository-contained workspace manifests (`cargo test --test layering_invariants`) and forbids unsafe code across pure-Rust library crates, confining unsafe code strictly to optional mmap slabs and the `wasm32` C-ABI boundary in protoarc-wasm.
 
 | Crate / directory | Role |
 |---|---|
-| protoarc (root) | Facade crate re-exporting core modules and optional features (`view`, `arcstar`, `der`, `layout`, `mmap`, `mmap-protected-slab`). |
-| crates/protoarc-rule | Zero-std verification core (optional alloc and serde; SHA-256, BLAKE3, Keccak-256), PARC3 v1/v2 block codecs, inclusion/absence/byte-range/update/cut-index verifiers, and [normative grammar](crates/protoarc-rule/SPEC.md). |
-| crates/protoarc-tree | Zero-buffa copy-on-write field trees, PatchTree (PFD2), Radix-16 Merkle maps, StorageProvider traits, MemProvider and SharedBlockPool, ProtectedSlabProvider, CasArena, ordered and Morton maps, MaskTree algebra, singleflight region-hash caching, and CommittedDerivedIndex. |
+| protoarc (root) | Facade crate re-exporting core modules and optional features (`view`, `arcstar`, `der`, `layout`, `stdarc`, `mmap`, `mmap-protected-slab`, `blake3`, `keccak256`, `multihash`). |
+| crates/protoarc-rule | Zero-std verification core (optional alloc and serde; SHA-256, BLAKE3, Keccak-256), PARC3 v1/v2 block codecs, `proof.proto` wire codec, inclusion/absence/byte-range/update/Cut-transition verifiers, and [normative grammar](crates/protoarc-rule/SPEC.md). |
+| crates/protoarc-tree | Zero-buffa copy-on-write field trees, PatchTree (PFD2), Radix-16 Merkle maps, StorageProvider traits, HAMT-manifest MemProvider and configurable SharedBlockPool, ProtectedSlabProvider, CasArena, fail-closed `verify_protoarc_block` / `verify_closure*`, cold-spine PA3B ordered and Morton maps (`OrderedIndexCatalog`, `OrderedBucketCache`, `fold_cold_roots`), MaskTree algebra, logarithmic demand-driven `DerivedCache`, `CommittedDerivedIndex` + Cut transition builders, `UseClassSieve` / `SaltedRecordTree`, and storage-backed bipartite MultiRep (`RepArena`, `MultiRepArc`). |
 | crates/protoarc-store-redb | Safe single-file ACID B-tree StorageProvider with native ordered indexes and bulk ingest. |
 | crates/protoarc-store-sqlite | Safe bundled SQLite WAL StorageProvider with MVCC snapshots and ordered indexes. |
 | crates/protoarc-store-fjall | Safe pure-Rust LSM-tree StorageProvider with MVCC snapshots and ordered indexes. |
 | crates/protoarc-view | Safe provenance-traced views and lenses over opaque bytes (`InTree`, `ColdInTree`, `Pages`, `Derived`) for HTTP, form, Base64, RLP, SSZ, JSON, and Celestia — see [crates/protoarc-view/README.md](crates/protoarc-view/README.md). |
-| crates/protoarc-wire | Buffa descriptor-guided protobuf wire decoding, encoding schemes, one-pass rooting, and extraction of custom options 50401, 50402, and 50403. |
-| crates/protoarc-codegen | Descriptor-driven compiler emitting flat delta, persistent COW, and structurally shared Radix-16 Merkle wrappers over Buffa types. |
-| crates/protoarc-arcstar | Protobuf options (50871 and 50872), lowering descriptors, schema/lowering roots, and bidirectional byte-range proof conversion. |
+| crates/protoarc-wire | Buffa descriptor-guided binary protobuf, strict ProtoJSON and WKTs, canonical JSON-in-Proto, Draft 2020-12 JSON Schema generation, direct `DynamicMessage` reflection, one-pass rooting, and extraction of custom options 50401, 50402, and 50403. |
+| crates/protoarc-codegen | Descriptor-driven compiler emitting flat delta, persistent COW, and structurally shared Radix-16 Merkle wrappers over Buffa types, plus `protoarc_codegen::Build`. |
+| crates/protoarc-arcstar | Protobuf options (50871–50874 and short `arc.*` 50880–50891, 50894–50896), lowering descriptors, schema/lowering roots, and bidirectional byte-range proof conversion. |
 | crates/protoarc-der | Strict ASN.1 DER decoder and canonical encoder with traced byte regions for X.509 and PKIX selective disclosure. |
-| crates/protoarc-layout | C structure and page-table memory layout decoder under target ABIs or explicit bit offsets. |
+| crates/protoarc-layout | C structure and page-table memory layout decoder, encoder, patcher, and layered packet dissector under target ABIs or explicit bit offsets. |
+| crates/protoarc-stdarc | Compiled descriptors and helpers for the bundled standard ArcStar library in [stdarc/](stdarc/README.md) (network headers, POSIX/ELF64 C FFI structs, X.509 DER, and canonical JSON-in-Proto). |
+| crates/protoarc-wasm | Standalone WebAssembly and wire verifier for canonical `proof.proto` proofs depending strictly on protoarc-rule — see [crates/protoarc-wasm/README.md](crates/protoarc-wasm/README.md). |
 | crates/protoarc-sim | Deterministic simulation canaries and randomized differential state-machine checks. |
-| proto/protoarc/ | Owned edition 2023 schemas: `path.proto` (50401), `mask_algebra.proto` (50402), `derived_index.proto` (50403), `arcstar.proto` (50871/50872), and `arcstar_lowering.proto`. |
+| examples/arcstar | Runnable foreign-struct structural-sharing examples (cross-ABI C structs, X.509 DER fleets, paged guest RAM, and layered HTTP/TCP/IPv4/Ethernet dissection) — see [examples/arcstar/README.md](examples/arcstar/README.md). |
+| examples/mcp-server | Pure-ProtoArc stdio JSON-RPC 2.0 MCP server demonstrating descriptor-derived JSON Schema, storage-backed MultiRep, atomic Cuts, WatchSet subscriptions, disclosure planes, and proof verification — see [examples/mcp-server/README.md](examples/mcp-server/README.md). |
+| examples/padb | Runnable Spanner-inspired example database demonstrating hard locality over disclosure planes (use-class sieves, scoped AEAD storage, epoch-salted boundaries) and soft locality over 2D Morton Z-order splits on core 0.9.2 `OrderedIndexCatalog`, `ColdOrderedPatch`, `OrderedBucketCache`, and `fold_cold_roots` — see [examples/padb/README.md](examples/padb/README.md) and [examples/padb/SPEC.md](examples/padb/SPEC.md). |
+| examples/tour-wasm | Real Rust ProtoArc 0.9.2 WebAssembly runtime compiled to `wasm32-unknown-unknown` powering all live steps in the [Interactive ProtoArc Tour](docs/protoarc-tour.html) — see [examples/tour-wasm/README.md](examples/tour-wasm/README.md). |
+| examples/zk-transition | Minimal no-std zkVM Cut transition guest verifier depending strictly on protoarc-rule (zero serde, zero postcard, zero Buffa) proving S0 to S1 state and derived-index transitions with adapter snippets for Jolt Whiteout, Open Magnetar, and RISC Zero — see [examples/zk-transition/README.md](examples/zk-transition/README.md). |
+| proto/protoarc/ | Owned edition 2023 (`path.proto`, `proof.proto`, `mask_algebra.proto`, `derived_index.proto`) and proto3 (`arc.proto`, `arcstar.proto`, `arcstar_dissect.proto`, `arcstar_lowering.proto`) schemas. |
 | proofs/ | Lean 4 disclosure proof ([ProtoArcDisclosure.lean](proofs/ProtoArcDisclosure.lean)) and 6 TLC-verified TLA+ safety models ([proofs/tla/README.md](proofs/tla/README.md)). |
 | bench/ | Continuous benchmark and conformance suite (protoarc-05-suite) and standalone paper benchmark suite (protoarc-paper-bench). |
 
@@ -198,9 +224,17 @@ ProtoArc enforces strict bottom-up crate layering (`cargo test --test layering_i
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 
-# Verify no-std rule crate
+# Verify no-std rule crate and WebAssembly verifier
 cargo check -p protoarc-rule --no-default-features
 cargo check -p protoarc-rule --no-default-features --features alloc
+cargo build -p protoarc-wasm --target wasm32-unknown-unknown --profile wasm-release
+
+# Runnable examples (PaDB, zero-serde ZK Cut transitions, MCP server, ArcStar, storage/0.7 benches)
+cargo run -p protoarc-padb-example --example geo_ledger_demo
+cargo run -p protoarc-zk-transition-example --example zk_transition_demo
+cargo test -p protoarc-mcp-server-example
+cargo run --release --features conformance,mmap-protected-slab --example bench_storage_providers
+cargo run --release --example protoarc_07_bench
 
 # Unified benchmark and compatibility suite
 cargo run --release --manifest-path bench/protoarc-05-suite/Cargo.toml -- \

@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "r6_prio_snip_manual_counter_pad256",
+      "parameters": { "workload": "r6_prio_snip_incremental", "arm": "flat_4plane_manual_counter", "patients": 16384, "branches": 16, "updates_per_branch": 64, "delta_pad": 256 }
+    },
+    {
+      "id": "r6_prio_snip_protoarc_pad256",
+      "parameters": { "workload": "r6_prio_snip_incremental", "arm": "protoarc_derived_index", "patients": 16384, "branches": 16, "updates_per_branch": 64, "delta_pad": 256 }
+    },
+    {
+      "id": "r6_prio_snip_manual_counter_pad1024",
+      "parameters": { "workload": "r6_prio_snip_incremental", "arm": "flat_4plane_manual_counter", "patients": 16384, "branches": 16, "updates_per_branch": 64, "delta_pad": 1024 }
+    },
+    {
+      "id": "r6_prio_snip_protoarc_pad1024",
+      "parameters": { "workload": "r6_prio_snip_incremental", "arm": "protoarc_derived_index", "patients": 16384, "branches": 16, "updates_per_branch": 64, "delta_pad": 1024 }
+    },
+    {
+      "id": "r6_ct_ami_manual_router_aff1",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "flat_4plane_manual_router", "meetings": 256, "turns_per_meeting": 128, "extractors": 64, "affected_extractors": 1, "extractor_work_iters": 8 }
+    },
+    {
+      "id": "r6_ct_ami_flat_4plane_aff1",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "flat_4plane_split", "meetings": 256, "turns_per_meeting": 128, "extractors": 64, "affected_extractors": 1, "extractor_work_iters": 8 }
+    },
+    {
+      "id": "r6_ct_ami_protoarc_aff1",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "protoarc_functor_singleflight", "meetings": 256, "turns_per_meeting": 128, "extractors": 64, "affected_extractors": 1, "extractor_work_iters": 8 }
+    },
+    {
+      "id": "r6_ct_ami_manual_router_aff8",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "flat_4plane_manual_router", "meetings": 256, "turns_per_meeting": 128, "extractors": 64, "affected_extractors": 8, "extractor_work_iters": 8 }
+    },
+    {
+      "id": "r6_ct_ami_protoarc_aff8",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "protoarc_functor_singleflight", "meetings": 256, "turns_per_meeting": 128, "extractors": 64, "affected_extractors": 8, "extractor_work_iters": 8 }
+    },
+    {
+      "id": "r6_ct_ami_manual_router_aff32",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "flat_4plane_manual_router", "meetings": 256, "turns_per_meeting": 128, "extractors": 64, "affected_extractors": 32, "extractor_work_iters": 8 }
+    },
+    {
+      "id": "r6_ct_ami_protoarc_aff32",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "protoarc_functor_singleflight", "meetings": 256, "turns_per_meeting": 128, "extractors": 64, "affected_extractors": 32, "extractor_work_iters": 8 }
+    },
+    {
+      "id": "r6_ct_ami_manual_router_aff64",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "flat_4plane_manual_router", "meetings": 256, "turns_per_meeting": 128, "extractors": 64, "affected_extractors": 64, "extractor_work_iters": 8 }
+    },
+    {
+      "id": "r6_ct_ami_protoarc_aff64",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "protoarc_functor_singleflight", "meetings": 256, "turns_per_meeting": 128, "extractors": 64, "affected_extractors": 64, "extractor_work_iters": 8 }
+    }
+  ]
+}

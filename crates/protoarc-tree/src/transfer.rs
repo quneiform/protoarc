@@ -17,7 +17,6 @@
 //!   ([`export_manifests_into_bulk`]).
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
 
 use bytes::Bytes;
 use protoarc_rule::{
@@ -152,7 +151,7 @@ where
     let max_bytes = options.max_batch_bytes.max(1);
     let probe_size = options.probe_chunk_size.max(1);
 
-    let mut pending: Vec<(TreeHash, Arc<[u8]>)> = Vec::new();
+    let mut pending: Vec<(TreeHash, Bytes)> = Vec::new();
     let mut pending_bytes: usize = 0;
 
     while !frontier.is_empty() {
@@ -255,7 +254,7 @@ where
     let max_bytes = options.max_batch_bytes.max(1);
     let probe_size = options.probe_chunk_size.max(1);
 
-    let mut pending: Vec<(TreeHash, Arc<[u8]>)> = Vec::new();
+    let mut pending: Vec<(TreeHash, Bytes)> = Vec::new();
     let mut pending_bytes: usize = 0;
 
     while !frontier.is_empty() {
@@ -376,7 +375,7 @@ fn enqueue_children<R: BlockReader + ?Sized>(
 
 fn flush_pending_blocks<D: StorageProvider + ?Sized>(
     dst: &D,
-    pending: &mut Vec<(TreeHash, Arc<[u8]>)>,
+    pending: &mut Vec<(TreeHash, Bytes)>,
     report: &mut TransferReport,
 ) -> Result<(), TransferError> {
     if pending.is_empty() {
@@ -396,7 +395,7 @@ fn flush_pending_blocks<D: StorageProvider + ?Sized>(
 
 fn flush_pending_into_bulk<B: BulkIngestWriter>(
     bulk: &mut B,
-    pending: &mut Vec<(TreeHash, Arc<[u8]>)>,
+    pending: &mut Vec<(TreeHash, Bytes)>,
     report: &mut TransferReport,
 ) -> Result<(), TransferError> {
     if pending.is_empty() {

@@ -93,12 +93,12 @@ struct CountingStore {
 }
 
 impl BlockStore for CountingStore {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         self.gets.fetch_add(1, Ordering::SeqCst);
         self.inner.get(hash)
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
         match &bytes[..4] {
             b"PA3L" | b"PA3I" | b"PA3R" => self.chunk_puts.fetch_add(1, Ordering::SeqCst),
             _ => self.node_puts.fetch_add(1, Ordering::SeqCst),
@@ -448,16 +448,16 @@ fn draft_refuses_bad_edits_when_made() {
 /// A `ChunkReader` over an in-memory block map, counting reads.
 #[derive(Default)]
 struct MapReader {
-    blocks: RwLock<HashMap<TreeHash, Arc<[u8]>>>,
+    blocks: RwLock<HashMap<TreeHash, Bytes>>,
     reads: AtomicUsize,
 }
 
 impl BlockStore for MapReader {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         Ok(self.blocks.read().unwrap().get(hash).cloned())
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
         self.blocks.write().unwrap().insert(hash, bytes);
         Ok(())
     }
@@ -469,7 +469,7 @@ impl ChunkReader for MapReader {
         let guard = self.blocks.read().unwrap();
         let block = guard.get(hash)?;
         // SAFETY: no test replaces a block while a slice borrowed from it is alive, and
-        // `Arc<[u8]>` data does not move, so the slice lives as long as `self`.
+        // `Bytes` heap storage does not move, so the slice lives as long as `self`.
         Some(unsafe { std::slice::from_raw_parts(block.as_ptr(), block.len()) })
     }
 }
@@ -571,7 +571,7 @@ fn cold_view_detects_a_corrupt_leaf() {
         .blocks
         .write()
         .unwrap()
-        .insert(leaf_hash, Arc::from(tampered));
+        .insert(leaf_hash, Bytes::from(tampered));
     assert!(matches!(
         view.get_bytes(&FieldPath::fields(&[PAYLOAD])),
         Err(ViewError::Corrupt { .. })
@@ -595,12 +595,12 @@ fn cold_view_verifies_again_when_the_reader_lends_another_slice() {
     let original = reader.get(&leaf_hash).unwrap().unwrap();
 
     // An identical copy at another address: verified again, then lent from the copy.
-    let copy: Arc<[u8]> = Arc::from(original.to_vec());
+    let copy = Bytes::from(original.to_vec());
     reader
         .blocks
         .write()
         .unwrap()
-        .insert(leaf_hash, Arc::clone(&copy));
+        .insert(leaf_hash, copy.clone());
     let second = view.get_bytes(&path).unwrap().unwrap();
     assert_ne!(second.as_slice().as_ptr(), first);
     assert_eq!(second.as_slice().as_ptr(), unsafe {
@@ -616,7 +616,7 @@ fn cold_view_verifies_again_when_the_reader_lends_another_slice() {
         .blocks
         .write()
         .unwrap()
-        .insert(leaf_hash, Arc::from(tampered));
+        .insert(leaf_hash, Bytes::from(tampered));
     assert!(matches!(
         view.get_bytes(&path),
         Err(ViewError::Corrupt { .. })
@@ -687,7 +687,7 @@ fn draft_and_fork_descend_through_cold_messages_without_reading_chunks() {
     .unwrap();
     let counting = CountingStore::default();
     for (h, b) in reader.blocks.read().unwrap().iter() {
-        counting.inner.put(*h, Arc::clone(b)).unwrap();
+        counting.inner.put(*h, b.clone()).unwrap();
     }
     let forked = cold_root
         .fork_with_store(&diff, &sha, &counting, &DecodeOptions::untrusted())

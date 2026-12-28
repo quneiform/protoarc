@@ -22,7 +22,11 @@ pub(crate) fn decode(leaf: Leaf, octets: &[u8]) -> Result<FieldValue, Wrong> {
                 _ => Err((0, "a BOOLEAN is one octet, 0xFF or 0x00".into())),
             };
         }
-        Leaf::Integer { bits, signed } => {
+        Leaf::Integer {
+            bits,
+            signed,
+            narrow32,
+        } => {
             minimal_integer(octets)?;
             fits(octets, bits, signed)?;
             // The sign, then every octet. One that is all sign may shift out.
@@ -30,9 +34,11 @@ pub(crate) fn decode(leaf: Leaf, octets: &[u8]) -> Result<FieldValue, Wrong> {
             let value = octets
                 .iter()
                 .fold(start, |value, octet| value << 8 | u64::from(*octet));
-            return Ok(FieldValue::Scalar(match signed {
-                true => Scalar::Int64(value.cast_signed()),
-                false => Scalar::Uint64(value),
+            return Ok(FieldValue::Scalar(match (signed, narrow32) {
+                (true, true) => Scalar::Int32(value.cast_signed() as i32),
+                (false, true) => Scalar::Uint32(value as u32),
+                (true, false) => Scalar::Int64(value.cast_signed()),
+                (false, false) => Scalar::Uint64(value),
             }));
         }
         Leaf::WideInteger(width) => {
@@ -97,12 +103,38 @@ pub(crate) fn encode(leaf: Leaf, value: &FieldValue) -> Option<Result<Cow<'_, [u
         (Leaf::Boolean, FieldValue::Scalar(Scalar::Bool(value))) => {
             vec![if *value { 0xff } else { 0 }].into()
         }
-        (Leaf::Integer { signed: true, .. }, FieldValue::Scalar(Scalar::Int64(value))) => {
-            minimal(&i128::from(*value).to_be_bytes()).to_vec().into()
-        }
-        (Leaf::Integer { signed: false, .. }, FieldValue::Scalar(Scalar::Uint64(value))) => {
-            minimal(&i128::from(*value).to_be_bytes()).to_vec().into()
-        }
+        (
+            Leaf::Integer {
+                signed: true,
+                narrow32: true,
+                ..
+            },
+            FieldValue::Scalar(Scalar::Int32(value)),
+        ) => minimal(&i128::from(*value).to_be_bytes()).to_vec().into(),
+        (
+            Leaf::Integer {
+                signed: false,
+                narrow32: true,
+                ..
+            },
+            FieldValue::Scalar(Scalar::Uint32(value)),
+        ) => minimal(&i128::from(*value).to_be_bytes()).to_vec().into(),
+        (
+            Leaf::Integer {
+                signed: true,
+                narrow32: false,
+                ..
+            },
+            FieldValue::Scalar(Scalar::Int64(value)),
+        ) => minimal(&i128::from(*value).to_be_bytes()).to_vec().into(),
+        (
+            Leaf::Integer {
+                signed: false,
+                narrow32: false,
+                ..
+            },
+            FieldValue::Scalar(Scalar::Uint64(value)),
+        ) => minimal(&i128::from(*value).to_be_bytes()).to_vec().into(),
         (Leaf::Boolean | Leaf::Integer { .. }, _) => return None,
         (Leaf::WideInteger(Some((bits, signed))), FieldValue::Bytes(octets)) => {
             return Some(narrow(octets, bits, signed));

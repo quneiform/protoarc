@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use protoarc::{HasherAlg, Sha256Alg};
+use protoarc::{HasherAlg, IndexingProfile, Sha256Alg};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
@@ -30,13 +30,26 @@ pub struct PaperCohortsManifest {
 pub struct PaperMeta {
     pub schema_version: u32,
     pub protoarc_version: String,
+    #[serde(default)]
+    pub default_commitment_profile: Option<String>,
     pub paper_scope: Vec<String>,
     pub seed: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Taxonomy {
+    #[serde(default)]
+    pub indexing_profiles: BTreeMap<String, IndexingProfileSpec>,
     pub representations: BTreeMap<String, RepresentationSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct IndexingProfileSpec {
+    pub verify_mode: String,
+    pub sync_mode: String,
+    pub track_cuts: bool,
+    pub ordered_bucket_cache_capacity: usize,
+    pub description: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -45,6 +58,10 @@ pub struct RepresentationSpec {
     pub category: String,
     pub hashed: bool,
     pub structural_sharing: bool,
+    #[serde(default)]
+    pub commitment_profile: Option<String>,
+    #[serde(default)]
+    pub indexing_profile: Option<String>,
     pub description: String,
 }
 
@@ -55,10 +72,30 @@ pub struct Cohorts {
     pub rq2_storage_ablation: Rq2StorageAblationCohort,
     pub rq2_branching: Rq2BranchingCohort,
     pub rq2_large_state_mt: Rq2LargeStateMtCohort,
+    #[serde(default)]
+    pub rq2_memo_entropy: Option<PaperBenchJsonCohort>,
     pub rq3_algebra: Rq3AlgebraCohort,
     pub rq3_cohort_sdc: Rq3CohortSdcCohort,
+    #[serde(default, alias = "rq3_encrypted_tee")]
+    pub rq3_encrypted_slab: Option<PaperBenchJsonCohort>,
+    #[serde(default)]
+    pub rq3_celestia_da_view: Option<PaperBenchJsonCohort>,
+    #[serde(default)]
+    pub rq3_prio_snip: Option<PaperBenchJsonCohort>,
+    #[serde(default)]
+    pub rq3_creativetrace_hypotheses: Option<PaperBenchJsonCohort>,
     pub rq4_blockchain_systems: Rq4BlockchainSystemsCohort,
     pub rq5_zkvm: Rq5ZkvmCohort,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PaperBenchJsonCohort {
+    pub rq: String,
+    pub title: String,
+    pub runner: String,
+    pub cases_file: String,
+    pub reps: usize,
+    pub representations: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -249,7 +286,20 @@ impl PaperCohortsManifest {
             "taxonomy.representations must not be empty"
         );
 
-        // Enforce unique canonical display names across the entire paper taxonomy.
+        let canonical_indexing_profiles = [
+            IndexingProfile::stateless_verifier().name(),
+            IndexingProfile::beam_explorer().name(),
+            IndexingProfile::reactive_indexed().name(),
+            IndexingProfile::protected_slab().name(),
+        ];
+        for id in self.taxonomy.indexing_profiles.keys() {
+            assert!(
+                canonical_indexing_profiles.contains(&id.as_str()),
+                "taxonomy.indexing_profiles `{id}` must match a canonical IndexingProfile preset"
+            );
+        }
+
+        // Enforce unique canonical display names and valid explicit profiles across the paper taxonomy.
         let mut seen_names = BTreeSet::new();
         for (id, spec) in reps {
             assert!(
@@ -261,6 +311,23 @@ impl PaperCohortsManifest {
                 "duplicate display_name `{}` on representation `{id}`",
                 spec.display_name
             );
+            if spec.category == "protoarc" {
+                let Some(ref prof) = spec.indexing_profile else {
+                    panic!(
+                        "protoarc representation `{id}` must declare an explicit indexing_profile"
+                    );
+                };
+                assert!(
+                    canonical_indexing_profiles.contains(&prof.as_str()),
+                    "representation `{id}` references unknown indexing_profile `{prof}`"
+                );
+                if !self.taxonomy.indexing_profiles.is_empty() {
+                    assert!(
+                        self.taxonomy.indexing_profiles.contains_key(prof),
+                        "representation `{id}` indexing_profile `{prof}` missing from taxonomy.indexing_profiles"
+                    );
+                }
+            }
         }
 
         let check_refs = |cohort: &str, ids: &[String]| {
@@ -298,6 +365,20 @@ impl PaperCohortsManifest {
             "rq3_cohort_sdc",
             &self.cohorts.rq3_cohort_sdc.representations,
         );
+        for (label, opt) in [
+            ("rq2_memo_entropy", &self.cohorts.rq2_memo_entropy),
+            ("rq3_encrypted_slab", &self.cohorts.rq3_encrypted_slab),
+            ("rq3_celestia_da_view", &self.cohorts.rq3_celestia_da_view),
+            ("rq3_prio_snip", &self.cohorts.rq3_prio_snip),
+            (
+                "rq3_creativetrace_hypotheses",
+                &self.cohorts.rq3_creativetrace_hypotheses,
+            ),
+        ] {
+            if let Some(c) = opt {
+                check_refs(label, &c.representations);
+            }
+        }
         check_refs(
             "rq4.abci",
             &self.cohorts.rq4_blockchain_systems.abci.representations,
@@ -469,7 +550,7 @@ mod tests {
         let path = PaperCohortsManifest::default_path();
         let (manifest, sha) = PaperCohortsManifest::load_from_path(&path);
         assert_eq!(sha.len(), 64);
-        assert_eq!(manifest.meta.protoarc_version, "0.7.1");
+        assert_eq!(manifest.meta.protoarc_version, "0.9.2");
         assert_eq!(manifest.cohorts.rq1_crossover.payload_sizes.len(), 10);
         assert_eq!(
             manifest

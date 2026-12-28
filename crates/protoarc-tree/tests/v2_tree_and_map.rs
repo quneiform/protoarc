@@ -268,7 +268,7 @@ fn untrusted_load_verifies_message_block_body_directly_before_decode() {
     // directly before decoding, returning CorruptBlock rather than DecodeBlock!
     let bad_order_block = b"PA3M\x02\x02\x01\x01\x01\x01\x01\x00".to_vec();
     store
-        .put(fake_hash, Arc::from(bad_order_block.clone()))
+        .put(fake_hash, bytes::Bytes::from(bad_order_block.clone()))
         .unwrap();
     assert!(matches!(
         ProtoArc::from_cold(fake_hash, &store, RedactionMode::None),

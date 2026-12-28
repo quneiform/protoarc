@@ -94,10 +94,11 @@ pub(crate) struct Held {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Leaf {
     Boolean,
-    /// 1 to 64 bits.
+    /// 1 to 64 bits (`narrow32` selects `Scalar::Uint32` / `Scalar::Int32` for 32-bit proto types).
     Integer {
         bits: u32,
         signed: bool,
+        narrow32: bool,
     },
     /// Bytes in the tree: as many as `(bits, signed)` gives if stated, and the content octets if not.
     WideInteger(Option<(u32, bool)>),
@@ -770,18 +771,41 @@ fn scalar_value(
 
 /// The type the proto type and the facts give, or `None` for plain bytes.
 fn stated_type(kind: SingularKind, facts: Option<&Kind>) -> Result<Option<Leaf>, String> {
-    use ScalarType::{Bool, Bytes, Sint64, Uint64};
+    use ScalarType::{
+        Bool, Bytes, Fixed32, Fixed64, Int32, Int64, Sfixed32, Sfixed64, Sint32, Sint64, Uint32,
+        Uint64,
+    };
     let scalar = match kind {
         SingularKind::Scalar(scalar) => scalar,
         SingularKind::Enum(_) => return Err("an enum has no DER form".into()),
         SingularKind::Message(_) => return Err("a message is not a scalar".into()),
     };
+    let int_meta = |s: ScalarType| -> Option<(bool, bool)> {
+        match s {
+            Uint32 | Fixed32 => Some((false, true)),
+            Sint32 | Int32 | Sfixed32 => Some((true, true)),
+            Uint64 | Fixed64 => Some((false, false)),
+            Sint64 | Int64 | Sfixed64 => Some((true, false)),
+            _ => None,
+        }
+    };
     match (scalar, facts) {
         (Bool, None) => Ok(Some(Leaf::Boolean)),
         (Bytes, None) => Ok(None),
         (Bytes, Some(Kind::BytesKind(kind))) => bytes_kind(*kind).map(Some),
-        (Uint64 | Sint64 | Bytes, Some(Kind::Int(int))) => integer(scalar, int).map(Some),
-        (Uint64 | Sint64, None) => Err("nothing states the integer's width".into()),
+        (Bytes, Some(Kind::Int(int))) => integer(scalar, int, None).map(Some),
+        (s, Some(Kind::Int(int))) if int_meta(s).is_some() => {
+            integer(scalar, int, int_meta(s)).map(Some)
+        }
+        (s, None) if int_meta(s).is_some() => {
+            let (signed, narrow32) = int_meta(s).unwrap();
+            let bits = if narrow32 { 32 } else { 64 };
+            Ok(Some(Leaf::Integer {
+                bits,
+                signed,
+                narrow32,
+            }))
+        }
         (_, None) => Err(format!("a {scalar:?} field has no DER form")),
         (_, Some(_)) => Err(format!("these facts give a {scalar:?} field no DER form")),
     }
@@ -800,21 +824,34 @@ fn bytes_kind(kind: EnumValue<BytesKind>) -> Result<Leaf, String> {
     }
 }
 
-fn integer(scalar: ScalarType, int: &Int) -> Result<Leaf, String> {
+fn integer(scalar: ScalarType, int: &Int, meta: Option<(bool, bool)>) -> Result<Leaf, String> {
     let (bits, signed) = (int.bits, int.signed);
     let bytes = scalar == ScalarType::Bytes;
     if int.c_long {
         return Err("c_long is a width of a C layout".into());
     }
-    if !bytes && signed != (scalar == ScalarType::Sint64) {
-        return Err("a signed integer is a sint64 and an unsigned one a uint64".into());
+    if let Some((is_signed, narrow32)) = meta {
+        if signed != is_signed {
+            return Err(
+                "a signed integer is a sint32/sint64/int32/int64 and an unsigned one a uint32/uint64"
+                    .into(),
+            );
+        }
+        let max_bits = if narrow32 { 32 } else { 64 };
+        return match bits {
+            b if (1..=max_bits).contains(&b) => Ok(Leaf::Integer {
+                bits: b,
+                signed,
+                narrow32,
+            }),
+            0 => Err("nothing states the integer's width".into()),
+            _ => Err(format!("an integer of {bits} bits on a {scalar:?} field")),
+        };
     }
     match bits {
-        1..=64 if !bytes => Ok(Leaf::Integer { bits, signed }),
         // Without a width the default of `signed` says nothing either.
         0 if bytes => Ok(Leaf::WideInteger(None)),
         65..=256 if bytes => Ok(Leaf::WideInteger(Some((bits, signed)))),
-        0 => Err("nothing states the integer's width".into()),
         _ => Err(format!("an integer of {bits} bits on a {scalar:?} field")),
     }
 }

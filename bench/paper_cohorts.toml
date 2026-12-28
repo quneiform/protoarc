@@ -1,14 +1,48 @@
-# ProtoArc 0.7.1 — Single Source of Truth Paper Benchmark Cohort & Taxonomy Manifest
+# ProtoArc 0.9.2 — Single Source of Truth Paper Benchmark Cohort & Taxonomy Manifest
 #
 # Every RQ1–RQ5 benchmark runner, CI test, HTML stats view, and paper table derives its
-# representation display names, cohort parameters, and unified metric strata from this file.
+# representation display names, explicit commitment and indexing profiles, cohort parameters,
+# and unified metric strata from this file.
 # Do NOT hardcode ad-hoc representation labels or divergent parameters inside individual runners.
 
 [meta]
 schema_version = 1
-protoarc_version = "0.7.1"
+protoarc_version = "0.9.2"
+default_commitment_profile = "parc3_v2_radix16_sha256"
 paper_scope = ["RQ1", "RQ2", "RQ3", "RQ4", "RQ5"]
 seed = 7046029254386353131
+
+# ============================================================================
+# 0. Runtime Indexing Profiles (Non-Hash-Defining `IndexingProfile` Presets)
+# ============================================================================
+
+[taxonomy.indexing_profiles.stateless_verifier]
+verify_mode = "OnRead"
+sync_mode = "Buffered"
+track_cuts = false
+ordered_bucket_cache_capacity = 0
+description = "Zero-retention profile for stateless proof verifiers, Celestia DA share views, and zkVM guests."
+
+[taxonomy.indexing_profiles.beam_explorer]
+verify_mode = "TrustedMetadata"
+sync_mode = "Buffered"
+track_cuts = false
+ordered_bucket_cache_capacity = 256
+description = "Lean profile for high-fanout speculative branching (4,096+ forks, beam search, Prio/SDC hypothesis sweeps)."
+
+[taxonomy.indexing_profiles.reactive_indexed]
+verify_mode = "TrustedMetadata"
+sync_mode = "Buffered"
+track_cuts = true
+ordered_bucket_cache_capacity = 4096
+description = "Interactive indexed-service profile (PaDB cold-spine indexes and multi-consumer FunctorDemand singleflight)."
+
+[taxonomy.indexing_profiles.protected_slab]
+verify_mode = "OnRead"
+sync_mode = "Synced"
+track_cuts = true
+ordered_bucket_cache_capacity = 512
+description = "Durable cold-slab and scoped encrypted-at-rest profile with demand region hydration and synced commits."
 
 # ============================================================================
 # 1. Canonical Representation & Mode Taxonomy (Single Vocabulary Across RQ1–RQ5)
@@ -103,6 +137,7 @@ display_name = "ProtoArc · Unhashed COW"
 category = "protoarc"
 hashed = false
 structural_sharing = true
+indexing_profile = "beam_explorer"
 description = "ProtoArc field-decomposed copy-on-write tree with delta emission and no Merkle hashing."
 
 [taxonomy.representations.protoarc_deferred_hash]
@@ -110,6 +145,8 @@ display_name = "ProtoArc · Deferred Hash"
 category = "protoarc"
 hashed = true
 structural_sharing = true
+commitment_profile = "parc3_v2_radix16_sha256"
+indexing_profile = "beam_explorer"
 description = "ProtoArc field-decomposed COW with epoch-batched SHA-256 commits (amortized every 16 cuts/branches)."
 
 [taxonomy.representations.protoarc_eager_hash]
@@ -117,6 +154,8 @@ display_name = "ProtoArc · Eager Hash"
 category = "protoarc"
 hashed = true
 structural_sharing = true
+commitment_profile = "parc3_v2_radix16_sha256"
+indexing_profile = "beam_explorer"
 description = "ProtoArc field-decomposed COW with per-edit SHA-256 Merkle root and immediate inclusion proofs."
 
 [taxonomy.representations.protoarc_sealed_slab]
@@ -124,6 +163,8 @@ display_name = "ProtoArc · Sealed Slab"
 category = "protoarc"
 hashed = true
 structural_sharing = true
+commitment_profile = "parc3_v2_radix16_sha256"
+indexing_profile = "protected_slab"
 description = "ProtoArc dehydrated into immutable 0444 PROT_READ CAS slabs (MmapProtSlab / CasArena+Epoch) for cold reopen and peak fork density."
 
 [taxonomy.representations.protoarc_derived_index]
@@ -131,7 +172,36 @@ display_name = "ProtoArc · Derived Index"
 category = "protoarc"
 hashed = true
 structural_sharing = true
+commitment_profile = "parc3_v2_radix16_sha256"
+indexing_profile = "beam_explorer"
 description = "ProtoArc Cut-bound derived index over masked state regions for O(1) cohort aggregation and absence proofs."
+
+[taxonomy.representations.protoarc_region_memo]
+display_name = "ProtoArc · Sealed Slab + region_hash Memo"
+category = "protoarc"
+hashed = true
+structural_sharing = true
+commitment_profile = "parc3_v2_radix16_sha256"
+indexing_profile = "protected_slab"
+description = "ProtoArc cold-slab demand hydration paired with domain-separated region_hash singleflight DerivedCache."
+
+[taxonomy.representations.protoarc_view_celestia]
+display_name = "ProtoArc · View (Celestia DA)"
+category = "protoarc"
+hashed = true
+structural_sharing = true
+commitment_profile = "parc3_v2_radix16_sha256"
+indexing_profile = "stateless_verifier"
+description = "ProtoArc Radix16V1 4 KiB Pages + protoarc-view::celestia TxRaw lens + FieldByteRangeProof + 3-region ExposureTracker."
+
+[taxonomy.representations.protoarc_functor_singleflight]
+display_name = "ProtoArc · FunctorDemand + Singleflight"
+category = "protoarc"
+hashed = true
+structural_sharing = true
+commitment_profile = "parc3_v2_radix16_sha256"
+indexing_profile = "reactive_indexed"
+description = "ProtoArc Boolean Möbius RegionMask + FunctorDemand sublinear consumer routing + concurrent region_hash DerivedCache."
 
 # ============================================================================
 # 2. RQ1 — Wire Efficiency & Directly Measured 10-Point Crossover
@@ -270,6 +340,89 @@ representations = [
   "protoarc_unhashed_cow",
   "protoarc_eager_hash",
   "protoarc_derived_index",
+]
+
+[cohorts.rq2_memo_entropy]
+rq = "RQ2.5"
+title = "5-Arm Structural Sharing vs. Sub-Chunk Deduplication Across 6 Entropy Regimes (101.4 MiB, Durable Slab)"
+runner = "protoarc-paper-bench"
+cases_file = "cases/r6_sophisticated_cases.json"
+reps = 5
+entropy_modes = [
+  "nested_scalar_only",
+  "repeated_padding",
+  "unique_per_branch",
+  "provider_template",
+  "unique_per_edit",
+]
+representations = [
+  "flat_clone",
+  "flat_4plane_split",
+  "bare_hamt_rpds",
+  "protoarc_unhashed_cow",
+  "protoarc_sealed_slab",
+]
+
+[cohorts.rq3_encrypted_slab]
+rq = "RQ3.3"
+title = "Durable Scoped Encrypted-at-Rest Cold-Slab Hydration & region_hash Memoization"
+runner = "protoarc-paper-bench"
+cases_file = "cases/r6_sophisticated_cases.json"
+reps = 5
+shard_patients = 2048
+ops = 4096
+representations = [
+  "flat_clone",
+  "flat_4plane_split",
+  "protoarc_sealed_slab",
+  "protoarc_region_memo",
+]
+
+[cohorts.rq3_celestia_da_view]
+rq = "RQ3.4"
+title = "Celestia v0 Namespaced DA Share Proofs & 3-Region ExposureTracker Audit (8,192 Shares, 4.00 MiB)"
+runner = "protoarc-paper-bench"
+cases_file = "cases/r6_sophisticated_cases.json"
+reps = 5
+clients = 2048
+queries = 64
+representations = [
+  "flat_clone",
+  "flat_4plane_split",
+  "protoarc_view_celestia",
+]
+
+[cohorts.rq3_prio_snip]
+rq = "RQ3.5"
+title = "Multi-Custodian Prio SNIP Private Aggregation Across 16 Sensitivity Branches (N=16,384)"
+runner = "protoarc-paper-bench"
+cases_file = "cases/r6_sophisticated_cases.json"
+reps = 5
+patients = 16384
+branches = 16
+representations = [
+  "flat_clone",
+  "flat_4plane_split",
+  "protoarc_eager_hash",
+  "protoarc_derived_index",
+]
+
+[cohorts.rq3_creativetrace_hypotheses]
+rq = "RQ3.6"
+title = "AMI-Scale Multi-Party Deliberation (FunctorDemand + Singleflight) & 10,000 Speculative Hypotheses"
+runner = "protoarc-paper-bench"
+cases_file = "cases/r6_sophisticated_cases.json"
+reps = 5
+meetings = 256
+turns_per_meeting = 128
+extractors = 64
+hypotheses = 10000
+representations = [
+  "flat_clone",
+  "flat_4plane_split",
+  "bare_hamt_rpds",
+  "protoarc_derived_index",
+  "protoarc_functor_singleflight",
 ]
 
 # ============================================================================

@@ -1,0 +1,24 @@
+[package]
+name = "protoarc-stdarc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standard ArcStar descriptor library for network protocols, C FFI/ABI structs, X.509 DER, and canonical JSON-in-Proto"
+build = "build.rs"
+
+[dependencies]
+buffa.workspace = true
+buffa-descriptor.workspace = true
+protoarc-arcstar.workspace = true
+protoarc-der.workspace = true
+protoarc-layout.workspace = true
+protoarc-tree.workspace = true
+protoarc-view.workspace = true
+
+[dev-dependencies]
+protoarc-wire.workspace = true
+
+[build-dependencies]
+protoarc-codegen = { workspace = true, features = ["build"] }

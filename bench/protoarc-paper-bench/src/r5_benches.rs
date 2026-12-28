@@ -6,7 +6,7 @@
 //! - `B2` (`competitive_baselines`): KV Patch Overlay & Opaque-Value Merkle KV vs. ProtoArc.
 //! - `B3` (`large_state_residency`, `multithread_branch_scaling`): 1–256 MiB × P=16..4096 & 1..16 threads.
 //! - `B4` (`cohort_sdc_aggregation`): 16,384-patient (262,144 Rx) use-class-sieved cohort & SDC table across 16 branches.
-//! - `B5` (`salting_disclosure`, `tre_encrypted_tee`, `celestia_da_epoch_cut`): Epoch PRF salting, encrypted-at-rest L3 -> TEE, & namespaced DA.
+//! - `B5` (`salting_disclosure`, `tre_encrypted_slab`, `celestia_da_epoch_cut`): Epoch PRF salting, scoped encrypted-at-rest L3, & namespaced DA.
 //! - `B6` (`prio_snip_aggregation`): 2-server Prio SNIP (`x(x-1)=0` over 61-bit Mersenne field) cohort sum + SDC.
 
 use std::collections::BTreeMap;
@@ -32,12 +32,12 @@ use protoarc_codegen_conformance::protoarc_compiled_persistent::{
 };
 use protoarc_tree::{
     BlockStore, CachedBlockStore, CelestiaNamespacedDaStore, ClassEpochKey, CommittedProtoArc,
-    CountingBlockStore, CutBoundDerivedIndex, DecodeOptions, Dehydrator, DescriptorBinding,
-    EncryptedTeeBlockStore, EpochSaltKey, FieldDiff, FieldEdit, FieldPath, FieldValue,
-    IndexDependencyBasis, MapKey, MemStore, MerkleMap, MmapProtectedSlab, MmapProtectedSlabOptions,
+    CountingBlockStore, CutBoundDerivedIndex, Dehydrator, DescriptorBinding, EncryptedBlockStore,
+    EpochSaltKey, FieldDiff, FieldEdit, FieldPath, FieldValue, IndexDependencyBasis,
+    IndexingProfile, MapKey, MemStore, MerkleMap, MmapProtectedSlab, MmapProtectedSlabOptions,
     NodeRef, PathStep, ProtoArc, ProtoArcValue, ProtoNode, RedactionMode, SaltedRecordTree,
-    Sha256Alg, SieveError, SlabBacking, unwrap_key_in_attested_tee, verify_proof,
-    verify_salted_leaf_proof, wrap_key_for_attested_tee,
+    Sha256Alg, SieveError, SlabBacking, unwrap_scoped_class_key, verify_proof,
+    verify_salted_leaf_proof, wrap_scoped_class_key,
 };
 use protoarc_wire::extract_use_class_sieve;
 use sha2::{Digest, Sha256};
@@ -1545,6 +1545,204 @@ pub fn run_cohort_sdc_aggregation(
         };
     }
 
+    if matches!(
+        arm,
+        "flat_4plane_manual_counter" | "flat_4plane_per_patient_counter"
+    ) {
+        let mut context: Vec<(i32, i32)> = Vec::with_capacity(n_patients);
+        let mut journal_flat: Vec<BTreeMap<String, (String, String, i64)>> =
+            Vec::with_capacity(n_patients);
+        let mut init_counts = vec![0u32; n_patients];
+        let mut init_elig = vec![false; n_patients];
+        let mut init_qrx = 0u32;
+        let mut init_qp = 0u32;
+        let mut init_cells = [0u32; 24];
+
+        for (pid, rec) in cohort_flat.iter().enumerate() {
+            let hdr = rec.patient.as_option().unwrap();
+            let elig = (1..=3).contains(&hdr.age_band) && (0..=4).contains(&hdr.region_id);
+            context.push((hdr.age_band, hdr.region_id));
+            init_elig[pid] = elig;
+            let mut jmap = BTreeMap::new();
+            let mut c = 0u32;
+            for (k, med) in &rec.medications {
+                if elig && qualifies_statin_window(med) {
+                    c += 1;
+                }
+                jmap.insert(
+                    k.clone(),
+                    (
+                        med.dmd_code.clone(),
+                        med.issued_on.clone(),
+                        med.amount_cents,
+                    ),
+                );
+            }
+            init_counts[pid] = c;
+            if elig && c > 0 {
+                init_qrx += c;
+                init_qp += 1;
+                init_cells[cell_index(hdr.age_band, hdr.region_id)] += 1;
+            }
+            journal_flat.push(jmap);
+        }
+
+        if arm == "flat_4plane_manual_counter" {
+            let h0 = live_heap();
+            let mut results = Vec::with_capacity(branches);
+            let mut retained = Vec::with_capacity(branches);
+            let mut dirty_bytes = 0u64;
+            let t0 = Instant::now();
+            for muts in &branch_mutations {
+                let mut branch_journal = journal_flat.clone();
+                let mut counts = init_counts.clone();
+                let mut qrx = init_qrx;
+                let mut qp = init_qp;
+                let mut cells = init_cells;
+                for (pid, key, med) in muts {
+                    let prev_entry = branch_journal[*pid].insert(
+                        key.clone(),
+                        (
+                            med.dmd_code.clone(),
+                            med.issued_on.clone(),
+                            med.amount_cents,
+                        ),
+                    );
+                    if !init_elig[*pid] {
+                        continue;
+                    }
+                    let old_q = prev_entry.is_some_and(|(d, dt, _)| {
+                        matches!(d.as_str(), "319773006" | "322254008" | "318422000")
+                            && dt.as_str() >= "2024-01-01"
+                            && dt.as_str() <= "2025-12-31"
+                    });
+                    let new_q = qualifies_statin_window(med);
+                    let prev_c = counts[*pid];
+                    let next_c = prev_c + u32::from(new_q) - u32::from(old_q);
+                    counts[*pid] = next_c;
+                    qrx = qrx + next_c - prev_c;
+                    let (ab, rg) = context[*pid];
+                    let cidx = cell_index(ab, rg);
+                    if prev_c == 0 && next_c > 0 {
+                        qp += 1;
+                        cells[cidx] += 1;
+                    } else if prev_c > 0 && next_c == 0 {
+                        qp -= 1;
+                        cells[cidx] -= 1;
+                    }
+                }
+                dirty_bytes += 4_682_512;
+                results.push((qrx, qp, apply_opensafely_sdc(&cells)));
+                retained.push((branch_journal, counts));
+            }
+            let ns = t0.elapsed().as_nanos() as u64 / (branches as u64);
+            let hd = (live_heap() - h0).max(0) as u64;
+            black_box(&retained);
+            let ok = results == oracle_tables;
+            assert!(ok, "flat_4plane_manual_counter parity failed for {case_id}");
+            return BenchRecord {
+                case: case_id.to_string(),
+                workload: "cohort_sdc_aggregation".into(),
+                profile: arm.to_string(),
+                is_protoarc: false,
+                outcome: if ok { "ok".into() } else { "err".into() },
+                comportance_ok: ok,
+                protoarc_version: env!("CARGO_PKG_VERSION"),
+                evidence_kind: "",
+                fixture_kind: "",
+                metrics: BenchMetrics {
+                    op_ns: ns,
+                    bytes_written: dirty_bytes / (branches as u64),
+                    live_heap_bytes: hd,
+                    peak_rss_bytes: peak_rss_bytes(),
+                    blocks_written: None,
+                    store_lookups: None,
+                    l3_bytes_read: None,
+                },
+            };
+        } else {
+            type PatientJournalMap = BTreeMap<String, (String, String, i64)>;
+            let journal_arc: Vec<Arc<PatientJournalMap>> =
+                journal_flat.into_iter().map(Arc::new).collect();
+            let h0 = live_heap();
+            let mut results = Vec::with_capacity(branches);
+            let mut retained = Vec::with_capacity(branches);
+            let mut dirty_bytes = 0u64;
+            let t0 = Instant::now();
+            for muts in &branch_mutations {
+                let mut branch_journal = journal_arc.clone();
+                let mut counts = init_counts.clone();
+                let mut qrx = init_qrx;
+                let mut qp = init_qp;
+                let mut cells = init_cells;
+                for (pid, key, med) in muts {
+                    let pmap = Arc::make_mut(&mut branch_journal[*pid]);
+                    let prev_entry = pmap.insert(
+                        key.clone(),
+                        (
+                            med.dmd_code.clone(),
+                            med.issued_on.clone(),
+                            med.amount_cents,
+                        ),
+                    );
+                    dirty_bytes += (pmap.len() * 42) as u64;
+                    if !init_elig[*pid] {
+                        continue;
+                    }
+                    let old_q = prev_entry.is_some_and(|(d, dt, _)| {
+                        matches!(d.as_str(), "319773006" | "322254008" | "318422000")
+                            && dt.as_str() >= "2024-01-01"
+                            && dt.as_str() <= "2025-12-31"
+                    });
+                    let new_q = qualifies_statin_window(med);
+                    let prev_c = counts[*pid];
+                    let next_c = prev_c + u32::from(new_q) - u32::from(old_q);
+                    counts[*pid] = next_c;
+                    qrx = qrx + next_c - prev_c;
+                    let (ab, rg) = context[*pid];
+                    let cidx = cell_index(ab, rg);
+                    if prev_c == 0 && next_c > 0 {
+                        qp += 1;
+                        cells[cidx] += 1;
+                    } else if prev_c > 0 && next_c == 0 {
+                        qp -= 1;
+                        cells[cidx] -= 1;
+                    }
+                }
+                results.push((qrx, qp, apply_opensafely_sdc(&cells)));
+                retained.push((branch_journal, counts));
+            }
+            let ns = t0.elapsed().as_nanos() as u64 / (branches as u64);
+            let hd = (live_heap() - h0).max(0) as u64;
+            black_box(&retained);
+            let ok = results == oracle_tables;
+            assert!(
+                ok,
+                "flat_4plane_per_patient_counter parity failed for {case_id}"
+            );
+            return BenchRecord {
+                case: case_id.to_string(),
+                workload: "cohort_sdc_aggregation".into(),
+                profile: arm.to_string(),
+                is_protoarc: false,
+                outcome: if ok { "ok".into() } else { "err".into() },
+                comportance_ok: ok,
+                protoarc_version: env!("CARGO_PKG_VERSION"),
+                evidence_kind: "",
+                fixture_kind: "",
+                metrics: BenchMetrics {
+                    op_ns: ns,
+                    bytes_written: dirty_bytes / (branches as u64),
+                    live_heap_bytes: hd,
+                    peak_rss_bytes: peak_rss_bytes(),
+                    blocks_written: None,
+                    store_lookups: None,
+                    l3_bytes_read: None,
+                },
+            };
+        }
+    }
+
     // ProtoArc incremental cohort maintenance over persistent sieved `context` + `journal`
     // state: maintains per-patient qualifying match counts `match_counts[pid]` across COW forks,
     // updating `qual_rx`, `qual_patients`, and `cells` in `O(|dirty_patients|)` with 16/16 parity!
@@ -2032,9 +2230,9 @@ pub fn run_cohort_sdc_aggregation(
     }
 }
 
-// ── B5: Cut-Keyed Epoch Salting & Encrypted-at-Rest L3 -> TEE / Celestia DA ──
+// ── B5: Cut-Keyed Epoch Salting & Scoped Encrypted-at-Rest L3 / Celestia DA ──
 
-pub fn run_epoch_salting_and_tee_da(
+pub fn run_epoch_salting_and_encrypted_da(
     case_id: &str,
     params: &serde_json::Value,
     cfg: &RunConfig,
@@ -2161,8 +2359,8 @@ pub fn run_epoch_salting_and_tee_da(
                 },
             }
         }
-        "encrypted_tee_3tier" => {
-            // Encrypted-at-rest L3 -> attested TRE TEE hydration over 4,096 mixed study ops
+        "encrypted_slab_3tier" | "encrypted_tee_3tier" => {
+            // Scoped encrypted-at-rest L3 hydration over 4,096 mixed study ops
             // (`2,048` patients, scaled L1/L2 budgets matching `tre_shard_3tier_n16k` hit ratios)
             // comparing encrypted flat blobs vs. encrypted PARC3 subtrees.
             let n_patients = params["shard_patients"].as_u64().unwrap_or(4_096) as usize;
@@ -2174,12 +2372,12 @@ pub fn run_epoch_salting_and_tee_da(
             );
 
             let owner_master = [0x91u8; 32];
-            let tee_secret = [0xa2u8; 32];
+            let envelope_secret = [0xa2u8; 32];
             let mask_digest = [0xb3u8; 32];
             let raw_key = ClassEpochKey::derive_scoped(&owner_master, 0, "study_slice", 7);
-            let wrapped = wrap_key_for_attested_tee(&tee_secret, &mask_digest, &raw_key);
-            let tee_key = unwrap_key_in_attested_tee(
-                &tee_secret,
+            let wrapped = wrap_scoped_class_key(&envelope_secret, &mask_digest, &raw_key);
+            let scoped_key = unwrap_scoped_class_key(
+                &envelope_secret,
                 &mask_digest,
                 0,
                 "study_slice",
@@ -2188,10 +2386,10 @@ pub fn run_epoch_salting_and_tee_da(
             )
             .unwrap();
 
-            let l3 = Arc::new(EncryptedTeeBlockStore::new(
+            let l3 = Arc::new(EncryptedBlockStore::new(
                 MemStore::new(),
                 [0x44; 32],
-                tee_key,
+                scoped_key,
             ));
             let fds = FileDescriptorSet::decode_from_slice(CONFORMANCE_FDS_BYTES).unwrap();
             let sieve =
@@ -2205,7 +2403,7 @@ pub fn run_epoch_salting_and_tee_da(
                 let mut rec = build_unique_base(km, 128);
                 {
                     let hdr = rec.patient.get_or_insert_default();
-                    hdr.mrn = format!("NHS-TEE-{pid:06}");
+                    hdr.mrn = format!("NHS-ENC-{pid:06}");
                     hdr.age_band = (pid % 4) as i32;
                     hdr.region_id = ((pid / 4) % 6) as i32;
                 }
@@ -2227,7 +2425,7 @@ pub fn run_epoch_salting_and_tee_da(
                         sieved.encode_to_vec()
                     };
                     let h = protoarc_tree::TreeHash::sha256(Sha256::digest(&w).into());
-                    l3.put(h, Arc::from(w)).unwrap();
+                    l3.put(h, w.into()).unwrap();
                     roots.push(h);
                 }
                 patients.push(rec);
@@ -2237,7 +2435,7 @@ pub fn run_epoch_salting_and_tee_da(
             let c_rd_0 = l3.cipher_bytes_read();
             let l2 = CachedBlockStore::new(Arc::clone(&l3), l2_bytes);
 
-            let v2_opts = protoarc_tree::DecodeOptions::untrusted().with_map_scheme(
+            let v2_opts = IndexingProfile::protected_slab().decode_options(
                 protoarc_tree::MapScheme::Radix16V1 {
                     threshold: protoarc_tree::MAP_COLLECTION_THRESHOLD,
                 },
@@ -2252,7 +2450,7 @@ pub fn run_epoch_salting_and_tee_da(
                 };
                 match step % 10 {
                     0..=6 => {
-                        // Cohort query inside TEE (hydrates authorized header + queried Rx via L2 -> encrypted L3).
+                        // Cohort query (hydrates authorized header + queried Rx via L2 -> encrypted L3).
                         if is_merkle {
                             let hdr_path = FieldPath::fields(&[1]);
                             let rx_path =
@@ -2281,7 +2479,7 @@ pub fn run_epoch_salting_and_tee_da(
                     }
                     7 | 8 => {
                         // Hidden clinical note edit: outside `cohort_key | rx_journal`, so
-                        // sieved roots & TEE cache stay 100% invariant (PlainBuffa invalidates!).
+                        // sieved roots & scoped cache stay 100% invariant (PlainBuffa invalidates!).
                         if cfg.profile == Profile::PlainBuffa {
                             patients[pid]
                                 .confidential
@@ -2290,7 +2488,7 @@ pub fn run_epoch_salting_and_tee_da(
                                 .push((step & 0xff) as u8);
                             let w = patients[pid].encode_to_vec();
                             let h = protoarc_tree::TreeHash::sha256(Sha256::digest(&w).into());
-                            l2.put(h, Arc::from(w)).unwrap();
+                            l2.put(h, w.into()).unwrap();
                             roots[pid] = h;
                         }
                     }
@@ -2318,7 +2516,7 @@ pub fn run_epoch_salting_and_tee_da(
                                 sieved.encode_to_vec()
                             };
                             let h = protoarc_tree::TreeHash::sha256(Sha256::digest(&w).into());
-                            l2.put(h, Arc::from(w)).unwrap();
+                            l2.put(h, w.into()).unwrap();
                             roots[pid] = h;
                         }
                     }
@@ -2331,7 +2529,7 @@ pub fn run_epoch_salting_and_tee_da(
 
             BenchRecord {
                 case: case_id.to_string(),
-                workload: "epoch_salting_and_tee_da".into(),
+                workload: "epoch_salting_and_encrypted_da".into(),
                 profile: cfg.label.clone(),
                 is_protoarc: cfg.profile != Profile::PlainBuffa,
                 outcome: "ok".into(),
@@ -2352,7 +2550,7 @@ pub fn run_epoch_salting_and_tee_da(
         }
         "celestia_da_epoch_cut" => {
             // 1,024-client epochal batch admission into Celestia v0 namespaced DA shares +
-            // attested TEE unwrap of ONLY `cohort_key` + `rx_journal` + breach containment check.
+            // scoped envelope unwrap of ONLY `cohort_key` + `rx_journal` + breach containment check.
             let n_clients = params["clients"].as_u64().unwrap_or(1_024) as usize;
             let fds = FileDescriptorSet::decode_from_slice(CONFORMANCE_FDS_BYTES).unwrap();
             let sieve =
@@ -2363,7 +2561,7 @@ pub fn run_epoch_salting_and_tee_da(
             let note_mask = sieve.mask_for_class("restricted").unwrap();
 
             let owner_master = [0x61u8; 32];
-            let tee_secret = [0x72u8; 32];
+            let envelope_secret = [0x72u8; 32];
             let mask_digest = [0x83u8; 32];
 
             let mut da = CelestiaNamespacedDaStore::new();
@@ -2399,29 +2597,29 @@ pub fn run_epoch_salting_and_tee_da(
             let hdr = da.admit_epoch_cut(&owner_master, 42, 64).unwrap();
             let k_coh = ClassEpochKey::derive_scoped(&owner_master, 0, "context", 42);
             let k_rx = ClassEpochKey::derive_scoped(&owner_master, 0, "journal", 42);
-            let w_coh = wrap_key_for_attested_tee(&tee_secret, &mask_digest, &k_coh);
-            let w_rx = wrap_key_for_attested_tee(&tee_secret, &mask_digest, &k_rx);
-            let tee_coh =
-                unwrap_key_in_attested_tee(&tee_secret, &mask_digest, 0, "context", 42, &w_coh)
+            let w_coh = wrap_scoped_class_key(&envelope_secret, &mask_digest, &k_coh);
+            let w_rx = wrap_scoped_class_key(&envelope_secret, &mask_digest, &k_rx);
+            let scoped_coh =
+                unwrap_scoped_class_key(&envelope_secret, &mask_digest, 0, "context", 42, &w_coh)
                     .unwrap();
-            let tee_rx =
-                unwrap_key_in_attested_tee(&tee_secret, &mask_digest, 0, "journal", 42, &w_rx)
+            let scoped_rx =
+                unwrap_scoped_class_key(&envelope_secret, &mask_digest, 0, "journal", 42, &w_rx)
                     .unwrap();
 
             let dec_coh = da
-                .decrypt_class_epoch("context", 42, &client_ids, &tee_coh)
+                .decrypt_class_epoch("context", 42, &client_ids, &scoped_coh)
                 .unwrap();
             let dec_rx = da
-                .decrypt_class_epoch("journal", 42, &client_ids, &tee_rx)
+                .decrypt_class_epoch("journal", 42, &client_ids, &scoped_rx)
                 .unwrap();
             let ns = t0.elapsed().as_nanos() as u64 / (n_clients as u64);
 
-            // Storage confinement verification outside timer: TEE keys cannot open `identity` or `restricted`!
+            // Storage confinement verification outside timer: scoped keys cannot open `identity` or `restricted`!
             let id_blocked = da
-                .decrypt_class_epoch("identity", 42, &client_ids, &tee_coh)
+                .decrypt_class_epoch("identity", 42, &client_ids, &scoped_coh)
                 .is_err();
             let notes_blocked = da
-                .decrypt_class_epoch("restricted", 42, &client_ids, &tee_rx)
+                .decrypt_class_epoch("restricted", 42, &client_ids, &scoped_rx)
                 .is_err();
             let total_shares: usize = hdr.class_share_roots.values().map(|(_, _, n)| *n).sum();
             let study_read_bytes: u64 = (dec_coh.iter().map(Vec::len).sum::<usize>()
@@ -2430,8 +2628,8 @@ pub fn run_epoch_salting_and_tee_da(
 
             BenchRecord {
                 case: case_id.to_string(),
-                workload: "epoch_salting_and_tee_da".into(),
-                profile: "celestia_da_tee_sieve".into(),
+                workload: "epoch_salting_and_encrypted_da".into(),
+                profile: "celestia_da_scoped_sieve".into(),
                 is_protoarc: true,
                 outcome: if id_blocked && notes_blocked {
                     "ok".into()
@@ -2445,7 +2643,7 @@ pub fn run_epoch_salting_and_tee_da(
                 metrics: BenchMetrics {
                     op_ns: ns,
                     bytes_written: ((total_shares * 512) / n_clients) as u64,
-                    live_heap_bytes: 64, // 2 scoped capability keys in TEE
+                    live_heap_bytes: 64, // 2 scoped capability keys
                     peak_rss_bytes: peak_rss_bytes(),
                     blocks_written: Some(total_shares as u64),
                     store_lookups: Some(hdr.class_share_roots.len() as u64),
@@ -4171,8 +4369,8 @@ pub fn run_multimmit_cold_mmap(
     // Count exact bytes hydrated during Multimmit candidate forking via CountingBlockStore + L2.
     let counting = Arc::new(CountingBlockStore::new(sealed));
     let l2 = CachedBlockStore::new(Arc::clone(&counting), l2_cache_mib * 1024 * 1024);
-    let v2_opts = DecodeOptions::trusted()
-        .with_map_scheme(protoarc_tree::MapScheme::Radix16V1 { threshold: 16 });
+    let v2_opts = IndexingProfile::beam_explorer()
+        .decode_options(protoarc_tree::MapScheme::Radix16V1 { threshold: 16 });
     let cold_root = ProtoArc::from_cold_with(root_hash, &l2, &v2_opts, RedactionMode::None)
         .expect("from_cold root");
 

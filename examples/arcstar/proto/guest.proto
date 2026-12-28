@@ -1,0 +1,17 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package example.guest;
+
+import "protoarc/arc.proto";
+
+message ProcessControlBlock {
+  uint32 pid        = 1;
+  uint32 uid        = 2;
+  uint64 tick_count = 3;
+  fixed64 cr3_root  = 4 [(arc.ptr) = {
+    target: "example.guest.ProcessControlBlock"
+    space: "phys"
+  }];
+}

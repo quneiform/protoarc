@@ -2820,24 +2820,32 @@ impl RegionMask {
         Some((selected, preceding))
     }
 
+    /// Construct a canonical region covering the union of all `paths` in `O(K log K)` time
+    /// instead of repeated `O(K²)` binary unions.
+    pub fn from_paths<'a>(paths: impl IntoIterator<Item = &'a FieldPath>) -> Self {
+        let mut tree = MaskTree::<Presence>::new();
+        for p in paths {
+            tree.insert(p, Presence::PRESENT);
+        }
+        tree.support_region(|p| p.is_present())
+    }
+
     /// Construct a canonical [`RegionMask`] from a [`crate::Mask`] (`select \ drop`).
     ///
     /// Matches [`crate::Mask`] semantics: an empty `select` selects the entire root message,
     /// and every path in `drop` is subtracted from the selected region.
     pub fn from_mask(mask: &crate::Mask) -> Self {
-        let mut selected = if mask.select.is_empty() {
+        let selected = if mask.select.is_empty() {
             Self::all()
         } else {
-            let mut acc = Self::empty();
-            for p in &mask.select {
-                acc = acc.union(&Self::from_path(p));
-            }
-            acc
+            Self::from_paths(&mask.select)
         };
-        for p in &mask.drop {
-            selected = selected.difference(&Self::from_path(p));
+        if mask.drop.is_empty() {
+            selected
+        } else {
+            let dropped = Self::from_paths(&mask.drop);
+            selected.difference(&dropped)
         }
-        selected
     }
 
     /// Borrow the underlying canonical Möbius-weight [`MaskTree<i32>`].
@@ -4868,7 +4876,7 @@ pub struct CommittedMaskTreeMeta {
     pub algebra_descriptor_digest: Vec<u8>,
 }
 
-/// Errors decoding a [`MaskTree`] or [`RegionMask`] from a committed [`ProtoArc`].
+/// Errors decoding a [`MaskTree`] or [`RegionMask`] from a committed [`crate::ProtoArc`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MaskCodecError {
     #[error("committed MaskTree node is cold; hydrate before decoding")]

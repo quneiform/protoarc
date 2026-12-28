@@ -2,9 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub use protoarc_rule::{
-    AlgorithmId, Blake3Alg, Blake3Hasher, ChunkTreeConfig, HashAlgorithm, HasherAlg, Keccak256Alg,
-    Keccak256Hasher, NodeKind, RuleHasher, RuleHasherAlg, Sha256Alg, Sha256Hasher, TreeHash,
+    AlgorithmId, ChunkTreeConfig, HashAlgorithm, HasherAlg, NodeKind, RuleHasher, RuleHasherAlg,
+    Sha256Alg, Sha256Hasher, TreeHash,
 };
+
+#[cfg(feature = "blake3")]
+pub use protoarc_rule::{Blake3Alg, Blake3Hasher};
+
+#[cfg(feature = "keccak256")]
+pub use protoarc_rule::{Keccak256Alg, Keccak256Hasher};
 
 /// Provisional chunk-tree configuration used by convenience constructors in `protoarc-tree`.
 ///

@@ -354,15 +354,15 @@ fn parc3_v2_cold_dehydrate_hydrate_and_batched_delta_sharing() {
         }
     }
     impl BlockStore for BatchMeterStore {
-        fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+        fn get(&self, hash: &TreeHash) -> Result<Option<bytes::Bytes>, StoreError> {
             self.inner.get(hash)
         }
-        fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+        fn put(&self, hash: TreeHash, bytes: bytes::Bytes) -> Result<(), StoreError> {
             self.put_calls.fetch_add(1, Ordering::Relaxed);
             self.blocks_written.fetch_add(1, Ordering::Relaxed);
             self.inner.put(hash, bytes)
         }
-        fn put_many(&self, blocks: &[(TreeHash, Arc<[u8]>)]) -> Result<(), StoreError> {
+        fn put_many(&self, blocks: &[(TreeHash, bytes::Bytes)]) -> Result<(), StoreError> {
             self.put_many_calls.fetch_add(1, Ordering::Relaxed);
             self.blocks_written
                 .fetch_add(blocks.len(), Ordering::Relaxed);
@@ -831,7 +831,9 @@ fn lazy_merkle_map_zero_reads_on_from_cold_and_log_reads_on_key_hydrate() {
     let mut bad_pa3x = orig_pa3x.to_vec();
     let last_idx = bad_pa3x.len() - 1;
     bad_pa3x[last_idx] ^= 0xff;
-    corrupt_store.put(pa3x_hash, Arc::from(bad_pa3x)).unwrap();
+    corrupt_store
+        .put(pa3x_hash, bytes::Bytes::from(bad_pa3x))
+        .unwrap();
     assert!(matches!(
         cold.hydrate_path_with(&existing_path, &corrupt_store, &v2_opts),
         Err(ArcError::CorruptBlock { expected, .. }) if expected == pa3x_hash

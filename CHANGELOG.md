@@ -1,6 +1,100 @@
 # Changelog
 
-All notable changes to `protoarc` are documented in this file.
+All notable changes to ProtoArc are documented in this file.
+
+## [0.9.2] - 2026-12-28
+
+### Cold-Spine Ordered Mutations, Split-Invariant Folding, and FunctorDemand Index Maintenance
+- **Cold-spine ordered PA3B mutations and atomic native acceleration (protoarc-tree::ordered):**
+  Added `OrderedDelta::apply_cold_into_tx`, `OrderedDelta::commit_cold_into_tx`, `OrderedProtoMap::apply_delta_cold_into_tx`, and `ColdOrderedMutationStats`. Ordered index updates now traverse only the O(|delta| · log₁₆ N) modified PA3B spine directly from `prev_root` (including multi-level Patricia upward-suction collapses on deletes and cold preservation of chunked `ColdBytes` values) without holding a hot `OrderedProtoMap` in RAM, while mirroring the exact delta and canonical root watermark atomically into `WriteTransaction::as_ordered_writer()` across Redb, SQLite, and Fjall.
+- **Fail-closed, multi-algorithm `ColdOrderedView` and cold-sparse proofs (protoarc-tree::ordered, protoarc-tree::morton):**
+  Fixed `ColdOrderedView::load_bucket` to verify PA3B block digests fail-closed under the active hasher and tag decoded child and chunked-value hashes with `alg.algorithm_id()` (supporting SHA-256, BLAKE3, and Keccak-256 uniformly). Added `fold_cold_roots`, `FoldedOrderedRoot`, `FoldedBlockReader`, `ColdFoldStats`, `prove_cold_range`, `prove_cold_morton_box`, `ColdOrderedView::prove_range`, and `ColdOrderedView::prove_morton_box` so disjoint split roots fold into bit-for-bit canonical unsplit roots reading only the shared top spine and produce offline-verifiable proofs without hydrating untouched subtrees.
+- **Demand-driven ordered index catalog (protoarc-tree::ordered):**
+  Added `OrderedIndexSpec`, `StagedOrderedIndexCommit`, and `OrderedIndexCatalog` backed by `FunctorDemand`, connecting region-mask demand registration/release (`0 -> 1` / `1 -> 0`) and `affected_derivations(write_mask)` disjoint-write short-circuiting directly to cold-spine `commit_cold_into_tx`, native `OrderedWriter` mirroring, and auto-dispatching `SnapshotOrderedView` reads.
+- **PaDB refactored onto core 0.9.2 primitives (examples/padb):**
+  Removed PaDB's hand-rolled cold Patricia folder (`prefix_fold.rs`), custom recursive dehydration/hydration helpers, and hot per-split `OrderedProtoMap` mirrors in favor of core `OrderedIndexCatalog` (`FunctorDemand`), `OrderedDelta::plan_cold_patch_with_leaf_children`, `ColdOrderedView::with_cache`, `ProtoArc::dehydrate_with`, `hydrate_region_with`, `fold_cold_roots`, `prove_cold_morton_box`, and fail-closed `verify_closure` audits (`verify_split_closures`), including dynamic `register_index_demand` / `release_index_demand` for on-demand Keccak-256 roots across dynamic 2D Morton splits, O(1) manifest pinned roots via GC-traceable leaf child edges, single-plan multi-replica patch staging, and single-transaction 2PC prepare cleanup.
+- **Demand-driven generic caching, O(log N) eviction scaling, and separate pinned retention accounting (protoarc-tree::functor, protoarc-tree::multirep, protoarc-tree::node):**
+  Extended `DerivedCache` with multi-derivation `(region_hash, DerivationId)` memoization (`memoize_derivation_for_mask*`, `get_or_compute_by_region_for`, `evict_region_derivation`, `pin_cut_shared` / `release_cut_shared`), unified entry and byte-weighted LRU retention (`DerivedCachePolicy`, `CacheBudgetScope`, `CacheWeight`, `DerivedCacheStats`, `set_policy`, `oversize_skips`, automatic dead `Weak<ProtoNode>` sweeping), and a zero-hashing volatile `ProtoArc` fast path (`memoize_for_arc`, backed by `ProtoArc::cached_tree_hash` with transparent promotion to content-addressed keys once hashed). Replaced linear eviction, Cut release, and volatile dead-reference scans with O(log N) `BTreeMap` LRU tracking, O(d) per-root pin indexes, and zero-allocation configurable bounded rolling dead-`Weak` probing (`DerivedCachePolicy::dead_sweep_probe`, default `DEFAULT_DEAD_SWEEP_PROBE = 16`, supporting `0` through `usize::MAX`). Separated Cut-pinned retention (`pinned_entries`, `pinned_bytes_resident`) from the unpinned eviction budget (`unpinned_entries`, `unpinned_bytes_resident`, default `CacheBudgetScope::UnpinnedOnly`) so guaranteed Cut retention never starves unpinned eviction pools or triggers `oversize_skips`. Added `RepId::ProtoWireExact`, `DerivationId::for_rep` / `for_proto_wire` / `for_proto_wire_exact` / `for_schema_encoding`, and `FunctorDemand::register_rep` / `release_rep` / `region_for_rep` so serialized schema wire caches and projected reads reuse the same demand abstraction as secondary indexes and folds.
+- **Public fail-closed structural block verification and DAG closure walker (protoarc-tree::provider, protoarc):**
+  Added `ExpectedBlockKind`, `VerifiedBlock`, `verify_protoarc_block`, `verify_closure`, `verify_closure_with`, `verify_closure_allowing_missing`, and `ProviderError::MissingBlock` (re-exported alongside `verify_block_digest`, `extract_protoarc_children`, and `compute_reachable_closure` at `protoarc_tree::`, `protoarc::`, and `protoarc::prelude`). In one operation, callers validate the 4-byte v3/v3.1 block magic, redaction mode consistency, structural body encoding, cryptographic digest across SHA-256, BLAKE3, and Keccak-256, and typed parent-to-child edge expectations (rejecting `Bytes`/`String` chunk confusion, `MapRoot`/`CollectionRoot` confusion, `Message`/`Bucket` confusion, mixed-mode subtrees, legacy v2 blocks, malformed bodies, and opaque blobs while handling `PH3H` hidden chunk markers automatically).
+- **Ordered-index, manifest, and FunctorDemand performance hardening (protoarc-tree):**
+  - Replaced generic `BTreeMap`-allocating `PA3B` decoding in cold ordered reads and mutations with a fail-closed, zero-copy streaming parser and stack-allocated nibble packing, cutting cold 8-split SHA-256 folding latency by 2.6x.
+  - Added thread-safe, verification-isolated `OrderedBucketCache` alongside `ColdOrderedView::with_cache`, `SnapshotOrderedView::open_with_cache`, and `OrderedIndexCatalog::open_view_with_cache` so repeated cold queries reuse decoded verified `PA3B` buckets without trusting unverified entries.
+  - Added `ColdOrderedPatch`, `ColdOrderedPatchBlock`, `OrderedDelta::plan_cold_patch`, `OrderedDelta::plan_cold_patch_with_leaf_children`, and `OrderedIndexCatalog::plan_delta_with_leaf_children` so replicated leaders plan cold-spine patches once and attach GC-traceable leaf child edges for O(1) manifest pinned roots.
+  - Backed `MemProvider` manifests with a persistent HAMT (`PersistentMap<String, Arc<PublishedManifest>>`) with zero-allocation borrowed lookups, eliminating O(manifests) full-table clones under `SyncMode::Synced`, and backed `SqliteProvider` and `FjallProvider` buffered block/edge state with `PersistentMap` alongside warm reader-connection pooling and `prepare_cached` statements in `SqliteProvider`.
+  - Short-circuited single-index `OrderedIndexCatalog` updates with the dense u128 `RegionMask::is_disjoint` fast path, cutting disjoint-write skip latency from 125 ns to 6 ns per op.
+
+- **Explicit runtime indexing profiles, lazy secondary cache indexes, opt-in multi-hash, zero-clone proof verification, and scoped encrypted-store naming (protoarc-rule, protoarc-tree, protoarc-wire, protoarc-wasm, protoarc):**
+  Added non-hash-defining `IndexingProfile` presets (`stateless_verifier`, `beam_explorer`, `reactive_indexed`, `protected_slab`) bundling `DerivedCachePolicy`, `OrderedBucketCache` sizing, `FunctorDemand` routing, `VerifyMode`, and `SyncMode` alongside single-hash commitment helpers (`provisional_sha256_profile`, `provisional_radix16_sha256_profile`, `ProtoArcProfile::sha256`, `ProtoArcProfile::v2_radix_maps_sha256`). Made `DerivedCache`'s `unpinned_region_lru` `BTreeMap` and `RootDerivations::One | Many` Cut-pin reverse index materialize lazily only on capacity pressure or `pin_cut`, eliminating eager secondary-index allocations on under-capacity and non-Cut sweeps. Renamed `EncryptedTeeBlockStore`, `wrap_key_for_attested_tee`, and `unwrap_key_in_attested_tee` to `EncryptedBlockStore`, `wrap_scoped_class_key`, and `unwrap_scoped_class_key` (keeping deprecated aliases) to reflect scoped encrypted-at-rest storage without implying hardware attestation. Gated `blake3` and `keccak256` (`sha3`) behind opt-in `blake3`, `keccak256`, and `multihash` Cargo features so default builds compile single-hash SHA-256 only, and replaced per-step map/slice cloning in `protoarc-rule` proof verifiers (`verify_proof_with`, `verify_map_field_absence_with`, `walk_km_steps_up`) with zero-allocation borrowed merged views.
+
+- **Linear batch mask construction and batch hydration-demand updates (protoarc-tree::mask_tree, protoarc-tree::hydration):**
+  Added `RegionMask::from_paths` (building normalized region masks in a single `MaskTree<Presence>` pass instead of repeated quadratic binary unions), upgraded `RegionMask::from_mask` to O(K log K), and added `HydrationDemand::apply_path_deltas` and `HydrationDemand::apply_region_delta` so multi-branch schedulers update shared demand counts in O(Δ) before recomputing `active_region()` once.
+- **Core algorithms reference, interactive WebAssembly guided tour, and live-forking benchmarks (CORE-ALGORITHMS.md, docs/protoarc-tour.html, examples/tour-wasm, bench/protoarc-05-suite):**
+  Added `CORE-ALGORITHMS.md`, a standalone Rust-to-WebAssembly guided tour (`docs/protoarc-tour.html` powered by `examples/tour-wasm` with zero `serde` and zero `wasm-bindgen`), and two new benchmark tracks in `bench/protoarc-05-suite` evaluating 4,096-wide structured-state beam search (`track_beam`) and 4,096- to 65,536-fork microVM virtual-device and control-plane checkpoint sharing (`track_vmm`).
+
+### Zero-Serde Cut Transition Witness Kit for zkVMs and WebAssembly
+- **Sparse Radix16V1 map updates and Cut transition witnesses (proto/protoarc/proof.proto, protoarc-rule, protoarc-tree, protoarc-wasm):**
+  Added `WitnessFieldEdit::MapCollection`, `verify_and_update_radix16_v1` / `verify_and_update_radix16_v1_with`, `verify_and_update_batch_tree`, `CutTransitionWitness`, `CutTransitionJournal`, `ProofEnvelope::CutTransition`, `verify_cut_transition` / `verify_cut_transition_with` / `verify_cut_transition_with_rule`, and one-line canonical wire verifiers `verify_cut_transition_wire_with` / `verify_cut_transition_wire_with_rule` across SHA-256, BLAKE3, and Keccak-256 with Buffa wire-parity verification. Updated `diff_nodes_to_witness` and `MerkleMap::witness_update` to emit sparse O(k log₁₆ N) Radix16V1 map updates across all supported hash algorithms, added `ProtoArc::build_transition_witness`, `CommittedDerivedIndex::apply_state_transition_with`, and `CommittedDerivedIndex::build_transition_witness`, and exposed `verify_cut_transition_wire` / `verify_cut_transition_status_wire` / `protoarc_verify_cut_transition` in protoarc-wasm.
+- **Minimal no-std zkVM transition example (examples/zk-transition):**
+  Added a standalone no-std guest verifier (`protoarc-zk-transition-example`) depending strictly on `protoarc-rule` (zero serde, zero postcard, zero buffa) demonstrating S0 to S1 state and derived-index transitions with append-only rule checks and drop-in adapter snippets for Jolt Whiteout, Open Magnetar, and RISC Zero.
+
+## [0.9.1] - 2026-12-26
+
+### Standard ArcStar Descriptor Library
+- **Bundled stdarc descriptors (stdarc/, crates/protoarc-stdarc):**
+  Promoted reusable ArcStar protocol, C ABI, DER, and JSON-in-Proto schemas into `stdarc/` and the `protoarc-stdarc` crate (`protoarc::stdarc` behind the `stdarc` feature):
+  - Network headers (`stdarc/net/`): Ethernet II, 802.1Q VLAN, ARP, IPv4, IPv6 (with RFC 5952 IPv6 address formatting in `protoarc-layout`), ICMP, ICMPv6, TCP, TLS (record, handshake, and RFC 6520 heartbeat headers), UDP, and DNS with Wireshark-style filters and next-layer dispatch chains.
+  - C FFI and ABI structs (`stdarc/cffi/`): POSIX `Timespec`, `Timeval`, `SockaddrIn`, `Elf64Ident`, `Elf64Ehdr`, and `ProcessControlBlock`.
+  - X.509 DER building blocks (`stdarc/x509/`): `Certificate`, `TbsCertificate`, `AlgorithmIdentifier`, `Name`, `Validity`, and `Extension`.
+  - Canonical JSON-in-Proto (`stdarc/json/json.proto`): `stdarc.json.Value`, `Array`, and `Object`.
+- **Descriptor-set and source-info build helper (protoarc-codegen):**
+  Added `Build::include_source_info` and `Build::compile_descriptor_set` so descriptor-only crates and JSON Schema generators can retain `.proto` comments from `source_code_info`.
+
+### Typed ProtoJSON, Draft 2020-12 JSON Schema, and Storage-Backed MultiRep
+- **Strict RFC 8259 typed ProtoJSON, WKTs, and schemaless JSON-in-Proto (protoarc-wire::json):**
+  Added zero-dependency strict RFC 8259 JSON parsing and encoding supporting both canonical identity classes: schema-typed ProtoJSON (`from_json`, `to_json`, `JsonScheme`) producing identical tree hashes to `CanonicalScheme` binary wire across camelCase/snake_case, 64-bit integer strings, enums, real `oneof` exclusivity, strict base64 bytes, maps, and standard well-known types (`Value`, `Struct`, `ListValue`, `Empty`, `Timestamp`, `Duration`, `FieldMask`, scalar wrappers, and `Any`); and schemaless canonical JSON-in-Proto (`from_json_value_crep`, `to_json_value_crep`, `canonicalize_json_number`) conforming to `stdarc.json.Value` so all equivalent JSON documents share one canonical tree hash and wire encoding without IEEE-754 precision loss or integer overflow.
+- **Mask-aware Draft 2020-12 JSON Schema and source comments (protoarc-wire::json_schema):**
+  Added `message_to_json_schema`, `message_to_json_schema_with_fds`, and `SourceComments` (covering messages, fields, enums, enum values, services, and RPC methods) to derive Draft 2020-12 JSON Schemas with `$defs`/`$ref` cycle handling, optional inline mode (`inline_refs`), explicit `required_fields` overrides for edition 2023 messages, recursive `ProjectionMask` disclosure filtering, standard WKT schemas, real `oneof` exclusivity, and `.proto` comment descriptions directly from compiled descriptors.
+- **Incremental storage-realizable bipartite MultiRep index (protoarc-tree::multirep):**
+  Added `CrepKind` (with deterministic `schema_fingerprint` isolation per message type), `CrepId`, `MrepId`, `JsonRepParams`, `RepId` (including parameterized `ProtoJson` and `ProjectedJson`), `RepDemand`, `RepNodeBuilder`, `MultiRepArc`, `RepArena`, and `SnapshotRepIndex`. A single realized physical buffer (`PARM`-framed zero-copy `Bytes`, deduplicated before framing) can be explicitly linked to multiple canonical identities while a single canonical identity holds multiple parameterized spellings. Links live in an `OrderedProtoMap` (`PA3B`) paired with per-block reference counts and a persistent nibble-radix GC pin tree (`MrepPinTree`), commit incrementally in O(Δ log N) blocks via `RepArena::stage_into_tx` alongside any caller Cut transaction, verify `PARM` framing and SHA-256 digests on cold read and reload, integrate with `reclaim_unreachable`, shift repeated-element caches accurately on `EditOp::Remove`, and splice untouched JSON subtrees verbatim across copy-on-write `fork_multirep` edits.
+
+### Pure-ProtoArc MCP Server Example
+- **Runnable stdio MCP server (examples/mcp-server):**
+  Added a standalone, self-contained (zero `serde_json`, zero `tokio`) stdio JSON-RPC 2.0 MCP server deriving disclosure-filtered `tools/list` JSON Schemas directly from `mcp_notes.proto`, interning raw JSON tool arguments verbatim in a storage-backed bipartite `RepArena`, atomically committing each Cut and representation index in a single `WriteTransaction` with crash-safe `McpServer::reopen`, and exposing copy-on-write Cuts, speculative dry-run `preview_patch` with MultiRep JSON splicing, server-authorized `UseClassSieve` + `ProtoArc::select` disclosure planes, `WatchSet` resource subscriptions (including rollback notifications), Cut rollback, and offline `ProofEnvelope` verification reporting both proven value and field path.
+
+## [0.9.0] - 2026-12-26
+
+### Zero-Copy Block Buffers and Unified Configurable Sharded Pool
+- **Zero-copy `bytes::Bytes` block interface (protoarc-tree, protoarc-store-fjall, protoarc-store-redb, protoarc-store-sqlite, protoarc-wire, protoarc-sim):**
+  Switched `BlockStore` and `BlockReader` from `Arc<[u8]>` to `bytes::Bytes` (`bytes` 1.10). `MmapProtectedSlab`, `ProtectedSlabProvider`, and `FjallProvider` now hand back zero-copy `Bytes` backed directly by `FrozenLeaf` and `fjall::UserValue` via `Bytes::from_owner` with zero memcpy while keeping underlying mappings pinned.
+- **Unified `ShardedBlockStore` and `SharedBlockPool` with configurable shards (protoarc-tree):**
+  Backed `SharedBlockPool` directly on `ShardedBlockStore<MemStore>`, added `DEFAULT_SHARD_COUNT` (64), `SharedBlockPool::with_shards`, `from_sharded`, `shard_count`, `as_sharded`, `MemProvider::new_pooled_with_shards`, `ShardedBlockStore::with_shards`, `shard_for`, `shards`, `in_memory_default`, and `BorrowedBlockReader` support across `MemStore`, `ShardedBlockStore`, and `SharedBlockPool`.
+
+### Canonical Proof Wire Format and Lightweight WebAssembly Verifier
+- **Deterministic Protobuf proof wire format (proto/protoarc/proof.proto, protoarc-rule, protoarc-wire):**
+  Added the canonical Edition 2023 proof wire schema in `proto/protoarc/proof.proto` alongside a zero-dependency no-std + alloc encoder and decoder in `protoarc_rule::proof_codec` covering `FieldProof`, `ByteRangeProof`, `FieldByteRangeProof`, `CollectionProof`, `KeyedMapInclusionProof`, `KeyedMapAbsenceProof`, `MapFieldAbsenceProof`, `CutCommitment`, `CutWindowedWashoutProof`, and versioned `ProofEnvelope`. Verified byte-for-byte wire parity against Buffa-generated protobuf types across SHA-256, BLAKE3, Keccak-256, None/PlainHash modes, and exact IEEE-754 float/double bit patterns.
+- **Standalone WebAssembly verifier crate (crates/protoarc-wasm):**
+  Added protoarc-wasm, depending strictly on protoarc-rule with zero Buffa, prost, or I/O dependencies. Exports a safe Rust wire verification API and a minimal C-ABI WebAssembly interface compiling to 268 KiB raw (79.3 KiB gzipped) under the `wasm-release` profile.
+
+### API Ergonomics, Direct Reflection, and Protobuf Compatibility
+- **Curated front door and build-script helper (protoarc, protoarc-codegen):**
+  Added `protoarc::prelude` for everyday tree, diff, proof, storage, and wire workflows. Added the optional `build` feature on protoarc-codegen (`protoarc_codegen::Build`) bundling vendored `protoc`, `buffa-build`, and ProtoArc's built-in `protoarc/*.proto` schemas into a single builder call.
+- **Direct zero-wire-roundtrip reflection (protoarc-wire::reflect):**
+  Added `proto_node_to_dynamic`, `dynamic_to_proto_node`, `ProtoNodeReflectExt`, and `active_oneof_field` to convert directly between hot `ProtoNode`/`ProtoArc` trees and `DynamicMessage` without intermediate wire encode/decode, with full support for nested messages, real `oneof` exclusivity validation, maps (including `MerkleMap`), repeated lists, and unknown fields.
+- **Protobuf compatibility matrix and prost interop guide (docs/protobuf-compatibility.md, tests/protobuf_compatibility.rs):**
+  Documented and differentially tested proto2/proto3/Edition 2023 presence semantics, oneof replacement and clearing, ordered repeated edits, duplicate map-key last-wins resolution, unknown-field preservation across schema evolution, exact vs. canonical equality, and prost wire interop.
+
+### Streaming Remote Cold-Block Transport and Hydration Fix
+- **Batched and streaming remote CAS transport (protoarc-tree::remote_transport):**
+  Added `RemoteBlockTransport`, `RemoteBlockStore` (combining a local sharded cache with fail-closed digest verification on every fetch, per-hash singleflight coalescing, batched `get_many`, and streaming `prefetch_closure`), and zero-dependency HTTP/1.1 `HttpCasTransport` supporting both `Content-Length` and chunked transfer encoding.
+- **Custom chunk configuration preservation in hydration (protoarc-tree::hydration):**
+  Fixed `hydrate_region`, `dehydrate_region`, `evict_alg_region`, and `decode_cold_child` to preserve each node's `ChunkTreeConfig` instead of resetting custom configurations to provisional defaults.
+
+### ArcStar Ergonomics and Foreign-Struct Examples
+- **Concise ArcStar schemas, layout patching, and packet dissection (proto/protoarc/arc.proto, proto/protoarc/arcstar_dissect.proto, protoarc-layout, protoarc-der, protoarc-view):**
+  Added short `arc.*` option shorthands (extensions 50880–50891 and 50894–50896), Wireshark-style dissection metadata (extensions 50873 and 50874 in `arcstar_dissect.proto`), native 32-bit and 64-bit Protobuf scalar width defaults, explicit padding/alignment controls plus `Abi.ignore_padding` (skipping padding reads from `ByteSource`), layout encoder/patcher (`to_layout`, `patch_layout`, `patch_field`), layered packet dissector (`dissect_layers`, `PacketDissection::patch_field_by_filter`), chunked `Pages`/`InTree` builders, and `DerScheme::from_defaults`.
+- **Runnable foreign-struct examples (examples/arcstar):**
+  Added four external-proto examples compiled at build time via `protoarc_codegen::Build`: cross-ABI C struct sharing (`c_struct_cross_abi_sharing`), X.509 DER certificate fleet sharing (`x509_fleet_sharing`), paged guest RAM copy-on-write (`paged_guest_ram_cow`), and layered Ethernet/IPv4/TCP/HTTP/JSON wire-frame dissection and sub-packet proving (`wireshark_http_packet`).
 
 ## [0.8.0] - 2026-12-26
 
@@ -34,7 +128,7 @@ All notable changes to `protoarc` are documented in this file.
 
 ## [0.7.1] - 2026-12-25
 
-### Canonical `ProtoArc::region_hash` & Singleflight Region-Hash Memoization
+### Canonical region_hash and Singleflight Region-Hash Memoization
 - **`ProtoArc::region_hash` & Hydrating Cold-Spine Digest (`protoarc-tree::region_hash`, `protoarc`):**
   Added `ProtoArc::region_hash`, `region_hash_with_alg`, `region_hash_hydrating`,
   `region_hash_hydrating_with_alg`, and `TAG_REGION_HASH` (`b"protoarc:v4:region-hash"`).
@@ -57,11 +151,11 @@ All notable changes to `protoarc` are documented in this file.
   - Concurrent callers requesting the same `region_hash` run `compute` once and share the exact
     `Arc<V>` handle; a RAII in-flight guard cleans up and wakes waiters on `Err` or panic so no
     caller can deadlock.
-  - Unifies Harvard Stele `ClosureDigest = region_hash(RX_reachable ∪ RO_reachable)` with input
+  - Unifies Harvard-architecture code/data `ClosureDigest = region_hash(RX_reachable ∪ RO_reachable)` with input
     demand `R_f` into a single `region_hash(RX ∪ RO ∪ R_f)` key, enabling confluent fork
     recombination across divergent histories.
 
-### Hydration, Custom `Radix16V1` Threshold Safety & `#![no_std]` Proof `serde`
+### Hydration, Custom Radix16V1 Threshold Safety, and no-std Proof serde
 - **`ColdBytes` / `ColdString` Support in `hydrate_region` (`protoarc-tree::hydration`):**
   Completed `hydrate_node_region` so cold byte/string leaves (`ColdBytes`, `ColdString`) hydrate
   from the `BlockStore` across top-level fields, `Repeated` elements, inline `Map` entries, and
@@ -80,7 +174,7 @@ All notable changes to `protoarc` are documented in this file.
   deriving `Serialize`/`Deserialize` on all proof and update-witness types for zero-boilerplate
   host ↔ zkVM guest witness transport across RISC Zero, Open Magnetar, and Lattice Jolt Whiteout.
 
-### Canonical `0.7.1` Benchmark Manifest & Reproduction Suites
+### Canonical 0.7.1 Benchmark Manifest and Reproduction Suites
 - **Single-Source-of-Truth `bench/paper_cohorts.toml` & `--paper-cohort` Invoker (`bench/`):**
   Unified cohort definitions and naming across RQ1–RQ5, added the 10-point crossover sweep,
   Track 2B `Bare HAMT (rpds)` multithreaded scaling on the exact Track 2A setup, Track 5g
@@ -90,7 +184,7 @@ All notable changes to `protoarc` are documented in this file.
 
 ## [0.7.0] - 2026-12-24
 
-### Byte-Range Paths, Proofs & `Radix16V1` `FieldProof` Integration
+### Byte-Range Paths, Proofs, and Radix16V1 FieldProof Integration
 - **`ByteRange` on `FieldPath` (`proto/protoarc/path.proto`, `protoarc-rule`, `protoarc-wire`):**
   Added `ByteRange` (`start: u64`, optional `end: u64` for half-open `[start, end)` and
   open-ended `[start, ∞)`) at field 13 of `FieldPathElement` outside `oneof subscript`, so byte
@@ -119,7 +213,7 @@ All notable changes to `protoarc` are documented in this file.
   homomorphisms), and exact top-down Möbius `MaskTree::map_effective` (for arbitrary
   non-homomorphic annotation maps).
 
-### `FunctorDemand`, Side-by-Side `DerivedCache`, & Vectorized Masked Maps
+### FunctorDemand, Side-by-Side DerivedCache, and Vectorized Masked Maps
 - **Sublinear `FunctorDemand` & Cut-Pinned `DerivedCache` (`protoarc-tree::functor`, `mask_tree`):**
   Added `MaskTree<ZSet<DerivationId>>`-backed per-region derivation demand tracking whose
   `affected_derivations(&write_mask)` restricts directly via `MaskTree::intersect` with
@@ -138,7 +232,7 @@ All notable changes to `protoarc` are documented in this file.
   `hydrate_path`, `prove`, `prove_map_absence`, and `witness_update`) and
   `DiffCodecError::ByteRangeNotSupported` (enforced by `FieldDiff::encode`).
 - **EVM & ABCI/Celestia `protoarc-view` Decoders & Committed Demand Masks (`crates/protoarc-view`):**
-  Promoted `protoarc-view` to a first-class workspace and `Qrate.toml` crate (`protoarc` feature
+  Promoted `protoarc-view` to a first-class workspace crate (`protoarc` feature
   `view`) with strict traced `rlp`, `ssz`, `json`, and `celestia` (512 B DA shares + Cosmos
   `TxRaw`) decoders composable with `Pages`, `Derived`, and `InTree`, plus
   `ByteRegion::to_committed_mask_tree`, `put_patch`, and the `abci_evm_before_after_bench`
@@ -149,16 +243,14 @@ All notable changes to `protoarc` are documented in this file.
   (`fork_patch_with_inverse`), `SpanBoundDerived<V>` zero-copy carry-forward / incremental
   field planning (`DerivedCache::plan_or_carry_forward`), and `ExposureTracker::audit_byte_range_proofs`
   quantifying Carrier, Read, Opened, Collateral, Collateral-Sensitive, and cross-cut Novel bytes.
-- **Unified ArcStar Layer (`internal/arcstar/crates/*`, `Qrate.toml`):**
+- **Unified ArcStar Layer (protoarc-arcstar, protoarc-der, protoarc-layout):**
   Added `protoarc_layout::view` over `protoarc_view::Bytes` (`Pages` / `InTree` / `Derived`)
-  for single-page `Radix16V1` C-struct proofs, updated `protoarc-arcstar` `schema_root` to
-  accept schemas carrying `protoarc.sieve` (`50401`) and `protoarc.algebra` (`50402`), and wired
-  `protoarc-arcstar`, `protoarc-der`, and `protoarc-layout` in `Qrate.toml` under `INTERNAL-ONLY`
-  markers.
+  for single-page `Radix16V1` C-struct proofs and updated `protoarc-arcstar` `schema_root` to
+  accept schemas carrying `protoarc.sieve` (50401) and `protoarc.algebra` (50402).
 
 ## [0.6.2] - 2026-12-24
 
-### `MmapProtectedSlab` Zero-Heap `PASG` v2 Index & Linux 4 KiB Slab-Pack Fix
+### MmapProtectedSlab Zero-Heap PASG v2 Index and Linux 4 KiB Slab-Pack Fix
 - **Zero-heap `PROT_READ` mmapped `PASG` v2 (`global.idx`) (`protoarc-tree::protected_slab`):**
   Replaced the eager in-heap global hash table with a `PROT_READ` memory-mapped sorted `PASG` v2
   index featuring an adaptive prefix directory and $O(|\text{delta}|)$ streaming 2-way merge on
@@ -199,7 +291,7 @@ All notable changes to `protoarc` are documented in this file.
 
 ProtoArc 0.6 introduces the Open 4-Class Mask Algebra Engine, content-addressed `CommittedMaskTree`
 (`protoarc/mask_algebra.proto`), a dense `u128` shallow-field bitmask fast path on `RegionMask`,
-demand-driven partial Thing hydration (`HydrationDemand` + `hydrate_region` / `dehydrate_region`),
+demand-driven partial record hydration (`HydrationDemand` + `hydrate_region` / `dehydrate_region`),
 regional `Hold` closure projection (`project_regional_hold` / `project_held_hashes`), three-level
 disclosure & exposure accounting (`ExposureTracker`, `novel_region_for_value`,
 `check_cross_cut_differencing`), and major `ProtectedSlabProvider` / `MmapProtectedSlab`
@@ -238,7 +330,7 @@ single-`fsync` WAL, MVCC `born_seq`, and `ColdOrderedView` cache performance imp
   `novel_region_for_value` (`TreeHash` novelty pruning), and Level 3 `diff_region_between_cuts` /
   `check_cross_cut_differencing` (cross-cut cohort differencing detection).
 
-### `MmapProtectedSlab` / `ProtectedSlabProvider` Performance (included from `main` `51e5e08`)
+### MmapProtectedSlab / ProtectedSlabProvider Performance
 - Single-`fsync` `PMWD` WAL metadata commits (eliminating per-commit `manifests.bin` rewrites),
   MVCC `born_seq` replacing duplicate `live_synced: Arc<HashSet<TreeHash>>`, and a bounded
   `1,024`-entry `ColdOrderedView` bucket decode cache (`26–59×` faster point reads, `3.3–10.8×`
@@ -257,24 +349,15 @@ single-`fsync` WAL, MVCC `born_seq`, and `ColdOrderedView` cache performance imp
   (`protoarc-rule`, `protoarc-tree`, `protoarc-wire`, `protoarc-codegen`, `protoarc-store-redb`,
   `protoarc-store-sqlite`, `protoarc-store-fjall`, `protoarc`).
 - **Root crate `include` allowlist:** Anchored root `Cargo.toml` `include` patterns (`/README.md`,
-  `/src/**`, `/tests/**`, `/examples/**`, etc.) so `devnotes/`, `bench/`, `proofs/`, and
-  `scripts/` are excluded from the published `protoarc` `.crate` archive.
-- **Copybara & metadata polish:** Excluded root `BUILD.bazel` alongside `**/BUILD.bazel` and
-  `Qrate.toml` in `copy.bara.sky`; aligned dev-dependency versions across store crates and updated
-  `protoarc-codegen` description to v0.5.
+  `/src/**`, `/tests/**`, `/examples/**`, etc.) so workspace benches, proofs, and scripts are
+  excluded from the published `protoarc` `.crate` archive.
+- **Packaging and metadata polish:** Aligned dev-dependency versions across store crates and updated
+  `protoarc-codegen` description to 0.5.
 
-### Post-Quantum zkVM Support: Open Magnetar (`BinarySpartan` RV64I, `provable-120`)
-- Added **Open Magnetar** (`provable-120`, strict `RV64I`, standard-hash `SHA-256` / `SHA-384`
-  PQ, non-hiding) alongside Lattice Jolt Akita and Lattice Jolt Whiteout (`akita,zk`) in
-  `docs/protoarc-05-guide.md` and `README.md`, verified end-to-end against `protoarc-rule 0.5.1`
-  (`#![no_std]`):
-  - `K = 4,096` single-entry disclosure: **`765.7 ms`** (`59.1×` faster and `25.6×` lower Peak RSS
-    than flat Protobuf at `45.2 s` / `25.7 GiB`; salted `Radix16V1`: `826.5 ms`, `54.7×`).
-  - `K = 256` federated OpenSAFELY cohort: **`379.6 ms`** on $O(1)$ `context`-ineligible
-    (`114.8×` vs. monolithic flat, `5.23×` vs. manual `Flat 4-Plane Split`), **`687.7 ms`** on
-    $O(\log_{16} K)$ positive (`63.3×` vs. flat, `2.89×` vs. `Flat 4-Plane Split`; `SHA-384`
-    ~128-bit quantum BHT: `1,211.9 ms`), and **`18.60 s`** on $\Omega(K)$ excluded (`2.34×` vs.
-    monolithic flat).
+### Post-Quantum zkVM Support: Open Magnetar (BinarySpartan RV64I, provable-120)
+- Added Open Magnetar (provable-120, strict RV64I, standard-hash SHA-256 / SHA-384 PQ, non-hiding) alongside Lattice Jolt Akita and Lattice Jolt Whiteout (`akita,zk`) in [docs/protoarc-05-guide.md](docs/protoarc-05-guide.md) and [README.md](README.md), verified end-to-end against protoarc-rule 0.5.1 (no-std):
+  - K = 4,096 single-entry disclosure: 765.7 ms (59.1x faster and 25.6x lower peak RSS than flat Protobuf at 45.2 s / 25.7 GiB; salted Radix16V1: 826.5 ms, 54.7x).
+  - K = 256 federated OpenSAFELY cohort: 379.6 ms on O(1) context-ineligible (114.8x vs. monolithic flat, 5.23x vs. manual Flat 4-Plane Split), 687.7 ms on O(log_16 K) positive (63.3x vs. flat, 2.89x vs. Flat 4-Plane Split; SHA-384 ~128-bit quantum BHT: 1,211.9 ms), and 18.60 s on Omega(K) excluded (2.34x vs. monolithic flat).
 
 ## [0.5.0] - 2026-12-23
 
@@ -313,20 +396,20 @@ root compatibility (`inline_bytes_threshold = 256, chunk_size = 4096, arity = 4`
   `contains_many` deduplication and atomic final manifest publication.
 - **`AlgorithmId::KECCAK256` (`3`):** Added alongside `SHA-256` (`1`) and `BLAKE3` (`2`).
 
-### Speculative Branching, Lazy `MerkleMap` & Dehydration Optimizations
+### Speculative Branching, Lazy MerkleMap, and Dehydration Optimizations
 - **`CasArena`, `ForkHandle`, `PromotionPin`, and `EpochScope` (`protoarc-tree`):**
   Slab-backed speculative CAS arena with explicit `max_live_bytes` budget, atomic rollback on
   `CasError::BudgetExceeded`, fail-closed `CasError::MissingColdChild`, zero-allocation
   `BorrowedBlock` promotion into persistent `WriteTransaction`s, and $O(\text{slabs})$ round
   teardown via `EpochScope`.
-- **Lazy `MerkleMap` cold loading (`protoarc-tree`, `protoarc-priv#8`):** `MapRoot::ColdRoot` +
-  `MapTree::Cold(TreeHash)` defer `PA3X`/`PA3B` node reads until accessed (`1` store read on
-  `ProtoArc::from_cold_with`; $O(\log_{16} N)$ reads on single-key `hydrate_path_with`), plus
+- **Lazy `MerkleMap` cold loading (protoarc-tree):** `MapRoot::ColdRoot` +
+  `MapTree::Cold(TreeHash)` defer `PA3X`/`PA3B` node reads until accessed (1 store read on
+  `ProtoArc::from_cold_with`; O(log_16 N) reads on single-key `hydrate_path_with`), plus
   direct incremental `CasArena` map dehydration without temporary `MemStore` rewrites.
-- **Cached-leaf dehydration short-circuit (`protoarc-tree`, `protoarc-priv#10`):**
+- **Cached-leaf dehydration short-circuit (protoarc-tree):**
   `ProtoNode::cached_leaf_digests_for(alg_id)` avoids re-hashing untouched chunked `Bytes`/`String`
-  fields during dehydration, keeping partial-edit latency flat (`~8.7–9.5 µs`) across
-  `256 B – 64 KiB` record sizes.
+  fields during dehydration, keeping partial-edit latency flat (~8.7–9.5 µs) across
+  256 B – 64 KiB record sizes.
 - **Direct `Persistent -> Radix16V1 ProtoNode` codegen (`protoarc-codegen`):** Eliminates
   intermediate wire encode/decode round-trips when materializing `Radix16V1` trees.
 
@@ -342,8 +425,8 @@ root compatibility (`inline_bytes_threshold = 256, chunk_size = 4096, arity = 4`
   (`Redb`, `SQLite`, `Fjall`) or lazy `ColdOrderedView` `PA3B` blocks (`ProtectedSlabProvider`,
   `MemProvider`), with blanket `SpatialIndexView<D>`.
 
-### Mask Algebra & `WatchSet`
-- **Generic `MaskTree<A>` (`protoarc-tree`, `protoarc-priv#9`, `protoarc-priv#11`):**
+### Mask Algebra and WatchSet
+- **Generic `MaskTree<A>` (protoarc-tree):**
   Four-bucket structural field trie (`whole`, `indices`, coalesced `index_ranges`, `keys`) over
   `MaskAnnotation` (commutative monoid) and `MaskGroup` (abelian group: `i8`, `i64`, `isize`,
   `ZSet<T>`), with exact `add`, `subtract`, and region restriction (`intersect(&RegionMask)`,
@@ -371,7 +454,7 @@ root compatibility (`inline_bytes_threshold = 256, chunk_size = 4096, arity = 4`
   comparison, and `shared_parent` vs. `independent_parent` multi-thread `Arc` contention sweep.
 
 ### Deprecations & Compatibility Notes
-- Workspace MSRV bumped from `1.88` to `1.90` (`redb 4.6`, `fjall 3.1`, `rusqlite 0.44`).
+- Workspace MSRV bumped from 1.88 to 1.90 (redb 4.3+, fjall 3.1, rusqlite 0.44).
 - `MmapSealedStore` → `MmapProtectedSlab`, `SealedProvider` → `ProtectedSlabProvider`,
   `SealedStoreError::SealFailed` → `ProtectedSlabError::ProtectFailed`, and Cargo feature
   `mmap-sealed` → `mmap-protected-slab` (`#[deprecated]` compatibility aliases retained in 0.5.0).

@@ -78,21 +78,21 @@ fn elem(i: usize) -> FieldPath {
 
 /// A store that keeps every block it is given and lends them as slices.
 #[derive(Default)]
-struct BlockMap(RwLock<HashMap<TreeHash, Arc<[u8]>>>);
+struct BlockMap(RwLock<HashMap<TreeHash, bytes::Bytes>>);
 
 impl BlockStore for BlockMap {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<bytes::Bytes>, StoreError> {
         Ok(self.0.read().unwrap().get(hash).cloned())
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: bytes::Bytes) -> Result<(), StoreError> {
         self.0.write().unwrap().insert(hash, bytes);
         Ok(())
     }
 }
 
 /// A frozen copy of a `BlockMap`, lending its blocks to a `ColdView`.
-struct Frozen(HashMap<TreeHash, Arc<[u8]>>);
+struct Frozen(HashMap<TreeHash, bytes::Bytes>);
 
 impl ChunkReader for Frozen {
     fn read_chunk(&self, hash: &TreeHash) -> Option<&[u8]> {
@@ -712,7 +712,7 @@ fn a_stored_inline_list_above_the_threshold_is_refused_on_load() {
     };
     let store = BlockMap::default();
     let (hash, block) = inline_block(COLLECTION_THRESHOLD + 1);
-    store.put(hash, Arc::from(block.clone())).unwrap();
+    store.put(hash, bytes::Bytes::from(block.clone())).unwrap();
     let err = ProtoArc::from_cold(hash, &store, RedactionMode::None).unwrap_err();
     assert!(err.to_string().contains("shape its length fixes"), "{err}");
     assert!(protoarc_tree::decode_node_block(&block).is_err());
@@ -728,7 +728,7 @@ fn a_stored_inline_list_above_the_threshold_is_refused_on_load() {
 
     // At the threshold the inline form is the canonical one and loads with its digest.
     let (hash, block) = inline_block(COLLECTION_THRESHOLD);
-    store.put(hash, Arc::from(block)).unwrap();
+    store.put(hash, bytes::Bytes::from(block)).unwrap();
     assert_eq!(
         ProtoArc::from_cold(hash, &store, RedactionMode::None)
             .unwrap()
@@ -838,11 +838,11 @@ fn a_list_length_that_differs_from_its_parents_is_refused_on_every_read_path() {
     for ((root, parent), extra, holds, says) in forgeries {
         let store = Arc::new(BlockMap::default());
         for (h, b) in honest.0.read().unwrap().iter() {
-            store.put(*h, Arc::clone(b)).unwrap();
+            store.put(*h, b.clone()).unwrap();
         }
-        store.put(root, Arc::from(parent)).unwrap();
+        store.put(root, bytes::Bytes::from(parent)).unwrap();
         if let Some((h, b)) = extra {
-            store.put(h, Arc::from(b)).unwrap();
+            store.put(h, bytes::Bytes::from(b)).unwrap();
         }
         let message = format!("holds {holds} elements; its parent says {says}");
         let opts = DecodeOptions::untrusted();
@@ -903,13 +903,13 @@ fn a_list_length_that_differs_from_its_parents_is_refused_on_every_read_path() {
 
 /// Every block of a dehydrated list collection, rewritten in place or re-keyed.
 struct Blocks {
-    map: HashMap<TreeHash, Arc<[u8]>>,
+    map: HashMap<TreeHash, bytes::Bytes>,
     levels: Arc<protoarc_rule::CollectionLevels>,
 }
 
 impl Blocks {
     fn put(&mut self, hash: TreeHash, block: Vec<u8>) -> TreeHash {
-        self.map.insert(hash, Arc::from(block));
+        self.map.insert(hash, bytes::Bytes::from(block));
         hash
     }
 

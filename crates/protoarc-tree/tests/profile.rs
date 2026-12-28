@@ -24,20 +24,20 @@ use protoarc_tree::{
 const MODES: [RedactionMode; 2] = [RedactionMode::None, RedactionMode::PlainHash];
 
 #[derive(Default)]
-struct SharedMapStore(RwLock<HashMap<TreeHash, Arc<[u8]>>>);
+struct SharedMapStore(RwLock<HashMap<TreeHash, bytes::Bytes>>);
 
 impl BlockStore for SharedMapStore {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<bytes::Bytes>, StoreError> {
         Ok(self.0.read().unwrap().get(hash).cloned())
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: bytes::Bytes) -> Result<(), StoreError> {
         self.0.write().unwrap().insert(hash, bytes);
         Ok(())
     }
 }
 
-struct FrozenReader(HashMap<TreeHash, Arc<[u8]>>);
+struct FrozenReader(HashMap<TreeHash, bytes::Bytes>);
 
 impl SharedMapStore {
     fn snapshot(&self) -> FrozenReader {

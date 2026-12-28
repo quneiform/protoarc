@@ -1,0 +1,53 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package stdarc.net;
+
+import "protoarc/arc.proto";
+
+// RFC 8446 / RFC 5246 TLS Record Layer header (5 bytes).
+// Next-layer dispatch inspects `content_type`:
+//   22 (0x16) -> Handshake (`TlsHandshakeHeader`)
+//   24 (0x18) -> Heartbeat (`TlsHeartbeatHeader`, RFC 6520 / CVE-2014-0160)
+message TlsRecordHeader {
+  option (arc.proto) = {
+    abbrev: "tls"
+    name: "Transport Layer Security Record"
+    next: {
+      field_path: [1]
+      cases: [
+        { key: 22, target: "stdarc.net.TlsHandshakeHeader" },
+        { key: 24, target: "stdarc.net.TlsHeartbeatHeader" }
+      ]
+    }
+  };
+
+  uint32 content_type = 1 [(arc.bits) = 8,  (arc.ws) = { filter: "tls.record.content_type", label: "Content Type", base: DEC }];
+  uint32 version      = 2 [(arc.bits) = 16, (arc.ws) = { filter: "tls.record.version",      label: "Version",      base: HEX }];
+  uint32 length       = 3 [(arc.bits) = 16, (arc.ws) = { filter: "tls.record.length",       label: "Length",       base: DEC }];
+}
+
+// RFC 8446 / RFC 5246 TLS Handshake header (4 bytes: 8-bit msg_type + 24-bit length).
+message TlsHandshakeHeader {
+  option (arc.unit) = 32;
+  option (arc.proto) = {
+    abbrev: "tls.handshake"
+    name: "TLS Handshake"
+  };
+
+  uint32 msg_type = 1 [(arc.bits) = 8,  (arc.ws) = { filter: "tls.handshake.type",   label: "Handshake Type", base: DEC }];
+  uint32 length   = 2 [(arc.bits) = 24, (arc.ws) = { filter: "tls.handshake.length", label: "Length",         base: DEC }];
+}
+
+// RFC 6520 TLS Heartbeat header (3 bytes: 8-bit heartbeat_type + 16-bit payload_length).
+// Heartbleed (CVE-2014-0160) occurs when `tls.heartbeat.payload_length + 3 > tls.record.length`.
+message TlsHeartbeatHeader {
+  option (arc.proto) = {
+    abbrev: "tls.heartbeat"
+    name: "TLS Heartbeat"
+  };
+
+  uint32 heartbeat_type = 1 [(arc.bits) = 8,  (arc.ws) = { filter: "tls.heartbeat.type",           label: "Heartbeat Type", base: DEC }];
+  uint32 payload_length = 2 [(arc.bits) = 16, (arc.ws) = { filter: "tls.heartbeat.payload_length", label: "Payload Length", base: DEC }];
+}

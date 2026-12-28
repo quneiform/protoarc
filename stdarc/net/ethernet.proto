@@ -1,0 +1,50 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package stdarc.net;
+
+import "protoarc/arc.proto";
+
+// IEEE 802.3 / Ethernet II frame header (14 bytes).
+message EthernetHeader {
+  option (arc.proto) = {
+    abbrev: "eth"
+    name: "Ethernet II"
+    next: {
+      field_path: [3]
+      cases: [
+        { key: 0x0800, target: "stdarc.net.Ipv4Header" },
+        { key: 0x0806, target: "stdarc.net.ArpPacket" },
+        { key: 0x8100, target: "stdarc.net.VlanTag" },
+        { key: 0x86DD, target: "stdarc.net.Ipv6Header" }
+      ]
+    }
+  };
+
+  repeated uint32 dst_mac = 1 [(arc.bits) = 8, (arc.count) = 6, (arc.ws) = { filter: "eth.dst", label: "Destination MAC", base: MAC }];
+  repeated uint32 src_mac = 2 [(arc.bits) = 8, (arc.count) = 6, (arc.ws) = { filter: "eth.src", label: "Source MAC", base: MAC }];
+  uint32 ethertype        = 3 [(arc.bits) = 16,                 (arc.ws) = { filter: "eth.type", label: "EtherType", base: HEX }];
+}
+
+// IEEE 802.1Q VLAN tag (4 bytes: 16-bit TCI + 16-bit inner EtherType).
+message VlanTag {
+  option (arc.unit) = 32;
+  option (arc.proto) = {
+    abbrev: "vlan"
+    name: "802.1Q Virtual LAN"
+    next: {
+      field_path: [4]
+      cases: [
+        { key: 0x0800, target: "stdarc.net.Ipv4Header" },
+        { key: 0x0806, target: "stdarc.net.ArpPacket" },
+        { key: 0x86DD, target: "stdarc.net.Ipv6Header" }
+      ]
+    }
+  };
+
+  uint32 pcp       = 1 [(arc.bits) = 3,  (arc.ws) = { filter: "vlan.priority", label: "Priority Code Point", base: DEC }];
+  uint32 dei       = 2 [(arc.bits) = 1,  (arc.ws) = { filter: "vlan.dei", label: "Drop Eligible Indicator", base: DEC }];
+  uint32 vid       = 3 [(arc.bits) = 12, (arc.ws) = { filter: "vlan.id", label: "VLAN Identifier", base: DEC }];
+  uint32 ethertype = 4 [(arc.bits) = 16, (arc.ws) = { filter: "vlan.etype", label: "Encapsulated EtherType", base: HEX }];
+}

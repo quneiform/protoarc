@@ -734,12 +734,12 @@ struct CountingDynStore {
 }
 
 impl BlockStore for CountingDynStore {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<protoarc::Bytes>, StoreError> {
         self.gets.fetch_add(1, Ordering::Relaxed);
         self.inner.get(hash)
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: protoarc::Bytes) -> Result<(), StoreError> {
         if self.fail_put {
             return Err("disk full".into());
         }

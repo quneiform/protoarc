@@ -22,8 +22,8 @@ use protoarc::provider::{
     PublishedManifest, StorageProvider, SyncMode, VerifyMode, WriteTransaction,
 };
 use protoarc::{
-    DecodeOptions, MortonBox, OrderedDelta, OrderedKey, OrderedMapView, OrderedProtoMap,
-    ProtectedSlabProvider, Sha256Alg, SnapshotOrderedView, SpatialIndexView,
+    IndexingProfile, MapScheme, MortonBox, OrderedDelta, OrderedKey, OrderedMapView,
+    OrderedProtoMap, ProtectedSlabProvider, Sha256Alg, SnapshotOrderedView, SpatialIndexView,
 };
 use protoarc_store_fjall::FjallProvider;
 use protoarc_store_redb::RedbProvider;
@@ -683,7 +683,7 @@ fn bench_protoarc_provider<P: StorageProvider>(
     cfg: &DistanceConfig,
 ) -> DistanceRow {
     let alg = Sha256Alg::default();
-    let opts = DecodeOptions::default();
+    let opts = IndexingProfile::protected_slab().decode_options(MapScheme::Inline);
     let grid = cfg.grid_side;
     let n_rows = grid * grid;
     let expected_range = (cfg.range_span + 1) as usize;

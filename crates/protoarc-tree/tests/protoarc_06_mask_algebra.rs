@@ -748,3 +748,62 @@ fn bulk_index_partition_matches_pointwise_union_and_difference() {
             .is_none()
     );
 }
+
+#[test]
+fn region_mask_from_paths_and_hydration_batch_parity() {
+    let paths: Vec<FieldPath> = (0..64)
+        .map(|i| FieldPath::new(vec![PathStep::key(3, MapKey::String(format!("r{i:04}")))]))
+        .collect();
+    let batch = RegionMask::from_paths(&paths);
+    let mut folded = RegionMask::empty();
+    for path in &paths {
+        folded = folded.union(&RegionMask::from_path(path));
+    }
+    assert_eq!(batch, folded);
+
+    let m = protoarc_tree::Mask {
+        select: paths[0..32].to_vec(),
+        drop: paths[8..16].to_vec(),
+    };
+    let from_m = RegionMask::from_mask(&m);
+    let mut naive_m = RegionMask::empty();
+    for path in &m.select {
+        naive_m = naive_m.union(&RegionMask::from_path(path));
+    }
+    for path in &m.drop {
+        naive_m = naive_m.difference(&RegionMask::from_path(path));
+    }
+    assert_eq!(from_m, naive_m);
+
+    // HydrationDemand batch path & weighted region deltas match individual register/release calls.
+    let mut hd_batch = protoarc_tree::HydrationDemand::new();
+    let mut hd_ref = protoarc_tree::HydrationDemand::new();
+    hd_batch.apply_region_delta(&RegionMask::all(), 1);
+    let _ = hd_ref.register(&RegionMask::all());
+
+    hd_batch.apply_path_deltas([(&paths[0], 3), (&paths[5], 1), (&paths[9], 2)]);
+    for _ in 0..3 {
+        let _ = hd_ref.register(&RegionMask::from_path(&paths[0]));
+    }
+    let _ = hd_ref.register(&RegionMask::from_path(&paths[5]));
+    for _ in 0..2 {
+        let _ = hd_ref.register(&RegionMask::from_path(&paths[9]));
+    }
+
+    hd_batch.apply_region_delta(&RegionMask::all(), -1);
+    let _ = hd_ref.release(&RegionMask::all());
+
+    hd_batch.apply_path_deltas([(&paths[0], -2), (&paths[5], -1)]);
+    for _ in 0..2 {
+        let _ = hd_ref.release(&RegionMask::from_path(&paths[0]));
+    }
+    let _ = hd_ref.release(&RegionMask::from_path(&paths[5]));
+
+    assert_eq!(hd_batch.active_region(), hd_ref.active_region());
+    for path in &paths[0..16] {
+        assert_eq!(hd_batch.count_at(path), hd_ref.count_at(path));
+    }
+    assert_eq!(hd_batch.count_at(&paths[0]), 1);
+    assert_eq!(hd_batch.count_at(&paths[5]), 0);
+    assert_eq!(hd_batch.count_at(&paths[9]), 2);
+}

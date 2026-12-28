@@ -1,0 +1,24 @@
+[package]
+name = "protoarc-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lightweight WebAssembly and zero-dependency wire verifier for canonical ProtoArc proofs and Cut transition witnesses"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+blake3 = ["protoarc-rule/blake3"]
+keccak256 = ["protoarc-rule/keccak256"]
+multihash = ["blake3", "keccak256", "protoarc-rule/multihash"]
+
+[dependencies]
+protoarc-rule.workspace = true
+
+[dev-dependencies]
+protoarc-rule = { workspace = true, features = ["multihash"] }
+protoarc-tree = { workspace = true, features = ["multihash"] }

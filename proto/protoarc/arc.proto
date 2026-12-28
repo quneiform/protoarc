@@ -1,0 +1,59 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Short ergonomic ArcStar schema annotations (`package arc;`).
+//
+// Import `"protoarc/arc.proto"` for concise annotations such as:
+//   uint32 version = 1 [(arc.bits) = 16];
+//   repeated uint32 dst_mac = 1 [(arc.bits) = 8, (arc.count) = 6, (arc.ws) = { filter: "eth.dst", base: MAC }];
+//   uint32 reserved_after = 2 [(arc.pad_after) = 4];
+//   option (arc.unit) = 32;
+//   option (arc.proto) = { abbrev: "ip", name: "IPv4", ... };
+//
+// Existing schemas importing `protoarc/arcstar.proto` remain 100% unchanged and keep identical
+// `schema_root` digests.
+syntax = "proto3";
+
+package arc;
+
+import "google/protobuf/descriptor.proto";
+import "protoarc/arcstar.proto";
+import "protoarc/arcstar_dissect.proto";
+
+extend google.protobuf.FieldOptions {
+  // Exact integer width in bits. Signedness is inferred from the protobuf scalar type
+  // (`uint32`/`uint64`/`fixed32`/`fixed64` = unsigned, `sint32`/`sint64`/`int32`/`int64`/
+  // `sfixed32`/`sfixed64` = signed, `bytes` = unsigned wide integer 65..=256 bits).
+  uint32 bits = 50880;
+  // Signed wide integer width in bits (65..=256) on a `bytes` field.
+  uint32 sbits = 50881;
+  // Width is the target ABI's `long_bytes`.
+  bool c_long = 50882;
+  // Fixed entry count on a `repeated` field.
+  uint64 count = 50883;
+  // Sibling field number whose value counts entries of a `repeated` field.
+  uint32 counted_by = 50884;
+  // Pointer metadata on a `fixed64` field.
+  protoarc.arcstar.v0.Pointer ptr = 50885;
+  // Held value dispatch on a message field encoded inside bytes.
+  protoarc.arcstar.v0.Holds holds = 50886;
+  // ASN.1 / DER bytes kind (`OBJECT_ID`, `TIME_UTC`, `TIME_GENERALIZED`, `BIT_STRING`).
+  protoarc.arcstar.v0.BytesKind kind = 50887;
+  // Wireshark-style display metadata (`filter`, `label`, `base`, `flags`).
+  protoarc.arcstar.v0.Display ws = 50888;
+  // Explicit padding bytes to skip immediately before this field.
+  uint32 pad_before = 50889;
+  // Explicit padding bytes to skip immediately after this field.
+  uint32 pad_after = 50890;
+  // Explicit minimum alignment in bytes (power of two, like C `_Alignas(N)` / `#[repr(align(N))]`).
+  uint32 align = 50891;
+}
+
+extend google.protobuf.MessageOptions {
+  // The message is bit-fields packed inside one 32-bit storage unit.
+  uint32 unit = 50894;
+  // Wireshark-style protocol header metadata (`abbrev`, `name`, `header_length`, `next`).
+  protoarc.arcstar.v0.Protocol proto = 50895;
+  // Explicit minimum message alignment in bytes (power of two).
+  uint32 msg_align = 50896;
+}

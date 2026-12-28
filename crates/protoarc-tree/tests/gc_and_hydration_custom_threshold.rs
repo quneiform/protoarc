@@ -23,7 +23,7 @@ use protoarc_tree::{
 
 struct RecordingStore {
     inner: MemStore,
-    recorded: Mutex<Vec<(TreeHash, Arc<[u8]>)>>,
+    recorded: Mutex<Vec<(TreeHash, Bytes)>>,
 }
 
 impl RecordingStore {
@@ -34,19 +34,19 @@ impl RecordingStore {
         }
     }
 
-    fn blocks(&self) -> Vec<(TreeHash, Arc<[u8]>)> {
+    fn blocks(&self) -> Vec<(TreeHash, Bytes)> {
         self.recorded.lock().unwrap().clone()
     }
 }
 
 impl BlockStore for RecordingStore {
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
-        self.inner.put(hash, Arc::clone(&bytes))?;
+    fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
+        self.inner.put(hash, bytes.clone())?;
         self.recorded.lock().unwrap().push((hash, bytes));
         Ok(())
     }
 
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         BlockStore::get(&self.inner, hash)
     }
 
@@ -58,11 +58,11 @@ impl BlockStore for RecordingStore {
 struct ReadOnlySnapStore<'a, R: BlockReader>(&'a R);
 
 impl<R: BlockReader> BlockStore for ReadOnlySnapStore<'_, R> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         self.0.get(hash)
     }
 
-    fn put(&self, _hash: TreeHash, _bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, _hash: TreeHash, _bytes: Bytes) -> Result<(), StoreError> {
         unreachable!("read-only snapshot store")
     }
 }

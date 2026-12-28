@@ -1,0 +1,53 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package stdarc.net;
+
+import "protoarc/arc.proto";
+
+message Ipv4Word0 {
+  option (arc.unit) = 32;
+  uint32 version   = 1 [(arc.bits) = 4,  (arc.ws) = { filter: "ip.version", label: "Version", base: DEC }];
+  uint32 ihl       = 2 [(arc.bits) = 4,  (arc.ws) = { filter: "ip.hdr_len", label: "Header Length (words)", base: DEC }];
+  uint32 dscp      = 3 [(arc.bits) = 6,  (arc.ws) = { filter: "ip.dsfield.dscp", label: "DSCP", base: HEX }];
+  uint32 ecn       = 4 [(arc.bits) = 2,  (arc.ws) = { filter: "ip.dsfield.ecn", label: "ECN", base: BIN }];
+  uint32 total_len = 5 [(arc.bits) = 16, (arc.ws) = { filter: "ip.len", label: "Total Length", base: DEC }];
+}
+
+message Ipv4Word1 {
+  option (arc.unit) = 32;
+  uint32 identification = 1 [(arc.bits) = 16, (arc.ws) = { filter: "ip.id", label: "Identification", base: HEX }];
+  uint32 flags          = 2 [(arc.bits) = 3,  (arc.ws) = {
+    filter: "ip.flags"
+    label: "Flags"
+    base: BITMASK
+    flags: [{ bit: 1, name: "DF" }, { bit: 0, name: "MF" }]
+  }];
+  uint32 frag_offset    = 3 [(arc.bits) = 13, (arc.ws) = { filter: "ip.frag_offset", label: "Fragment Offset", base: DEC }];
+}
+
+// RFC 791 Internet Protocol Version 4 header (20+ bytes; length = word0.ihl * 4).
+message Ipv4Header {
+  option (arc.proto) = {
+    abbrev: "ip"
+    name: "Internet Protocol Version 4"
+    header_length: { field_path: [1, 2], scale: 4 }
+    next: {
+      field_path: [4]
+      cases: [
+        { key: 1,  target: "stdarc.net.IcmpHeader" },
+        { key: 6,  target: "stdarc.net.TcpHeader" },
+        { key: 17, target: "stdarc.net.UdpHeader" }
+      ]
+    }
+  };
+
+  Ipv4Word0 word0     = 1;
+  Ipv4Word1 word1     = 2;
+  uint32 ttl          = 3 [(arc.bits) = 8,                  (arc.ws) = { filter: "ip.ttl", label: "Time to Live", base: DEC }];
+  uint32 protocol     = 4 [(arc.bits) = 8,                  (arc.ws) = { filter: "ip.proto", label: "Protocol", base: DEC }];
+  uint32 checksum     = 5 [(arc.bits) = 16,                 (arc.ws) = { filter: "ip.checksum", label: "Header Checksum", base: HEX }];
+  repeated uint32 src = 6 [(arc.bits) = 8, (arc.count) = 4, (arc.ws) = { filter: "ip.src", label: "Source Address", base: IPV4 }];
+  repeated uint32 dst = 7 [(arc.bits) = 8, (arc.count) = 4, (arc.ws) = { filter: "ip.dst", label: "Destination Address", base: IPV4 }];
+}

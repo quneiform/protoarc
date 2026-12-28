@@ -21,22 +21,29 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use bytes::Bytes;
 use protoarc_rule::{ByteRange, FieldPath, HasherAlg, MapKey, PathStep, Sha256Alg, TreeHash};
 use thiserror::Error;
 
 use crate::mask_tree::{MaskGroup, MaskTree, RegionMask, ZSet};
+use crate::multirep::{CrepKind, RepId, encode_crep_kind_key, encode_rep_id_key};
 use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode};
 use crate::store::{BlockStore, DecodeOptions};
 use crate::value::FieldValue;
 
 /// Domain tag for deriving named [`DerivationId`] digests.
 const TAG_DERIVATION_ID: &[u8] = b"protoarc:v7:derivation";
+/// Domain tag for deriving representation-scoped [`DerivationId`] digests.
+const TAG_DERIVATION_REP_ID: &[u8] = b"protoarc:v7:derivation:rep";
+/// Sentinel [`DerivationId`] used by the single-derivation `*_by_region` / `memoize_for_mask`
+/// convenience helpers.
+const DEFAULT_REGION_DERIVATION: DerivationId =
+    DerivationId::from_digest(TreeHash::sha256([0u8; 32]));
 
-/// Content-addressed identifier for a pinned pure derivation (such as a columnar SoA projection,
-/// decoded struct view, EVM `JumpTable`, or monoid fold).
+/// Content-addressed identifier for a pinned pure derivation (such as a serialized schema wire
+/// encoding, columnar SoA projection, decoded struct view, EVM `JumpTable`, or monoid fold).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DerivationId(TreeHash);
 
@@ -50,6 +57,54 @@ impl DerivationId {
     pub fn from_name(name: &str) -> Self {
         let alg = Sha256Alg::new();
         Self(alg.hash_parts(&[TAG_DERIVATION_ID, name.as_bytes()]))
+    }
+
+    /// Derive a deterministic [`DerivationId`] binding a canonical equivalence class [`CrepKind`]
+    /// to a physical representation format [`RepId`].
+    ///
+    /// Allows [`FunctorDemand`] and [`DerivedCache`] to manage demand-driven serialized
+    /// representations (e.g. `Exact` wire, `Canonical` wire, `ProtoJSON`, `DER`, C ABI layouts)
+    /// through the exact same demand/cut/eviction machinery as secondary indexes and folds.
+    pub fn for_rep(kind: &CrepKind, rep: &RepId) -> Self {
+        let mut buf = Vec::with_capacity(64);
+        encode_crep_kind_key(kind, &mut buf);
+        encode_rep_id_key(rep, &mut buf);
+        let alg = Sha256Alg::new();
+        Self(alg.hash_parts(&[TAG_DERIVATION_REP_ID, &buf]))
+    }
+
+    /// Convenience [`DerivationId`] for `CanonicalScheme` Protobuf wire bytes of `full_name`
+    /// (optionally pinned to descriptor `schema_digest`).
+    pub fn for_proto_wire(full_name: &str, schema_digest: Option<TreeHash>) -> Self {
+        let kind = CrepKind::ProtoMessage {
+            full_name: full_name.to_owned(),
+            schema_digest,
+        };
+        Self::for_rep(&kind, &RepId::ProtoWire)
+    }
+
+    /// Convenience [`DerivationId`] for `ExactScheme` Protobuf wire bytes (e.g. `qune.core.Exact`)
+    /// of `full_name`, optionally pinned to descriptor `schema_digest`.
+    pub fn for_proto_wire_exact(full_name: &str, schema_digest: Option<TreeHash>) -> Self {
+        let kind = CrepKind::ProtoMessage {
+            full_name: full_name.to_owned(),
+            schema_digest,
+        };
+        Self::for_rep(&kind, &RepId::ProtoWireExact)
+    }
+
+    /// Convenience [`DerivationId`] for a named encoding scheme of schema `full_name`
+    /// (optionally pinned to descriptor `schema_digest`).
+    pub fn for_schema_encoding(
+        full_name: &str,
+        schema_digest: Option<TreeHash>,
+        encoding_name: &str,
+    ) -> Self {
+        let kind = CrepKind::ProtoMessage {
+            full_name: full_name.to_owned(),
+            schema_digest,
+        };
+        Self::for_rep(&kind, &RepId::Custom(encoding_name.to_owned()))
     }
 
     /// Underlying content-addressed [`TreeHash`].
@@ -139,6 +194,28 @@ impl FunctorDemand {
         prev.difference(&next)
     }
 
+    /// Register demand for physical representation `(kind, rep)` over `region`, returning the
+    /// `0 -> 1` delta region.
+    pub fn register_rep(
+        &mut self,
+        region: &RegionMask,
+        kind: &CrepKind,
+        rep: &RepId,
+    ) -> RegionMask {
+        self.register(region, DerivationId::for_rep(kind, rep))
+    }
+
+    /// Release demand for physical representation `(kind, rep)` over `region`, returning the
+    /// `1 -> 0` delta region.
+    pub fn release_rep(&mut self, region: &RegionMask, kind: &CrepKind, rep: &RepId) -> RegionMask {
+        self.release(region, DerivationId::for_rep(kind, rep))
+    }
+
+    /// Exact canonical [`RegionMask`] of every path demanding representation `(kind, rep)`.
+    pub fn region_for_rep(&self, kind: &CrepKind, rep: &RepId) -> RegionMask {
+        self.region_for(DerivationId::for_rep(kind, rep))
+    }
+
     /// Intersect `write_mask` against active derivations by restricting the demand
     /// `MaskTree<ZSet<DerivationId>>` to `write_mask` first (`O(|write_mask| + |restricted|)`
     /// for targeted map-key or list-index writes), then extracting exact dirty sub-regions
@@ -217,22 +294,417 @@ impl<V> InFlightSlot<V> {
     }
 }
 
+/// Estimated retained payload weight in bytes for values stored in a byte-budgeted
+/// [`DerivedCache`].
+pub trait CacheWeight {
+    fn cache_weight_bytes(&self) -> usize;
+}
+
+impl CacheWeight for Bytes {
+    fn cache_weight_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl CacheWeight for Vec<u8> {
+    fn cache_weight_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl CacheWeight for String {
+    fn cache_weight_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl CacheWeight for Box<[u8]> {
+    fn cache_weight_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T: CacheWeight + ?Sized> CacheWeight for Arc<T> {
+    fn cache_weight_bytes(&self) -> usize {
+        (**self).cache_weight_bytes()
+    }
+}
+
+impl<V: CacheWeight> CacheWeight for SpanBoundDerived<V> {
+    fn cache_weight_bytes(&self) -> usize {
+        self.value.cache_weight_bytes()
+    }
+}
+
+/// How [`DerivedCachePolicy`] limits interact with Cut-pinned entries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheBudgetScope {
+    /// Limits apply strictly to **unpinned** entries (`unpinned_entries` and
+    /// `unpinned_bytes_resident`). Cut-pinned entries are accounted separately in
+    /// `pinned_entries` / `pinned_bytes_resident` as guaranteed retention and never starve the
+    /// unpinned eviction pool or trigger `oversize_skips`.
+    #[default]
+    UnpinnedOnly,
+    /// Limits apply as a soft ceiling over **total** resident entries (`pinned + unpinned`).
+    /// Cut-pinned entries are still never evicted, so pinned retention shrinks the available
+    /// unpinned headroom.
+    TotalResident,
+}
+
+/// Default per-eviction volatile dead-reference probe budget on [`DerivedCachePolicy`].
+///
+/// Sweeps small volatile tables (up to 16 entries) completely before evicting any live entry,
+/// while bounding sustained-churn work on large volatile tables to `O(log N)`.
+pub const DEFAULT_DEAD_SWEEP_PROBE: usize = 16;
+
+/// Retention and eviction bounds for unpinned entries inside a [`DerivedCache`].
+///
+/// By default (`budget_scope == CacheBudgetScope::UnpinnedOnly`), `max_entries` and `max_bytes`
+/// govern only the evictable unpinned pool while Cut-pinned roots are tracked separately as
+/// guaranteed retention (`pinned_entries` / `pinned_bytes_resident`). Setting either limit to
+/// `Some(0)` disables unpinned retention while still executing `compute` closures on demand.
+///
+/// `dead_sweep_probe` controls how many volatile `Weak<ProtoNode>` entries are probed from the
+/// rolling cursor on each capacity-eviction pass before evicting live entries (`0` disables
+/// speculative probing; `DEFAULT_DEAD_SWEEP_PROBE` (16) bounds churn work to `O(log N)`;
+/// `usize::MAX` performs a full volatile sweep before any live eviction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DerivedCachePolicy {
+    pub max_entries: Option<usize>,
+    pub max_bytes: Option<usize>,
+    pub budget_scope: CacheBudgetScope,
+    pub dead_sweep_probe: usize,
+    pub track_cuts: bool,
+}
+
+impl Default for DerivedCachePolicy {
+    fn default() -> Self {
+        Self::unbounded()
+    }
+}
+
+impl DerivedCachePolicy {
+    /// Unbounded retention (evict only on explicit `release_cut` / `evict_derivation` /
+    /// `reclaim_unpinned`). Secondary LRU and Cut-pin indexes stay unallocated until bounded
+    /// limits or `pin_cut` are actually used.
+    pub const fn unbounded() -> Self {
+        Self {
+            max_entries: None,
+            max_bytes: None,
+            budget_scope: CacheBudgetScope::UnpinnedOnly,
+            dead_sweep_probe: DEFAULT_DEAD_SWEEP_PROBE,
+            track_cuts: true,
+        }
+    }
+
+    /// Lean unbounded memoization with Cut pinning and speculative volatile sweeping disabled
+    /// (ideal for batch branch sweeps that drop the cache at the end of an epoch).
+    pub const fn lean_unbounded() -> Self {
+        Self {
+            max_entries: None,
+            max_bytes: None,
+            budget_scope: CacheBudgetScope::UnpinnedOnly,
+            dead_sweep_probe: 0,
+            track_cuts: false,
+        }
+    }
+
+    /// Preset for high-fanout speculative branch / beam exploration (bounded entry window,
+    /// light volatile sweeping, no Cut-pin reverse index).
+    pub const fn beam_explorer() -> Self {
+        Self {
+            max_entries: Some(16_384),
+            max_bytes: None,
+            budget_scope: CacheBudgetScope::UnpinnedOnly,
+            dead_sweep_probe: 8,
+            track_cuts: false,
+        }
+    }
+
+    /// Preset for long-lived reactive indexed services (`FunctorDemand` + Cut retention +
+    /// entry and byte bounds).
+    pub const fn reactive_indexed() -> Self {
+        Self {
+            max_entries: Some(65_536),
+            max_bytes: Some(64 * 1024 * 1024),
+            budget_scope: CacheBudgetScope::UnpinnedOnly,
+            dead_sweep_probe: DEFAULT_DEAD_SWEEP_PROBE,
+            track_cuts: true,
+        }
+    }
+
+    /// Preset for cold protected-slab and scoped encrypted-at-rest demand-hydration memoization.
+    pub const fn protected_slab() -> Self {
+        Self {
+            max_entries: Some(16_384),
+            max_bytes: Some(16 * 1024 * 1024),
+            budget_scope: CacheBudgetScope::UnpinnedOnly,
+            dead_sweep_probe: 0,
+            track_cuts: true,
+        }
+    }
+
+    /// Disable unpinned retention completely (every unpinned lookup computes fresh and inserts
+    /// nothing; Cut-pinned entries remain governed by explicit `pin_cut`/`release_cut` calls).
+    pub const fn disabled() -> Self {
+        Self {
+            max_entries: Some(0),
+            max_bytes: Some(0),
+            budget_scope: CacheBudgetScope::UnpinnedOnly,
+            dead_sweep_probe: 0,
+            track_cuts: false,
+        }
+    }
+
+    /// Bound unpinned entries by entry count and/or total weighted bytes.
+    pub const fn with_limits(max_entries: Option<usize>, max_bytes: Option<usize>) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            budget_scope: CacheBudgetScope::UnpinnedOnly,
+            dead_sweep_probe: DEFAULT_DEAD_SWEEP_PROBE,
+            track_cuts: true,
+        }
+    }
+
+    /// Bound unpinned entries by entry count only.
+    pub const fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            max_entries: Some(max_entries),
+            max_bytes: None,
+            budget_scope: CacheBudgetScope::UnpinnedOnly,
+            dead_sweep_probe: DEFAULT_DEAD_SWEEP_PROBE,
+            track_cuts: true,
+        }
+    }
+
+    /// Bound unpinned entries by total weighted bytes only.
+    pub const fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_entries: None,
+            max_bytes: Some(max_bytes),
+            budget_scope: CacheBudgetScope::UnpinnedOnly,
+            dead_sweep_probe: DEFAULT_DEAD_SWEEP_PROBE,
+            track_cuts: true,
+        }
+    }
+
+    /// Override how capacity limits interact with Cut-pinned entries.
+    pub const fn with_scope(mut self, budget_scope: CacheBudgetScope) -> Self {
+        self.budget_scope = budget_scope;
+        self
+    }
+
+    /// Override how many volatile `Weak<ProtoNode>` entries are probed per capacity-eviction pass
+    /// before evicting live entries (`0` = no speculative rolling probes, `usize::MAX` = full
+    /// sweep before any live eviction).
+    pub const fn with_dead_sweep_probe(mut self, dead_sweep_probe: usize) -> Self {
+        self.dead_sweep_probe = dead_sweep_probe;
+        self
+    }
+
+    /// Enable or disable Cut-pin reverse-index maintenance (`pin_cut` / `release_cut`).
+    pub const fn with_cut_tracking(mut self, track_cuts: bool) -> Self {
+        self.track_cuts = track_cuts;
+        self
+    }
+
+    /// Returns `true` when finite entry or byte eviction bounds are active.
+    pub const fn has_limits(self) -> bool {
+        (self.max_entries.is_some() || self.max_bytes.is_some()) && !self.is_disabled()
+    }
+
+    /// Returns `true` when unpinned retention is disabled (`max_entries == Some(0)` or
+    /// `max_bytes == Some(0)`).
+    pub const fn is_disabled(self) -> bool {
+        matches!(self.max_entries, Some(0)) || matches!(self.max_bytes, Some(0))
+    }
+}
+
+/// Unified observability counters for a [`DerivedCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DerivedCacheStats {
+    /// Total retained entries across legacy, content-addressed region, and volatile root tables.
+    pub entries: usize,
+    /// Retained content-addressed `(TreeHash, DerivationId)` entries in the shared memo store.
+    pub region_entries: usize,
+    /// Retained unhashed volatile `(Weak<ProtoNode>, DerivationId)` entries in the shared store.
+    pub volatile_entries: usize,
+    /// Distinct roots currently pinned by at least one live Cut.
+    pub pinned_roots: usize,
+    /// Retained entries currently protected by at least one live Cut pin (guaranteed retention).
+    pub pinned_entries: usize,
+    /// Retained entries currently subject to LRU/byte eviction policy.
+    pub unpinned_entries: usize,
+    /// Total weighted payload bytes currently retained in the shared memo store
+    /// (`pinned_bytes_resident + unpinned_bytes_resident`).
+    pub bytes_resident: usize,
+    /// Weighted payload bytes held under live Cut pins (guaranteed retention).
+    pub pinned_bytes_resident: usize,
+    /// Weighted payload bytes held in the evictable unpinned pool.
+    pub unpinned_bytes_resident: usize,
+    /// Cumulative cache hits (including singleflight coalesced waits and volatile promotions).
+    pub hits: u64,
+    /// Cumulative cache misses.
+    pub misses: u64,
+    /// Cumulative concurrent waiters coalesced onto an in-flight computation.
+    pub coalesced: u64,
+    /// Cumulative LRU capacity evictions and Cut/derivation reclamations.
+    pub evictions: u64,
+    /// Cumulative unpinned computed entries skipped because `weight > policy.max_bytes`.
+    pub oversize_skips: u64,
+    /// Cumulative dead volatile `Weak<ProtoNode>` entries swept automatically.
+    pub dead_sweeps: u64,
+}
+
+type WeigherFn<V> = Arc<dyn Fn(&V) -> usize + Send + Sync>;
+
+/// Fixed stack batch size used by bounded rolling dead-weak probing so arbitrary configured
+/// `dead_sweep_probe` limits never heap-allocate on eviction.
+const PROBE_STACK_BATCH: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MemoKey {
+    Region(TreeHash, DerivationId),
+    Volatile(usize, DerivationId),
+}
+
+struct VolatileEntry<V> {
+    weak: Weak<ProtoNode>,
+    value: Arc<V>,
+    tick: u64,
+    weight: usize,
+}
+
+#[derive(Clone)]
+enum RootDerivations {
+    One(DerivationId),
+    Many(Vec<DerivationId>),
+}
+
+impl RootDerivations {
+    fn insert(&mut self, id: DerivationId) {
+        match self {
+            Self::One(existing) => {
+                if *existing != id {
+                    *self = Self::Many(vec![*existing, id]);
+                }
+            }
+            Self::Many(list) => {
+                if !list.contains(&id) {
+                    list.push(id);
+                }
+            }
+        }
+    }
+
+    /// Remove `id`; returns `true` when no derivations remain for this root.
+    fn remove(&mut self, id: DerivationId) -> bool {
+        match self {
+            Self::One(existing) => *existing == id,
+            Self::Many(list) => {
+                if let Some(pos) = list.iter().position(|&x| x == id) {
+                    list.swap_remove(pos);
+                }
+                if list.len() == 1 {
+                    *self = Self::One(list[0]);
+                    false
+                } else {
+                    list.is_empty()
+                }
+            }
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(DerivationId)) {
+        match self {
+            Self::One(id) => f(*id),
+            Self::Many(list) => {
+                for &id in list {
+                    f(id);
+                }
+            }
+        }
+    }
+}
+
 struct RegionMemoInner<V> {
-    entries: HashMap<TreeHash, (Arc<V>, u64)>,
-    inflight: HashMap<TreeHash, Arc<InFlightSlot<V>>>,
+    entries: HashMap<(TreeHash, DerivationId), (Arc<V>, u64, usize)>,
+    volatile: HashMap<(usize, DerivationId), VolatileEntry<V>>,
+    /// Exact LRU order (`tick -> key`) over **unpinned** `entries` when `lru_index_populated`
+    /// (`policy.has_limits()`), avoiding `BTreeMap` allocations and `O(log N)` updates on
+    /// unbounded memo tables.
+    unpinned_region_lru: BTreeMap<u64, (TreeHash, DerivationId)>,
+    lru_index_populated: bool,
+    /// Exact LRU order (`tick -> key`) over `volatile` entries, enabling `O(log N)` eviction
+    /// and bounded `O(log N)` dead-`Weak` probing via `volatile_sweep_cursor`.
+    volatile_lru: BTreeMap<u64, (usize, DerivationId)>,
+    /// Lazy secondary index `root -> derivations` populated only when `pin_cut` is used, using
+    /// inline [`RootDerivations::One`] so single-derivation roots never allocate a heap `Vec`.
+    root_index: HashMap<TreeHash, RootDerivations>,
+    root_index_populated: bool,
+    inflight: HashMap<MemoKey, Arc<InFlightSlot<V>>>,
+    cut_pins: HashMap<u64, BTreeSet<TreeHash>>,
     pinned: HashMap<TreeHash, usize>,
+    pinned_entries: usize,
+    unpinned_entries: usize,
+    pinned_bytes_resident: usize,
+    unpinned_bytes_resident: usize,
+    volatile_sweep_cursor: u64,
     clock: u64,
-    max_entries: Option<usize>,
+    policy: DerivedCachePolicy,
 }
 
 impl<V> RegionMemoInner<V> {
-    fn new(max_entries: Option<usize>) -> Self {
+    fn new(policy: DerivedCachePolicy) -> Self {
         Self {
             entries: HashMap::new(),
+            volatile: HashMap::new(),
+            unpinned_region_lru: BTreeMap::new(),
+            lru_index_populated: false,
+            volatile_lru: BTreeMap::new(),
+            root_index: HashMap::new(),
+            root_index_populated: false,
             inflight: HashMap::new(),
+            cut_pins: HashMap::new(),
             pinned: HashMap::new(),
+            pinned_entries: 0,
+            unpinned_entries: 0,
+            pinned_bytes_resident: 0,
+            unpinned_bytes_resident: 0,
+            volatile_sweep_cursor: 0,
             clock: 0,
-            max_entries,
+            policy,
+        }
+    }
+
+    fn sync_policy_indexes(&mut self) {
+        if !self.policy.has_limits() && self.lru_index_populated {
+            self.unpinned_region_lru.clear();
+            self.lru_index_populated = false;
+        }
+    }
+
+    fn ensure_lru_index_populated(&mut self) {
+        if !self.lru_index_populated {
+            for (&(h, id), &(_, tick, _)) in &self.entries {
+                if !self.pinned.contains_key(&h) {
+                    self.unpinned_region_lru.insert(tick, (h, id));
+                }
+            }
+            self.lru_index_populated = true;
+        }
+    }
+
+    fn ensure_root_index_populated(&mut self) {
+        if !self.root_index_populated {
+            for &(h, id) in self.entries.keys() {
+                self.root_index
+                    .entry(h)
+                    .and_modify(|slot| slot.insert(id))
+                    .or_insert(RootDerivations::One(id));
+            }
+            self.root_index_populated = true;
         }
     }
 
@@ -241,44 +713,414 @@ impl<V> RegionMemoInner<V> {
         self.clock
     }
 
-    fn enforce_capacity(&mut self, protect: TreeHash) -> u64 {
-        let Some(cap) = self.max_entries else {
+    fn total_len(&self) -> usize {
+        self.entries.len() + self.volatile.len()
+    }
+
+    fn bytes_resident(&self) -> usize {
+        self.pinned_bytes_resident
+            .saturating_add(self.unpinned_bytes_resident)
+    }
+
+    fn root_index_add(&mut self, root: TreeHash, id: DerivationId) {
+        if !self.root_index_populated {
+            return;
+        }
+        self.root_index
+            .entry(root)
+            .and_modify(|slot| slot.insert(id))
+            .or_insert(RootDerivations::One(id));
+    }
+
+    fn root_index_remove(&mut self, root: TreeHash, id: DerivationId) {
+        if !self.root_index_populated {
+            return;
+        }
+        if let Some(slot) = self.root_index.get_mut(&root)
+            && slot.remove(id)
+        {
+            self.root_index.remove(&root);
+        }
+    }
+
+    fn remove_region_entry(&mut self, h: TreeHash, id: DerivationId) -> Option<(Arc<V>, usize)> {
+        let (v, old_tick, old_w) = self.entries.remove(&(h, id))?;
+        self.root_index_remove(h, id);
+        if self.pinned.contains_key(&h) {
+            self.pinned_entries = self.pinned_entries.saturating_sub(1);
+            self.pinned_bytes_resident = self.pinned_bytes_resident.saturating_sub(old_w);
+        } else {
+            if self.lru_index_populated {
+                self.unpinned_region_lru.remove(&old_tick);
+            }
+            self.unpinned_entries = self.unpinned_entries.saturating_sub(1);
+            self.unpinned_bytes_resident = self.unpinned_bytes_resident.saturating_sub(old_w);
+        }
+        Some((v, old_w))
+    }
+
+    fn remove_volatile_entry(&mut self, ptr: usize, id: DerivationId) -> Option<VolatileEntry<V>> {
+        let entry = self.volatile.remove(&(ptr, id))?;
+        self.volatile_lru.remove(&entry.tick);
+        self.unpinned_entries = self.unpinned_entries.saturating_sub(1);
+        self.unpinned_bytes_resident = self.unpinned_bytes_resident.saturating_sub(entry.weight);
+        Some(entry)
+    }
+
+    /// Probe at most `self.policy.dead_sweep_probe` volatile entries starting at the rolling
+    /// cursor in `O(min(probe, V) * log V)` with zero heap allocation, sweeping dead
+    /// `Weak<ProtoNode>` references.
+    fn sweep_dead_volatile_bounded(&mut self) -> usize {
+        let max_probes = self.policy.dead_sweep_probe;
+        if max_probes == 0 || self.volatile_lru.is_empty() {
             return 0;
-        };
+        }
+        if max_probes >= self.volatile_lru.len() {
+            self.volatile_sweep_cursor = 0;
+            return self.sweep_dead_volatile();
+        }
+
+        let mut remaining = max_probes;
+        let mut swept = 0usize;
+        let mut cursor = self.volatile_sweep_cursor;
+        let start_cursor = cursor;
+        let mut wrapped = false;
+
+        while remaining > 0 && !self.volatile_lru.is_empty() {
+            let batch_limit = remaining.min(PROBE_STACK_BATCH);
+            let mut dead = [(0u64, (0usize, DEFAULT_REGION_DERIVATION)); PROBE_STACK_BATCH];
+            let mut dead_len = 0usize;
+            let mut probed = 0usize;
+            let mut next_cursor: Option<u64> = None;
+
+            if !wrapped {
+                for (&tick, &vkey) in self.volatile_lru.range(cursor..) {
+                    if self
+                        .volatile
+                        .get(&vkey)
+                        .is_some_and(|e| e.weak.strong_count() == 0)
+                    {
+                        dead[dead_len] = (tick, vkey);
+                        dead_len += 1;
+                    }
+                    probed += 1;
+                    next_cursor = Some(tick.wrapping_add(1));
+                    if probed >= batch_limit {
+                        break;
+                    }
+                }
+                if probed < batch_limit {
+                    wrapped = true;
+                    cursor = 0;
+                    next_cursor = Some(0);
+                    if start_cursor > 0 {
+                        for (&tick, &vkey) in self.volatile_lru.range(..start_cursor) {
+                            if self
+                                .volatile
+                                .get(&vkey)
+                                .is_some_and(|e| e.weak.strong_count() == 0)
+                            {
+                                dead[dead_len] = (tick, vkey);
+                                dead_len += 1;
+                            }
+                            probed += 1;
+                            next_cursor = Some(tick.wrapping_add(1));
+                            if probed >= batch_limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                if cursor >= start_cursor {
+                    break;
+                }
+                for (&tick, &vkey) in self.volatile_lru.range(cursor..start_cursor) {
+                    if self
+                        .volatile
+                        .get(&vkey)
+                        .is_some_and(|e| e.weak.strong_count() == 0)
+                    {
+                        dead[dead_len] = (tick, vkey);
+                        dead_len += 1;
+                    }
+                    probed += 1;
+                    next_cursor = Some(tick.wrapping_add(1));
+                    if probed >= batch_limit {
+                        break;
+                    }
+                }
+            }
+
+            if let Some(c) = next_cursor {
+                cursor = c;
+            }
+
+            for &(tick, vkey) in &dead[..dead_len] {
+                self.volatile_lru.remove(&tick);
+                if let Some(e) = self.volatile.remove(&vkey) {
+                    self.unpinned_entries = self.unpinned_entries.saturating_sub(1);
+                    self.unpinned_bytes_resident =
+                        self.unpinned_bytes_resident.saturating_sub(e.weight);
+                    swept += 1;
+                }
+            }
+
+            if probed == 0 {
+                break;
+            }
+            remaining = remaining.saturating_sub(probed);
+            if wrapped && probed < batch_limit {
+                break;
+            }
+        }
+
+        self.volatile_sweep_cursor = cursor;
+        swept
+    }
+
+    /// Explicit full sweep over every dead volatile `Weak<ProtoNode>` entry.
+    fn sweep_dead_volatile(&mut self) -> usize {
+        let mut swept = 0usize;
+        let unpinned_entries = &mut self.unpinned_entries;
+        let unpinned_bytes = &mut self.unpinned_bytes_resident;
+        let volatile_lru = &mut self.volatile_lru;
+        self.volatile.retain(|_, entry| {
+            if entry.weak.strong_count() == 0 {
+                volatile_lru.remove(&entry.tick);
+                *unpinned_entries = unpinned_entries.saturating_sub(1);
+                *unpinned_bytes = unpinned_bytes.saturating_sub(entry.weight);
+                swept += 1;
+                false
+            } else {
+                true
+            }
+        });
+        swept
+    }
+
+    fn over_limit(&self) -> bool {
+        match self.policy.budget_scope {
+            CacheBudgetScope::UnpinnedOnly => {
+                self.policy
+                    .max_entries
+                    .is_some_and(|cap| self.unpinned_entries > cap)
+                    || self
+                        .policy
+                        .max_bytes
+                        .is_some_and(|cap| self.unpinned_bytes_resident > cap)
+            }
+            CacheBudgetScope::TotalResident => {
+                self.policy
+                    .max_entries
+                    .is_some_and(|cap| self.total_len() > cap)
+                    || self
+                        .policy
+                        .max_bytes
+                        .is_some_and(|cap| self.bytes_resident() > cap)
+            }
+        }
+    }
+
+    /// Pop the oldest evictable unpinned entry in `O(log N)`, returning
+    /// `Some(was_dead_volatile)` or `None` if no evictable unpinned entry exists.
+    fn pop_lru_victim(&mut self, protect: Option<MemoKey>) -> Option<bool> {
+        let region_cand = self
+            .unpinned_region_lru
+            .iter()
+            .find(|&(_, &k)| protect != Some(MemoKey::Region(k.0, k.1)))
+            .map(|(&tick, &k)| (tick, MemoKey::Region(k.0, k.1)));
+        let volatile_cand = self
+            .volatile_lru
+            .iter()
+            .find(|&(_, &k)| protect != Some(MemoKey::Volatile(k.0, k.1)))
+            .map(|(&tick, &k)| (tick, MemoKey::Volatile(k.0, k.1)));
+
+        let victim_key = match (region_cand, volatile_cand) {
+            (Some((tr, kr)), Some((tv, kv))) => Some(if tr <= tv { kr } else { kv }),
+            (Some((_, kr)), None) => Some(kr),
+            (None, Some((_, kv))) => Some(kv),
+            (None, None) => None,
+        }?;
+
+        match victim_key {
+            MemoKey::Region(h, id) => {
+                self.remove_region_entry(h, id);
+                Some(false)
+            }
+            MemoKey::Volatile(ptr, id) => {
+                let was_dead = self
+                    .remove_volatile_entry(ptr, id)
+                    .is_some_and(|e| e.weak.strong_count() == 0);
+                Some(was_dead)
+            }
+        }
+    }
+
+    /// Enforce both `max_entries` and `max_bytes` on unpinned entries in `O(log N)` amortized
+    /// time, probing dead `Weak` volatile entries before evicting live entries.
+    /// Returns `(evicted, dead_swept)`.
+    fn enforce_capacity(&mut self, protect: Option<MemoKey>) -> (u64, u64) {
+        if !self.over_limit() {
+            return (0, 0);
+        }
+        let mut dead_swept = self.sweep_dead_volatile_bounded() as u64;
+        if !self.over_limit() {
+            return (0, dead_swept);
+        }
+        self.ensure_lru_index_populated();
         let mut evicted = 0u64;
-        while self.entries.len() > cap {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|&(&k, _)| k != protect && !self.pinned.contains_key(&k))
-                .min_by_key(|(_, (_, tick))| *tick)
-                .map(|(&k, _)| k);
-            let Some(victim_key) = victim else {
+        while self.over_limit() {
+            let Some(was_dead) = self.pop_lru_victim(protect) else {
                 break;
             };
-            self.entries.remove(&victim_key);
-            evicted += 1;
+            if was_dead {
+                dead_swept += 1;
+            } else {
+                evicted += 1;
+            }
         }
-        evicted
+        (evicted, dead_swept)
+    }
+
+    /// Insert or replace `key` honoring `policy`. Cut-pinned roots receive guaranteed retention
+    /// outside the unpinned eviction budget. Returns `(evicted, dead_swept, oversize)`.
+    fn insert_keyed(
+        &mut self,
+        key: MemoKey,
+        weak: Option<Weak<ProtoNode>>,
+        value: Arc<V>,
+        weight: usize,
+    ) -> (u64, u64, bool) {
+        let is_pinned = matches!(key, MemoKey::Region(h, _) if self.pinned.contains_key(&h));
+        if !is_pinned {
+            if self.policy.is_disabled() {
+                match key {
+                    MemoKey::Region(h, id) => {
+                        let _ = self.remove_region_entry(h, id);
+                    }
+                    MemoKey::Volatile(ptr, id) => {
+                        let _ = self.remove_volatile_entry(ptr, id);
+                    }
+                }
+                return (0, 0, false);
+            }
+            if self.policy.max_bytes.is_some_and(|max_b| weight > max_b) {
+                match key {
+                    MemoKey::Region(h, id) => {
+                        let _ = self.remove_region_entry(h, id);
+                    }
+                    MemoKey::Volatile(ptr, id) => {
+                        let _ = self.remove_volatile_entry(ptr, id);
+                    }
+                }
+                return (0, 0, true);
+            }
+        }
+
+        let tick = self.next_tick();
+        match key {
+            MemoKey::Region(h, id) => {
+                if let Some((_, old_tick, old_w)) =
+                    self.entries.insert((h, id), (value, tick, weight))
+                {
+                    if is_pinned {
+                        self.pinned_bytes_resident =
+                            self.pinned_bytes_resident.saturating_sub(old_w);
+                    } else {
+                        if self.lru_index_populated {
+                            self.unpinned_region_lru.remove(&old_tick);
+                        }
+                        self.unpinned_bytes_resident =
+                            self.unpinned_bytes_resident.saturating_sub(old_w);
+                    }
+                } else {
+                    self.root_index_add(h, id);
+                    if is_pinned {
+                        self.pinned_entries += 1;
+                    } else {
+                        self.unpinned_entries += 1;
+                    }
+                }
+                if is_pinned {
+                    self.pinned_bytes_resident = self.pinned_bytes_resident.saturating_add(weight);
+                } else {
+                    if self.lru_index_populated {
+                        self.unpinned_region_lru.insert(tick, (h, id));
+                    }
+                    self.unpinned_bytes_resident =
+                        self.unpinned_bytes_resident.saturating_add(weight);
+                }
+            }
+            MemoKey::Volatile(ptr, id) => {
+                let Some(weak) = weak else {
+                    return (0, 0, false);
+                };
+                if let Some(old) = self.volatile.insert(
+                    (ptr, id),
+                    VolatileEntry {
+                        weak,
+                        value,
+                        tick,
+                        weight,
+                    },
+                ) {
+                    self.volatile_lru.remove(&old.tick);
+                    self.unpinned_bytes_resident =
+                        self.unpinned_bytes_resident.saturating_sub(old.weight);
+                } else {
+                    self.unpinned_entries += 1;
+                }
+                self.volatile_lru.insert(tick, (ptr, id));
+                self.unpinned_bytes_resident = self.unpinned_bytes_resident.saturating_add(weight);
+            }
+        }
+        let (evicted, swept) = self.enforce_capacity(Some(key));
+        (evicted, swept, false)
     }
 }
 
 struct RegionMemoStore<V> {
     inner: Mutex<RegionMemoInner<V>>,
+    weigher: WeigherFn<V>,
     hits: AtomicU64,
     misses: AtomicU64,
     coalesced: AtomicU64,
     evictions: AtomicU64,
+    oversize_skips: AtomicU64,
+    dead_sweeps: AtomicU64,
 }
 
 impl<V> RegionMemoStore<V> {
-    fn new(max_entries: Option<usize>) -> Self {
+    fn new(policy: DerivedCachePolicy, weigher: WeigherFn<V>) -> Self {
         Self {
-            inner: Mutex::new(RegionMemoInner::new(max_entries)),
+            inner: Mutex::new(RegionMemoInner::new(policy)),
+            weigher,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             coalesced: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+            oversize_skips: AtomicU64::new(0),
+            dead_sweeps: AtomicU64::new(0),
+        }
+    }
+
+    fn policy(&self) -> DerivedCachePolicy {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).policy
+    }
+
+    fn set_policy(&self, policy: DerivedCachePolicy) {
+        let (evicted, swept) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.policy = policy;
+            inner.sync_policy_indexes();
+            inner.enforce_capacity(None)
+        };
+        if evicted > 0 {
+            self.evictions.fetch_add(evicted, Ordering::Relaxed);
+        }
+        if swept > 0 {
+            self.dead_sweeps.fetch_add(swept, Ordering::Relaxed);
         }
     }
 
@@ -290,8 +1132,66 @@ impl<V> RegionMemoStore<V> {
             .len()
     }
 
+    fn volatile_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .volatile
+            .len()
+    }
+
+    fn total_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .total_len()
+    }
+
+    fn bytes_resident(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .bytes_resident()
+    }
+
+    fn pinned_entries(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pinned_entries
+    }
+
+    fn unpinned_entries(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unpinned_entries
+    }
+
+    fn pinned_bytes_resident(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pinned_bytes_resident
+    }
+
+    fn unpinned_bytes_resident(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unpinned_bytes_resident
+    }
+
+    fn pinned_root_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pinned
+            .len()
+    }
+
     fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.total_len() == 0
     }
 
     fn hits(&self) -> u64 {
@@ -310,12 +1210,41 @@ impl<V> RegionMemoStore<V> {
         self.evictions.load(Ordering::Relaxed)
     }
 
-    fn get(&self, region_hash: TreeHash) -> Option<Arc<V>> {
+    fn oversize_skips(&self) -> u64 {
+        self.oversize_skips.load(Ordering::Relaxed)
+    }
+
+    fn dead_sweeps(&self) -> u64 {
+        self.dead_sweeps.load(Ordering::Relaxed)
+    }
+
+    fn sweep_dead_volatile(&self) -> usize {
+        let swept = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sweep_dead_volatile();
+        if swept > 0 {
+            self.dead_sweeps.fetch_add(swept as u64, Ordering::Relaxed);
+        }
+        swept
+    }
+
+    fn get(&self, region_hash: TreeHash, id: DerivationId) -> Option<Arc<V>> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let is_pinned = inner.pinned.contains_key(&region_hash);
+        if inner.policy.is_disabled() && !is_pinned {
+            return None;
+        }
         let tick = inner.next_tick();
-        if let Some(entry) = inner.entries.get_mut(&region_hash) {
+        if let Some(entry) = inner.entries.get_mut(&(region_hash, id)) {
+            let old_tick = entry.1;
             entry.1 = tick;
             let val = Arc::clone(&entry.0);
+            if !is_pinned && inner.lru_index_populated {
+                inner.unpinned_region_lru.remove(&old_tick);
+                inner.unpinned_region_lru.insert(tick, (region_hash, id));
+            }
             drop(inner);
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Some(val);
@@ -323,94 +1252,357 @@ impl<V> RegionMemoStore<V> {
         None
     }
 
-    fn insert(&self, region_hash: TreeHash, value: Arc<V>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let tick = inner.next_tick();
-        inner.entries.insert(region_hash, (value, tick));
-        let evicted = inner.enforce_capacity(region_hash);
-        drop(inner);
+    fn insert(&self, region_hash: TreeHash, id: DerivationId, value: Arc<V>) {
+        let weight = (self.weigher)(&value);
+        let (evicted, swept, oversize) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.insert_keyed(MemoKey::Region(region_hash, id), None, value, weight)
+        };
         if evicted > 0 {
             self.evictions.fetch_add(evicted, Ordering::Relaxed);
         }
+        if swept > 0 {
+            self.dead_sweeps.fetch_add(swept, Ordering::Relaxed);
+        }
+        if oversize {
+            self.oversize_skips.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    fn remove(&self, region_hash: TreeHash) -> Option<Arc<V>> {
+    fn remove(&self, region_hash: TreeHash, id: DerivationId) -> Option<Arc<V>> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.entries.remove(&region_hash).map(|(v, _)| v)
+        inner.remove_region_entry(region_hash, id).map(|(v, _)| v)
     }
 
-    fn pin(&self, root: TreeHash) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        *inner.pinned.entry(root).or_insert(0) += 1;
-    }
-
-    fn decrement_pins(&self, roots: &BTreeSet<TreeHash>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        for &r in roots {
-            if let Some(count) = inner.pinned.get_mut(&r) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    inner.pinned.remove(&r);
-                }
+    fn pin_cut(&self, cut_id: u64, root: TreeHash) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = &mut *guard;
+        inner.ensure_root_index_populated();
+        let roots = inner.cut_pins.entry(cut_id).or_default();
+        if roots.insert(root) {
+            let count = inner.pinned.entry(root).or_insert(0);
+            let was_unpinned = *count == 0;
+            *count += 1;
+            if was_unpinned && let Some(ids) = inner.root_index.get(&root).cloned() {
+                ids.for_each(|id| {
+                    if let Some(&(_, tick, w)) = inner.entries.get(&(root, id)) {
+                        if inner.lru_index_populated {
+                            inner.unpinned_region_lru.remove(&tick);
+                        }
+                        inner.unpinned_entries = inner.unpinned_entries.saturating_sub(1);
+                        inner.unpinned_bytes_resident =
+                            inner.unpinned_bytes_resident.saturating_sub(w);
+                        inner.pinned_entries += 1;
+                        inner.pinned_bytes_resident = inner.pinned_bytes_resident.saturating_add(w);
+                    }
+                });
             }
         }
     }
 
-    fn retain_excluding(&self, excluded: &BTreeSet<TreeHash>) -> usize {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        for r in excluded {
-            inner.pinned.remove(r);
+    fn release_cut(&self, cut_id: u64) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = &mut *guard;
+        let Some(roots) = inner.cut_pins.remove(&cut_id) else {
+            return 0;
+        };
+        let mut evicted = 0usize;
+        for &r in &roots {
+            let became_unpinned = if let Some(count) = inner.pinned.get_mut(&r) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    inner.pinned.remove(&r);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if became_unpinned && let Some(ids) = inner.root_index.remove(&r) {
+                ids.for_each(|id| {
+                    if let Some((_, _, w)) = inner.entries.remove(&(r, id)) {
+                        inner.pinned_entries = inner.pinned_entries.saturating_sub(1);
+                        inner.pinned_bytes_resident = inner.pinned_bytes_resident.saturating_sub(w);
+                        evicted += 1;
+                    }
+                });
+            }
         }
-        let before = inner.entries.len();
-        inner.entries.retain(|k, _| !excluded.contains(k));
-        let evicted = before - inner.entries.len();
-        drop(inner);
+        if inner.pinned.is_empty() && inner.cut_pins.is_empty() && !inner.policy.track_cuts {
+            inner.root_index.clear();
+            inner.root_index_populated = false;
+        }
+        drop(guard);
         if evicted > 0 {
             self.evictions.fetch_add(evicted as u64, Ordering::Relaxed);
         }
         evicted
     }
 
-    fn retain_only(&self, pinned: &HashMap<TreeHash, usize>) -> usize {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let before = inner.entries.len();
-        inner.entries.retain(|k, _| pinned.contains_key(k));
-        let evicted = before - inner.entries.len();
-        drop(inner);
+    fn reclaim_unpinned(&self) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = &mut *guard;
+        let mut evicted = 0usize;
+        if inner.lru_index_populated {
+            let unpinned_keys: Vec<(TreeHash, DerivationId)> =
+                std::mem::take(&mut inner.unpinned_region_lru)
+                    .into_values()
+                    .collect();
+            inner.lru_index_populated = false;
+            for (h, id) in unpinned_keys {
+                if let Some((_, _, w)) = inner.entries.remove(&(h, id)) {
+                    inner.root_index_remove(h, id);
+                    inner.unpinned_entries = inner.unpinned_entries.saturating_sub(1);
+                    inner.unpinned_bytes_resident = inner.unpinned_bytes_resident.saturating_sub(w);
+                    evicted += 1;
+                }
+            }
+        } else if inner.pinned.is_empty() {
+            evicted += inner.entries.len();
+            inner.entries.clear();
+            inner.root_index.clear();
+            inner.root_index_populated = false;
+            inner.unpinned_entries = 0;
+            inner.unpinned_bytes_resident = 0;
+        } else {
+            let mut removed_keys = Vec::new();
+            inner.entries.retain(|&(h, id), &mut (_, _, w)| {
+                if inner.pinned.contains_key(&h) {
+                    true
+                } else {
+                    removed_keys.push((h, id, w));
+                    false
+                }
+            });
+            for (h, id, w) in removed_keys {
+                inner.root_index_remove(h, id);
+                inner.unpinned_entries = inner.unpinned_entries.saturating_sub(1);
+                inner.unpinned_bytes_resident = inner.unpinned_bytes_resident.saturating_sub(w);
+                evicted += 1;
+            }
+        }
+        let mut swept = 0usize;
+        inner.volatile_lru.clear();
+        for (_, e) in inner.volatile.drain() {
+            inner.unpinned_entries = inner.unpinned_entries.saturating_sub(1);
+            inner.unpinned_bytes_resident = inner.unpinned_bytes_resident.saturating_sub(e.weight);
+            if e.weak.strong_count() == 0 {
+                swept += 1;
+            } else {
+                evicted += 1;
+            }
+        }
+        drop(guard);
+        if evicted > 0 {
+            self.evictions.fetch_add(evicted as u64, Ordering::Relaxed);
+        }
+        if swept > 0 {
+            self.dead_sweeps.fetch_add(swept as u64, Ordering::Relaxed);
+        }
+        evicted
+    }
+
+    fn evict_derivation(&self, id: DerivationId) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = &mut *guard;
+        let mut evicted = 0usize;
+        let matching_region: Vec<(TreeHash, DerivationId)> = inner
+            .entries
+            .keys()
+            .copied()
+            .filter(|&(_, k_id)| k_id == id)
+            .collect();
+        for (h, k_id) in matching_region {
+            if inner.remove_region_entry(h, k_id).is_some() {
+                evicted += 1;
+            }
+        }
+        let matching_volatile: Vec<(usize, DerivationId)> = inner
+            .volatile
+            .keys()
+            .copied()
+            .filter(|&(_, k_id)| k_id == id)
+            .collect();
+        for (ptr, k_id) in matching_volatile {
+            if inner.remove_volatile_entry(ptr, k_id).is_some() {
+                evicted += 1;
+            }
+        }
+        drop(guard);
         if evicted > 0 {
             self.evictions.fetch_add(evicted as u64, Ordering::Relaxed);
         }
         evicted
     }
 
-    fn get_or_compute<F, E>(&self, region_hash: TreeHash, compute: F) -> Result<(Arc<V>, bool), E>
+    fn get_or_compute<F, E>(
+        &self,
+        region_hash: TreeHash,
+        id: DerivationId,
+        compute: F,
+    ) -> Result<(Arc<V>, bool), E>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
+        self.get_or_compute_internal(MemoKey::Region(region_hash, id), None, None, compute)
+    }
+
+    /// Zero-hashing fast path for hot volatile [`ProtoArc`] roots, automatically promoting to
+    /// content-addressed `(TreeHash, DerivationId)` whenever `arc.cached_tree_hash()` is present.
+    fn memoize_for_arc<F, E>(
+        &self,
+        arc: &ProtoArc,
+        id: DerivationId,
+        compute: F,
+    ) -> Result<(Arc<V>, bool), E>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
+        let ptr = Arc::as_ptr(arc.root()) as usize;
+        if let Some(root_hash) = arc.cached_tree_hash() {
+            self.get_or_compute_internal(
+                MemoKey::Region(root_hash, id),
+                Some((ptr, id)),
+                None,
+                compute,
+            )
+        } else {
+            self.get_or_compute_internal(
+                MemoKey::Volatile(ptr, id),
+                None,
+                Some(Arc::downgrade(arc.root())),
+                compute,
+            )
+        }
+    }
+
+    fn get_or_compute_internal<F, E>(
+        &self,
+        key: MemoKey,
+        promote_from_volatile: Option<(usize, DerivationId)>,
+        weak: Option<Weak<ProtoNode>>,
+        compute: F,
+    ) -> Result<(Arc<V>, bool), E>
     where
         F: FnOnce() -> Result<V, E>,
     {
         let mut compute = Some(compute);
         loop {
             enum Action<V> {
+                Disabled,
                 Hit(Arc<V>),
                 Wait(Arc<InFlightSlot<V>>),
                 Compute(Arc<InFlightSlot<V>>),
             }
 
+            let mut swept_now = 0u64;
+            let mut evicted_now = 0u64;
+            let mut oversize_now = false;
+
             let action = {
                 let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                let tick = inner.next_tick();
-                if let Some(entry) = inner.entries.get_mut(&region_hash) {
-                    entry.1 = tick;
-                    Action::Hit(Arc::clone(&entry.0))
-                } else if let Some(slot) = inner.inflight.get(&region_hash) {
-                    Action::Wait(Arc::clone(slot))
+                let is_pinned =
+                    matches!(key, MemoKey::Region(h, _) if inner.pinned.contains_key(&h));
+                if inner.policy.is_disabled() && !is_pinned {
+                    Action::Disabled
                 } else {
-                    let slot = Arc::new(InFlightSlot::new());
-                    inner.inflight.insert(region_hash, Arc::clone(&slot));
-                    Action::Compute(slot)
+                    let tick = inner.next_tick();
+                    match key {
+                        MemoKey::Region(h, id) => {
+                            if let Some(entry) = inner.entries.get_mut(&(h, id)) {
+                                let old_tick = entry.1;
+                                entry.1 = tick;
+                                let val = Arc::clone(&entry.0);
+                                if !is_pinned && inner.lru_index_populated {
+                                    inner.unpinned_region_lru.remove(&old_tick);
+                                    inner.unpinned_region_lru.insert(tick, (h, id));
+                                }
+                                Action::Hit(val)
+                            } else if let Some(vkey) = promote_from_volatile
+                                && let Some(ventry) = inner.remove_volatile_entry(vkey.0, vkey.1)
+                            {
+                                if ventry.weak.strong_count() > 0 {
+                                    let val = Arc::clone(&ventry.value);
+                                    let (ev, sw, ov) = inner.insert_keyed(
+                                        key,
+                                        None,
+                                        Arc::clone(&val),
+                                        ventry.weight,
+                                    );
+                                    evicted_now += ev;
+                                    swept_now += sw;
+                                    oversize_now = ov;
+                                    Action::Hit(val)
+                                } else {
+                                    swept_now += 1;
+                                    if let Some(slot) = inner.inflight.get(&key).or_else(|| {
+                                        inner.inflight.get(&MemoKey::Volatile(vkey.0, vkey.1))
+                                    }) {
+                                        Action::Wait(Arc::clone(slot))
+                                    } else {
+                                        let slot = Arc::new(InFlightSlot::new());
+                                        inner.inflight.insert(key, Arc::clone(&slot));
+                                        Action::Compute(slot)
+                                    }
+                                }
+                            } else if let Some(slot) = inner.inflight.get(&key).or_else(|| {
+                                promote_from_volatile.and_then(|vkey| {
+                                    inner.inflight.get(&MemoKey::Volatile(vkey.0, vkey.1))
+                                })
+                            }) {
+                                Action::Wait(Arc::clone(slot))
+                            } else {
+                                let slot = Arc::new(InFlightSlot::new());
+                                inner.inflight.insert(key, Arc::clone(&slot));
+                                Action::Compute(slot)
+                            }
+                        }
+                        MemoKey::Volatile(ptr, id) => {
+                            let dead = inner
+                                .volatile
+                                .get(&(ptr, id))
+                                .is_some_and(|e| e.weak.strong_count() == 0);
+                            if dead && inner.remove_volatile_entry(ptr, id).is_some() {
+                                swept_now += 1;
+                            }
+                            if let Some(entry) = inner.volatile.get_mut(&(ptr, id)) {
+                                let old_tick = entry.tick;
+                                entry.tick = tick;
+                                let val = Arc::clone(&entry.value);
+                                inner.volatile_lru.remove(&old_tick);
+                                inner.volatile_lru.insert(tick, (ptr, id));
+                                Action::Hit(val)
+                            } else if let Some(slot) = inner.inflight.get(&key) {
+                                Action::Wait(Arc::clone(slot))
+                            } else {
+                                let slot = Arc::new(InFlightSlot::new());
+                                inner.inflight.insert(key, Arc::clone(&slot));
+                                Action::Compute(slot)
+                            }
+                        }
+                    }
                 }
             };
 
+            if evicted_now > 0 {
+                self.evictions.fetch_add(evicted_now, Ordering::Relaxed);
+            }
+            if swept_now > 0 {
+                self.dead_sweeps.fetch_add(swept_now, Ordering::Relaxed);
+            }
+            if oversize_now {
+                self.oversize_skips.fetch_add(1, Ordering::Relaxed);
+            }
+
             match action {
+                Action::Disabled => {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    let f = compute
+                        .take()
+                        .expect("compute closure invoked at most once");
+                    return Ok((Arc::new(f()?), false));
+                }
                 Action::Hit(val) => {
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     return Ok((val, true));
@@ -441,7 +1633,7 @@ impl<V> RegionMemoStore<V> {
                     self.misses.fetch_add(1, Ordering::Relaxed);
                     let mut guard = InFlightGuard {
                         store: self,
-                        key: region_hash,
+                        key,
                         slot: Arc::clone(&slot),
                         completed: false,
                     };
@@ -450,27 +1642,30 @@ impl<V> RegionMemoStore<V> {
                         .expect("compute closure invoked at most once per leader");
                     match f() {
                         Ok(val) => {
+                            let weight = (self.weigher)(&val);
                             let arc_val = Arc::new(val);
-                            // Atomically publish into `entries` and remove from `inflight`
-                            // before waking waiters so no concurrent caller can miss both.
-                            let evicted = {
+                            // Atomically publish into cache and remove from `inflight` before
+                            // waking waiters so no concurrent caller can miss both.
+                            let (evicted, swept, oversize) = {
                                 let mut inner =
                                     self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                                let tick = inner.next_tick();
-                                inner
-                                    .entries
-                                    .insert(region_hash, (Arc::clone(&arc_val), tick));
                                 if inner
                                     .inflight
-                                    .get(&region_hash)
+                                    .get(&key)
                                     .is_some_and(|s| Arc::ptr_eq(s, &slot))
                                 {
-                                    inner.inflight.remove(&region_hash);
+                                    inner.inflight.remove(&key);
                                 }
-                                inner.enforce_capacity(region_hash)
+                                inner.insert_keyed(key, weak.clone(), Arc::clone(&arc_val), weight)
                             };
                             if evicted > 0 {
                                 self.evictions.fetch_add(evicted, Ordering::Relaxed);
+                            }
+                            if swept > 0 {
+                                self.dead_sweeps.fetch_add(swept, Ordering::Relaxed);
+                            }
+                            if oversize {
+                                self.oversize_skips.fetch_add(1, Ordering::Relaxed);
                             }
                             {
                                 let mut st = slot.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -495,7 +1690,7 @@ impl<V> RegionMemoStore<V> {
 
 struct InFlightGuard<'a, V> {
     store: &'a RegionMemoStore<V>,
-    key: TreeHash,
+    key: MemoKey,
     slot: Arc<InFlightSlot<V>>,
     completed: bool,
 }
@@ -527,20 +1722,49 @@ impl<V> Clone for RegionMemoStore<V> {
             entries: inner
                 .entries
                 .iter()
-                .map(|(&k, (v, tick))| (k, (Arc::clone(v), *tick)))
+                .map(|(&k, (v, tick, w))| (k, (Arc::clone(v), *tick, *w)))
                 .collect(),
+            volatile: inner
+                .volatile
+                .iter()
+                .map(|(&k, e)| {
+                    (
+                        k,
+                        VolatileEntry {
+                            weak: e.weak.clone(),
+                            value: Arc::clone(&e.value),
+                            tick: e.tick,
+                            weight: e.weight,
+                        },
+                    )
+                })
+                .collect(),
+            unpinned_region_lru: inner.unpinned_region_lru.clone(),
+            lru_index_populated: inner.lru_index_populated,
+            volatile_lru: inner.volatile_lru.clone(),
+            root_index: inner.root_index.clone(),
+            root_index_populated: inner.root_index_populated,
             inflight: HashMap::new(),
+            cut_pins: inner.cut_pins.clone(),
             pinned: inner.pinned.clone(),
+            pinned_entries: inner.pinned_entries,
+            unpinned_entries: inner.unpinned_entries,
+            pinned_bytes_resident: inner.pinned_bytes_resident,
+            unpinned_bytes_resident: inner.unpinned_bytes_resident,
+            volatile_sweep_cursor: inner.volatile_sweep_cursor,
             clock: inner.clock,
-            max_entries: inner.max_entries,
+            policy: inner.policy,
         };
         drop(inner);
         Self {
             inner: Mutex::new(cloned_inner),
+            weigher: Arc::clone(&self.weigher),
             hits: AtomicU64::new(self.hits()),
             misses: AtomicU64::new(self.misses()),
             coalesced: AtomicU64::new(self.coalesced()),
             evictions: AtomicU64::new(self.evictions()),
+            oversize_skips: AtomicU64::new(self.oversize_skips()),
+            dead_sweeps: AtomicU64::new(self.dead_sweeps()),
         }
     }
 }
@@ -550,29 +1774,35 @@ impl<V: std::fmt::Debug> std::fmt::Debug for RegionMemoStore<V> {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         f.debug_struct("RegionMemoStore")
             .field("entries", &inner.entries.len())
+            .field("volatile", &inner.volatile.len())
             .field("inflight", &inner.inflight.len())
+            .field("pinned_entries", &inner.pinned_entries)
+            .field("unpinned_entries", &inner.unpinned_entries)
+            .field("bytes_resident", &inner.bytes_resident())
+            .field("pinned_bytes_resident", &inner.pinned_bytes_resident)
+            .field("unpinned_bytes_resident", &inner.unpinned_bytes_resident)
+            .field("policy", &inner.policy)
             .field("hits", &self.hits())
             .field("misses", &self.misses())
             .field("coalesced", &self.coalesced())
             .field("evictions", &self.evictions())
+            .field("oversize_skips", &self.oversize_skips())
+            .field("dead_sweeps", &self.dead_sweeps())
             .finish()
     }
 }
 
-/// Side-by-side read-only cache of derived views keyed by `(subtree_root, DerivationId)` or
-/// by canonical [`ProtoArc::region_hash`] digest, with optional cut-bound retention pins,
-/// bounded capacity eviction, and concurrent singleflight coalescing.
+/// Side-by-side read-only cache of derived views keyed by `(subtree_root, DerivationId)`,
+/// `(region_hash, DerivationId)`, or unhashed volatile `(Weak<ProtoNode>, DerivationId)`, with
+/// cut-bound retention pins, unified entry/byte capacity eviction, and concurrent singleflight
+/// coalescing.
 ///
-/// Because keys are content-addressed [`TreeHash`]es, unchanged subtrees across forks — as
-/// well as divergent forks that reconverge on the same `region_hash(RX ∪ RO ∪ R_f)` — share
+/// Because content-addressed keys are canonical [`TreeHash`]es, unchanged subtrees across forks —
+/// as well as divergent forks that reconverge on the same `region_hash(RX ∪ RO ∪ R_f)` — share
 /// derived values automatically without storing derived representations inside canonical
-/// `ProtoNode`s.
-///
-/// - The `(TreeHash, DerivationId)` surface (`get_or_compute`, `plan_or_carry_forward`,
-///   `pin_cut`, `release_cut`) is 100% preserved from ProtoArc `0.7.0`.
-/// - The region-hash surface (`get_by_region`, `insert_by_region`, `get_or_compute_by_region`,
-///   `memoize_for_mask`) takes `&self` so a single `DerivedCache<V>` can be shared safely
-///   across threads with per-key singleflight coalescing.
+/// `ProtoNode`s. For volatile simulation trees whose SHA-256 hash has not been computed yet,
+/// [`Self::memoize_for_arc`] keys by live `Arc<ProtoNode>` identity with zero hashing and
+/// promotes entries transparently if `tree_hash()` is later computed.
 pub struct DerivedCache<V> {
     entries: HashMap<(TreeHash, DerivationId), (V, u64)>,
     /// Cut ID -> set of roots retained by that cut.
@@ -625,6 +1855,14 @@ impl<V> Default for DerivedCache<V> {
     }
 }
 
+impl<V: CacheWeight> DerivedCache<V> {
+    /// Create a [`DerivedCache`] governed by `policy` using [`CacheWeight::cache_weight_bytes`]
+    /// to account for retained payload bytes.
+    pub fn with_policy(policy: DerivedCachePolicy) -> Self {
+        Self::with_policy_and_weigher(policy, |v: &V| v.cache_weight_bytes())
+    }
+}
+
 impl<V> DerivedCache<V> {
     /// Create an unbounded derived-view cache.
     pub fn new() -> Self {
@@ -637,19 +1875,51 @@ impl<V> DerivedCache<V> {
             hits: 0,
             misses: 0,
             evictions: 0,
-            region_store: RegionMemoStore::new(None),
+            region_store: RegionMemoStore::new(DerivedCachePolicy::unbounded(), Arc::new(|_| 0)),
         }
     }
 
     /// Create a derived-view cache that automatically evicts least-recently-used **unpinned**
-    /// entries whenever the entry count would exceed `max_entries`. Pinned roots are never
-    /// evicted while any live Cut pins them.
+    /// entries whenever total resident entries would exceed `max_entries`
+    /// (`CacheBudgetScope::TotalResident`). Pinned roots are never evicted while any live Cut
+    /// pins them.
+    ///
+    /// For separate unpinned eviction budgets and byte accounting, prefer
+    /// [`Self::with_policy`] or [`Self::with_policy_and_weigher`].
     pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
             max_entries: Some(max_entries),
-            region_store: RegionMemoStore::new(Some(max_entries)),
+            region_store: RegionMemoStore::new(
+                DerivedCachePolicy::with_max_entries(max_entries)
+                    .with_scope(CacheBudgetScope::TotalResident),
+                Arc::new(|_| 0),
+            ),
             ..Self::new()
         }
+    }
+
+    /// Create a [`DerivedCache`] governed by `policy` with a custom payload weight function
+    /// (for example `|any| any.type_url.len() + any.value.len()` for protobuf `Any` values).
+    pub fn with_policy_and_weigher(
+        policy: DerivedCachePolicy,
+        weigher: impl Fn(&V) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            max_entries: policy.max_entries,
+            region_store: RegionMemoStore::new(policy, Arc::new(weigher)),
+            ..Self::new()
+        }
+    }
+
+    /// Current retention policy governing the shared memo store.
+    pub fn policy(&self) -> DerivedCachePolicy {
+        self.region_store.policy()
+    }
+
+    /// Update the retention policy on the shared memo store, immediately sweeping dead volatile
+    /// entries and evicting unpinned entries if the new limits are tighter.
+    pub fn set_policy(&self, policy: DerivedCachePolicy) {
+        self.region_store.set_policy(policy);
     }
 
     /// Pin `root` under `cut_id` so derived entries for `root` remain retained while `cut_id`
@@ -658,37 +1928,47 @@ impl<V> DerivedCache<V> {
         let roots = self.cut_pins.entry(cut_id).or_default();
         if roots.insert(root) {
             *self.root_pin_counts.entry(root).or_insert(0) += 1;
-            self.region_store.pin(root);
+            self.region_store.pin_cut(cut_id, root);
         }
+    }
+
+    /// Thread-safe `&self` counterpart to [`Self::pin_cut`] for shared `Arc<DerivedCache<V>>`
+    /// hosts operating on the region/arc memo store.
+    pub fn pin_cut_shared(&self, cut_id: u64, root: TreeHash) {
+        self.region_store.pin_cut(cut_id, root);
     }
 
     /// Release `cut_id` and automatically reclaim cached derived entries for any root that is
     /// no longer pinned by any remaining Cut. Returns the number of evicted cache entries.
     pub fn release_cut(&mut self, cut_id: u64) -> usize {
-        let Some(roots) = self.cut_pins.remove(&cut_id) else {
-            return 0;
-        };
-        let mut unpinned_roots = BTreeSet::new();
-        for r in &roots {
-            if let Some(count) = self.root_pin_counts.get_mut(r) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    self.root_pin_counts.remove(r);
-                    unpinned_roots.insert(*r);
+        let mut evicted = 0usize;
+        if let Some(roots) = self.cut_pins.remove(&cut_id) {
+            let mut unpinned_roots = BTreeSet::new();
+            for r in &roots {
+                if let Some(count) = self.root_pin_counts.get_mut(r) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.root_pin_counts.remove(r);
+                        unpinned_roots.insert(*r);
+                    }
                 }
             }
+            if !unpinned_roots.is_empty() {
+                let before = self.entries.len();
+                self.entries
+                    .retain(|(root, _), _| !unpinned_roots.contains(root));
+                evicted = before - self.entries.len();
+                self.evictions += evicted as u64;
+            }
         }
-        self.region_store.decrement_pins(&roots);
-        if unpinned_roots.is_empty() {
-            return 0;
-        }
-        let before = self.entries.len();
-        self.entries
-            .retain(|(root, _), _| !unpinned_roots.contains(root));
-        let evicted = before - self.entries.len();
-        self.evictions += evicted as u64;
-        let region_evicted = self.region_store.retain_excluding(&unpinned_roots);
+        let region_evicted = self.region_store.release_cut(cut_id);
         evicted + region_evicted
+    }
+
+    /// Thread-safe `&self` counterpart to [`Self::release_cut`] for shared `Arc<DerivedCache<V>>`
+    /// hosts.
+    pub fn release_cut_shared(&self, cut_id: u64) -> usize {
+        self.region_store.release_cut(cut_id)
     }
 
     /// Reclaim every cached entry whose `TreeHash` is not currently pinned by any Cut.
@@ -698,73 +1978,181 @@ impl<V> DerivedCache<V> {
             .retain(|(root, _), _| self.root_pin_counts.contains_key(root));
         let evicted = before - self.entries.len();
         self.evictions += evicted as u64;
-        let region_evicted = self.region_store.retain_only(&self.root_pin_counts);
+        let region_evicted = self.region_store.reclaim_unpinned();
         evicted + region_evicted
+    }
+
+    /// Thread-safe `&self` counterpart to [`Self::reclaim_unpinned`] for shared
+    /// `Arc<DerivedCache<V>>` hosts.
+    pub fn reclaim_unpinned_shared(&self) -> usize {
+        self.region_store.reclaim_unpinned()
+    }
+
+    /// Sweep retired unhashed volatile entries whose `Weak<ProtoNode>` is dead (`strong_count == 0`).
+    pub fn sweep_dead_volatile(&self) -> usize {
+        self.region_store.sweep_dead_volatile()
     }
 
     /// Number of distinct roots currently pinned by at least one live Cut.
     pub fn pinned_root_count(&self) -> usize {
-        self.root_pin_counts.len()
+        self.root_pin_counts
+            .len()
+            .max(self.region_store.pinned_root_count())
     }
 
-    /// Number of cached entries across both `(TreeHash, DerivationId)` and region-hash tables.
+    /// Number of cached entries across legacy, content-addressed region, and volatile root tables.
     pub fn len(&self) -> usize {
-        self.entries.len() + self.region_store.len()
+        self.entries.len() + self.region_store.total_len()
     }
 
-    /// Returns `true` when both cache tables are empty.
+    /// Returns `true` when all cache tables are empty.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.region_store.is_empty()
     }
 
-    /// Cumulative cache hit count (including region-hash hits and singleflight coalesces).
+    /// Cumulative cache hit count (including region-hash hits, volatile hits, and singleflight
+    /// coalesces).
     pub fn hits(&self) -> u64 {
         self.hits + self.region_store.hits()
     }
 
-    /// Cumulative cache miss count (including region-hash misses).
+    /// Cumulative cache miss count (including region-hash and volatile misses).
     pub fn misses(&self) -> u64 {
         self.misses + self.region_store.misses()
     }
 
-    /// Cumulative cache eviction count (capacity evictions + cut-release reclamations).
+    /// Cumulative cache eviction count (capacity evictions + cut/derivation reclamations).
     pub fn evictions(&self) -> u64 {
         self.evictions + self.region_store.evictions()
     }
 
-    /// Number of entries currently stored in the region-hash memo table.
+    /// Cumulative computed entries skipped because their weight exceeded `policy.max_bytes`.
+    pub fn oversize_skips(&self) -> u64 {
+        self.region_store.oversize_skips()
+    }
+
+    /// Cumulative dead volatile `Weak<ProtoNode>` entries swept automatically.
+    pub fn dead_sweeps(&self) -> u64 {
+        self.region_store.dead_sweeps()
+    }
+
+    /// Total weighted payload bytes currently resident in the shared memo store
+    /// (`pinned_bytes_resident() + unpinned_bytes_resident()`).
+    pub fn bytes_resident(&self) -> usize {
+        self.region_store.bytes_resident()
+    }
+
+    /// Weighted payload bytes held under active Cut pins (guaranteed retention).
+    pub fn pinned_bytes_resident(&self) -> usize {
+        self.region_store.pinned_bytes_resident()
+    }
+
+    /// Weighted payload bytes held in the evictable unpinned pool.
+    pub fn unpinned_bytes_resident(&self) -> usize {
+        self.region_store.unpinned_bytes_resident()
+    }
+
+    /// Retained entries currently protected by at least one live Cut pin.
+    pub fn pinned_entries(&self) -> usize {
+        let legacy_pinned = self
+            .entries
+            .keys()
+            .filter(|(root, _)| self.root_pin_counts.contains_key(root))
+            .count();
+        legacy_pinned + self.region_store.pinned_entries()
+    }
+
+    /// Retained entries currently subject to unpinned eviction policy.
+    pub fn unpinned_entries(&self) -> usize {
+        let legacy_unpinned = self
+            .entries
+            .keys()
+            .filter(|(root, _)| !self.root_pin_counts.contains_key(root))
+            .count();
+        legacy_unpinned + self.region_store.unpinned_entries()
+    }
+
+    /// Number of content-addressed entries currently stored in the shared region-hash memo table.
     pub fn region_len(&self) -> usize {
         self.region_store.len()
     }
 
-    /// Cumulative region-hash cache hit count (including singleflight coalesced waits).
+    /// Number of unhashed volatile entries currently stored in the shared memo table.
+    pub fn volatile_len(&self) -> usize {
+        self.region_store.volatile_len()
+    }
+
+    /// Cumulative region-hash / shared memo hit count (including singleflight coalesced waits).
     pub fn region_hits(&self) -> u64 {
         self.region_store.hits()
     }
 
-    /// Cumulative region-hash cache miss count.
+    /// Cumulative region-hash / shared memo miss count.
     pub fn region_misses(&self) -> u64 {
         self.region_store.misses()
     }
 
-    /// Cumulative number of concurrent waiters coalesced onto an in-flight region computation.
+    /// Cumulative number of concurrent waiters coalesced onto an in-flight computation.
     pub fn region_coalesced(&self) -> u64 {
         self.region_store.coalesced()
     }
 
+    /// Snapshot unified retention and hit/miss/eviction statistics.
+    pub fn stats(&self) -> DerivedCacheStats {
+        let region_entries = self.region_store.len();
+        let volatile_entries = self.region_store.volatile_len();
+        let pinned_bytes_resident = self.region_store.pinned_bytes_resident();
+        let unpinned_bytes_resident = self.region_store.unpinned_bytes_resident();
+        DerivedCacheStats {
+            entries: self.entries.len() + region_entries + volatile_entries,
+            region_entries,
+            volatile_entries,
+            pinned_roots: self.pinned_root_count(),
+            pinned_entries: self.pinned_entries(),
+            unpinned_entries: self.unpinned_entries(),
+            bytes_resident: pinned_bytes_resident.saturating_add(unpinned_bytes_resident),
+            pinned_bytes_resident,
+            unpinned_bytes_resident,
+            hits: self.hits(),
+            misses: self.misses(),
+            coalesced: self.region_store.coalesced(),
+            evictions: self.evictions(),
+            oversize_skips: self.region_store.oversize_skips(),
+            dead_sweeps: self.region_store.dead_sweeps(),
+        }
+    }
+
     /// Look up a cached value by its canonical `region_hash` (`&self`, thread-safe).
     pub fn get_by_region(&self, region_hash: TreeHash) -> Option<Arc<V>> {
-        self.region_store.get(region_hash)
+        self.region_store
+            .get(region_hash, DEFAULT_REGION_DERIVATION)
+    }
+
+    /// Look up a cached value by `(region_hash, id)` (`&self`, thread-safe).
+    pub fn get_by_region_for(&self, region_hash: TreeHash, id: DerivationId) -> Option<Arc<V>> {
+        self.region_store.get(region_hash, id)
     }
 
     /// Insert or overwrite a cached value by its canonical `region_hash` (`&self`, thread-safe).
     pub fn insert_by_region(&self, region_hash: TreeHash, value: Arc<V>) {
-        self.region_store.insert(region_hash, value);
+        self.region_store
+            .insert(region_hash, DEFAULT_REGION_DERIVATION, value);
+    }
+
+    /// Insert or overwrite a cached value by `(region_hash, id)` (`&self`, thread-safe).
+    pub fn insert_by_region_for(&self, region_hash: TreeHash, id: DerivationId, value: Arc<V>) {
+        self.region_store.insert(region_hash, id, value);
     }
 
     /// Remove a cached value by its canonical `region_hash` (`&self`, thread-safe).
     pub fn remove_by_region(&self, region_hash: TreeHash) -> Option<Arc<V>> {
-        self.region_store.remove(region_hash)
+        self.region_store
+            .remove(region_hash, DEFAULT_REGION_DERIVATION)
+    }
+
+    /// Remove a cached value by `(region_hash, id)` (`&self`, thread-safe).
+    pub fn remove_by_region_for(&self, region_hash: TreeHash, id: DerivationId) -> Option<Arc<V>> {
+        self.region_store.remove(region_hash, id)
     }
 
     /// Return the cached `Arc<V>` for `region_hash`, or run `compute` once across all
@@ -784,7 +2172,44 @@ impl<V> DerivedCache<V> {
     where
         F: FnOnce() -> Result<V, E>,
     {
-        self.region_store.get_or_compute(region_hash, compute)
+        self.region_store
+            .get_or_compute(region_hash, DEFAULT_REGION_DERIVATION, compute)
+    }
+
+    /// Multi-derivation counterpart to [`Self::get_or_compute_by_region`], keying a single shared
+    /// [`DerivedCache`] by `(region_hash, id)` so multiple schemas, encoding schemes, and
+    /// projections coexist safely with singleflight coalescing.
+    pub fn get_or_compute_by_region_for<F, E>(
+        &self,
+        region_hash: TreeHash,
+        id: DerivationId,
+        compute: F,
+    ) -> Result<(Arc<V>, bool), E>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
+        self.region_store.get_or_compute(region_hash, id, compute)
+    }
+
+    /// Memoize derivation `id` over `arc` with **zero hashing overhead** on volatile unhashed
+    /// trees and automatic cross-fork content-addressed promotion once `arc.cached_tree_hash()`
+    /// is populated.
+    ///
+    /// - When `arc` already has a cached SHA-256 root hash, keys by `(root_hash, id)` in the
+    ///   shared content-addressed table (reusing and promoting any prior volatile entry for the
+    ///   same `Arc<ProtoNode>` without recomputing).
+    /// - When `arc` has not been hashed yet, keys by `(Weak<ProtoNode> address, id)` with
+    ///   automatic dead-reference sweeping, singleflight coalescing, and unified LRU/byte policy.
+    pub fn memoize_for_arc<F, E>(
+        &self,
+        arc: &ProtoArc,
+        id: DerivationId,
+        compute: F,
+    ) -> Result<(Arc<V>, bool), E>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
+        self.region_store.memoize_for_arc(arc, id, compute)
     }
 
     /// Compute `arc.region_hash(demand_mask)` and memoize `compute` under that single canonical
@@ -802,7 +2227,13 @@ impl<V> DerivedCache<V> {
     where
         F: FnOnce() -> Result<V, E>,
     {
-        self.memoize_for_mask_with_alg(arc, demand_mask, &Sha256Alg::new(), compute)
+        self.memoize_derivation_for_mask_with_alg(
+            arc,
+            demand_mask,
+            DEFAULT_REGION_DERIVATION,
+            &Sha256Alg::new(),
+            compute,
+        )
     }
 
     /// Algorithm-generic version of [`Self::memoize_for_mask`].
@@ -816,9 +2247,45 @@ impl<V> DerivedCache<V> {
     where
         F: FnOnce() -> Result<V, E>,
     {
+        self.memoize_derivation_for_mask_with_alg(
+            arc,
+            demand_mask,
+            DEFAULT_REGION_DERIVATION,
+            alg,
+            compute,
+        )
+    }
+
+    /// Multi-derivation version of [`Self::memoize_for_mask`], keying by
+    /// `(arc.region_hash(demand_mask), id)`.
+    pub fn memoize_derivation_for_mask<F, E>(
+        &self,
+        arc: &ProtoArc,
+        demand_mask: &RegionMask,
+        id: DerivationId,
+        compute: F,
+    ) -> Result<(Arc<V>, bool, TreeHash), MemoizeError<E>>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
+        self.memoize_derivation_for_mask_with_alg(arc, demand_mask, id, &Sha256Alg::new(), compute)
+    }
+
+    /// Algorithm-generic multi-derivation version of [`Self::memoize_derivation_for_mask`].
+    pub fn memoize_derivation_for_mask_with_alg<F, E>(
+        &self,
+        arc: &ProtoArc,
+        demand_mask: &RegionMask,
+        id: DerivationId,
+        alg: &dyn HasherAlg,
+        compute: F,
+    ) -> Result<(Arc<V>, bool, TreeHash), MemoizeError<E>>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
         let key = arc.region_hash_with_alg(demand_mask, alg)?;
         let (val, hit) = self
-            .get_or_compute_by_region(key, compute)
+            .get_or_compute_by_region_for(key, id, compute)
             .map_err(MemoizeError::Compute)?;
         Ok((val, hit, key))
     }
@@ -837,9 +2304,10 @@ impl<V> DerivedCache<V> {
     where
         F: FnOnce() -> Result<V, E>,
     {
-        self.memoize_for_mask_hydrating_with_alg(
+        self.memoize_derivation_for_mask_hydrating_with_alg(
             arc,
             demand_mask,
+            DEFAULT_REGION_DERIVATION,
             &Sha256Alg::new(),
             store,
             opts,
@@ -860,9 +2328,59 @@ impl<V> DerivedCache<V> {
     where
         F: FnOnce() -> Result<V, E>,
     {
+        self.memoize_derivation_for_mask_hydrating_with_alg(
+            arc,
+            demand_mask,
+            DEFAULT_REGION_DERIVATION,
+            alg,
+            store,
+            opts,
+            compute,
+        )
+    }
+
+    /// Cold-tree multi-derivation variant of [`Self::memoize_derivation_for_mask`].
+    pub fn memoize_derivation_for_mask_hydrating<F, E>(
+        &self,
+        arc: &ProtoArc,
+        demand_mask: &RegionMask,
+        id: DerivationId,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+        compute: F,
+    ) -> Result<(Arc<V>, bool, TreeHash), MemoizeError<E>>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
+        self.memoize_derivation_for_mask_hydrating_with_alg(
+            arc,
+            demand_mask,
+            id,
+            &Sha256Alg::new(),
+            store,
+            opts,
+            compute,
+        )
+    }
+
+    /// Algorithm-generic cold-tree multi-derivation variant of [`Self::memoize_derivation_for_mask`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn memoize_derivation_for_mask_hydrating_with_alg<F, E>(
+        &self,
+        arc: &ProtoArc,
+        demand_mask: &RegionMask,
+        id: DerivationId,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+        compute: F,
+    ) -> Result<(Arc<V>, bool, TreeHash), MemoizeError<E>>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
         let key = arc.region_hash_hydrating_with_alg(demand_mask, alg, store, opts)?;
         let (val, hit) = self
-            .get_or_compute_by_region(key, compute)
+            .get_or_compute_by_region_for(key, id, compute)
             .map_err(MemoizeError::Compute)?;
         Ok((val, hit, key))
     }
@@ -919,14 +2437,23 @@ impl<V> DerivedCache<V> {
         (&self.entries.get(&key).expect("key inserted").0, false)
     }
 
-    /// Evict every cached entry belonging to `id` (for example after `FunctorDemand::release`
-    /// drops `id`'s demand to zero).
+    /// Evict every cached entry belonging to `id` across both the legacy table and the shared
+    /// region/volatile memo store (for example after `FunctorDemand::release` drops `id`'s
+    /// demand to zero).
     pub fn evict_derivation(&mut self, id: DerivationId) -> usize {
         let before = self.entries.len();
         self.entries.retain(|(_, k_id), _| *k_id != id);
         let evicted = before - self.entries.len();
         self.evictions += evicted as u64;
-        evicted
+        let region_evicted = self.region_store.evict_derivation(id);
+        evicted + region_evicted
+    }
+
+    /// Thread-safe `&self` eviction of every entry belonging to `id` in the shared region and
+    /// volatile memo store (for example after `FunctorDemand::release` drops `id`'s demand to
+    /// zero on a shared `Arc<DerivedCache<V>>`).
+    pub fn evict_region_derivation(&self, id: DerivationId) -> usize {
+        self.region_store.evict_derivation(id)
     }
 
     /// Evict a single `(root, id)` entry.

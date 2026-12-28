@@ -316,3 +316,138 @@ fn transitive_indexes_across_mem_sealed_and_redb_providers() {
         mem_view.range(Bound::Unbounded, Bound::Unbounded).unwrap()
     );
 }
+
+#[test]
+fn redb_cold_spine_functor_demand_native_acceleration_and_split_fold() {
+    use protoarc_tree::{
+        AlgorithmId, Blake3Alg, BlockReader, FieldPath, FoldedBlockReader, OrderedIndexCatalog,
+        OrderedIndexSpec, RegionMask, fold_cold_roots, prove_cold_morton_box,
+        verify_morton_box_proof,
+    };
+
+    let dir_a = TempDir::new("redb-cold-split-a");
+    let dir_b = TempDir::new("redb-cold-split-b");
+    let prov_a = RedbProvider::open_with(&dir_a.0, VerifyMode::OnRead).unwrap();
+    let prov_b = RedbProvider::open_with(&dir_b.0, VerifyMode::OnRead).unwrap();
+    let alg = Blake3Alg::new();
+    let opts = DecodeOptions::default();
+
+    let indexed_mask = RegionMask::from_path(&FieldPath::fields(&[3]))
+        .union(&RegionMask::from_path(&FieldPath::fields(&[4])));
+    let unindexed_mask = RegionMask::from_path(&FieldPath::fields(&[6]));
+
+    let mut cat_a = OrderedIndexCatalog::new();
+    let mut cat_b = OrderedIndexCatalog::new();
+    let (id_a, _) = cat_a.register(OrderedIndexSpec::new(
+        "geo_2d",
+        indexed_mask.clone(),
+        AlgorithmId::BLAKE3,
+    ));
+    let (id_b, _) = cat_b.register(OrderedIndexSpec::new(
+        "geo_2d",
+        indexed_mask.clone(),
+        AlgorithmId::BLAKE3,
+    ));
+
+    let mut oracle = OrderedProtoMap::new();
+    let mut delta_a = OrderedDelta::new();
+    let mut delta_b = OrderedDelta::new();
+    for x in 0u64..16 {
+        for y in 0u64..16 {
+            let id = x * 16 + y + 1;
+            let k = OrderedKey::from_morton_with_tie([x * 8, y * 8], id);
+            let v = if id % 13 == 0 {
+                Bytes::from(vec![(id & 0xFF) as u8; 540])
+            } else {
+                Bytes::from(format!("redb:{x}:{y}"))
+            };
+            oracle = oracle.insert(k.as_bytes(), v.clone());
+            if x < 8 {
+                delta_a.insert(k.into_bytes(), v);
+            } else {
+                delta_b.insert(k.into_bytes(), v);
+            }
+        }
+    }
+
+    // Disjoint write on field 6 skips both PA3B and Redb OrderedWriter completely.
+    {
+        let snap = prov_a.snapshot().unwrap();
+        let mut tx = prov_a.begin_write().unwrap();
+        assert!(
+            cat_a
+                .stage_delta_into_tx(id_a, &unindexed_mask, &delta_a, &alg, &snap, &mut tx, &opts)
+                .unwrap()
+                .is_none()
+        );
+        drop(snap);
+        tx.commit(SyncMode::Synced).unwrap();
+    }
+
+    // Commit both splits coldly (zero hot OrderedProtoMap!) + atomically mirror into Redb B-tree.
+    let commit_split = |prov: &RedbProvider,
+                        cat: &mut OrderedIndexCatalog,
+                        id,
+                        delta: &OrderedDelta,
+                        generation: u64| {
+        let snap = prov.snapshot().unwrap();
+        let mut tx = prov.begin_write().unwrap();
+        let staged = cat
+            .stage_delta_into_tx(id, &indexed_mask, delta, &alg, &snap, &mut tx, &opts)
+            .unwrap()
+            .expect("indexed write fires");
+        tx.publish_manifest(
+            "geo_2d",
+            &PublishedManifest::new(generation, "padb/1", vec![staged.new_root], Bytes::new()),
+        )
+        .unwrap();
+        drop(snap);
+        tx.commit(SyncMode::Synced).unwrap();
+        cat.apply_committed(staged);
+        staged
+    };
+
+    let s_a1 = commit_split(&prov_a, &mut cat_a, id_a, &delta_a, 1);
+    let _s_b1 = commit_split(&prov_b, &mut cat_b, id_b, &delta_b, 1);
+
+    // Single-key incremental cold update on split A -> sublinear PA3B I/O + native Redb update!
+    let k_edit = OrderedKey::from_morton_with_tie([16, 24], 9_999);
+    let mut delta_edit = OrderedDelta::new();
+    delta_edit.insert(k_edit.as_bytes().to_vec(), Bytes::from_static(b"updated"));
+    oracle = oracle.insert(k_edit.as_bytes(), Bytes::from_static(b"updated"));
+    let s_a2 = commit_split(&prov_a, &mut cat_a, id_a, &delta_edit, 2);
+    assert!(s_a2.stats.blocks_read <= 12);
+    assert!(s_a2.stats.blocks_written <= 12);
+    assert!(s_a2.stats.cold_subtrees_reused > 0);
+    assert_ne!(s_a1.new_root, s_a2.new_root);
+
+    // Live view dispatches natively to Redb B-tree (`is_native() == true`).
+    let snap_a = prov_a.snapshot().unwrap();
+    let snap_b = prov_b.snapshot().unwrap();
+    let view_a = cat_a.open_view(&snap_a, id_a, &alg, opts).unwrap().unwrap();
+    let view_b = cat_b.open_view(&snap_b, id_b, &alg, opts).unwrap().unwrap();
+    assert!(view_a.is_native());
+    assert!(view_b.is_native());
+    assert_eq!(
+        view_a.get(k_edit.as_bytes()).unwrap(),
+        Some(Bytes::from_static(b"updated"))
+    );
+
+    // Fold both Redb splits coldly and verify offline 2D MortonBoxProof under BLAKE3!
+    let root_a = cat_a.root(id_a).unwrap();
+    let root_b = cat_b.root(id_b).unwrap();
+    let folded = fold_cold_roots(&[(root_a, &snap_a), (root_b, &snap_b)], &alg, &opts).unwrap();
+    assert_eq!(folded.root_hash, oracle.root_hash(&alg).unwrap());
+
+    let qbox = MortonBox::new([16, 16], [104, 104]).unwrap();
+    let reader = FoldedBlockReader::new(
+        &folded.overlay,
+        vec![&snap_a as &dyn BlockReader, &snap_b as &dyn BlockReader],
+    );
+    let proof = prove_cold_morton_box(folded.root_hash, &qbox, 12, &reader, &alg, &opts).unwrap();
+    let verified = verify_morton_box_proof(folded.root_hash, &qbox, &proof, &alg).unwrap();
+    assert_eq!(
+        verified.entries,
+        oracle.query_box(&qbox, 12).unwrap().entries
+    );
+}

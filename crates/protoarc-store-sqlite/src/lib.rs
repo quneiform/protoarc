@@ -21,7 +21,6 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use bytes::Bytes;
 use protoarc_rule::{AlgorithmId, TreeHash};
-use protoarc_tree::StoreError;
 use protoarc_tree::ordered::{OrderedReader, OrderedWriter, next_prefix_bound};
 use protoarc_tree::provider::{
     BlockReader, BorrowedBlock, BorrowedBlockReader, BulkIngestWriter, CommitReceipt,
@@ -30,6 +29,7 @@ use protoarc_tree::provider::{
     WriteTransaction, compute_reachable_closure, decode_hash_vec, encode_hash_vec,
     verify_block_digest,
 };
+use protoarc_tree::{PersistentMap, StoreError};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
@@ -100,8 +100,8 @@ fn ordered_composite_key(index: &str, key: &[u8]) -> Vec<u8> {
 #[derive(Clone, Default)]
 struct BufferedState {
     commit_seq: u64,
-    blocks: HashMap<TreeHash, Arc<[u8]>>,
-    edges: HashMap<TreeHash, Vec<TreeHash>>,
+    blocks: PersistentMap<TreeHash, Bytes>,
+    edges: PersistentMap<TreeHash, Arc<[TreeHash]>>,
     manifests: BTreeMap<String, Option<PublishedManifest>>,
     cleared_ordered: BTreeSet<String>,
     ordered: BTreeMap<Vec<u8>, Option<Bytes>>,
@@ -112,6 +112,7 @@ struct BufferedState {
 struct SqliteShared {
     path: PathBuf,
     writer_conn: Mutex<Connection>,
+    reader_pool: Mutex<Vec<Connection>>,
     verify_mode: VerifyMode,
     next_snap_id: AtomicU64,
     writer_lock: Mutex<()>,
@@ -207,6 +208,7 @@ impl SqliteProvider {
             shared: Arc::new(SqliteShared {
                 path,
                 writer_conn: Mutex::new(conn),
+                reader_pool: Mutex::new(Vec::new()),
                 verify_mode,
                 next_snap_id: AtomicU64::new(1),
                 writer_lock: Mutex::new(()),
@@ -316,7 +318,9 @@ fn read_commit_seq(conn: &Connection) -> Result<u64, StoreError> {
 fn read_all_manifests(
     conn: &Connection,
 ) -> Result<BTreeMap<String, PublishedManifest>, StoreError> {
-    let mut stmt = conn.prepare("SELECT k, v FROM manifests").map_err(db_err)?;
+    let mut stmt = conn
+        .prepare_cached("SELECT k, v FROM manifests")
+        .map_err(db_err)?;
     let rows = stmt
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
@@ -351,7 +355,7 @@ fn flush_state_to_sqlite(conn: &mut Connection, buf: &BufferedState) -> Result<(
         let mut ins_block = tx
             .prepare_cached("INSERT OR IGNORE INTO blocks (k, v) VALUES (?1, ?2)")
             .map_err(db_err)?;
-        for (hash, bytes) in &buf.blocks {
+        for (hash, bytes) in buf.blocks.iter() {
             ins_block
                 .execute(params![&block_key(hash)[..], bytes.as_ref()])
                 .map_err(db_err)?;
@@ -359,7 +363,7 @@ fn flush_state_to_sqlite(conn: &mut Connection, buf: &BufferedState) -> Result<(
         let mut ins_edge = tx
             .prepare_cached("INSERT OR REPLACE INTO edges (k, v) VALUES (?1, ?2)")
             .map_err(db_err)?;
-        for (hash, children) in &buf.edges {
+        for (hash, children) in buf.edges.iter() {
             if !children.is_empty() {
                 let encoded = encode_hash_vec(children);
                 ins_edge
@@ -456,7 +460,14 @@ fn flush_state_to_sqlite(conn: &mut Connection, buf: &BufferedState) -> Result<(
 // ---------------------------------------------------------------------------
 
 /// Owned-buffer guard returned by [`SqliteSnapshot`].
-pub struct SqliteBlockGuard(Arc<[u8]>);
+pub struct SqliteBlockGuard(Bytes);
+
+impl SqliteBlockGuard {
+    /// Convert this guard into its underlying [`Bytes`] buffer without copying.
+    pub fn into_bytes(self) -> Bytes {
+        self.0
+    }
+}
 
 impl AsRef<[u8]> for SqliteBlockGuard {
     fn as_ref(&self) -> &[u8] {
@@ -471,7 +482,7 @@ pub struct SqliteSnapshot {
     shared: Arc<SqliteShared>,
     manifests: BTreeMap<String, PublishedManifest>,
     buffered: Arc<BufferedState>,
-    read_conn: Mutex<Connection>,
+    read_conn: Mutex<Option<Connection>>,
 }
 
 impl std::fmt::Debug for SqliteSnapshot {
@@ -485,8 +496,13 @@ impl std::fmt::Debug for SqliteSnapshot {
 
 impl Drop for SqliteSnapshot {
     fn drop(&mut self) {
-        if let Ok(conn) = self.read_conn.lock() {
-            let _ = conn.execute_batch("ROLLBACK;");
+        if let Ok(mut guard) = self.read_conn.lock()
+            && let Some(conn) = guard.take()
+            && conn.execute_batch("ROLLBACK;").is_ok()
+            && let Ok(mut pool) = self.shared.reader_pool.lock()
+            && pool.len() < 16
+        {
+            pool.push(conn);
         }
         if let Ok(mut holds) = self.shared.active_snapshots.lock() {
             holds.remove(&self.id);
@@ -495,23 +511,23 @@ impl Drop for SqliteSnapshot {
 }
 
 impl BlockReader for SqliteSnapshot {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         if let Some(b) = self.buffered.blocks.get(hash) {
             if self.shared.verify_mode == VerifyMode::OnRead {
                 verify_block_digest(*hash, b)?;
             }
-            return Ok(Some(Arc::clone(b)));
+            return Ok(Some(b.clone()));
         }
-        let conn = self
+        let guard = self
             .read_conn
             .lock()
             .map_err(|_| SqliteStoreError::Poisoned)?;
-        let raw: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT v FROM blocks WHERE k = ?1",
-                params![&block_key(hash)[..]],
-                |row| row.get(0),
-            )
+        let conn = guard.as_ref().ok_or(SqliteStoreError::Poisoned)?;
+        let mut stmt = conn
+            .prepare_cached("SELECT v FROM blocks WHERE k = ?1")
+            .map_err(db_err)?;
+        let raw: Option<Vec<u8>> = stmt
+            .query_row(params![&block_key(hash)[..]], |row| row.get(0))
             .optional()
             .map_err(db_err)?;
         let Some(bytes) = raw else {
@@ -520,23 +536,23 @@ impl BlockReader for SqliteSnapshot {
         if self.shared.verify_mode == VerifyMode::OnRead {
             verify_block_digest(*hash, &bytes)?;
         }
-        Ok(Some(Arc::from(bytes)))
+        Ok(Some(Bytes::from(bytes)))
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
         if self.buffered.blocks.contains_key(hash) {
             return Ok(true);
         }
-        let conn = self
+        let guard = self
             .read_conn
             .lock()
             .map_err(|_| SqliteStoreError::Poisoned)?;
-        let exists: Option<i32> = conn
-            .query_row(
-                "SELECT 1 FROM blocks WHERE k = ?1",
-                params![&block_key(hash)[..]],
-                |row| row.get(0),
-            )
+        let conn = guard.as_ref().ok_or(SqliteStoreError::Poisoned)?;
+        let mut stmt = conn
+            .prepare_cached("SELECT 1 FROM blocks WHERE k = ?1")
+            .map_err(db_err)?;
+        let exists: Option<i32> = stmt
+            .query_row(params![&block_key(hash)[..]], |row| row.get(0))
             .optional()
             .map_err(db_err)?;
         Ok(exists.is_some())
@@ -613,17 +629,18 @@ impl SqliteSnapshot {
             },
         };
 
-        let conn = self
+        let guard = self
             .read_conn
             .lock()
             .map_err(|_| SqliteStoreError::Poisoned)?;
+        let conn = guard.as_ref().ok_or(SqliteStoreError::Poisoned)?;
         let mut out = Vec::new();
         match (hi_clause, hi_val) {
             (Some(hi_op), Some(hv)) => {
                 let sql = format!(
                     "SELECT k, v FROM ordered_idx WHERE k {lo_op} ?1 AND k {hi_op} ?2 ORDER BY k ASC"
                 );
-                let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+                let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
                 let rows = stmt
                     .query_map(params![lo_val.as_slice(), hv.as_slice()], |row| {
                         Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
@@ -636,7 +653,7 @@ impl SqliteSnapshot {
             }
             _ => {
                 let sql = format!("SELECT k, v FROM ordered_idx WHERE k {lo_op} ?1 ORDER BY k ASC");
-                let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+                let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
                 let rows = stmt
                     .query_map(params![lo_val.as_slice()], |row| {
                         Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
@@ -701,16 +718,16 @@ impl OrderedReader for SqliteSnapshot {
         if self.buffered.cleared_ordered.contains(index) {
             return Ok(None);
         }
-        let conn = self
+        let guard = self
             .read_conn
             .lock()
             .map_err(|_| SqliteStoreError::Poisoned)?;
-        let raw: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT v FROM ordered_idx WHERE k = ?1",
-                params![full.as_slice()],
-                |row| row.get(0),
-            )
+        let conn = guard.as_ref().ok_or(SqliteStoreError::Poisoned)?;
+        let mut stmt = conn
+            .prepare_cached("SELECT v FROM ordered_idx WHERE k = ?1")
+            .map_err(db_err)?;
+        let raw: Option<Vec<u8>> = stmt
+            .query_row(params![full.as_slice()], |row| row.get(0))
             .optional()
             .map_err(db_err)?;
         Ok(raw.map(Bytes::from))
@@ -724,27 +741,34 @@ impl OrderedReader for SqliteSnapshot {
         if self.buffered.ordered.is_empty() && !self.buffered.cleared_ordered.contains(index) {
             let pfx = ordered_index_prefix(index);
             let full = ordered_composite_key(index, key);
-            let conn = self
+            let guard = self
                 .read_conn
                 .lock()
                 .map_err(|_| SqliteStoreError::Poisoned)?;
+            let conn = guard.as_ref().ok_or(SqliteStoreError::Poisoned)?;
             let row: Option<(Vec<u8>, Vec<u8>)> = match next_prefix_bound(&pfx) {
-                Some(upper) => conn
-                    .query_row(
-                        "SELECT k, v FROM ordered_idx WHERE k >= ?1 AND k < ?2 ORDER BY k ASC LIMIT 1",
-                        params![full.as_slice(), upper.as_slice()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
+                Some(upper) => {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT k, v FROM ordered_idx WHERE k >= ?1 AND k < ?2 ORDER BY k ASC LIMIT 1",
+                        )
+                        .map_err(db_err)?;
+                    stmt.query_row(params![full.as_slice(), upper.as_slice()], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
                     .optional()
-                    .map_err(db_err)?,
-                None => conn
-                    .query_row(
-                        "SELECT k, v FROM ordered_idx WHERE k >= ?1 ORDER BY k ASC LIMIT 1",
-                        params![full.as_slice()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(db_err)?,
+                    .map_err(db_err)?
+                }
+                None => {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT k, v FROM ordered_idx WHERE k >= ?1 ORDER BY k ASC LIMIT 1",
+                        )
+                        .map_err(db_err)?;
+                    stmt.query_row(params![full.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()
+                        .map_err(db_err)?
+                }
             };
             return Ok(row.map(|(k, v)| (k[pfx.len()..].to_vec(), Bytes::from(v))));
         }
@@ -762,27 +786,34 @@ impl OrderedReader for SqliteSnapshot {
         if self.buffered.ordered.is_empty() && !self.buffered.cleared_ordered.contains(index) {
             let pfx = ordered_index_prefix(index);
             let full = ordered_composite_key(index, key);
-            let conn = self
+            let guard = self
                 .read_conn
                 .lock()
                 .map_err(|_| SqliteStoreError::Poisoned)?;
+            let conn = guard.as_ref().ok_or(SqliteStoreError::Poisoned)?;
             let row: Option<(Vec<u8>, Vec<u8>)> = match next_prefix_bound(&pfx) {
-                Some(upper) => conn
-                    .query_row(
-                        "SELECT k, v FROM ordered_idx WHERE k > ?1 AND k < ?2 ORDER BY k ASC LIMIT 1",
-                        params![full.as_slice(), upper.as_slice()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
+                Some(upper) => {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT k, v FROM ordered_idx WHERE k > ?1 AND k < ?2 ORDER BY k ASC LIMIT 1",
+                        )
+                        .map_err(db_err)?;
+                    stmt.query_row(params![full.as_slice(), upper.as_slice()], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
                     .optional()
-                    .map_err(db_err)?,
-                None => conn
-                    .query_row(
-                        "SELECT k, v FROM ordered_idx WHERE k > ?1 ORDER BY k ASC LIMIT 1",
-                        params![full.as_slice()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(db_err)?,
+                    .map_err(db_err)?
+                }
+                None => {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT k, v FROM ordered_idx WHERE k > ?1 ORDER BY k ASC LIMIT 1",
+                        )
+                        .map_err(db_err)?;
+                    stmt.query_row(params![full.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()
+                        .map_err(db_err)?
+                }
             };
             return Ok(row.map(|(k, v)| (k[pfx.len()..].to_vec(), Bytes::from(v))));
         }
@@ -800,16 +831,20 @@ impl OrderedReader for SqliteSnapshot {
         if self.buffered.ordered.is_empty() && !self.buffered.cleared_ordered.contains(index) {
             let pfx = ordered_index_prefix(index);
             let full = ordered_composite_key(index, key);
-            let conn = self
+            let guard = self
                 .read_conn
                 .lock()
                 .map_err(|_| SqliteStoreError::Poisoned)?;
-            let row: Option<(Vec<u8>, Vec<u8>)> = conn
-                .query_row(
+            let conn = guard.as_ref().ok_or(SqliteStoreError::Poisoned)?;
+            let mut stmt = conn
+                .prepare_cached(
                     "SELECT k, v FROM ordered_idx WHERE k >= ?1 AND k < ?2 ORDER BY k DESC LIMIT 1",
-                    params![pfx.as_slice(), full.as_slice()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
+                .map_err(db_err)?;
+            let row: Option<(Vec<u8>, Vec<u8>)> = stmt
+                .query_row(params![pfx.as_slice(), full.as_slice()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .optional()
                 .map_err(db_err)?;
             return Ok(row.map(|(k, v)| (k[pfx.len()..].to_vec(), Bytes::from(v))));
@@ -849,16 +884,16 @@ impl OrderedReader for SqliteSnapshot {
         if let Some(opt) = self.buffered.ordered_roots.get(index) {
             return Ok(*opt);
         }
-        let conn = self
+        let guard = self
             .read_conn
             .lock()
             .map_err(|_| SqliteStoreError::Poisoned)?;
-        let raw: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT v FROM ordered_roots WHERE k = ?1",
-                params![index],
-                |row| row.get(0),
-            )
+        let conn = guard.as_ref().ok_or(SqliteStoreError::Poisoned)?;
+        let mut stmt = conn
+            .prepare_cached("SELECT v FROM ordered_roots WHERE k = ?1")
+            .map_err(db_err)?;
+        let raw: Option<Vec<u8>> = stmt
+            .query_row(params![index], |row| row.get(0))
             .optional()
             .map_err(db_err)?;
         raw.map(|b| parse_block_key(&b).map_err(StoreError::from))
@@ -873,7 +908,7 @@ impl OrderedReader for SqliteSnapshot {
 pub struct SqliteWriteTx<'a> {
     provider: &'a SqliteProvider,
     _writer_guard: MutexGuard<'a, ()>,
-    staged_blocks: Vec<(TreeHash, Arc<[u8]>, Vec<TreeHash>)>,
+    staged_blocks: Vec<(TreeHash, Bytes, Vec<TreeHash>)>,
     staged_manifests: BTreeMap<String, Option<PublishedManifest>>,
     cleared_ordered: BTreeSet<String>,
     staged_ordered: Vec<(Vec<u8>, Option<Bytes>)>,
@@ -918,8 +953,11 @@ impl OrderedWriter for SqliteWriteTx<'_> {
 
 impl WriteTransaction for SqliteWriteTx<'_> {
     fn put_block(&mut self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
-        self.staged_blocks
-            .push((block.hash, Arc::from(block.bytes), block.children.to_vec()));
+        self.staged_blocks.push((
+            block.hash,
+            Bytes::copy_from_slice(block.bytes),
+            block.children.to_vec(),
+        ));
         Ok(())
     }
 
@@ -976,9 +1014,11 @@ impl WriteTransaction for SqliteWriteTx<'_> {
         next.has_unsynced = true;
 
         for (h, b, ch) in self.staged_blocks {
-            next.blocks.entry(h).or_insert(b);
+            if !next.blocks.contains_key(&h) {
+                next.blocks.insert(h, b);
+            }
             if !ch.is_empty() {
-                next.edges.insert(h, ch);
+                next.edges.insert(h, Arc::from(ch));
             }
         }
         for (name, opt) in self.staged_manifests {
@@ -1039,14 +1079,14 @@ impl WriteTransaction for SqliteWriteTx<'_> {
 pub struct SqliteBulkIngest<'a> {
     provider: &'a SqliteProvider,
     _writer_guard: MutexGuard<'a, ()>,
-    blocks: Vec<(TreeHash, Arc<[u8]>, Vec<TreeHash>)>,
+    blocks: Vec<(TreeHash, Bytes, Vec<TreeHash>)>,
 }
 
 impl BulkIngestWriter for SqliteBulkIngest<'_> {
     fn ingest_batch(&mut self, blocks: &[BorrowedBlock<'_>]) -> Result<(), StoreError> {
         for b in blocks {
             self.blocks
-                .push((b.hash, Arc::from(b.bytes), b.children.to_vec()));
+                .push((b.hash, Bytes::copy_from_slice(b.bytes), b.children.to_vec()));
         }
         Ok(())
     }
@@ -1069,9 +1109,11 @@ impl BulkIngestWriter for SqliteBulkIngest<'_> {
         let commit_seq = next.commit_seq;
         next.has_unsynced = true;
         for (h, b, ch) in self.blocks {
-            next.blocks.entry(h).or_insert(b);
+            if !next.blocks.contains_key(&h) {
+                next.blocks.insert(h, b);
+            }
             if !ch.is_empty() {
-                next.edges.insert(h, ch);
+                next.edges.insert(h, Arc::from(ch));
             }
         }
         for (name, m) in manifests {
@@ -1130,14 +1172,25 @@ impl StorageProvider for SqliteProvider {
             .read()
             .map_err(|_| SqliteStoreError::Poisoned)?;
 
-        let read_conn = Connection::open_with_flags(
-            &self.shared.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(db_err)?;
-        read_conn
-            .busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(db_err)?;
+        let read_conn = match self
+            .shared
+            .reader_pool
+            .lock()
+            .map_err(|_| SqliteStoreError::Poisoned)?
+            .pop()
+        {
+            Some(c) => c,
+            None => {
+                let c = Connection::open_with_flags(
+                    &self.shared.path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(db_err)?;
+                c.busy_timeout(std::time::Duration::from_secs(5))
+                    .map_err(db_err)?;
+                c
+            }
+        };
         // Pin the WAL snapshot immediately with an active read transaction.
         read_conn.execute_batch("BEGIN DEFERRED;").map_err(db_err)?;
         let mut manifests = read_all_manifests(&read_conn)?;
@@ -1167,7 +1220,7 @@ impl StorageProvider for SqliteProvider {
             shared: Arc::clone(&self.shared),
             manifests,
             buffered: buffered_arc,
-            read_conn: Mutex::new(read_conn),
+            read_conn: Mutex::new(Some(read_conn)),
         })
     }
 
@@ -1244,8 +1297,8 @@ impl StorageProvider for SqliteProvider {
             }
         }
         let mut edges = read_all_edges(&conn)?;
-        for (h, ch) in &buf_arc.edges {
-            edges.insert(*h, ch.clone());
+        for (h, ch) in buf_arc.edges.iter() {
+            edges.insert(*h, ch.to_vec());
         }
 
         let holds = self
@@ -1267,7 +1320,7 @@ impl StorageProvider for SqliteProvider {
 
         let reachable = compute_reachable_closure(roots, &edges, |h| {
             if let Some(b) = buf_arc.blocks.get(h) {
-                return Ok(Some(Arc::clone(b)));
+                return Ok(Some(b.clone()));
             }
             let raw: Option<Vec<u8>> = conn
                 .query_row(
@@ -1277,7 +1330,7 @@ impl StorageProvider for SqliteProvider {
                 )
                 .optional()
                 .map_err(db_err)?;
-            Ok(raw.map(Arc::from))
+            Ok(raw.map(Bytes::from))
         })?;
 
         let mut dead_disk: Vec<([u8; 33], u64)> = Vec::new();
@@ -1308,7 +1361,7 @@ impl StorageProvider for SqliteProvider {
         // Also prune dead buffered blocks if any.
         let mut next_buf = (*buf_arc).clone();
         let mut dead_buf = Vec::new();
-        for (h, b) in &next_buf.blocks {
+        for (h, b) in next_buf.blocks.iter() {
             if !reachable.contains(h) {
                 dead_buf.push((*h, b.len() as u64));
             } else {
@@ -1358,14 +1411,15 @@ impl StorageProvider for SqliteProvider {
         let manifests_checked = snap.manifests.len();
         let mut blocks_checked = 0usize;
         if mode == VerifyMode::FullScan {
-            for (&h, b) in &snap.buffered.blocks {
+            for (&h, b) in snap.buffered.blocks.iter() {
                 verify_block_digest(h, b)?;
                 blocks_checked += 1;
             }
-            let conn = snap
+            let guard = snap
                 .read_conn
                 .lock()
                 .map_err(|_| SqliteStoreError::Poisoned)?;
+            let conn = guard.as_ref().ok_or(SqliteStoreError::Poisoned)?;
             let mut stmt = conn.prepare("SELECT k, v FROM blocks").map_err(db_err)?;
             let rows = stmt
                 .query_map([], |row| {

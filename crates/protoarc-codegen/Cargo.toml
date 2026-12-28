@@ -7,9 +7,17 @@ license.workspace = true
 repository.workspace = true
 description = "Descriptor-driven ProtoArc compiler emitting specialized Flat, Persistent, and Committed Protobuf implementations over Buffa types"
 
+[features]
+default = []
+# High-level build.rs helper (`protoarc_codegen::Build`) bundling vendored protoc,
+# `buffa-build`, and ProtoArc's built-in `protoarc/*.proto` schemas.
+build = ["dep:buffa-build", "dep:protoc-bin-vendored"]
+
 [dependencies]
 buffa.workspace = true
+buffa-build = { version = "0.9.2", optional = true }
 buffa-descriptor.workspace = true
+protoc-bin-vendored = { version = "3.3.0", optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]

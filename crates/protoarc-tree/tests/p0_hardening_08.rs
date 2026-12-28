@@ -17,7 +17,7 @@ use protoarc_tree::mask_tree::{CommittedMaskTreeMeta, RegionMask};
 use protoarc_tree::provider::{MemProvider, StorageProvider};
 use protoarc_tree::{
     ArcError, BlockStore, ColdRef, DecodeOptions, FieldValue, MemStore, MerkleMap, ProtoArc,
-    ProtoDraft, ProtoNode, Scalar, SlabBacking,
+    ProtoDraft, ProtoNode, Scalar,
 };
 
 /// P0-2: `IncrementalMapFold` must fail closed (`ArcError::ColdNode`) on cold `MerkleMap`s
@@ -189,7 +189,7 @@ fn untrusted_chunk_tree_rejects_zero_byte_dag_amplification() {
     leaf_sink.write(BlockKind::ByteChunkLeaf.magic()).unwrap();
     varint::write_varint_u64(0, &mut leaf_sink).unwrap();
     let leaf_h = sha.hash_chunk_leaf(false, &[]);
-    store.put(leaf_h, Arc::from(leaf_sink.0)).unwrap();
+    store.put(leaf_h, bytes::Bytes::from(leaf_sink.0)).unwrap();
 
     let mut cur_h = leaf_h;
     for _ in 0..4 {
@@ -201,7 +201,7 @@ fn untrusted_chunk_tree_rejects_zero_byte_dag_amplification() {
             node_sink.write(c.as_bytes()).unwrap();
         }
         let nh = sha.hash_chunk_node(false, &children);
-        store.put(nh, Arc::from(node_sink.0)).unwrap();
+        store.put(nh, bytes::Bytes::from(node_sink.0)).unwrap();
         cur_h = nh;
     }
 
@@ -211,7 +211,9 @@ fn untrusted_chunk_tree_rejects_zero_byte_dag_amplification() {
     varint::write_varint_u64(declared_total as u64, &mut root_sink).unwrap();
     root_sink.write(cur_h.as_bytes()).unwrap();
     let chunk_root_h = sha.hash_chunk_root(false, declared_total, cur_h);
-    store.put(chunk_root_h, Arc::from(root_sink.0)).unwrap();
+    store
+        .put(chunk_root_h, bytes::Bytes::from(root_sink.0))
+        .unwrap();
 
     let mut malicious_fields = BTreeMap::new();
     malicious_fields.insert(1, FieldValue::ColdBytes(ColdRef::single(chunk_root_h)));
@@ -231,7 +233,11 @@ fn untrusted_chunk_tree_rejects_zero_byte_dag_amplification() {
 /// tracks live `EpochScope` forks + blocks post-close writes with `CasError::EpochClosed`.
 #[test]
 fn slab_default_backing_and_cas_arena_closed_epoch_guard() {
-    assert_eq!(SlabBacking::default(), SlabBacking::File);
+    #[cfg(feature = "mmap-protected-slab")]
+    assert_eq!(
+        protoarc_tree::SlabBacking::default(),
+        protoarc_tree::SlabBacking::File
+    );
 
     let sha = Sha256Alg::new();
     let provider = MemProvider::new();

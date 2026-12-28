@@ -21,20 +21,22 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use protoarc_rule::{
-    AlgorithmId, FieldVisitor, HasherAlg, NodeKind, NodeView, RedactionMode, TreeHash,
-    UnknownVisitor, encode_node_block_with as rule_encode_node_block_with, hash_node_block_body,
-    hash_node_dyn,
+    AlgorithmId, FieldKindTag, FieldVisitor, HasherAlg, NodeKind, NodeView, RedactionMode,
+    TreeHash, UnknownVisitor, encode_node_block_with as rule_encode_node_block_with,
+    hash_node_block_body, hash_node_dyn, varint as rule_varint,
 };
 
 use crate::arena::{CasError, CasSlabBacking, ForkHandle, ForkWriteGuard, SlotId};
-
-use crate::node::{ArcError, NodeRef, ProtoArc, ProtoNode};
+use crate::functor::{DerivationId, FunctorDemand};
+use crate::mask_tree::RegionMask;
+use crate::node::{ArcError, ColdRef, NodeRef, ProtoArc, ProtoNode};
 use crate::provider::{
-    BlockReader, ReaderAsBlockStore, SnapshotView, WriteTransaction, dehydrate_into_tx,
+    BlockReader, BorrowedBlock, ReaderAsBlockStore, SnapshotView, WriteTransaction,
+    dehydrate_into_tx,
 };
 use crate::provisional_chunk_config;
 use crate::store::{
-    BlockStore, DecodeOptions, StoreError, decode_node_block_with_config, hydrate_bytes_from_store,
+    BlockStore, DecodeOptions, StoreError, encode_node_block_with, hydrate_bytes_from_store,
 };
 use crate::value::FieldValue;
 
@@ -606,40 +608,7 @@ where
                 .contains(&h)
                 .map_err(|e| ArcError::Store(e.to_string()))?
         {
-            tx.put_block(crate::provider::BorrowedBlock::new(h, &bytes))
-                .map_err(|e| ArcError::Store(e.to_string()))?;
-            written.insert(h);
-        }
-        return Ok(h);
-    }
-
-    if let Some(&(cached_alg, h)) = node.hash_cache.get()
-        && cached_alg == alg.algorithm_id()
-        && (written.contains(&h)
-            || reader
-                .contains(&h)
-                .map_err(|e| ArcError::Store(e.to_string()))?)
-    {
-        return Ok(h);
-    }
-
-    if node.is_inline_value() {
-        let mut child_hashes: [Option<TreeHash>; 16] = [None; 16];
-        for (nibble, child_opt) in node.children.iter().enumerate() {
-            if let Some(child) = child_opt {
-                let ch = dehydrate_ordered_node_into_tx(child, alg, reader, tx, written)?;
-                child_hashes[nibble] = Some(ch);
-            }
-        }
-        let bytes = node.encode_inline_pa3b(alg, &child_hashes)?;
-        let h = hash_node_block_body(alg, NodeKind::Bucket, RedactionMode::None, &bytes[4..])?;
-        let _ = node.hash_cache.set((alg.algorithm_id(), h));
-        if !written.contains(&h)
-            && !reader
-                .contains(&h)
-                .map_err(|e| ArcError::Store(e.to_string()))?
-        {
-            tx.put_block(crate::provider::BorrowedBlock::new(h, &bytes))
+            tx.put_block(BorrowedBlock::new(h, &bytes))
                 .map_err(|e| ArcError::Store(e.to_string()))?;
             written.insert(h);
         }
@@ -855,7 +824,7 @@ impl OrderedProtoMap {
     }
 
     /// Dehydrate this map bottom-up directly into a speculative [`ForkHandle`] in
-    /// `O(|dirty| * depth)`, short-circuiting untouched subtrees via a single [`ForkWriteGuard`]
+    /// `O(|dirty| * depth)`, short-circuiting untouched subtrees via a single fork write guard
     /// without allocating `BTreeMap` / `ProtoNode` mirrors.
     pub fn dehydrate_into_fork<S: SnapshotView, B: CasSlabBacking>(
         &self,
@@ -1721,124 +1690,525 @@ fn hydrate_bucket_recursive<S: BlockStore + ?Sized>(
 // Lazy Cold Traversal (`ColdOrderedView`) Over Any `BlockReader`
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
 struct ColdBucket {
     prefix: Vec<u8>,
     value: Option<ColdBucketValue>,
     children: [Option<TreeHash>; 16],
 }
 
+#[derive(Clone, Debug)]
 enum ColdBucketValue {
     Inline(Bytes),
     Cold(TreeHash),
+}
+
+/// Fail-closed, algorithm-agnostic decoder for canonical `PA3B` ordered bucket blocks.
+///
+/// Verifies the `PA3B` magic and (when `opts.verify_hash` is set) checks the block digest under
+/// `alg` against `hash`, then tags every child and chunked-value digest with `alg.algorithm_id()`.
+/// Fail-closed, zero-`BTreeMap`, zero-copy streaming decoder for canonical `PA3B` ordered bucket
+/// blocks.
+///
+/// Verifies the `PA3B` magic, canonical ascending field order, zero unknown fields, exact EOF,
+/// and (when `opts.verify_hash` is set) the block digest under `alg` against `hash`. Inline
+/// values are sliced zero-copy directly from `raw` (`Bytes::slice_ref`), and every child and
+/// chunked-value digest is tagged with `alg.algorithm_id()`.
+fn decode_cold_pa3b_bucket<R: BlockReader + ?Sized>(
+    hash: TreeHash,
+    raw: &Bytes,
+    alg: &dyn HasherAlg,
+    reader: &R,
+    opts: &DecodeOptions,
+) -> Result<ColdBucket, ArcError> {
+    let slice = raw.as_ref();
+    if slice.len() < 4 || &slice[..4] != b"PA3B" {
+        return Err(ArcError::DecodeBlock(format!(
+            "expected PA3B magic for cold ordered bucket {hash}"
+        )));
+    }
+    let mut cur = &slice[4..];
+    if opts.verify_hash {
+        let actual = hash_node_block_body(alg, NodeKind::Bucket, RedactionMode::None, cur)?;
+        if actual != hash {
+            return Err(ArcError::CorruptBlock {
+                expected: hash,
+                actual,
+            });
+        }
+    }
+
+    let field_count = rule_varint::read_varint_usize(&mut cur)
+        .map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
+    if field_count > cur.len() {
+        return Err(ArcError::DecodeBlock(format!(
+            "PA3B field_count {field_count} exceeds remaining body in {hash}"
+        )));
+    }
+
+    let alg_id = alg.algorithm_id();
+    let mut prefix = Vec::new();
+    let mut value = None;
+    let mut children: [Option<TreeHash>; 16] = [None; 16];
+    let mut prev_field: Option<u32> = None;
+
+    for _ in 0..field_count {
+        let fnum = rule_varint::read_varint_u32(&mut cur)
+            .map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
+        if fnum == 0 || prev_field.is_some_and(|p| fnum <= p) {
+            return Err(ArcError::DecodeBlock(format!(
+                "non-canonical field order {fnum} in PA3B bucket {hash}"
+            )));
+        }
+        prev_field = Some(fnum);
+        if cur.is_empty() {
+            return Err(ArcError::DecodeBlock(format!(
+                "truncated field tag in PA3B bucket {hash}"
+            )));
+        }
+        let tag =
+            FieldKindTag::from_u8(cur[0]).map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
+        cur = &cur[1..];
+
+        match fnum {
+            FIELD_PATH_NIBBLES => match tag {
+                FieldKindTag::BytesInline => {
+                    let len = rule_varint::read_varint_usize(&mut cur)
+                        .map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
+                    if cur.len() < len {
+                        return Err(ArcError::DecodeBlock(format!(
+                            "truncated inline path in PA3B bucket {hash}"
+                        )));
+                    }
+                    prefix = unpack_nibbles(&cur[..len])?;
+                    cur = &cur[len..];
+                }
+                FieldKindTag::BytesTree => {
+                    if cur.len() < 32 {
+                        return Err(ArcError::DecodeBlock(format!(
+                            "truncated cold path digest in PA3B bucket {hash}"
+                        )));
+                    }
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&cur[..32]);
+                    cur = &cur[32..];
+                    let target = TreeHash::with_algorithm_id(alg_id, arr);
+                    let ro = ReaderAsBlockStore(reader);
+                    let b = hydrate_bytes_from_store(target, alg, &ro, opts)?;
+                    prefix = unpack_nibbles(&b)?;
+                }
+                other => {
+                    return Err(ArcError::DecodeBlock(format!(
+                        "unexpected cold ordered path tag: {other:?}"
+                    )));
+                }
+            },
+            FIELD_VALUE => match tag {
+                FieldKindTag::BytesInline => {
+                    let len = rule_varint::read_varint_usize(&mut cur)
+                        .map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
+                    if cur.len() < len {
+                        return Err(ArcError::DecodeBlock(format!(
+                            "truncated inline value in PA3B bucket {hash}"
+                        )));
+                    }
+                    let val_bytes = raw.slice_ref(&cur[..len]);
+                    cur = &cur[len..];
+                    value = Some(ColdBucketValue::Inline(val_bytes));
+                }
+                FieldKindTag::BytesTree => {
+                    if cur.len() < 32 {
+                        return Err(ArcError::DecodeBlock(format!(
+                            "truncated cold value digest in PA3B bucket {hash}"
+                        )));
+                    }
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&cur[..32]);
+                    cur = &cur[32..];
+                    value = Some(ColdBucketValue::Cold(TreeHash::with_algorithm_id(
+                        alg_id, arr,
+                    )));
+                }
+                other => {
+                    return Err(ArcError::DecodeBlock(format!(
+                        "unexpected cold ordered value tag: {other:?}"
+                    )));
+                }
+            },
+            f if (FIELD_CHILD_BASE..FIELD_CHILD_BASE + 16).contains(&f) => {
+                if tag != FieldKindTag::Message {
+                    return Err(ArcError::DecodeBlock(format!(
+                        "expected cold child bucket tag at field {f}, got {tag:?}"
+                    )));
+                }
+                if cur.len() < 32 {
+                    return Err(ArcError::DecodeBlock(format!(
+                        "truncated child digest at field {f} in PA3B bucket {hash}"
+                    )));
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&cur[..32]);
+                cur = &cur[32..];
+                children[(f - FIELD_CHILD_BASE) as usize] =
+                    Some(TreeHash::with_algorithm_id(alg_id, arr));
+            }
+            other => {
+                return Err(ArcError::DecodeBlock(format!(
+                    "unexpected field {other} in PA3B ordered bucket {hash}"
+                )));
+            }
+        }
+    }
+
+    let unknown_count = rule_varint::read_varint_usize(&mut cur)
+        .map_err(|e| ArcError::DecodeBlock(e.to_string()))?;
+    if unknown_count != 0 || !cur.is_empty() {
+        return Err(ArcError::DecodeBlock(format!(
+            "unexpected unknown fields ({unknown_count}) or trailing bytes in PA3B bucket {hash}"
+        )));
+    }
+
+    Ok(ColdBucket {
+        prefix,
+        value,
+        children,
+    })
+}
+
+/// Encode a canonical empty `PA3B` bucket block under `alg`.
+fn encode_empty_pa3b(alg: &dyn HasherAlg) -> Result<(TreeHash, Bytes), ArcError> {
+    let empty_children = [None; 16];
+    let view = OrderedNodeView {
+        packed_prefix: &[],
+        value: None,
+        child_hashes: &empty_children,
+    };
+    let cfg = provisional_chunk_config();
+    let bytes = rule_encode_node_block_with(alg, &view, &cfg, RedactionMode::None)?;
+    let hash = hash_node_block_body(alg, NodeKind::Bucket, RedactionMode::None, &bytes[4..])?;
+    Ok((hash, Bytes::from(bytes)))
+}
+
+/// Encode a canonical `PA3B` bucket whose value is either inline or already a cold `BytesTree`
+/// root hash, without re-reading cold values or child subtrees.
+fn encode_cold_pa3b_node(
+    prefix: &[u8],
+    value: Option<&ColdBucketValue>,
+    child_hashes: &[Option<TreeHash>; 16],
+    alg: &dyn HasherAlg,
+) -> Result<(TreeHash, Bytes), ArcError> {
+    let cfg = provisional_chunk_config();
+    let packed_len = if prefix.is_empty() {
+        0
+    } else {
+        2 + prefix.len().div_ceil(2)
+    };
+    let inline_fits = packed_len <= cfg.inline_bytes_threshold
+        && match value {
+            None => true,
+            Some(ColdBucketValue::Inline(b)) => b.len() <= cfg.inline_bytes_threshold,
+            Some(ColdBucketValue::Cold(_)) => false,
+        };
+    if inline_fits {
+        let mut stack_buf = [0u8; 66];
+        let packed_vec;
+        let packed_slice: &[u8] = if packed_len == 0 {
+            &[]
+        } else if packed_len <= stack_buf.len() {
+            pack_nibbles_into(prefix, &mut stack_buf[..packed_len]);
+            &stack_buf[..packed_len]
+        } else {
+            packed_vec = pack_nibbles(prefix);
+            &packed_vec
+        };
+        let val_slice = match value {
+            Some(ColdBucketValue::Inline(b)) => Some(b.as_ref()),
+            _ => None,
+        };
+        let view = OrderedNodeView {
+            packed_prefix: packed_slice,
+            value: val_slice,
+            child_hashes,
+        };
+        let bytes = rule_encode_node_block_with(alg, &view, &cfg, RedactionMode::None)?;
+        let hash = hash_node_block_body(alg, NodeKind::Bucket, RedactionMode::None, &bytes[4..])?;
+        return Ok((hash, Bytes::from(bytes)));
+    }
+
+    let mut fields = BTreeMap::new();
+    if packed_len > 0 {
+        fields.insert(
+            FIELD_PATH_NIBBLES,
+            FieldValue::Bytes(Bytes::from(pack_nibbles(prefix))),
+        );
+    }
+    if let Some(v) = value {
+        let fv = match v {
+            ColdBucketValue::Inline(b) => FieldValue::Bytes(b.clone()),
+            ColdBucketValue::Cold(h) => FieldValue::ColdBytes(ColdRef::single(*h)),
+        };
+        fields.insert(FIELD_VALUE, fv);
+    }
+    for (nibble, ch_opt) in child_hashes.iter().enumerate() {
+        if let Some(ch) = ch_opt {
+            fields.insert(
+                FIELD_CHILD_BASE + nibble as u32,
+                FieldValue::Message(NodeRef::cold(*ch)),
+            );
+        }
+    }
+    let node = ProtoNode::new_with_kind(NodeKind::Bucket, RedactionMode::None, fields, Vec::new());
+    let hash = node.hash_for(alg)?;
+    let bytes = encode_node_block_with(alg, &node)?;
+    Ok((hash, Bytes::from(bytes)))
+}
+
+struct CachedColdBucket {
+    bucket: Arc<ColdBucket>,
+    verified: bool,
+}
+
+/// Thread-safe, bounded, content-addressed cache of decoded immutable `PA3B` ordered buckets.
+///
+/// Share one `Arc<OrderedBucketCache>` across snapshots and [`ColdOrderedView`] /
+/// [`SnapshotOrderedView`] instances to avoid re-decoding and re-verifying immutable `PA3B` blocks
+/// on repeated queries. Tracks per-entry digest verification state so an untrusted
+/// (`verify_hash = true`) reader never trusts an unverified cached entry.
+pub struct OrderedBucketCache {
+    cap: usize,
+    entries: std::sync::RwLock<std::collections::HashMap<TreeHash, CachedColdBucket>>,
+}
+
+impl std::fmt::Debug for OrderedBucketCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrderedBucketCache")
+            .field("cap", &self.cap)
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+impl Default for OrderedBucketCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OrderedBucketCache {
+    /// Create a shared bucket cache with the default capacity (4,096 decoded `PA3B` buckets).
+    pub fn new() -> Self {
+        Self::with_capacity(4_096)
+    }
+
+    /// Create a shared bucket cache bounded to `cap` entries (clamped to at least 1).
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: std::sync::RwLock::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.entries.write() {
+            g.clear();
+        }
+    }
+
+    fn get(&self, hash: &TreeHash, require_verified: bool) -> Option<Arc<ColdBucket>> {
+        let guard = self.entries.read().ok()?;
+        let entry = guard.get(hash)?;
+        if require_verified && !entry.verified {
+            return None;
+        }
+        Some(Arc::clone(&entry.bucket))
+    }
+
+    fn insert(&self, hash: TreeHash, bucket: Arc<ColdBucket>, verified: bool) {
+        if let Ok(mut guard) = self.entries.write() {
+            if guard.len() >= self.cap && !guard.contains_key(&hash) {
+                guard.clear();
+            }
+            guard.insert(hash, CachedColdBucket { bucket, verified });
+        }
+    }
 }
 
 /// Lazy, zero-full-hydration [`OrderedMapView`] walking canonical `PA3B` bucket blocks directly
 /// from any [`BlockReader`] (`ProtectedSlabSnapshot`, `MemSnapshot`, `RedbSnapshot`, etc.).
 ///
 /// Only the `O(log_16 N)` blocks along a queried path (or intersecting a queried range) are
-/// fetched and decoded from the backing reader.
+/// fetched and decoded from the backing reader. Pass a shared [`OrderedBucketCache`] via
+/// [`Self::with_cache`] to retain decoded immutable buckets across snapshots.
 pub struct ColdOrderedView<'a, R: BlockReader + ?Sized> {
     root: TreeHash,
     alg: &'a dyn HasherAlg,
     reader: &'a R,
     opts: DecodeOptions,
-    /// Bounded cache of decoded immutable `PA3B` buckets keyed by content-addressed `TreeHash`.
-    bucket_cache: std::sync::RwLock<std::collections::HashMap<TreeHash, Arc<ColdBucket>>>,
+    /// Shared or local bounded cache of decoded immutable `PA3B` buckets keyed by `TreeHash`.
+    bucket_cache: Arc<OrderedBucketCache>,
 }
 
 const COLD_ORDERED_BUCKET_CACHE_CAP: usize = 1_024;
 
 impl<'a, R: BlockReader + ?Sized> ColdOrderedView<'a, R> {
     pub fn new(root: TreeHash, alg: &'a dyn HasherAlg, reader: &'a R, opts: DecodeOptions) -> Self {
+        Self::with_cache(
+            root,
+            alg,
+            reader,
+            opts,
+            Arc::new(OrderedBucketCache::with_capacity(
+                COLD_ORDERED_BUCKET_CACHE_CAP,
+            )),
+        )
+    }
+
+    /// Open a [`ColdOrderedView`] backed by a caller-owned shared [`OrderedBucketCache`].
+    pub fn with_cache(
+        root: TreeHash,
+        alg: &'a dyn HasherAlg,
+        reader: &'a R,
+        opts: DecodeOptions,
+        bucket_cache: Arc<OrderedBucketCache>,
+    ) -> Self {
         Self {
             root,
             alg,
             reader,
             opts,
-            bucket_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
+            bucket_cache,
         }
     }
 
+    /// Construct a self-contained cryptographic range proof for `[start, end)` directly over the
+    /// cold `PA3B` blocks without hydrating untouched sibling subtrees.
+    pub fn prove_range(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<OrderedRangeProof, ArcError> {
+        let start_n = bound_to_nibbles(start);
+        let end_n = bound_to_nibbles(end);
+
+        let left_boundary = match start {
+            Bound::Included(k) => self.predecessor(k)?.map(|(bk, _)| bytes_to_nibbles(&bk)),
+            Bound::Excluded(k) => {
+                if self.get(k)?.is_some() {
+                    Some(bytes_to_nibbles(k))
+                } else {
+                    self.predecessor(k)?.map(|(bk, _)| bytes_to_nibbles(&bk))
+                }
+            }
+            Bound::Unbounded => None,
+        };
+        let right_boundary = match end {
+            Bound::Excluded(k) => self.lower_bound(k)?.map(|(bk, _)| bytes_to_nibbles(&bk)),
+            Bound::Included(k) => self.upper_bound(k)?.map(|(bk, _)| bytes_to_nibbles(&bk)),
+            Bound::Unbounded => None,
+        };
+
+        let root_bucket = self.load_bucket(self.root)?;
+        if Self::is_empty_bucket(&root_bucket) {
+            return Ok(OrderedRangeProof {
+                root: OrderedProofNode::Empty,
+            });
+        }
+        let root_proof = self.build_cold_range_proof_node(
+            self.root,
+            &[],
+            start_n.as_ref(),
+            end_n.as_ref(),
+            left_boundary.as_deref(),
+            right_boundary.as_deref(),
+        )?;
+        Ok(OrderedRangeProof { root: root_proof })
+    }
+
+    fn build_cold_range_proof_node(
+        &self,
+        hash: TreeHash,
+        parent_path: &[u8],
+        start: Bound<&Vec<u8>>,
+        end: Bound<&Vec<u8>>,
+        left_boundary: Option<&[u8]>,
+        right_boundary: Option<&[u8]>,
+    ) -> Result<OrderedProofNode, ArcError> {
+        let bucket = self.load_bucket(hash)?;
+        let mut cur_path = Vec::with_capacity(parent_path.len() + bucket.prefix.len());
+        cur_path.extend_from_slice(parent_path);
+        cur_path.extend_from_slice(&bucket.prefix);
+
+        let need_expand = subtree_intersects_range(&cur_path, start, end)
+            || left_boundary.is_some_and(|b| b.starts_with(&cur_path))
+            || right_boundary.is_some_and(|b| b.starts_with(&cur_path));
+
+        if !need_expand {
+            return Ok(OrderedProofNode::Stub(hash));
+        }
+
+        let mut children = Vec::new();
+        for (nibble, child_opt) in bucket.children.iter().enumerate() {
+            if let Some(child_hash) = *child_opt {
+                let mut child_path = Vec::with_capacity(cur_path.len() + 1);
+                child_path.extend_from_slice(&cur_path);
+                child_path.push(nibble as u8);
+                let child_needed = subtree_intersects_range(&child_path, start, end)
+                    || left_boundary.is_some_and(|b| b.starts_with(&child_path))
+                    || right_boundary.is_some_and(|b| b.starts_with(&child_path));
+                let cproof = if child_needed {
+                    self.build_cold_range_proof_node(
+                        child_hash,
+                        &child_path,
+                        start,
+                        end,
+                        left_boundary,
+                        right_boundary,
+                    )?
+                } else {
+                    OrderedProofNode::Stub(child_hash)
+                };
+                children.push((nibble as u8, cproof));
+            }
+        }
+
+        let resolved_val = match &bucket.value {
+            Some(v) => Some(self.resolve_value(v)?),
+            None => None,
+        };
+
+        Ok(OrderedProofNode::Branch {
+            prefix: bucket.prefix.clone(),
+            value: resolved_val,
+            children,
+        })
+    }
+
     fn load_bucket(&self, hash: TreeHash) -> Result<Arc<ColdBucket>, ArcError> {
-        if let Ok(cache) = self.bucket_cache.read()
-            && let Some(cached) = cache.get(&hash)
-        {
-            return Ok(Arc::clone(cached));
+        if let Some(cached) = self.bucket_cache.get(&hash, self.opts.verify_hash) {
+            return Ok(cached);
         }
         let bytes = self
             .reader
             .get(&hash)
             .map_err(|e| ArcError::Store(e.to_string()))?
             .ok_or(ArcError::MissingBlock(hash))?;
-        let node = decode_node_block_with_config(&bytes, &self.opts, provisional_chunk_config())?;
-        let prefix = match node.fields().get(&FIELD_PATH_NIBBLES) {
-            Some(FieldValue::Bytes(b)) => unpack_nibbles(b)?,
-            Some(FieldValue::ColdBytes(cold)) => {
-                let target =
-                    cold.get(self.alg.algorithm_id())
-                        .ok_or(ArcError::MissingAlgorithmHash {
-                            algorithm: self.alg.algorithm_id(),
-                        })?;
-                let ro = ReaderAsBlockStore(self.reader);
-                let b = hydrate_bytes_from_store(target, self.alg, &ro, &self.opts)?;
-                unpack_nibbles(&b)?
-            }
-            None => Vec::new(),
-            other => {
-                return Err(ArcError::DecodeBlock(format!(
-                    "unexpected cold ordered path field: {other:?}"
-                )));
-            }
-        };
-        let value = match node.fields().get(&FIELD_VALUE) {
-            Some(FieldValue::Bytes(b)) => Some(ColdBucketValue::Inline(b.clone())),
-            Some(FieldValue::ColdBytes(cold)) => {
-                let target =
-                    cold.get(self.alg.algorithm_id())
-                        .ok_or(ArcError::MissingAlgorithmHash {
-                            algorithm: self.alg.algorithm_id(),
-                        })?;
-                Some(ColdBucketValue::Cold(target))
-            }
-            None => None,
-            other => {
-                return Err(ArcError::DecodeBlock(format!(
-                    "unexpected cold ordered value field: {other:?}"
-                )));
-            }
-        };
-        let mut children: [Option<TreeHash>; 16] = [None; 16];
-        for (nibble, slot) in children.iter_mut().enumerate() {
-            let fnum = FIELD_CHILD_BASE + nibble as u32;
-            if let Some(fv) = node.fields().get(&fnum) {
-                match fv {
-                    FieldValue::Message(NodeRef::Cold(cold)) => {
-                        let target = cold.get(self.alg.algorithm_id()).ok_or(
-                            ArcError::MissingAlgorithmHash {
-                                algorithm: self.alg.algorithm_id(),
-                            },
-                        )?;
-                        *slot = Some(target);
-                    }
-                    other => {
-                        return Err(ArcError::DecodeBlock(format!(
-                            "expected cold child bucket at field {fnum}, got {other:?}"
-                        )));
-                    }
-                }
-            }
-        }
-        let bucket = Arc::new(ColdBucket {
-            prefix,
-            value,
-            children,
-        });
-        if let Ok(mut cache) = self.bucket_cache.write() {
-            if cache.len() >= COLD_ORDERED_BUCKET_CACHE_CAP {
-                cache.clear();
-            }
-            cache.insert(hash, Arc::clone(&bucket));
-        }
+        let bucket = Arc::new(decode_cold_pa3b_bucket(
+            hash,
+            &bytes,
+            self.alg,
+            self.reader,
+            &self.opts,
+        )?);
+        self.bucket_cache
+            .insert(hash, Arc::clone(&bucket), self.opts.verify_hash);
         Ok(bucket)
     }
 
@@ -2181,6 +2551,30 @@ impl<'a, S: SnapshotView + ?Sized> SnapshotOrderedView<'a, S> {
         alg: &'a dyn HasherAlg,
         opts: DecodeOptions,
     ) -> Result<Self, ArcError> {
+        Self::open_inner(snap, index, expected_root, alg, opts, None)
+    }
+
+    /// Open a [`SnapshotOrderedView`] passing a shared [`OrderedBucketCache`] used whenever the
+    /// view falls back to cold `PA3B` traversal (zero cache overhead on native `OrderedReader` hits).
+    pub fn open_with_cache(
+        snap: &'a S,
+        index: &'a str,
+        expected_root: TreeHash,
+        alg: &'a dyn HasherAlg,
+        opts: DecodeOptions,
+        cache: Arc<OrderedBucketCache>,
+    ) -> Result<Self, ArcError> {
+        Self::open_inner(snap, index, expected_root, alg, opts, Some(cache))
+    }
+
+    fn open_inner(
+        snap: &'a S,
+        index: &'a str,
+        expected_root: TreeHash,
+        alg: &'a dyn HasherAlg,
+        opts: DecodeOptions,
+        cache: Option<Arc<OrderedBucketCache>>,
+    ) -> Result<Self, ArcError> {
         if let Some(reader) = snap.as_ordered_reader()
             && reader
                 .ordered_index_root(index)
@@ -2191,13 +2585,12 @@ impl<'a, S: SnapshotView + ?Sized> SnapshotOrderedView<'a, S> {
                 backend: SnapshotOrderedBackend::Native { reader, index },
             });
         }
+        let cold = match cache {
+            Some(c) => ColdOrderedView::with_cache(expected_root, alg, snap, opts, c),
+            None => ColdOrderedView::new(expected_root, alg, snap, opts),
+        };
         Ok(Self {
-            backend: SnapshotOrderedBackend::Cold(ColdOrderedView::new(
-                expected_root,
-                alg,
-                snap,
-                opts,
-            )),
+            backend: SnapshotOrderedBackend::Cold(cold),
         })
     }
 
@@ -2549,5 +2942,1253 @@ impl<Base: OrderedMapView + ?Sized> OrderedMapView for LayeredOrderedView<'_, Ba
             Some(upper) => self.range(Bound::Included(prefix), Bound::Excluded(&upper)),
             None => self.range(Bound::Included(prefix), Bound::Unbounded),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cold-Spine Mutation Engine (`OrderedDelta::apply_cold_into_tx` / `commit_cold_into_tx`)
+// ---------------------------------------------------------------------------
+
+/// I/O diagnostics returned by cold-spine ordered map mutations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColdOrderedMutationStats {
+    /// Existing `PA3B` blocks loaded from the backing [`BlockReader`].
+    pub blocks_read: usize,
+    /// New `PA3B` (and chunked value) blocks written into the [`WriteTransaction`].
+    pub blocks_written: usize,
+    /// Untouched child subtrees kept completely cold (referenced strictly by 32-byte `TreeHash`).
+    pub cold_subtrees_reused: usize,
+}
+
+struct LoadedColdEdit {
+    prefix: Vec<u8>,
+    value: Option<ColdBucketValue>,
+    children: [Option<Box<ColdEditNode>>; 16],
+    dirty: bool,
+    original_hash: Option<TreeHash>,
+}
+
+enum ColdEditNode {
+    Cold(TreeHash),
+    Loaded(LoadedColdEdit),
+}
+
+impl LoadedColdEdit {
+    fn leaf(prefix: Vec<u8>, value: Bytes) -> Self {
+        Self {
+            prefix,
+            value: Some(ColdBucketValue::Inline(value)),
+            children: std::array::from_fn(|_| None),
+            dirty: true,
+            original_hash: None,
+        }
+    }
+
+    fn is_empty_bucket(&self) -> bool {
+        self.value.is_none() && self.children.iter().all(Option::is_none)
+    }
+
+    fn child_count(&self) -> usize {
+        self.children.iter().filter(|c| c.is_some()).count()
+    }
+}
+
+fn load_cold_edit<R: BlockReader + ?Sized>(
+    node: ColdEditNode,
+    reader: &R,
+    alg: &dyn HasherAlg,
+    opts: &DecodeOptions,
+    stats: &mut ColdOrderedMutationStats,
+) -> Result<LoadedColdEdit, ArcError> {
+    match node {
+        ColdEditNode::Loaded(l) => Ok(l),
+        ColdEditNode::Cold(hash) => {
+            let raw = reader
+                .get(&hash)
+                .map_err(|e| ArcError::Store(e.to_string()))?
+                .ok_or(ArcError::MissingBlock(hash))?;
+            stats.blocks_read += 1;
+            let bucket = decode_cold_pa3b_bucket(hash, &raw, alg, reader, opts)?;
+            let mut children: [Option<Box<ColdEditNode>>; 16] = std::array::from_fn(|_| None);
+            for (nibble, ch_opt) in bucket.children.into_iter().enumerate() {
+                if let Some(ch) = ch_opt {
+                    children[nibble] = Some(Box::new(ColdEditNode::Cold(ch)));
+                }
+            }
+            Ok(LoadedColdEdit {
+                prefix: bucket.prefix,
+                value: bucket.value,
+                children,
+                dirty: false,
+                original_hash: Some(hash),
+            })
+        }
+    }
+}
+
+fn insert_cold_edit<R: BlockReader + ?Sized>(
+    node_opt: Option<ColdEditNode>,
+    key: &[u8],
+    value: Bytes,
+    reader: &R,
+    alg: &dyn HasherAlg,
+    opts: &DecodeOptions,
+    stats: &mut ColdOrderedMutationStats,
+) -> Result<(ColdEditNode, bool), ArcError> {
+    let Some(node) = node_opt else {
+        return Ok((
+            ColdEditNode::Loaded(LoadedColdEdit::leaf(key.to_vec(), value)),
+            true,
+        ));
+    };
+    let mut loaded = load_cold_edit(node, reader, alg, opts, stats)?;
+    if loaded.is_empty_bucket() {
+        return Ok((
+            ColdEditNode::Loaded(LoadedColdEdit::leaf(key.to_vec(), value)),
+            true,
+        ));
+    }
+
+    let cpl = common_prefix_len(&loaded.prefix, key);
+    if cpl < loaded.prefix.len() {
+        let old_nibble = loaded.prefix[cpl] as usize;
+        let shared_prefix = loaded.prefix[..cpl].to_vec();
+        loaded.prefix = loaded.prefix[cpl + 1..].to_vec();
+        loaded.dirty = true;
+        loaded.original_hash = None;
+
+        let mut parent = LoadedColdEdit {
+            prefix: shared_prefix,
+            value: None,
+            children: std::array::from_fn(|_| None),
+            dirty: true,
+            original_hash: None,
+        };
+        parent.children[old_nibble] = Some(Box::new(ColdEditNode::Loaded(loaded)));
+        if cpl == key.len() {
+            parent.value = Some(ColdBucketValue::Inline(value));
+        } else {
+            let new_nibble = key[cpl] as usize;
+            parent.children[new_nibble] = Some(Box::new(ColdEditNode::Loaded(
+                LoadedColdEdit::leaf(key[cpl + 1..].to_vec(), value),
+            )));
+        }
+        return Ok((ColdEditNode::Loaded(parent), true));
+    }
+
+    let rest = &key[cpl..];
+    if rest.is_empty() {
+        let was_new = loaded.value.is_none();
+        loaded.value = Some(ColdBucketValue::Inline(value));
+        loaded.dirty = true;
+        loaded.original_hash = None;
+        return Ok((ColdEditNode::Loaded(loaded), was_new));
+    }
+
+    let nibble = rest[0] as usize;
+    let existing = loaded.children[nibble].take().map(|b| *b);
+    let (updated, was_new) =
+        insert_cold_edit(existing, &rest[1..], value, reader, alg, opts, stats)?;
+    loaded.children[nibble] = Some(Box::new(updated));
+    loaded.dirty = true;
+    loaded.original_hash = None;
+    Ok((ColdEditNode::Loaded(loaded), was_new))
+}
+
+fn remove_cold_edit<R: BlockReader + ?Sized>(
+    node_opt: Option<ColdEditNode>,
+    key: &[u8],
+    reader: &R,
+    alg: &dyn HasherAlg,
+    opts: &DecodeOptions,
+    stats: &mut ColdOrderedMutationStats,
+) -> Result<(Option<ColdEditNode>, bool), ArcError> {
+    let Some(node) = node_opt else {
+        return Ok((None, false));
+    };
+    let mut loaded = load_cold_edit(node, reader, alg, opts, stats)?;
+    if loaded.is_empty_bucket() {
+        return Ok((None, false));
+    }
+    if !key.starts_with(&loaded.prefix) {
+        return Ok((Some(ColdEditNode::Loaded(loaded)), false));
+    }
+
+    let rest = &key[loaded.prefix.len()..];
+    if rest.is_empty() {
+        if loaded.value.is_none() {
+            return Ok((Some(ColdEditNode::Loaded(loaded)), false));
+        }
+        loaded.value = None;
+        loaded.dirty = true;
+        loaded.original_hash = None;
+    } else {
+        let nibble = rest[0] as usize;
+        let Some(existing) = loaded.children[nibble].take() else {
+            return Ok((Some(ColdEditNode::Loaded(loaded)), false));
+        };
+        let (updated_child, removed) =
+            remove_cold_edit(Some(*existing), &rest[1..], reader, alg, opts, stats)?;
+        loaded.children[nibble] = updated_child.map(Box::new);
+        if !removed {
+            return Ok((Some(ColdEditNode::Loaded(loaded)), false));
+        }
+        loaded.dirty = true;
+        loaded.original_hash = None;
+    }
+
+    // Patricia canonical upward-suction collapse when a node holds no value and <= 1 child.
+    if loaded.value.is_none() {
+        let count = loaded.child_count();
+        if count == 0 {
+            return Ok((None, true));
+        }
+        if count == 1 {
+            let (sole_nibble, sole_box) = loaded
+                .children
+                .iter_mut()
+                .enumerate()
+                .find_map(|(n, slot)| slot.take().map(|b| (n as u8, b)))
+                .expect("child_count == 1");
+            let mut sole = load_cold_edit(*sole_box, reader, alg, opts, stats)?;
+            let mut merged_prefix = Vec::with_capacity(loaded.prefix.len() + 1 + sole.prefix.len());
+            merged_prefix.extend_from_slice(&loaded.prefix);
+            merged_prefix.push(sole_nibble);
+            merged_prefix.extend_from_slice(&sole.prefix);
+            sole.prefix = merged_prefix;
+            sole.dirty = true;
+            sole.original_hash = None;
+            return Ok((Some(ColdEditNode::Loaded(sole)), true));
+        }
+    }
+
+    Ok((Some(ColdEditNode::Loaded(loaded)), true))
+}
+
+/// One encoded `PA3B` (or chunked value) block inside a [`ColdOrderedPatch`], optionally carrying
+/// explicit GC child edges (such as entity `TreeHash` roots embedded in ordered leaf values) so
+/// `StorageProvider::reclaim_unreachable` keeps indexed entities alive in O(1) manifest roots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColdOrderedPatchBlock {
+    pub hash: TreeHash,
+    pub bytes: Bytes,
+    pub children: Vec<TreeHash>,
+}
+
+/// Self-contained result of planning a cold-spine [`OrderedDelta`] mutation against a prior root.
+///
+/// Compute **once** on a leader (or Raft proposer) via [`OrderedDelta::plan_cold_patch`] or
+/// [`OrderedDelta::plan_cold_patch_with_leaf_children`], then stage the already-encoded blocks into
+/// any number of replicas' [`WriteTransaction`]s via [`Self::stage_into_tx`] or
+/// [`Self::stage_with_delta_into_tx`] without re-decoding or re-hashing the PA3B spine per replica.
+#[derive(Clone, Debug)]
+pub struct ColdOrderedPatch {
+    pub new_root: TreeHash,
+    pub blocks: Vec<ColdOrderedPatchBlock>,
+    pub stats: ColdOrderedMutationStats,
+    /// Number of brand-new keys inserted by this delta (not previously present in the map).
+    pub entries_added: usize,
+    /// Number of existing keys removed by this delta.
+    pub entries_removed: usize,
+}
+
+impl ColdOrderedPatch {
+    /// Stage all newly encoded blocks (with any GC leaf child edges) into `tx`.
+    pub fn stage_into_tx<Tx: WriteTransaction + ?Sized>(
+        &self,
+        tx: &mut Tx,
+    ) -> Result<(), ArcError> {
+        for b in &self.blocks {
+            let blk = if b.children.is_empty() {
+                BorrowedBlock::new(b.hash, b.bytes.as_ref())
+            } else {
+                BorrowedBlock::new(b.hash, b.bytes.as_ref()).with_children(&b.children)
+            };
+            tx.put_block(blk)
+                .map_err(|e| ArcError::Store(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Stage all newly encoded blocks into `tx` AND mirror `delta` + `self.new_root` watermark into
+    /// `tx.as_ordered_writer()` (Redb, SQLite, Fjall) atomically in the same transaction.
+    pub fn stage_with_delta_into_tx<Tx: WriteTransaction + ?Sized>(
+        &self,
+        index: &str,
+        delta: &OrderedDelta,
+        tx: &mut Tx,
+    ) -> Result<(), ArcError> {
+        self.stage_into_tx(tx)?;
+        if let Some(writer) = tx.as_ordered_writer() {
+            delta
+                .apply_to_writer(index, self.new_root, writer)
+                .map_err(|e| ArcError::Store(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+struct CollectPatchTx<'a> {
+    written: &'a mut HashSet<TreeHash>,
+    blocks: &'a mut Vec<ColdOrderedPatchBlock>,
+    blocks_written: &'a mut usize,
+}
+
+impl WriteTransaction for CollectPatchTx<'_> {
+    fn put_block(&mut self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
+        if self.written.insert(block.hash) {
+            self.blocks.push(ColdOrderedPatchBlock {
+                hash: block.hash,
+                bytes: Bytes::copy_from_slice(block.bytes),
+                children: block.children.to_vec(),
+            });
+            *self.blocks_written += 1;
+        }
+        Ok(())
+    }
+
+    fn publish_manifest(
+        &mut self,
+        _name: &str,
+        _manifest: &crate::provider::PublishedManifest,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn cas_manifest(
+        &mut self,
+        _name: &str,
+        _expected_gen: Option<u64>,
+        _manifest: &crate::provider::PublishedManifest,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    fn delete_manifest(&mut self, _name: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn commit(
+        self,
+        _sync: crate::provider::SyncMode,
+    ) -> Result<crate::provider::CommitReceipt, StoreError> {
+        Err(Box::new(std::io::Error::other(
+            "CollectPatchTx does not own commit",
+        )))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_cold_edit_to_patch<R, F>(
+    node: ColdEditNode,
+    alg: &dyn HasherAlg,
+    reader: &R,
+    written: &mut HashSet<TreeHash>,
+    blocks: &mut Vec<ColdOrderedPatchBlock>,
+    stats: &mut ColdOrderedMutationStats,
+    extract_leaf_children: &mut F,
+) -> Result<TreeHash, ArcError>
+where
+    R: BlockReader + ?Sized,
+    F: FnMut(&[u8], &mut Vec<TreeHash>),
+{
+    match node {
+        ColdEditNode::Cold(h) => {
+            stats.cold_subtrees_reused += 1;
+            Ok(h)
+        }
+        ColdEditNode::Loaded(loaded) => {
+            if !loaded.dirty
+                && let Some(h) = loaded.original_hash
+            {
+                stats.cold_subtrees_reused += 1;
+                return Ok(h);
+            }
+            let mut child_hashes: [Option<TreeHash>; 16] = [None; 16];
+            for (nibble, child_opt) in loaded.children.into_iter().enumerate() {
+                if let Some(child_box) = child_opt {
+                    child_hashes[nibble] = Some(flush_cold_edit_to_patch(
+                        *child_box,
+                        alg,
+                        reader,
+                        written,
+                        blocks,
+                        stats,
+                        extract_leaf_children,
+                    )?);
+                }
+            }
+
+            let mut leaf_children = Vec::new();
+            if let Some(ColdBucketValue::Inline(b)) = &loaded.value {
+                extract_leaf_children(b.as_ref(), &mut leaf_children);
+            }
+
+            let cfg = provisional_chunk_config();
+            let packed_len = if loaded.prefix.is_empty() {
+                0
+            } else {
+                2 + loaded.prefix.len().div_ceil(2)
+            };
+            let needs_chunking = packed_len > cfg.inline_bytes_threshold
+                || matches!(&loaded.value, Some(ColdBucketValue::Inline(b)) if b.len() > cfg.inline_bytes_threshold);
+
+            if !needs_chunking {
+                let (h, bytes) = encode_cold_pa3b_node(
+                    &loaded.prefix,
+                    loaded.value.as_ref(),
+                    &child_hashes,
+                    alg,
+                )?;
+                if !written.contains(&h)
+                    && !reader
+                        .contains(&h)
+                        .map_err(|e| ArcError::Store(e.to_string()))?
+                {
+                    written.insert(h);
+                    blocks.push(ColdOrderedPatchBlock {
+                        hash: h,
+                        bytes,
+                        children: leaf_children,
+                    });
+                    stats.blocks_written += 1;
+                }
+                return Ok(h);
+            }
+
+            // Large value or large prefix: dehydrate chunked bytes + bucket block into patch.
+            let mut fields = BTreeMap::new();
+            if packed_len > 0 {
+                fields.insert(
+                    FIELD_PATH_NIBBLES,
+                    FieldValue::Bytes(Bytes::from(pack_nibbles(&loaded.prefix))),
+                );
+            }
+            if let Some(val) = loaded.value {
+                let fv = match val {
+                    ColdBucketValue::Inline(b) => FieldValue::Bytes(b),
+                    ColdBucketValue::Cold(h) => FieldValue::ColdBytes(ColdRef::single(h)),
+                };
+                fields.insert(FIELD_VALUE, fv);
+            }
+            for (nibble, ch_opt) in child_hashes.iter().enumerate() {
+                if let Some(ch) = ch_opt {
+                    fields.insert(
+                        FIELD_CHILD_BASE + nibble as u32,
+                        FieldValue::Message(NodeRef::cold(*ch)),
+                    );
+                }
+            }
+            let shallow = ProtoArc::from_node(Arc::new(ProtoNode::new_with_kind(
+                NodeKind::Bucket,
+                RedactionMode::None,
+                fields,
+                Vec::new(),
+            )));
+            let start_idx = blocks.len();
+            let mut collect_tx = CollectPatchTx {
+                written,
+                blocks,
+                blocks_written: &mut stats.blocks_written,
+            };
+            let root = dehydrate_into_tx(&shallow, alg, reader, &mut collect_tx)?;
+            if !leaf_children.is_empty()
+                && let Some(root_blk) = blocks[start_idx..].iter_mut().find(|b| b.hash == root)
+            {
+                root_blk.children.extend(leaf_children);
+            }
+            Ok(root)
+        }
+    }
+}
+
+impl OrderedDelta {
+    /// Plan a reusable [`ColdOrderedPatch`] directly against a cold persisted `PA3B` root
+    /// (`prev_root`, or `None` for a fresh map) without holding the full [`OrderedProtoMap`] hot
+    /// in RAM.
+    ///
+    /// Reads only the `O(|delta| * log_16 N)` `PA3B` blocks along mutated key paths and returns
+    /// the minimal set of newly encoded blocks ready to replicate across any number of replicas.
+    pub fn plan_cold_patch<R>(
+        &self,
+        prev_root: Option<TreeHash>,
+        alg: &dyn HasherAlg,
+        reader: &R,
+        opts: &DecodeOptions,
+    ) -> Result<ColdOrderedPatch, ArcError>
+    where
+        R: BlockReader + ?Sized,
+    {
+        self.plan_cold_patch_with_leaf_children(prev_root, alg, reader, opts, |_, _| {})
+    }
+
+    /// Plan a reusable [`ColdOrderedPatch`] while attaching GC-traceable child [`TreeHash`] edges
+    /// extracted from each written leaf's inline value (e.g., 33-byte entity pointers).
+    ///
+    /// Because `extract_leaf_children` runs whenever a leaf bucket is created, split, or collapsed
+    /// by Patricia upward suction, `StorageProvider::reclaim_unreachable` traces directly through
+    /// the `PA3B` index root to all referenced entities using O(1) `PublishedManifest::pinned_roots`.
+    pub fn plan_cold_patch_with_leaf_children<R, F>(
+        &self,
+        prev_root: Option<TreeHash>,
+        alg: &dyn HasherAlg,
+        reader: &R,
+        opts: &DecodeOptions,
+        mut extract_leaf_children: F,
+    ) -> Result<ColdOrderedPatch, ArcError>
+    where
+        R: BlockReader + ?Sized,
+        F: FnMut(&[u8], &mut Vec<TreeHash>),
+    {
+        let mut stats = ColdOrderedMutationStats::default();
+        let mut blocks = Vec::new();
+        let mut entries_added = 0usize;
+        let mut entries_removed = 0usize;
+        if self.ops.is_empty() {
+            if let Some(r) = prev_root {
+                return Ok(ColdOrderedPatch {
+                    new_root: r,
+                    blocks,
+                    stats,
+                    entries_added,
+                    entries_removed,
+                });
+            }
+            let (empty_hash, empty_bytes) = encode_empty_pa3b(alg)?;
+            if !reader
+                .contains(&empty_hash)
+                .map_err(|e| ArcError::Store(e.to_string()))?
+            {
+                blocks.push(ColdOrderedPatchBlock {
+                    hash: empty_hash,
+                    bytes: empty_bytes,
+                    children: Vec::new(),
+                });
+                stats.blocks_written += 1;
+            }
+            return Ok(ColdOrderedPatch {
+                new_root: empty_hash,
+                blocks,
+                stats,
+                entries_added,
+                entries_removed,
+            });
+        }
+
+        let mut root = prev_root.map(ColdEditNode::Cold);
+        for (key, val_opt) in &self.ops {
+            let nibbles = bytes_to_nibbles(key);
+            match val_opt {
+                Some(val) => {
+                    let (next_root, was_new) = insert_cold_edit(
+                        root,
+                        &nibbles,
+                        val.clone(),
+                        reader,
+                        alg,
+                        opts,
+                        &mut stats,
+                    )?;
+                    root = Some(next_root);
+                    if was_new {
+                        entries_added += 1;
+                    }
+                }
+                None => {
+                    let (next_root, removed) =
+                        remove_cold_edit(root, &nibbles, reader, alg, opts, &mut stats)?;
+                    root = next_root;
+                    if removed {
+                        entries_removed += 1;
+                    }
+                }
+            }
+        }
+
+        let Some(final_root) = root else {
+            let (empty_hash, empty_bytes) = encode_empty_pa3b(alg)?;
+            if !reader
+                .contains(&empty_hash)
+                .map_err(|e| ArcError::Store(e.to_string()))?
+            {
+                blocks.push(ColdOrderedPatchBlock {
+                    hash: empty_hash,
+                    bytes: empty_bytes,
+                    children: Vec::new(),
+                });
+                stats.blocks_written += 1;
+            }
+            return Ok(ColdOrderedPatch {
+                new_root: empty_hash,
+                blocks,
+                stats,
+                entries_added,
+                entries_removed,
+            });
+        };
+
+        let mut written = HashSet::new();
+        let new_root = flush_cold_edit_to_patch(
+            final_root,
+            alg,
+            reader,
+            &mut written,
+            &mut blocks,
+            &mut stats,
+            &mut extract_leaf_children,
+        )?;
+        Ok(ColdOrderedPatch {
+            new_root,
+            blocks,
+            stats,
+            entries_added,
+            entries_removed,
+        })
+    }
+
+    /// Apply this delta directly against a cold persisted `PA3B` root (`prev_root`, or `None` for
+    /// a fresh map) without holding the full [`OrderedProtoMap`] hot in RAM.
+    ///
+    /// Reads only the `O(|delta| * log_16 N)` `PA3B` blocks along mutated key paths (plus at most
+    /// one surviving child per Patricia upward-suction collapse on deletions), leaves every
+    /// untouched subtree completely cold by its 32-byte `TreeHash`, and writes only the newly
+    /// created `PA3B` blocks into `tx`.
+    pub fn apply_cold_into_tx<R, Tx>(
+        &self,
+        prev_root: Option<TreeHash>,
+        alg: &dyn HasherAlg,
+        reader: &R,
+        tx: &mut Tx,
+        opts: &DecodeOptions,
+    ) -> Result<(TreeHash, ColdOrderedMutationStats), ArcError>
+    where
+        R: BlockReader + ?Sized,
+        Tx: WriteTransaction + ?Sized,
+    {
+        let patch = self.plan_cold_patch(prev_root, alg, reader, opts)?;
+        patch.stage_into_tx(tx)?;
+        Ok((patch.new_root, patch.stats))
+    }
+
+    /// Cold-spine replacement for [`Self::commit_into_tx`]: updates only the `O(|delta| * log_16 N)`
+    /// modified `PA3B` spine from `prev_root` into `tx` (never requiring a hot [`OrderedProtoMap`]
+    /// in RAM) AND mirrors the exact delta + `new_root` watermark into `tx.as_ordered_writer()`
+    /// (Redb, SQLite, Fjall) atomically in the same transaction.
+    pub fn commit_cold_into_tx<R, Tx>(
+        &self,
+        prev_root: Option<TreeHash>,
+        index: &str,
+        alg: &dyn HasherAlg,
+        reader: &R,
+        tx: &mut Tx,
+        opts: &DecodeOptions,
+    ) -> Result<(TreeHash, ColdOrderedMutationStats), ArcError>
+    where
+        R: BlockReader + ?Sized,
+        Tx: WriteTransaction + ?Sized,
+    {
+        let patch = self.plan_cold_patch(prev_root, alg, reader, opts)?;
+        patch.stage_with_delta_into_tx(index, self, tx)?;
+        Ok((patch.new_root, patch.stats))
+    }
+}
+
+impl OrderedProtoMap {
+    /// Convenience forwarding wrapper for [`OrderedDelta::apply_cold_into_tx`].
+    pub fn apply_delta_cold_into_tx<R, Tx>(
+        prev_root: Option<TreeHash>,
+        delta: &OrderedDelta,
+        alg: &dyn HasherAlg,
+        reader: &R,
+        tx: &mut Tx,
+        opts: &DecodeOptions,
+    ) -> Result<(TreeHash, ColdOrderedMutationStats), ArcError>
+    where
+        R: BlockReader + ?Sized,
+        Tx: WriteTransaction + ?Sized,
+    {
+        delta.apply_cold_into_tx(prev_root, alg, reader, tx, opts)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Split-Invariant Cold Patricia Folding (`fold_cold_roots`) & Cold Range Proofs
+// ---------------------------------------------------------------------------
+
+/// Diagnostics emitted when folding multiple disjoint split roots into one canonical domain root.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColdFoldStats {
+    pub splits_folded: usize,
+    pub blocks_read: usize,
+    pub cold_subtrees_reused: usize,
+    pub overlay_blocks_created: usize,
+}
+
+/// Canonical root and top-spine overlay blocks produced by [`fold_cold_roots`].
+#[derive(Clone, Debug)]
+pub struct FoldedOrderedRoot {
+    pub root_hash: TreeHash,
+    pub overlay: BTreeMap<TreeHash, Bytes>,
+    pub stats: ColdFoldStats,
+}
+
+/// Composite [`BlockReader`] combining synthesized fold overlay blocks with the underlying split
+/// snapshot readers so [`ColdOrderedView`], [`prove_cold_range`], and `prove_cold_morton_box`
+/// traverse folded multi-split roots seamlessly without copying cold subtrees.
+pub struct FoldedBlockReader<'a> {
+    overlay: &'a BTreeMap<TreeHash, Bytes>,
+    splits: Vec<&'a dyn BlockReader>,
+}
+
+impl<'a> FoldedBlockReader<'a> {
+    pub fn new(overlay: &'a BTreeMap<TreeHash, Bytes>, splits: Vec<&'a dyn BlockReader>) -> Self {
+        Self { overlay, splits }
+    }
+}
+
+impl BlockReader for FoldedBlockReader<'_> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
+        if let Some(b) = self.overlay.get(hash) {
+            return Ok(Some(b.clone()));
+        }
+        for s in &self.splits {
+            if let Some(b) = s.get(hash)? {
+                return Ok(Some(b));
+            }
+        }
+        Ok(None)
+    }
+
+    fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
+        if self.overlay.contains_key(hash) {
+            return Ok(true);
+        }
+        for s in &self.splits {
+            if s.contains(hash)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+struct LoadedFoldNode<'a> {
+    prefix: Vec<u8>,
+    value: Option<ColdBucketValue>,
+    children: [Option<Box<ColdFoldNode<'a>>>; 16],
+    cached_hash: Option<TreeHash>,
+}
+
+enum ColdFoldNode<'a> {
+    Cold {
+        hash: TreeHash,
+        reader: &'a dyn BlockReader,
+    },
+    Loaded(LoadedFoldNode<'a>),
+}
+
+impl LoadedFoldNode<'_> {
+    fn is_empty_bucket(&self) -> bool {
+        self.value.is_none() && self.children.iter().all(Option::is_none)
+    }
+}
+
+fn load_cold_fold_node<'a>(
+    node: ColdFoldNode<'a>,
+    alg: &dyn HasherAlg,
+    opts: &DecodeOptions,
+    stats: &mut ColdFoldStats,
+) -> Result<LoadedFoldNode<'a>, ArcError> {
+    match node {
+        ColdFoldNode::Loaded(l) => Ok(l),
+        ColdFoldNode::Cold { hash, reader } => {
+            let raw = reader
+                .get(&hash)
+                .map_err(|e| ArcError::Store(e.to_string()))?
+                .ok_or(ArcError::MissingBlock(hash))?;
+            stats.blocks_read += 1;
+            let bucket = decode_cold_pa3b_bucket(hash, &raw, alg, reader, opts)?;
+            let mut children: [Option<Box<ColdFoldNode<'a>>>; 16] = std::array::from_fn(|_| None);
+            for (nibble, ch_opt) in bucket.children.into_iter().enumerate() {
+                if let Some(ch) = ch_opt {
+                    children[nibble] = Some(Box::new(ColdFoldNode::Cold { hash: ch, reader }));
+                }
+            }
+            Ok(LoadedFoldNode {
+                prefix: bucket.prefix,
+                value: bucket.value,
+                children,
+                cached_hash: Some(hash),
+            })
+        }
+    }
+}
+
+fn merge_cold_fold_nodes<'a>(
+    a: ColdFoldNode<'a>,
+    b: ColdFoldNode<'a>,
+    alg: &dyn HasherAlg,
+    opts: &DecodeOptions,
+    stats: &mut ColdFoldStats,
+) -> Result<ColdFoldNode<'a>, ArcError> {
+    let mut la = load_cold_fold_node(a, alg, opts, stats)?;
+    let mut lb = load_cold_fold_node(b, alg, opts, stats)?;
+
+    if la.is_empty_bucket() {
+        return Ok(ColdFoldNode::Loaded(lb));
+    }
+    if lb.is_empty_bucket() {
+        return Ok(ColdFoldNode::Loaded(la));
+    }
+
+    let cpl = common_prefix_len(&la.prefix, &lb.prefix);
+
+    if cpl == la.prefix.len() && cpl == lb.prefix.len() {
+        if la.value.is_some() && lb.value.is_some() {
+            return Err(ArcError::DecodeBlock(
+                "duplicate key across folded splits".into(),
+            ));
+        }
+        let value = la.value.or(lb.value);
+        let mut children: [Option<Box<ColdFoldNode<'a>>>; 16] = std::array::from_fn(|_| None);
+        for (nibble, slot) in children.iter_mut().enumerate() {
+            let ca = la.children[nibble].take().map(|x| *x);
+            let cb = lb.children[nibble].take().map(|x| *x);
+            *slot = match (ca, cb) {
+                (Some(x), Some(y)) => {
+                    Some(Box::new(merge_cold_fold_nodes(x, y, alg, opts, stats)?))
+                }
+                (Some(x), None) | (None, Some(x)) => Some(Box::new(x)),
+                (None, None) => None,
+            };
+        }
+        return Ok(ColdFoldNode::Loaded(LoadedFoldNode {
+            prefix: la.prefix,
+            value,
+            children,
+            cached_hash: None,
+        }));
+    }
+
+    if cpl == la.prefix.len() {
+        let next_nibble = lb.prefix[cpl] as usize;
+        lb.prefix = lb.prefix[cpl + 1..].to_vec();
+        lb.cached_hash = None;
+        let existing = la.children[next_nibble].take().map(|x| *x);
+        la.children[next_nibble] = Some(Box::new(match existing {
+            Some(ex) => merge_cold_fold_nodes(ex, ColdFoldNode::Loaded(lb), alg, opts, stats)?,
+            None => ColdFoldNode::Loaded(lb),
+        }));
+        la.cached_hash = None;
+        return Ok(ColdFoldNode::Loaded(la));
+    }
+
+    if cpl == lb.prefix.len() {
+        let next_nibble = la.prefix[cpl] as usize;
+        la.prefix = la.prefix[cpl + 1..].to_vec();
+        la.cached_hash = None;
+        let existing = lb.children[next_nibble].take().map(|x| *x);
+        lb.children[next_nibble] = Some(Box::new(match existing {
+            Some(ex) => merge_cold_fold_nodes(ColdFoldNode::Loaded(la), ex, alg, opts, stats)?,
+            None => ColdFoldNode::Loaded(la),
+        }));
+        lb.cached_hash = None;
+        return Ok(ColdFoldNode::Loaded(lb));
+    }
+
+    let shared = la.prefix[..cpl].to_vec();
+    let na = la.prefix[cpl] as usize;
+    let nb = lb.prefix[cpl] as usize;
+    la.prefix = la.prefix[cpl + 1..].to_vec();
+    la.cached_hash = None;
+    lb.prefix = lb.prefix[cpl + 1..].to_vec();
+    lb.cached_hash = None;
+
+    let mut children: [Option<Box<ColdFoldNode<'a>>>; 16] = std::array::from_fn(|_| None);
+    children[na] = Some(Box::new(ColdFoldNode::Loaded(la)));
+    children[nb] = Some(Box::new(ColdFoldNode::Loaded(lb)));
+    Ok(ColdFoldNode::Loaded(LoadedFoldNode {
+        prefix: shared,
+        value: None,
+        children,
+        cached_hash: None,
+    }))
+}
+
+fn finalize_cold_fold_node(
+    node: ColdFoldNode<'_>,
+    alg: &dyn HasherAlg,
+    overlay: &mut BTreeMap<TreeHash, Bytes>,
+    stats: &mut ColdFoldStats,
+) -> Result<TreeHash, ArcError> {
+    match node {
+        ColdFoldNode::Cold { hash, .. } => {
+            stats.cold_subtrees_reused += 1;
+            Ok(hash)
+        }
+        ColdFoldNode::Loaded(loaded) => {
+            if let Some(h) = loaded.cached_hash {
+                stats.cold_subtrees_reused += 1;
+                return Ok(h);
+            }
+            let mut child_hashes: [Option<TreeHash>; 16] = [None; 16];
+            for (nibble, child_opt) in loaded.children.into_iter().enumerate() {
+                if let Some(child_box) = child_opt {
+                    child_hashes[nibble] =
+                        Some(finalize_cold_fold_node(*child_box, alg, overlay, stats)?);
+                }
+            }
+            let (hash, bytes) =
+                encode_cold_pa3b_node(&loaded.prefix, loaded.value.as_ref(), &child_hashes, alg)?;
+            if overlay.insert(hash, bytes).is_none() {
+                stats.overlay_blocks_created += 1;
+            }
+            Ok(hash)
+        }
+    }
+}
+
+/// Fold `S` disjoint persisted `OrderedProtoMap` (`PA3B`) split roots into a single canonical
+/// root `TreeHash` bit-for-bit identical to inserting all live entries into one unsplit map.
+///
+/// Reads only the split root blocks (and any shared prefix boundary spine), leaving every
+/// untouched child subtree completely cold by its 32-byte `TreeHash`. Works uniformly across
+/// SHA-256, BLAKE3, and Keccak-256.
+pub fn fold_cold_roots(
+    splits: &[(TreeHash, &dyn BlockReader)],
+    alg: &dyn HasherAlg,
+    opts: &DecodeOptions,
+) -> Result<FoldedOrderedRoot, ArcError> {
+    let mut stats = ColdFoldStats {
+        splits_folded: splits.len(),
+        ..Default::default()
+    };
+    let mut overlay = BTreeMap::new();
+    if splits.is_empty() {
+        let (root_hash, empty_bytes) = encode_empty_pa3b(alg)?;
+        overlay.insert(root_hash, empty_bytes);
+        stats.overlay_blocks_created = 1;
+        return Ok(FoldedOrderedRoot {
+            root_hash,
+            overlay,
+            stats,
+        });
+    }
+    if splits.len() == 1 {
+        stats.cold_subtrees_reused = 1;
+        return Ok(FoldedOrderedRoot {
+            root_hash: splits[0].0,
+            overlay,
+            stats,
+        });
+    }
+
+    let mut iter = splits.iter();
+    let &(first_hash, first_reader) = iter.next().expect("non-empty splits");
+    let mut acc = ColdFoldNode::Cold {
+        hash: first_hash,
+        reader: first_reader,
+    };
+    for &(hash, reader) in iter {
+        acc = merge_cold_fold_nodes(
+            acc,
+            ColdFoldNode::Cold { hash, reader },
+            alg,
+            opts,
+            &mut stats,
+        )?;
+    }
+
+    let root_hash = finalize_cold_fold_node(acc, alg, &mut overlay, &mut stats)?;
+    Ok(FoldedOrderedRoot {
+        root_hash,
+        overlay,
+        stats,
+    })
+}
+
+/// Construct a self-contained cryptographic range proof for `[start, end)` directly from a cold
+/// (or folded multi-split) `PA3B` root over any [`BlockReader`], without hydrating untouched
+/// sibling subtrees.
+pub fn prove_cold_range<R: BlockReader + ?Sized>(
+    root: TreeHash,
+    start: Bound<&[u8]>,
+    end: Bound<&[u8]>,
+    reader: &R,
+    alg: &dyn HasherAlg,
+    opts: &DecodeOptions,
+) -> Result<OrderedRangeProof, ArcError> {
+    let view = ColdOrderedView::new(root, alg, reader, *opts);
+    view.prove_range(start, end)
+}
+
+// ---------------------------------------------------------------------------
+// `FunctorDemand`-Driven Ordered Index Catalog (`OrderedIndexCatalog`)
+// ---------------------------------------------------------------------------
+
+/// Specification binding one ordered secondary or spatial index to a [`DerivationId`], its
+/// declared input [`RegionMask`], its storage index name (for native [`OrderedReader`] /
+/// [`OrderedWriter`] acceleration), and its canonical [`AlgorithmId`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderedIndexSpec {
+    pub index_name: String,
+    pub derivation_id: DerivationId,
+    pub input_mask: RegionMask,
+    pub algorithm: AlgorithmId,
+}
+
+impl OrderedIndexSpec {
+    /// Construct an [`OrderedIndexSpec`] deriving a deterministic [`DerivationId`] from
+    /// `(index_name, algorithm)`.
+    pub fn new(
+        index_name: impl Into<String>,
+        input_mask: RegionMask,
+        algorithm: AlgorithmId,
+    ) -> Self {
+        let index_name = index_name.into();
+        let deriv_key = format!("ordered-index:{index_name}:alg:{}", algorithm.as_u8());
+        Self {
+            derivation_id: DerivationId::from_name(&deriv_key),
+            index_name,
+            input_mask,
+            algorithm,
+        }
+    }
+
+    /// Override the derived [`DerivationId`] with an explicit pinned identifier.
+    pub fn with_derivation_id(mut self, derivation_id: DerivationId) -> Self {
+        self.derivation_id = derivation_id;
+        self
+    }
+}
+
+/// Staged result of applying a demanded [`OrderedDelta`] into a [`WriteTransaction`].
+///
+/// Pass to [`OrderedIndexCatalog::apply_committed`] strictly **after** `tx.commit(sync)` succeeds
+/// so in-memory root tracking never outruns durable storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedOrderedIndexCommit {
+    pub derivation_id: DerivationId,
+    pub new_root: TreeHash,
+    pub stats: ColdOrderedMutationStats,
+}
+
+/// Demand-driven ordered index lifecycle and incremental maintenance controller backed by
+/// [`FunctorDemand`].
+///
+/// Connects the full ProtoArc ordered-index loop without holding full tries in RAM:
+/// 1. [`FunctorDemand`] tracks active consumers over the field-region poset (`register` /
+///    `release` / `affected_derivations`).
+/// 2. [`OrderedDelta::commit_cold_into_tx`] updates only the `O(|delta| * log_16 N)` modified
+///    `PA3B` spine from the prior root.
+/// 3. Native [`OrderedWriter`] (Redb, SQLite, Fjall) mirrors the exact delta and canonical root
+///    watermark atomically in the same transaction.
+/// 4. [`SnapshotOrderedView`] serves live queries directly from native [`OrderedReader`] scans
+///    while falling back transparently to [`ColdOrderedView`] on historical Cuts.
+#[derive(Clone, Debug, Default)]
+pub struct OrderedIndexCatalog {
+    demand: FunctorDemand,
+    specs: BTreeMap<DerivationId, OrderedIndexSpec>,
+    roots: BTreeMap<DerivationId, TreeHash>,
+}
+
+impl OrderedIndexCatalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Borrow the underlying [`FunctorDemand`] tracker.
+    pub fn demand(&self) -> &FunctorDemand {
+        &self.demand
+    }
+
+    /// Register demand for `spec`, returning `(derivation_id, newly_demanded_region)` (`0 -> 1`).
+    pub fn register(&mut self, mut spec: OrderedIndexSpec) -> (DerivationId, RegionMask) {
+        let id = spec.derivation_id;
+        let newly_demanded = self.demand.register(&spec.input_mask, id);
+        spec.input_mask = self.demand.region_for(id);
+        self.specs.insert(id, spec);
+        (id, newly_demanded)
+    }
+
+    /// Release one consumer's demand for `id` over `region` (`1 -> 0` transitions are returned).
+    ///
+    /// When no region demands `id` any longer, its tracked root and spec are cleared.
+    pub fn release_region(&mut self, id: DerivationId, region: &RegionMask) -> RegionMask {
+        let released = self.demand.release(region, id);
+        let remaining = self.demand.region_for(id);
+        if remaining.is_empty() {
+            self.specs.remove(&id);
+            self.roots.remove(&id);
+        } else if let Some(spec) = self.specs.get_mut(&id) {
+            spec.input_mask = remaining;
+        }
+        released
+    }
+
+    /// Convenience 1:1 counterpart to [`Self::register`]: releases `spec.input_mask` once for `id`.
+    pub fn release(&mut self, id: DerivationId) -> Option<RegionMask> {
+        let mask = self.specs.get(&id)?.input_mask.clone();
+        Some(self.release_region(id, &mask))
+    }
+
+    /// Returns `true` if `id` currently has positive [`FunctorDemand`].
+    pub fn is_demanded(&self, id: DerivationId) -> bool {
+        !self.demand.region_for(id).is_empty()
+    }
+
+    /// Look up the [`OrderedIndexSpec`] for an actively demanded `id`.
+    pub fn spec(&self, id: DerivationId) -> Option<&OrderedIndexSpec> {
+        self.specs.get(&id)
+    }
+
+    /// Look up the last durably committed canonical root for `id`.
+    pub fn root(&self, id: DerivationId) -> Option<TreeHash> {
+        self.roots.get(&id).copied()
+    }
+
+    /// Seed a persisted root for an already-registered `id` (for example after reopening a store).
+    pub fn set_root(&mut self, id: DerivationId, root: TreeHash) {
+        if self.specs.contains_key(&id) {
+            self.roots.insert(id, root);
+        }
+    }
+
+    /// All actively demanded indexes whose declared input [`RegionMask`] intersects `write_mask`.
+    pub fn affected_indexes(&self, write_mask: &RegionMask) -> BTreeMap<DerivationId, RegionMask> {
+        self.demand.affected_derivations(write_mask)
+    }
+
+    /// Plan a reusable [`ColdOrderedPatch`] (with optional GC leaf-child extraction) for `id` if
+    /// and only if `id` is demanded AND its input [`RegionMask`] intersects `write_mask`.
+    ///
+    /// Uses the `O(1)` dense u128 [`RegionMask::is_disjoint`] fast path (~1.3 ns) so disjoint
+    /// writes allocate zero maps and touch zero `PA3B` blocks. Replicated leaders can plan once
+    /// and stage the returned [`ColdOrderedPatch`] across all replicas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_delta_with_leaf_children<R, F>(
+        &self,
+        id: DerivationId,
+        write_mask: &RegionMask,
+        delta: &OrderedDelta,
+        alg: &dyn HasherAlg,
+        reader: &R,
+        opts: &DecodeOptions,
+        extract_leaf_children: F,
+    ) -> Result<Option<(ColdOrderedPatch, StagedOrderedIndexCommit)>, ArcError>
+    where
+        R: BlockReader + ?Sized,
+        F: FnMut(&[u8], &mut Vec<TreeHash>),
+    {
+        let Some(spec) = self.specs.get(&id) else {
+            return Ok(None);
+        };
+        if write_mask.is_empty() || spec.input_mask.is_disjoint(write_mask) {
+            return Ok(None);
+        }
+        if alg.algorithm_id() != spec.algorithm {
+            return Err(ArcError::MissingAlgorithmHash {
+                algorithm: spec.algorithm,
+            });
+        }
+        let prev_root = self.roots.get(&id).copied();
+        let patch = delta.plan_cold_patch_with_leaf_children(
+            prev_root,
+            alg,
+            reader,
+            opts,
+            extract_leaf_children,
+        )?;
+        let staged = StagedOrderedIndexCommit {
+            derivation_id: id,
+            new_root: patch.new_root,
+            stats: patch.stats,
+        };
+        Ok(Some((patch, staged)))
+    }
+
+    /// Stage a cold-spine `PA3B` update + atomic native [`OrderedWriter`] mirror for `id` if and
+    /// only if `id` is demanded AND its input mask intersects `write_mask`.
+    ///
+    /// Returns `Ok(None)` in ~1.3 ns with zero block reads and zero writes when `id` is undemanded
+    /// or disjoint from `write_mask`. Call [`Self::apply_committed`] strictly after `tx.commit`
+    /// succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_delta_into_tx<R, Tx>(
+        &self,
+        id: DerivationId,
+        write_mask: &RegionMask,
+        delta: &OrderedDelta,
+        alg: &dyn HasherAlg,
+        reader: &R,
+        tx: &mut Tx,
+        opts: &DecodeOptions,
+    ) -> Result<Option<StagedOrderedIndexCommit>, ArcError>
+    where
+        R: BlockReader + ?Sized,
+        Tx: WriteTransaction + ?Sized,
+    {
+        let Some((patch, staged)) = self.plan_delta_with_leaf_children(
+            id,
+            write_mask,
+            delta,
+            alg,
+            reader,
+            opts,
+            |_, _| {},
+        )?
+        else {
+            return Ok(None);
+        };
+        let index_name = &self.specs[&id].index_name;
+        patch.stage_with_delta_into_tx(index_name, delta, tx)?;
+        Ok(Some(staged))
+    }
+
+    /// Advance the tracked durable root after `tx.commit(sync)` succeeds.
+    pub fn apply_committed(&mut self, staged: StagedOrderedIndexCommit) {
+        if self.specs.contains_key(&staged.derivation_id) {
+            self.roots.insert(staged.derivation_id, staged.new_root);
+        }
+    }
+
+    /// Open an auto-dispatching [`SnapshotOrderedView`] for `id` at its current tracked root
+    /// (accelerated natively by Redb/SQLite/Fjall when watermarks match; cold `PA3B` fallback
+    /// otherwise).
+    pub fn open_view<'a, S: SnapshotView + ?Sized>(
+        &'a self,
+        snap: &'a S,
+        id: DerivationId,
+        alg: &'a dyn HasherAlg,
+        opts: DecodeOptions,
+    ) -> Result<Option<SnapshotOrderedView<'a, S>>, ArcError> {
+        let Some(spec) = self.specs.get(&id) else {
+            return Ok(None);
+        };
+        let Some(root) = self.roots.get(&id).copied() else {
+            return Ok(None);
+        };
+        let view = SnapshotOrderedView::open(snap, &spec.index_name, root, alg, opts)?;
+        Ok(Some(view))
+    }
+
+    /// Open an auto-dispatching [`SnapshotOrderedView`] sharing `cache` across cold fallback scans.
+    pub fn open_view_with_cache<'a, S: SnapshotView + ?Sized>(
+        &'a self,
+        snap: &'a S,
+        id: DerivationId,
+        alg: &'a dyn HasherAlg,
+        opts: DecodeOptions,
+        cache: Arc<OrderedBucketCache>,
+    ) -> Result<Option<SnapshotOrderedView<'a, S>>, ArcError> {
+        let Some(spec) = self.specs.get(&id) else {
+            return Ok(None);
+        };
+        let Some(root) = self.roots.get(&id).copied() else {
+            return Ok(None);
+        };
+        let view =
+            SnapshotOrderedView::open_with_cache(snap, &spec.index_name, root, alg, opts, cache)?;
+        Ok(Some(view))
     }
 }

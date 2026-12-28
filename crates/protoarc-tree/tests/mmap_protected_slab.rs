@@ -455,9 +455,9 @@ fn mmap_sealed_store_block_store_and_recovery() {
         Err(ProtectedSlabError::Locked(_))
     ));
 
-    let bytes: Arc<[u8]> = Arc::from(chunk_bytes(9, 300));
+    let bytes = bytes::Bytes::from(chunk_bytes(9, 300));
     let hash = TreeHash::sha256(sha(&bytes));
-    store.put(hash, Arc::clone(&bytes)).unwrap();
+    store.put(hash, bytes.clone()).unwrap();
     assert!(store.contains(&hash).unwrap());
     assert_eq!(store.location(&hash).unwrap(), None, "pending until sealed");
     // A pending chunk is not readable zero-copy; `get` copies it and seals nothing.
@@ -551,4 +551,66 @@ fn mmap_sealed_store_seal_failure_refuses_writes() {
         assert!(!slabs.join("0000000000000001.idx.tmp").exists());
         assert!(!slabs.join("0000000000000001.bin").exists());
     }
+}
+
+#[test]
+fn protected_slab_and_provider_get_return_zero_copy_bytes_from_mmap() {
+    use protoarc_tree::{
+        BlockReader, BorrowedBlock, ProtectedSlabProvider, PublishedManifest, StorageProvider,
+        SyncMode, WriteTransaction,
+    };
+
+    let dir = TempDir::new("zero-copy-bytes");
+    let provider = ProtectedSlabProvider::open(dir.path()).expect("open");
+    let payload = chunk_bytes(42, 8192);
+    let hash = TreeHash::sha256(sha(&payload));
+
+    {
+        let mut tx = provider.begin_write().unwrap();
+        tx.put_block(BorrowedBlock::new(hash, &payload)).unwrap();
+        tx.publish_manifest(
+            "head",
+            &PublishedManifest::new(1, "test/1", vec![hash], bytes::Bytes::new()),
+        )
+        .unwrap();
+        tx.commit(SyncMode::Synced).unwrap();
+    }
+    provider.sync().unwrap();
+
+    // Direct MmapProtectedSlab::get returns Bytes pointing directly into the sealed PROT_READ slab.
+    let leaf = provider
+        .protected_slab()
+        .chunk(&hash)
+        .unwrap()
+        .expect("sealed leaf");
+    let slab_bytes = BlockStore::get(provider.protected_slab(), &hash)
+        .unwrap()
+        .expect("slab get");
+    assert_eq!(slab_bytes.as_ref(), payload.as_slice());
+    assert_eq!(
+        slab_bytes.as_ptr(),
+        leaf.as_bytes().as_ptr(),
+        "MmapProtectedSlab::get must return zero-copy Bytes backed by FrozenLeaf"
+    );
+    let reader_bytes = BlockReader::get(provider.protected_slab(), &hash)
+        .unwrap()
+        .expect("reader get");
+    assert_eq!(reader_bytes.as_ptr(), leaf.as_bytes().as_ptr());
+
+    // ProtectedSlabSnapshot::get also returns zero-copy Bytes pointing directly into the same mapping.
+    let snap = provider.snapshot().unwrap();
+    let snap_bytes = snap.get(&hash).unwrap().expect("snap get");
+    assert_eq!(snap_bytes.as_ref(), payload.as_slice());
+    assert_eq!(
+        snap_bytes.as_ptr(),
+        leaf.as_bytes().as_ptr(),
+        "ProtectedSlabSnapshot::get must return zero-copy Bytes backed by FrozenLeaf"
+    );
+
+    // Dropping the leaf, snapshot, and provider must keep `snap_bytes` valid via Bytes::from_owner.
+    drop(leaf);
+    drop(snap);
+    drop(provider);
+    assert_eq!(snap_bytes.as_ref(), payload.as_slice());
+    assert_eq!(slab_bytes.as_ref(), payload.as_slice());
 }

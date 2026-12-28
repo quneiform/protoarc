@@ -296,7 +296,7 @@ impl<'a> ProtoDraft<'a> {
     /// The canonical diff recorded so far.
     ///
     /// Edits are emitted smallest path first among those whose every earlier edit is
-    /// independent of them ([`independent`]). That is the lexicographic normal form of the
+    /// independent of them. That is the lexicographic normal form of the
     /// recorded sequence up to swapping independent edits, so it does not depend on the order
     /// in which independent edits were made.
     ///
@@ -830,14 +830,14 @@ impl<S: BlockStore + ?Sized> BlockStore for DynStore<'_, S> {
     fn get(
         &self,
         hash: &protoarc_rule::TreeHash,
-    ) -> Result<Option<Arc<[u8]>>, crate::store::StoreError> {
+    ) -> Result<Option<bytes::Bytes>, crate::store::StoreError> {
         self.0.get(hash)
     }
 
     fn put(
         &self,
         hash: protoarc_rule::TreeHash,
-        bytes: Arc<[u8]>,
+        bytes: bytes::Bytes,
     ) -> Result<(), crate::store::StoreError> {
         self.0.put(hash, bytes)
     }

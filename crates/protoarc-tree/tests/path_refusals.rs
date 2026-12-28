@@ -269,20 +269,20 @@ fn hydrate_node_path_refuses() {
 
 /// Blocks written by `dehydrate`, then frozen so `read_chunk` can lend slices of them.
 #[derive(Default)]
-struct Recorder(Mutex<HashMap<TreeHash, Arc<[u8]>>>);
+struct Recorder(Mutex<HashMap<TreeHash, bytes::Bytes>>);
 
 impl BlockStore for Recorder {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<bytes::Bytes>, StoreError> {
         Ok(self.0.lock().unwrap().get(hash).cloned())
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: bytes::Bytes) -> Result<(), StoreError> {
         self.0.lock().unwrap().insert(hash, bytes);
         Ok(())
     }
 }
 
-struct Frozen(HashMap<TreeHash, Arc<[u8]>>);
+struct Frozen(HashMap<TreeHash, bytes::Bytes>);
 
 impl ChunkReader for Frozen {
     fn read_chunk(&self, hash: &TreeHash) -> Option<&[u8]> {

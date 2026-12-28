@@ -1,0 +1,25 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package stdarc.net;
+
+import "protoarc/arc.proto";
+
+// RFC 826 Address Resolution Protocol (ARP) for Ethernet (6-byte MAC) + IPv4 (4-byte IP), 28 bytes.
+message ArpPacket {
+  option (arc.proto) = {
+    abbrev: "arp"
+    name: "Address Resolution Protocol"
+  };
+
+  uint32 htype        = 1 [(arc.bits) = 16,                 (arc.ws) = { filter: "arp.hw.type", label: "Hardware Type", base: HEX }];
+  uint32 ptype        = 2 [(arc.bits) = 16,                 (arc.ws) = { filter: "arp.proto.type", label: "Protocol Type", base: HEX }];
+  uint32 hlen         = 3 [(arc.bits) = 8,                  (arc.ws) = { filter: "arp.hw.size", label: "Hardware Size", base: DEC }];
+  uint32 plen         = 4 [(arc.bits) = 8,                  (arc.ws) = { filter: "arp.proto.size", label: "Protocol Size", base: DEC }];
+  uint32 oper         = 5 [(arc.bits) = 16,                 (arc.ws) = { filter: "arp.opcode", label: "Opcode", base: DEC }];
+  repeated uint32 sha = 6 [(arc.bits) = 8, (arc.count) = 6, (arc.ws) = { filter: "arp.src.hw_mac", label: "Sender MAC Address", base: MAC }];
+  repeated uint32 spa = 7 [(arc.bits) = 8, (arc.count) = 4, (arc.ws) = { filter: "arp.src.proto_ipv4", label: "Sender IP Address", base: IPV4 }];
+  repeated uint32 tha = 8 [(arc.bits) = 8, (arc.count) = 6, (arc.ws) = { filter: "arp.dst.hw_mac", label: "Target MAC Address", base: MAC }];
+  repeated uint32 tpa = 9 [(arc.bits) = 8, (arc.count) = 4, (arc.ws) = { filter: "arp.dst.proto_ipv4", label: "Target IP Address", base: IPV4 }];
+}

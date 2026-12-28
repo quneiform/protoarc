@@ -1,0 +1,64 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package stdarc.cffi;
+
+import "protoarc/arc.proto";
+
+// POSIX `struct timespec` (width and alignment of `tv_sec`/`tv_nsec` follow the target ABI's C `long`).
+message Timespec {
+  sint64 tv_sec  = 1 [(arc.c_long) = true];
+  sint64 tv_nsec = 2 [(arc.c_long) = true];
+}
+
+// POSIX `struct timeval`.
+message Timeval {
+  sint64 tv_sec  = 1 [(arc.c_long) = true];
+  sint64 tv_usec = 2 [(arc.c_long) = true];
+}
+
+// POSIX IPv4 socket address (`struct sockaddr_in`, 16 bytes).
+message SockaddrIn {
+  uint32 sin_family        = 1 [(arc.bits) = 16];
+  uint32 sin_port          = 2 [(arc.bits) = 16];
+  repeated uint32 sin_addr = 3 [(arc.bits) = 8, (arc.count) = 4];
+  repeated uint32 sin_zero = 4 [(arc.bits) = 8, (arc.count) = 8];
+}
+
+// ELF64 identification header (`e_ident[16]`, 16 bytes).
+message Elf64Ident {
+  repeated uint32 magic = 1 [(arc.bits) = 8, (arc.count) = 4];
+  uint32 ei_class       = 2 [(arc.bits) = 8];
+  uint32 ei_data        = 3 [(arc.bits) = 8];
+  uint32 ei_version     = 4 [(arc.bits) = 8];
+  uint32 ei_osabi       = 5 [(arc.bits) = 8];
+  uint32 ei_abiversion  = 6 [(arc.bits) = 8];
+  repeated uint32 pad   = 7 [(arc.bits) = 8, (arc.count) = 7];
+}
+
+// Standard 64-byte ELF64 file header (`Elf64_Ehdr`).
+message Elf64Ehdr {
+  Elf64Ident e_ident = 1;
+  uint32 e_type      = 2 [(arc.bits) = 16];
+  uint32 e_machine   = 3 [(arc.bits) = 16];
+  uint32 e_version   = 4;
+  uint64 e_entry     = 5;
+  uint64 e_phoff     = 6;
+  uint64 e_shoff     = 7;
+  uint32 e_flags     = 8;
+  uint32 e_ehsize    = 9  [(arc.bits) = 16];
+  uint32 e_phentsize = 10 [(arc.bits) = 16];
+  uint32 e_phnum     = 11 [(arc.bits) = 16];
+  uint32 e_shentsize = 12 [(arc.bits) = 16];
+  uint32 e_shnum     = 13 [(arc.bits) = 16];
+  uint32 e_shstrndx  = 14 [(arc.bits) = 16];
+}
+
+// Representative kernel/guest-RAM process control block (`ProcessControlBlock`, 24 bytes on LP64).
+message ProcessControlBlock {
+  uint32 pid        = 1;
+  uint32 uid        = 2;
+  uint64 tick_count = 3;
+  fixed64 cr3_root  = 4 [(arc.ptr) = {}];
+}

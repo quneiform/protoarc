@@ -61,16 +61,16 @@ fn cached_block_store_tracks_hits_misses_evictions_and_batch_reads() {
     assert_eq!(backing.counters().gets, 1);
 
     // Oversized block (> 160B) passes through cleanly without panicking or evicting root.
-    let big_bytes: Arc<[u8]> = Arc::from(vec![0xABu8; 512]);
+    let big_bytes = bytes::Bytes::from(vec![0xABu8; 512]);
     let big_hash = hash_bytes_leaf(&big_bytes);
-    small.put(big_hash, Arc::clone(&big_bytes)).unwrap();
+    small.put(big_hash, big_bytes.clone()).unwrap();
     assert_eq!(small.stats().evictions, 0);
     assert!(small.get(&root_hash).unwrap().is_some());
 
     // Batch get_many mixes cached hit + uncached fetch.
-    let other_bytes: Arc<[u8]> = Arc::from(vec![1u8; 100]);
+    let other_bytes = bytes::Bytes::from(vec![1u8; 100]);
     let other_hash = hash_bytes_leaf(&other_bytes);
-    backing.put(other_hash, Arc::clone(&other_bytes)).unwrap();
+    backing.put(other_hash, other_bytes.clone()).unwrap();
 
     backing.reset_counters();
     let batch = small.get_many(&[root_hash, other_hash]).unwrap();
@@ -79,7 +79,7 @@ fn cached_block_store_tracks_hits_misses_evictions_and_batch_reads() {
     assert_eq!(backing.counters().gets, 1);
 
     // Inserting another 100B block into the 160B single-shard cache forces an eviction.
-    let third_bytes: Arc<[u8]> = Arc::from(vec![2u8; 100]);
+    let third_bytes = bytes::Bytes::from(vec![2u8; 100]);
     let third_hash = hash_bytes_leaf(&third_bytes);
     small.put(third_hash, third_bytes).unwrap();
     assert!(small.stats().evictions >= 1);

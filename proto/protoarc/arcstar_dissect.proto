@@ -1,0 +1,88 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Wireshark-style protocol dissection and display annotations for ArcStar schemas.
+//
+// Schemas that want protocol-tree rendering, display-filter lookup, variable header length
+// calculation, or next-protocol layering import this file alongside `arcstar.proto`. Schemas
+// that do not import it keep identical `schema_root` digests.
+syntax = "proto3";
+
+package protoarc.arcstar.v0;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.FieldOptions {
+  Display display = 50873;
+}
+
+extend google.protobuf.MessageOptions {
+  Protocol protocol = 50874;
+}
+
+// Wireshark-style display metadata for a single field.
+message Display {
+  // Dot-separated display filter name, e.g. "ip.src", "tcp.dstport", "eth.type".
+  string filter = 1;
+  // Human-readable protocol tree label, e.g. "Source Address", "Destination Port".
+  string label = 2;
+  // Preferred formatting base for rendering values in a protocol tree.
+  DisplayBase base = 3;
+  // Optional bit-name annotations for bitmask fields (e.g. TCP flags: 0="FIN", 1="SYN", ...).
+  repeated FlagBit flags = 4;
+}
+
+enum DisplayBase {
+  DISPLAY_BASE_UNSPECIFIED = 0;
+  DEC = 1;
+  HEX = 2;
+  BIN = 3;
+  IPV4 = 4;
+  IPV6 = 5;
+  MAC = 6;
+  BITMASK = 7;
+  UTF8 = 8;
+}
+
+message FlagBit {
+  uint32 bit = 1;
+  string name = 2;
+}
+
+// Wireshark-style protocol metadata on a header message.
+message Protocol {
+  // Short protocol abbreviation, e.g. "eth", "ip", "tcp".
+  string abbrev = 1;
+  // Full protocol display name, e.g. "Internet Protocol Version 4".
+  string name = 2;
+  // Optional dynamic header length derived from a field (e.g. IPv4 IHL * 4, TCP data_offset * 4).
+  // When omitted, the header's fixed layout size is used.
+  HeaderLength header_length = 3;
+  // Optional next-protocol dispatch keyed by a decoded scalar field (e.g. eth.type -> IPv4,
+  // ip.proto -> TCP, tcp.dstport -> "view:http/1.1").
+  NextProtocol next = 4;
+}
+
+message HeaderLength {
+  // Path of field numbers inside this header message (e.g. [1, 2] for word0.ihl).
+  repeated uint32 field_path = 1;
+  // Multiplier in bytes (e.g. 4 for 32-bit words). Defaults to 1 if zero.
+  uint32 scale = 2;
+  // Constant byte offset added after scaling (defaults to 0).
+  uint32 offset = 3;
+}
+
+message NextProtocol {
+  // Path of field numbers inside this header message whose scalar uint value selects the next layer.
+  repeated uint32 field_path = 1;
+  // Protocol selector cases.
+  repeated NextCase cases = 2;
+}
+
+message NextCase {
+  // Numeric key read from the selector field (e.g. 0x0800 for IPv4, 6 for TCP, 80/443 for HTTP).
+  uint64 key = 1;
+  // Target message full name in the DescriptorPool (e.g. "example.net.Ipv4Header") or a built-in
+  // view URI (e.g. "view:http/1.1").
+  string target = 2;
+}

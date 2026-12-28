@@ -1,0 +1,22 @@
+[package]
+name = "protoarc-arcstar-examples"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Runnable ArcStar examples using external .proto schemas compiled with buffa-build and protoarc-codegen"
+
+[dependencies]
+buffa.workspace = true
+buffa-descriptor.workspace = true
+bytes.workspace = true
+protoarc-tree.workspace = true
+protoarc-wire.workspace = true
+
+[dev-dependencies]
+der = "0.8"
+protoarc = { path = "../..", features = ["der", "layout"] }
+
+[build-dependencies]
+protoarc-codegen = { workspace = true, features = ["build"] }

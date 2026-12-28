@@ -1,35 +1,249 @@
 // Copyright 2026 Brian Retford (Quneiform)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `(ProtoArcProfile, bare roots)` support.
+//! `(ProtoArcProfile, bare roots)` commitment profiles and [`IndexingProfile`] runtime
+//! indexing/caching presets.
 //!
-//! Pairs a schema-free [`ProtoArcProfile`] with one bare v3 [`TreeHash`] per declared
-//! [`AlgorithmId`], verifying `mode`, `chunk_config`, and algorithm-set parity across
-//! [`ProtoArc`], [`BlockStore`], [`ColdView`], and [`StoreBackedTree`].
+//! - [`ProtoArcProfile`] + [`ProfiledRoots`] govern on-disk `PARC3` commitment parameters
+//!   (`mode`, `chunk_config`, `map_scheme`, and declared [`AlgorithmId`]s, defaulting to
+//!   single-algorithm SHA-256 unless multi-hash is explicitly requested).
+//! - [`IndexingProfile`] bundles non-hash-defining runtime indexing, [`DerivedCachePolicy`],
+//!   cold-spine [`OrderedBucketCache`], [`FunctorDemand`](crate::FunctorDemand) routing,
+//!   [`VerifyMode`], and [`SyncMode`] presets so switching runtime indexing profiles never alters
+//!   canonical [`TreeHash`]es.
 
 use std::sync::Arc;
 
+#[cfg(feature = "blake3")]
+use protoarc_rule::Blake3Alg;
+#[cfg(feature = "keccak256")]
+use protoarc_rule::Keccak256Alg;
 pub use protoarc_rule::ProtoArcProfile;
 use protoarc_rule::{
-    AlgorithmId, Blake3Alg, HasherAlg, Keccak256Alg, RuleError, Sha256Alg, TreeHash,
+    AlgorithmId, HasherAlg, MapScheme, RedactionMode, RuleError, Sha256Alg, TreeHash,
 };
 
 use crate::chunk_view::{ChunkReader, ColdView, TreeDesc, ViewError};
+use crate::digest::provisional_chunk_config;
+use crate::functor::{CacheWeight, DerivedCache, DerivedCachePolicy};
 use crate::migrate::MigrateError;
 use crate::node::{ArcError, ProtoArc};
+use crate::ordered::OrderedBucketCache;
+use crate::provider::{SyncMode, VerifyMode};
 use crate::remote::StoreBackedTree;
 use crate::store::{BlockStore, DecodeOptions, dehydrate_node_with};
 
 static SHA256: Sha256Alg = Sha256Alg::new();
+#[cfg(feature = "blake3")]
 static BLAKE3: Blake3Alg = Blake3Alg::new();
+#[cfg(feature = "keccak256")]
 static KECCAK256: Keccak256Alg = Keccak256Alg::new();
 
 pub(crate) fn builtin_hasher(alg: AlgorithmId) -> Result<&'static dyn HasherAlg, ArcError> {
     match alg {
         AlgorithmId::SHA256 => Ok(&SHA256),
+        #[cfg(feature = "blake3")]
         AlgorithmId::BLAKE3 => Ok(&BLAKE3),
+        #[cfg(feature = "keccak256")]
         AlgorithmId::KECCAK256 => Ok(&KECCAK256),
         other => Err(ArcError::Rule(RuleError::InvalidAlgorithmId(other.as_u8()))),
+    }
+}
+
+/// Construct the canonical single-hash SHA-256 `PARC3` v1 [`ProtoArcProfile`] using
+/// [`provisional_chunk_config`].
+pub fn provisional_sha256_profile(mode: RedactionMode) -> ProtoArcProfile {
+    ProtoArcProfile::sha256(mode, provisional_chunk_config())
+        .expect("provisional chunk config is valid")
+}
+
+/// Construct the canonical single-hash SHA-256 `PARC3` v2 [`ProtoArcProfile`] with
+/// `MapScheme::Radix16V1` promotion at
+/// [`MAP_COLLECTION_THRESHOLD`](protoarc_rule::MAP_COLLECTION_THRESHOLD) (16 entries).
+pub fn provisional_radix16_sha256_profile(mode: RedactionMode) -> ProtoArcProfile {
+    ProtoArcProfile::v2_radix_maps_sha256(mode, provisional_chunk_config())
+        .expect("provisional chunk config is valid")
+}
+
+/// Non-hash-defining runtime profile bundling [`DerivedCachePolicy`], cold-spine
+/// [`OrderedBucketCache`] sizing, [`FunctorDemand`](crate::FunctorDemand) routing,
+/// [`VerifyMode`], and [`SyncMode`].
+///
+/// Because [`IndexingProfile`] governs strictly runtime caching, index short-circuiting, and
+/// durability/verification trade-offs, changing [`IndexingProfile`] never changes canonical
+/// [`TreeHash`] commitments or proof formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexingProfile {
+    name: &'static str,
+    cache_policy: DerivedCachePolicy,
+    ordered_bucket_cache_capacity: usize,
+    demand_routing: bool,
+    verify_mode: VerifyMode,
+    sync_mode: SyncMode,
+}
+
+impl Default for IndexingProfile {
+    fn default() -> Self {
+        Self::reactive_indexed()
+    }
+}
+
+impl IndexingProfile {
+    /// Zero-retention profile for stateless proof verifiers, light clients, and guests:
+    /// disables unpinned [`DerivedCache`] retention and [`OrderedBucketCache`], and verifies
+    /// block digests on read (`VerifyMode::OnRead`).
+    pub const fn stateless_verifier() -> Self {
+        Self {
+            name: "stateless_verifier",
+            cache_policy: DerivedCachePolicy::disabled(),
+            ordered_bucket_cache_capacity: 0,
+            demand_routing: false,
+            verify_mode: VerifyMode::OnRead,
+            sync_mode: SyncMode::Buffered,
+        }
+    }
+
+    /// Lean profile for high-fanout speculative branching (4,096+ forks, beam search,
+    /// multi-hypothesis / Prio / SDC branch sweeps): skips Cut-pin reverse indexing, bounds
+    /// unpinned memo retention, keeps a compact 256-bucket ordered cache, and uses buffered
+    /// trusted-metadata reads.
+    pub const fn beam_explorer() -> Self {
+        Self {
+            name: "beam_explorer",
+            cache_policy: DerivedCachePolicy::beam_explorer(),
+            ordered_bucket_cache_capacity: 256,
+            demand_routing: true,
+            verify_mode: VerifyMode::TrustedMetadata,
+            sync_mode: SyncMode::Buffered,
+        }
+    }
+
+    /// Interactive indexed-service profile (PaDB, `OrderedIndexCatalog` cold-spine mutations,
+    /// and multi-consumer `FunctorDemand` singleflight pipelines): Cut-aware entry/byte-bounded
+    /// [`DerivedCache`], 4,096-bucket [`OrderedBucketCache`], and demand short-circuiting.
+    pub const fn reactive_indexed() -> Self {
+        Self {
+            name: "reactive_indexed",
+            cache_policy: DerivedCachePolicy::reactive_indexed(),
+            ordered_bucket_cache_capacity: 4_096,
+            demand_routing: true,
+            verify_mode: VerifyMode::TrustedMetadata,
+            sync_mode: SyncMode::Buffered,
+        }
+    }
+
+    /// Durable cold-slab and scoped encrypted-at-rest profile (`MmapProtectedSlab`,
+    /// `EncryptedBlockStore`, demand `hydrate_region` + `region_hash` memoization,
+    /// `VerifyMode::OnRead`, `SyncMode::Synced`).
+    pub const fn protected_slab() -> Self {
+        Self {
+            name: "protected_slab",
+            cache_policy: DerivedCachePolicy::protected_slab(),
+            ordered_bucket_cache_capacity: 512,
+            demand_routing: true,
+            verify_mode: VerifyMode::OnRead,
+            sync_mode: SyncMode::Synced,
+        }
+    }
+
+    /// Canonical identifier of this preset (`"stateless_verifier"`, `"beam_explorer"`,
+    /// `"reactive_indexed"`, or `"protected_slab"`).
+    #[inline]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// [`DerivedCachePolicy`] configured by this profile.
+    #[inline]
+    pub const fn cache_policy(&self) -> DerivedCachePolicy {
+        self.cache_policy
+    }
+
+    /// Decoded `PA3B` bucket cache capacity for cold-spine ordered maps (`0` = disabled).
+    #[inline]
+    pub const fn ordered_bucket_cache_capacity(&self) -> usize {
+        self.ordered_bucket_cache_capacity
+    }
+
+    /// Whether `FunctorDemand` / `OrderedIndexCatalog` disjoint-write short-circuiting is active.
+    #[inline]
+    pub const fn demand_routing(&self) -> bool {
+        self.demand_routing
+    }
+
+    /// Block integrity verification policy configured by this profile.
+    #[inline]
+    pub const fn verify_mode(&self) -> VerifyMode {
+        self.verify_mode
+    }
+
+    /// Default transaction commit durability policy configured by this profile.
+    #[inline]
+    pub const fn sync_mode(&self) -> SyncMode {
+        self.sync_mode
+    }
+
+    /// Override the [`DerivedCachePolicy`] on this profile.
+    #[inline]
+    pub const fn with_cache_policy(mut self, cache_policy: DerivedCachePolicy) -> Self {
+        self.cache_policy = cache_policy;
+        self
+    }
+
+    /// Override the [`OrderedBucketCache`] capacity (`0` disables bucket caching).
+    #[inline]
+    pub const fn with_ordered_bucket_cache_capacity(mut self, capacity: usize) -> Self {
+        self.ordered_bucket_cache_capacity = capacity;
+        self
+    }
+
+    /// Enable or disable `FunctorDemand` / `OrderedIndexCatalog` short-circuiting.
+    #[inline]
+    pub const fn with_demand_routing(mut self, demand_routing: bool) -> Self {
+        self.demand_routing = demand_routing;
+        self
+    }
+
+    /// Override the [`VerifyMode`] on this profile.
+    #[inline]
+    pub const fn with_verify_mode(mut self, verify_mode: VerifyMode) -> Self {
+        self.verify_mode = verify_mode;
+        self
+    }
+
+    /// Override the [`SyncMode`] on this profile.
+    #[inline]
+    pub const fn with_sync_mode(mut self, sync_mode: SyncMode) -> Self {
+        self.sync_mode = sync_mode;
+        self
+    }
+
+    /// Instantiate a [`DerivedCache<V>`] governed by this profile's [`DerivedCachePolicy`]
+    /// (for fixed-size or unweighted derived values).
+    pub fn derived_cache<V>(&self) -> DerivedCache<V> {
+        DerivedCache::with_policy_and_weigher(self.cache_policy, |_| 0)
+    }
+
+    /// Instantiate a byte-weighted [`DerivedCache<V>`] governed by this profile's
+    /// [`DerivedCachePolicy`].
+    pub fn weighted_derived_cache<V: CacheWeight>(&self) -> DerivedCache<V> {
+        DerivedCache::with_policy(self.cache_policy)
+    }
+
+    /// Instantiate an [`OrderedBucketCache`] sized to this profile, or `None` when
+    /// `ordered_bucket_cache_capacity == 0`.
+    pub fn ordered_bucket_cache(&self) -> Option<OrderedBucketCache> {
+        (self.ordered_bucket_cache_capacity > 0)
+            .then(|| OrderedBucketCache::with_capacity(self.ordered_bucket_cache_capacity))
+    }
+
+    /// Derive [`DecodeOptions`] matching this profile's [`VerifyMode`] and the given [`MapScheme`].
+    pub fn decode_options(&self, map_scheme: MapScheme) -> DecodeOptions {
+        let base = match self.verify_mode {
+            VerifyMode::TrustedMetadata => DecodeOptions::trusted(),
+            VerifyMode::OnRead | VerifyMode::FullScan => DecodeOptions::untrusted(),
+        };
+        base.with_map_scheme(map_scheme)
     }
 }
 
@@ -281,4 +495,91 @@ fn find_hasher<'a>(
         .copied()
         .find(|h| h.algorithm_id() == alg)
         .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg })
+}
+
+#[cfg(test)]
+mod indexing_profile_tests {
+    use protoarc_rule::MAP_COLLECTION_THRESHOLD;
+
+    use super::*;
+    use crate::functor::DerivationId;
+
+    #[test]
+    fn indexing_profiles_expose_expected_runtime_invariants() {
+        let stateless = IndexingProfile::stateless_verifier();
+        assert_eq!(stateless.name(), "stateless_verifier");
+        assert!(stateless.cache_policy().is_disabled());
+        assert!(stateless.ordered_bucket_cache().is_none());
+        assert!(!stateless.demand_routing());
+        assert_eq!(stateless.verify_mode(), VerifyMode::OnRead);
+
+        let beam = IndexingProfile::beam_explorer();
+        assert_eq!(beam.name(), "beam_explorer");
+        assert!(!beam.cache_policy().track_cuts);
+        assert!(beam.cache_policy().has_limits());
+        assert!(beam.ordered_bucket_cache().is_some());
+        assert!(beam.demand_routing());
+        assert_eq!(beam.verify_mode(), VerifyMode::TrustedMetadata);
+        assert_eq!(beam.sync_mode(), SyncMode::Buffered);
+
+        let reactive = IndexingProfile::reactive_indexed();
+        assert_eq!(reactive.name(), "reactive_indexed");
+        assert!(reactive.cache_policy().track_cuts);
+        assert_eq!(reactive.ordered_bucket_cache_capacity(), 4_096);
+        assert!(reactive.demand_routing());
+
+        let slab = IndexingProfile::protected_slab();
+        assert_eq!(slab.name(), "protected_slab");
+        assert_eq!(slab.verify_mode(), VerifyMode::OnRead);
+        assert_eq!(slab.sync_mode(), SyncMode::Synced);
+
+        // Single-hash SHA-256 commitment profiles remain completely orthogonal to IndexingProfile.
+        let p_v1 = provisional_sha256_profile(RedactionMode::None);
+        let p_v2 = provisional_radix16_sha256_profile(RedactionMode::None);
+        assert_eq!(p_v1.algorithms(), &[AlgorithmId::SHA256]);
+        assert_eq!(p_v2.algorithms(), &[AlgorithmId::SHA256]);
+        assert_eq!(
+            p_v2.map_scheme(),
+            MapScheme::Radix16V1 {
+                threshold: MAP_COLLECTION_THRESHOLD
+            }
+        );
+    }
+
+    #[test]
+    fn lazy_derived_cache_indexes_handle_policy_upgrades_and_cut_pins() {
+        // Start with lean unbounded policy (no LRU BTreeMap, no root_index populated).
+        let lean = IndexingProfile::beam_explorer()
+            .with_cache_policy(DerivedCachePolicy::lean_unbounded());
+        let cache: DerivedCache<u64> = lean.derived_cache();
+        let d_a = DerivationId::from_name("deriv_a");
+        let d_b = DerivationId::from_name("deriv_b");
+        let roots: Vec<TreeHash> = (0u8..8).map(|i| TreeHash::sha256([i; 32])).collect();
+
+        for (i, &r) in roots.iter().enumerate() {
+            let (v, hit) = cache
+                .get_or_compute_by_region_for(r, d_a, || -> Result<u64, ()> { Ok(i as u64) })
+                .unwrap();
+            assert!(!hit && *v == i as u64);
+        }
+        // Multi-derivation on root 0 exercises RootDerivations::One -> Many -> One transition.
+        let _ = cache
+            .get_or_compute_by_region_for(roots[0], d_b, || -> Result<u64, ()> { Ok(100) })
+            .unwrap();
+        assert_eq!(cache.len(), 9);
+
+        // Pinning root 0 lazily populates root_index and protects both derivations on root 0.
+        cache.pin_cut_shared(1, roots[0]);
+        assert_eq!(cache.stats().pinned_entries, 2);
+
+        // Dynamically tightening policy to max_entries = 3 lazily builds unpinned_region_lru
+        // and evicts oldest unpinned entries down to 3 while preserving the 2 pinned entries!
+        cache.set_policy(DerivedCachePolicy::with_max_entries(3));
+        assert_eq!(cache.stats().pinned_entries, 2);
+        assert_eq!(cache.stats().unpinned_entries, 3);
+
+        // Releasing Cut 1 evicts both derivations on root 0 cleanly.
+        assert_eq!(cache.release_cut_shared(1), 2);
+        assert_eq!(cache.stats().pinned_entries, 0);
+    }
 }

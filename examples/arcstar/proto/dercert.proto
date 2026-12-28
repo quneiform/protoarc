@@ -1,0 +1,44 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package example.dercert;
+
+import "protoarc/arc.proto";
+
+message AlgId {
+  bytes oid = 1 [(arc.kind) = OBJECT_ID];
+}
+
+message Name {
+  string country = 1;
+  string org     = 2;
+  string cn      = 3;
+}
+
+message Validity {
+  bytes not_before = 1 [(arc.kind) = TIME_UTC];
+  bytes not_after  = 2 [(arc.kind) = TIME_UTC];
+}
+
+message PolicyExt {
+  bytes  ext_oid  = 1 [(arc.kind) = OBJECT_ID];
+  bool   critical = 2;
+  string policy   = 3;
+}
+
+message TbsCert {
+  bytes     serial  = 1;
+  AlgId     sig_alg = 2;
+  Name      issuer  = 3;
+  Validity  valid   = 4;
+  Name      subject = 5;
+  bytes     pubkey  = 6;
+  PolicyExt policy  = 7;
+}
+
+message ServiceCert {
+  TbsCert tbs       = 1;
+  AlgId   sig_alg   = 2;
+  bytes   signature = 3 [(arc.kind) = BIT_STRING];
+}

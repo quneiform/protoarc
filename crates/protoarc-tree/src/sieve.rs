@@ -2,14 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Use-class × epoch data sieving, cut-keyed parallel PRF leaf salting,
-//! encrypted-at-rest TEE/namespaced-DA block stores, epochal batch admission,
+//! scoped encrypted-at-rest and namespaced-DA block stores, epochal batch admission,
 //! and witness-budget subtree shredding.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use protoarc_rule::TreeHash;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -27,7 +26,7 @@ pub const TAG_SALTED_ODD: &[u8] = b"protoarc:v3:salted:odd";
 pub const TAG_SALTED_ROOT: &[u8] = b"protoarc:v3:salted:root";
 pub const TAG_SHARD_ROLLUP: &[u8] = b"protoarc:v3:shard:rollup";
 
-/// Errors returned by use-class sieving, epoch admission, or encrypted DA/TEE stores.
+/// Errors returned by use-class sieving, epoch admission, or scoped encrypted/DA stores.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SieveError {
     #[error("empty plane or field selection authorization fails closed")]
@@ -384,11 +383,12 @@ pub fn verify_salted_leaf_proof(expected_root: [u8; 32], proof: &SaltedLeafProof
     hash_salted_root(&cur, proof.total_leaves) == expected_root
 }
 
-// ── 3. `(UseClass × Epoch)` Keyed AEAD + Encrypted-at-Rest TEE & Namespaced DA ──
+// ── 3. `(UseClass × Epoch)` Keyed AEAD + Scoped Encrypted-at-Rest & Namespaced DA ──
 
-/// Narrow `(shard_id, use_class, epoch)` capability key released via PK envelope into an
-/// attested TEE. The owner's master secret never enters the TEE, preventing bulk key harvesting:
-/// compromising one enclave session exposes at most the single `(shard_id, use_class, epoch)` cell.
+/// Narrow `(shard_id, use_class, epoch)` capability key derived from an owner master secret.
+/// Releasing only a scoped cell key into an isolated worker (or future enclave) keeps the owner's
+/// master secret out of the reader and limits any single-session compromise to that
+/// `(shard_id, use_class, epoch)` cell.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClassEpochKey {
     pub shard_id: u32,
@@ -500,17 +500,20 @@ impl ClassEpochKey {
     }
 }
 
-/// Simulates public-key key-wrapping (`Seal(PK_TEE, k_{c,e})`) into an attested TRE enclave.
-/// Derive shared wrapping key via keyed BLAKE3 KDF over `(tee_measurement, study_mask_digest)`.
-pub fn wrap_key_for_attested_tee(
-    tee_enclave_secret: &[u8; 32],
+/// Wrap a narrow `(shard_id, use_class, epoch)` [`ClassEpochKey`] under a recipient envelope
+/// secret and authorized mask digest (`study_mask_digest`) via keyed BLAKE3 KDF.
+///
+/// Establishes the scoped key-delivery envelope for isolated workers and prepares the capability
+/// boundary for future hardware enclave integration (does not perform hardware attestation itself).
+pub fn wrap_scoped_class_key(
+    envelope_secret: &[u8; 32],
     study_mask_digest: &[u8; 32],
     target_key: &ClassEpochKey,
 ) -> Vec<u8> {
     let transport = ClassEpochKey::derive_scoped(
-        tee_enclave_secret,
+        envelope_secret,
         target_key.shard_id,
-        "tee-pk-envelope",
+        "scoped-key-envelope",
         target_key.epoch,
     );
     let mut raw = Vec::with_capacity(68);
@@ -523,8 +526,10 @@ pub fn wrap_key_for_attested_tee(
     transport.seal(&nonce, study_mask_digest, &raw)
 }
 
-pub fn unwrap_key_in_attested_tee(
-    tee_enclave_secret: &[u8; 32],
+/// Unwrap and authenticate a scoped [`ClassEpochKey`] sealed by [`wrap_scoped_class_key`],
+/// verifying `study_mask_digest`, `shard_id`, and `epoch` fail-closed.
+pub fn unwrap_scoped_class_key(
+    envelope_secret: &[u8; 32],
     study_mask_digest: &[u8; 32],
     shard_id: u32,
     use_class: &str,
@@ -532,7 +537,7 @@ pub fn unwrap_key_in_attested_tee(
     wrapped: &[u8],
 ) -> Result<ClassEpochKey, SieveError> {
     let transport =
-        ClassEpochKey::derive_scoped(tee_enclave_secret, shard_id, "tee-pk-envelope", epoch);
+        ClassEpochKey::derive_scoped(envelope_secret, shard_id, "scoped-key-envelope", epoch);
     let raw = transport.open(study_mask_digest, wrapped)?;
     if raw.len() != 68 {
         return Err(SieveError::AuthenticationFailed);
@@ -555,13 +560,44 @@ pub fn unwrap_key_in_attested_tee(
     })
 }
 
-/// Encrypted-at-rest `BlockStore` adapter for Tier-3 storage / DA hydrated inside a TRE TEE.
+/// Deprecated alias for [`wrap_scoped_class_key`].
+#[deprecated(note = "renamed to `wrap_scoped_class_key`")]
+pub fn wrap_key_for_attested_tee(
+    envelope_secret: &[u8; 32],
+    study_mask_digest: &[u8; 32],
+    target_key: &ClassEpochKey,
+) -> Vec<u8> {
+    wrap_scoped_class_key(envelope_secret, study_mask_digest, target_key)
+}
+
+/// Deprecated alias for [`unwrap_scoped_class_key`].
+#[deprecated(note = "renamed to `unwrap_scoped_class_key`")]
+pub fn unwrap_key_in_attested_tee(
+    envelope_secret: &[u8; 32],
+    study_mask_digest: &[u8; 32],
+    shard_id: u32,
+    use_class: &str,
+    epoch: u64,
+    wrapped: &[u8],
+) -> Result<ClassEpochKey, SieveError> {
+    unwrap_scoped_class_key(
+        envelope_secret,
+        study_mask_digest,
+        shard_id,
+        use_class,
+        epoch,
+        wrapped,
+    )
+}
+
+/// Scoped encrypted-at-rest and index-blinded `BlockStore` adapter keyed by a [`ClassEpochKey`].
 ///
-/// - Storage indices are blinded (`BLAKE3_keyed(index_key, raw_hash)`) so untrusted storage
-///   operators cannot probe deterministic `TreeHash` digests at rest.
+/// - Storage indices are blinded (`BLAKE3_keyed(index_key, alg_id || raw_hash)`) so untrusted
+///   storage operators cannot probe deterministic `TreeHash` digests or correlate blocks across
+///   domains at rest.
 /// - Every block payload is AEAD-encrypted under a `ClassEpochKey` and authenticated against
 ///   its canonical `TreeHash`.
-pub struct EncryptedTeeBlockStore<S> {
+pub struct EncryptedBlockStore<S> {
     inner: S,
     index_key: [u8; 32],
     active_key: ClassEpochKey,
@@ -570,7 +606,11 @@ pub struct EncryptedTeeBlockStore<S> {
     cipher_bytes_read: AtomicU64,
 }
 
-impl<S: BlockStore> EncryptedTeeBlockStore<S> {
+/// Deprecated alias for [`EncryptedBlockStore`].
+#[deprecated(note = "renamed to `EncryptedBlockStore`")]
+pub type EncryptedTeeBlockStore<S> = EncryptedBlockStore<S>;
+
+impl<S: BlockStore> EncryptedBlockStore<S> {
     pub fn new(inner: S, index_key: [u8; 32], active_key: ClassEpochKey) -> Self {
         Self {
             inner,
@@ -602,8 +642,8 @@ impl<S: BlockStore> EncryptedTeeBlockStore<S> {
     }
 }
 
-impl<S: BlockStore> BlockStore for EncryptedTeeBlockStore<S> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+impl<S: BlockStore> BlockStore for EncryptedBlockStore<S> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         let handle = self.blind_handle(hash);
         let Some(cipher) = self.inner.get(&handle)? else {
             return Ok(None);
@@ -614,10 +654,10 @@ impl<S: BlockStore> BlockStore for EncryptedTeeBlockStore<S> {
             .active_key
             .open(hash.as_bytes(), &cipher)
             .map_err(|e| -> StoreError { Box::new(e) })?;
-        Ok(Some(Arc::from(pt)))
+        Ok(Some(Bytes::from(pt)))
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
         let handle = self.blind_handle(&hash);
         let seq = self.nonce_seq.fetch_add(1, Ordering::Relaxed);
         // SIV-style 128-bit nonce derived from `(index_key, epoch, seq, tree_hash, plaintext)`
@@ -632,7 +672,7 @@ impl<S: BlockStore> BlockStore for EncryptedTeeBlockStore<S> {
         let cipher = self.active_key.seal(&nonce, hash.as_bytes(), &bytes);
         self.cipher_bytes_written
             .fetch_add(cipher.len() as u64, Ordering::Relaxed);
-        self.inner.put(handle, Arc::from(cipher))
+        self.inner.put(handle, Bytes::from(cipher))
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
@@ -773,7 +813,7 @@ impl CelestiaNamespacedDaStore {
         Ok(hdr)
     }
 
-    /// Decrypt an entire `(use_class, epoch)` slice inside a TEE holding ONLY `key`.
+    /// Decrypt an entire `(use_class, epoch)` slice for a caller holding ONLY `key`.
     /// Fails with `AuthenticationFailed` if given a key for any other `use_class` or `epoch`.
     pub fn decrypt_class_epoch(
         &self,

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use protoarc_rule::{ChunkTreeConfig, RedactionMode, TreeHash};
 
 use crate::node::ProtoNode;
@@ -307,7 +308,7 @@ impl<K: ShardKey, V: Clone> ShardedLru<K, V> {
 /// Content-addressed [`TreeHash`] keys are immutable, so cached entries never require invalidation.
 pub struct CachedBlockStore<S: BlockStore + ?Sized> {
     inner: Arc<S>,
-    lru: ShardedLru<TreeHash, Arc<[u8]>>,
+    lru: ShardedLru<TreeHash, Bytes>,
 }
 
 impl<S: BlockStore + ?Sized> std::fmt::Debug for CachedBlockStore<S> {
@@ -349,19 +350,19 @@ impl<S: BlockStore + ?Sized> CachedBlockStore<S> {
 }
 
 impl<S: BlockStore + ?Sized> BlockStore for CachedBlockStore<S> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         if let Some(hit) = self.lru.get_matching(hash, |_| true) {
             return Ok(Some(hit));
         }
         let fetched = self.inner.get(hash)?;
         if let Some(ref bytes) = fetched {
-            self.lru.insert(*hash, Arc::clone(bytes), bytes.len());
+            self.lru.insert(*hash, bytes.clone(), bytes.len());
         }
         Ok(fetched)
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
-        self.inner.put(hash, Arc::clone(&bytes))?;
+    fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
+        self.inner.put(hash, bytes.clone())?;
         let len = bytes.len();
         self.lru.insert(hash, bytes, len);
         Ok(())
@@ -374,8 +375,8 @@ impl<S: BlockStore + ?Sized> BlockStore for CachedBlockStore<S> {
         self.inner.contains(hash)
     }
 
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
-        let mut results: Vec<Option<Arc<[u8]>>> = vec![None; hashes.len()];
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
+        let mut results: Vec<Option<Bytes>> = vec![None; hashes.len()];
         let mut miss_indices = Vec::new();
         let mut miss_hashes = Vec::new();
         for (i, h) in hashes.iter().enumerate() {
@@ -390,7 +391,7 @@ impl<S: BlockStore + ?Sized> BlockStore for CachedBlockStore<S> {
             let fetched = self.inner.get_many(&miss_hashes)?;
             for ((idx, hash), block) in miss_indices.into_iter().zip(miss_hashes).zip(fetched) {
                 if let Some(ref bytes) = block {
-                    self.lru.insert(hash, Arc::clone(bytes), bytes.len());
+                    self.lru.insert(hash, bytes.clone(), bytes.len());
                 }
                 results[idx] = block;
             }
@@ -398,10 +399,10 @@ impl<S: BlockStore + ?Sized> BlockStore for CachedBlockStore<S> {
         Ok(results)
     }
 
-    fn put_many(&self, blocks: &[(TreeHash, Arc<[u8]>)]) -> Result<(), StoreError> {
+    fn put_many(&self, blocks: &[(TreeHash, Bytes)]) -> Result<(), StoreError> {
         self.inner.put_many(blocks)?;
         for (hash, bytes) in blocks {
-            self.lru.insert(*hash, Arc::clone(bytes), bytes.len());
+            self.lru.insert(*hash, bytes.clone(), bytes.len());
         }
         Ok(())
     }
@@ -533,7 +534,7 @@ mod tests {
                 bytes[0] = i;
                 bytes[1] = i.wrapping_mul(37);
                 let h = TreeHash::sha256(bytes);
-                let payload: Arc<[u8]> = Arc::from(vec![i; 24].into_boxed_slice());
+                let payload = Bytes::from(vec![i; 24]);
                 cache.put(h, payload).unwrap();
             }
             for i in 0u8..48 {

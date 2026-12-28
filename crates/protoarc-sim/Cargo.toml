@@ -8,5 +8,6 @@ repository.workspace = true
 description = "Deterministic in-process simulator and guard-drop canary harness for protoarc"
 
 [dependencies]
-protoarc-rule = { path = "../protoarc-rule", features = ["alloc", "sim-canaries"] }
-protoarc-tree.workspace = true
+bytes.workspace = true
+protoarc-rule = { path = "../protoarc-rule", features = ["alloc", "multihash", "sim-canaries"] }
+protoarc-tree = { workspace = true, features = ["multihash"] }

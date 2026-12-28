@@ -11,10 +11,10 @@ use protoarc_codegen_conformance::generated::protoarc::opensafely::{
 };
 use protoarc_tree::{
     BlockStore, CelestiaNamespacedDaStore, ClassEpochKey, CutBoundDerivedIndex, DescriptorBinding,
-    EncryptedTeeBlockStore, EpochSaltKey, IndexDependencyBasis, MemStore, ProtoArc, ProtoArcValue,
+    EncryptedBlockStore, EpochSaltKey, IndexDependencyBasis, MemStore, ProtoArc, ProtoArcValue,
     RedactionMode, SaltedRecordTree, SieveError, TreeHash, shred_entries_by_witness_budget,
-    unwrap_key_in_attested_tee, verify_salted_leaf_proof, verify_shredded_rollup,
-    wrap_key_for_attested_tee,
+    unwrap_scoped_class_key, verify_salted_leaf_proof, verify_shredded_rollup,
+    wrap_scoped_class_key,
 };
 use protoarc_wire::extract_use_class_sieve;
 
@@ -178,25 +178,25 @@ fn class_epoch_shard_keyspace_containment_and_epochal_batch_blinding() {
     assert_eq!(hdr.admitted_clients, 8);
     assert_eq!(hdr.class_share_roots.len(), 3);
 
-    // Owner wraps ONLY `(shard=0, use_class="context", epoch=10)` for the attested TEE.
+    // Owner wraps ONLY `(shard=0, use_class="context", epoch=10)` for the authorized reader.
     let cohort_key_e10 = ClassEpochKey::derive_scoped(&owner_master, 0, "context", 10);
-    let wrapped = wrap_key_for_attested_tee(&tee_secret, &mask_digest, &cohort_key_e10);
-    let tee_key = unwrap_key_in_attested_tee(&tee_secret, &mask_digest, 0, "context", 10, &wrapped)
-        .expect("unwrap inside attested TEE");
+    let wrapped = wrap_scoped_class_key(&tee_secret, &mask_digest, &cohort_key_e10);
+    let scoped_key = unwrap_scoped_class_key(&tee_secret, &mask_digest, 0, "context", 10, &wrapped)
+        .expect("unwrap scoped class key");
 
-    // TEE decrypts `context` at epoch 10...
+    // Authorized reader decrypts `context` at epoch 10...
     let dec = da
-        .decrypt_class_epoch("context", 10, &client_ids, &tee_key)
+        .decrypt_class_epoch("context", 10, &client_ids, &scoped_key)
         .expect("decrypt authorized class/epoch");
     assert_eq!(dec.len(), 8);
 
     // ...and CANNOT harvest or decrypt `identity` or `journal` at epoch 10, or any other shard/epoch!
     assert_eq!(
-        da.decrypt_class_epoch("identity", 10, &client_ids, &tee_key),
+        da.decrypt_class_epoch("identity", 10, &client_ids, &scoped_key),
         Err(SieveError::AuthenticationFailed)
     );
     assert_eq!(
-        da.decrypt_class_epoch("journal", 10, &client_ids, &tee_key),
+        da.decrypt_class_epoch("journal", 10, &client_ids, &scoped_key),
         Err(SieveError::AuthenticationFailed)
     );
     let wrong_epoch_key = ClassEpochKey::derive_scoped(&owner_master, 0, "context", 11);
@@ -205,9 +205,9 @@ fn class_epoch_shard_keyspace_containment_and_epochal_batch_blinding() {
         Err(SieveError::AuthenticationFailed)
     );
 
-    // EncryptedTeeBlockStore verifies Hot <-> Cold ProtoArc round-trip with blinded handles.
+    // EncryptedBlockStore verifies Hot <-> Cold ProtoArc round-trip with blinded handles.
     let l3_raw = MemStore::new();
-    let enc_store = EncryptedTeeBlockStore::new(l3_raw, [0x33; 32], tee_key);
+    let enc_store = EncryptedBlockStore::new(l3_raw, [0x33; 32], scoped_key);
     let arc = ProtoArc::new(
         RedactionMode::None,
         BTreeMap::from([(1, protoarc_tree::FieldValue::string("cohort-55"))]),
@@ -218,8 +218,8 @@ fn class_epoch_shard_keyspace_containment_and_epochal_batch_blinding() {
         enc_store.inner().get(&root).unwrap().is_none(),
         "raw TreeHash must NOT appear as an unblinded key in untrusted L3"
     );
-    let hydrated =
-        ProtoArc::from_cold(root, &enc_store, RedactionMode::None).expect("hydrate inside TEE");
+    let hydrated = ProtoArc::from_cold(root, &enc_store, RedactionMode::None)
+        .expect("hydrate from EncryptedBlockStore");
     assert_eq!(hydrated.tree_hash(), root);
 }
 
@@ -404,8 +404,9 @@ fn p1_fail_closed_authorization_concurrent_extractors_and_cold_index_recovery() 
 }
 
 #[test]
-fn salted_tree_rejects_odd_leaf_duplication_forgery_and_tee_store_avoids_reopen_nonce_reuse() {
-    use protoarc_tree::{BlockStore as _, ClassEpochKey, EncryptedTeeBlockStore, MemStore};
+fn salted_tree_rejects_odd_leaf_duplication_forgery_and_encrypted_store_avoids_reopen_nonce_reuse()
+{
+    use protoarc_tree::{BlockStore as _, ClassEpochKey, EncryptedBlockStore, MemStore};
 
     // 1. Odd-leaf duplication forgery regression (CVE-2012-2459 pattern: 3 leaves forged as 4):
     let ek = EpochSaltKey::derive(&[0x3c; 32], 9);
@@ -427,30 +428,30 @@ fn salted_tree_rejects_odd_leaf_duplication_forgery_and_tee_store_avoids_reopen_
     forged_extra_sib.siblings.push([0xaa; 32]);
     assert!(!verify_salted_leaf_proof(tree3.root(), &forged_extra_sib));
 
-    // 2. Re-opening EncryptedTeeBlockStore over a shared backing store in the same epoch
+    // 2. Re-opening EncryptedBlockStore over a shared backing store in the same epoch
     //    must derive distinct SIV nonces across distinct blocks (no two-time-pad reuse):
     let backing = std::sync::Arc::new(MemStore::new());
     let ck = ClassEpochKey::derive(&[0x71; 32], "journal", 4);
     let idx_key = [0x82; 32];
 
-    let tee_session_1 = EncryptedTeeBlockStore::new(MemStore::new(), idx_key, ck.clone());
-    let tee_session_2 = EncryptedTeeBlockStore::new(MemStore::new(), idx_key, ck);
+    let session_1 = EncryptedBlockStore::new(MemStore::new(), idx_key, ck.clone());
+    let session_2 = EncryptedBlockStore::new(MemStore::new(), idx_key, ck);
     let h1 = TreeHash::sha256([0x01; 32]);
     let h2 = TreeHash::sha256([0x02; 32]);
-    tee_session_1
-        .put(h1, std::sync::Arc::from(&b"block-one-payload"[..]))
+    session_1
+        .put(h1, protoarc_tree::Bytes::from_static(b"block-one-payload"))
         .unwrap();
-    tee_session_2
-        .put(h2, std::sync::Arc::from(&b"block-two-payload"[..]))
+    session_2
+        .put(h2, protoarc_tree::Bytes::from_static(b"block-two-payload"))
         .unwrap();
-    let c1 = tee_session_1
+    let c1 = session_1
         .inner()
-        .get(&tee_session_1.blind_handle(&h1))
+        .get(&session_1.blind_handle(&h1))
         .unwrap()
         .unwrap();
-    let c2 = tee_session_2
+    let c2 = session_2
         .inner()
-        .get(&tee_session_2.blind_handle(&h2))
+        .get(&session_2.blind_handle(&h2))
         .unwrap()
         .unwrap();
     // First 16 bytes of sealed envelope are the 128-bit nonce (`seq == 1` in both sessions!):

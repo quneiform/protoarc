@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
+use bytes::Bytes;
 use protoarc_rule::TreeHash;
 
 use crate::protected_slab::{
@@ -57,7 +58,7 @@ struct SealedMeta {
     /// Explicit child edges for non-ProtoArc opaque blocks.
     edges: BTreeMap<TreeHash, Vec<TreeHash>>,
     /// Blocks committed via `SyncMode::Buffered` not yet flushed to `MmapProtectedSlab`.
-    buffered_blocks: Arc<HashMap<TreeHash, Arc<[u8]>>>,
+    buffered_blocks: Arc<HashMap<TreeHash, Bytes>>,
     /// Manifest updates committed via `SyncMode::Buffered` not yet persisted to WAL/`manifests.bin`.
     pending_manifests: BTreeMap<String, Option<PublishedManifest>>,
     /// Tombstones cleared via `SyncMode::Buffered` not yet persisted to WAL/`manifests.bin`.
@@ -90,7 +91,7 @@ impl Drop for SealedShared {
                 || !meta.pending_edges.is_empty()
                 || meta.needs_full_checkpoint;
             if meta.wal_meta_frames > 0 && !has_unsynced_buffered {
-                let _ = flush_and_persist_meta(self, &mut meta);
+                let _ = flush_and_persist_meta(self, &mut meta, true);
                 return;
             }
         }
@@ -237,7 +238,7 @@ impl ProtectedSlabProvider {
             .meta
             .write()
             .map_err(|_| ProviderError::Poisoned)?;
-        flush_and_persist_meta(&self.shared, &mut meta)
+        flush_and_persist_meta(&self.shared, &mut meta, true)
     }
 
     /// Run physical slab compaction on sealed slabs with dead-chunk ratio `>= min_dead_ratio`,
@@ -259,7 +260,7 @@ impl ProtectedSlabProvider {
             self.shared.store.mark_reclaimed_reborn(hash, commit_seq)?;
         }
         if !meta.buffered_blocks.is_empty() {
-            let buffered_items: Vec<(TreeHash, Arc<[u8]>)> =
+            let buffered_items: Vec<(TreeHash, Bytes)> =
                 Arc::make_mut(&mut meta.buffered_blocks).drain().collect();
             for (hash, bytes) in buffered_items {
                 self.shared.store.commit_at_seq(hash, &bytes, commit_seq)?;
@@ -299,13 +300,17 @@ impl ProtectedSlabProvider {
     }
 }
 
-fn flush_and_persist_meta(shared: &SealedShared, meta: &mut SealedMeta) -> Result<(), StoreError> {
+fn flush_and_persist_meta(
+    shared: &SealedShared,
+    meta: &mut SealedMeta,
+    write_global_idx: bool,
+) -> Result<(), StoreError> {
     let commit_seq = meta.commit_seq;
     for hash in std::mem::take(&mut meta.pending_unreclaimed) {
         shared.store.mark_reclaimed_reborn(hash, commit_seq)?;
     }
     if !meta.buffered_blocks.is_empty() {
-        let buffered_items: Vec<(TreeHash, Arc<[u8]>)> =
+        let buffered_items: Vec<(TreeHash, Bytes)> =
             Arc::make_mut(&mut meta.buffered_blocks).drain().collect();
         for (hash, bytes) in buffered_items {
             shared.store.commit_at_seq(hash, &bytes, commit_seq)?;
@@ -315,7 +320,9 @@ fn flush_and_persist_meta(shared: &SealedShared, meta: &mut SealedMeta) -> Resul
         }
     }
     shared.store.flush()?;
-    shared.store.write_global_index()?;
+    if write_global_idx {
+        shared.store.write_global_index()?;
+    }
     write_manifest_file(&shared.dir, meta)?;
     // Strictly AFTER `manifests.bin` is atomically durable, unlink `active.wal`.
     shared.store.clear_wal_after_checkpoint()?;
@@ -361,7 +368,7 @@ pub struct ProtectedSlabSnapshot {
     snap_seq: u64,
     manifests: BTreeMap<String, PublishedManifest>,
     reclaimed: Arc<BTreeSet<TreeHash>>,
-    buffered_blocks: Arc<HashMap<TreeHash, Arc<[u8]>>>,
+    buffered_blocks: Arc<HashMap<TreeHash, Bytes>>,
 }
 
 impl std::fmt::Debug for ProtectedSlabSnapshot {
@@ -385,7 +392,7 @@ impl Drop for ProtectedSlabSnapshot {
 impl ProtectedSlabSnapshot {
     fn load_guard(&self, hash: &TreeHash) -> Result<Option<ProtectedSlabGuard>, StoreError> {
         let guard = if let Some(buf) = self.buffered_blocks.get(hash) {
-            ProtectedSlabGuard::Buffered(Arc::clone(buf))
+            ProtectedSlabGuard::Buffered(buf.clone())
         } else if !self.reclaimed.contains(hash)
             && self.shared.store.contains_at_seq(hash, self.snap_seq)?
         {
@@ -405,11 +412,8 @@ impl ProtectedSlabSnapshot {
 }
 
 impl BlockReader for ProtectedSlabSnapshot {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
-        Ok(self.load_guard(hash)?.map(|g| match g {
-            ProtectedSlabGuard::Buffered(buf) => buf,
-            ProtectedSlabGuard::Protected(leaf) => Arc::from(leaf.as_bytes()),
-        }))
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
+        Ok(self.load_guard(hash)?.map(ProtectedSlabGuard::into_bytes))
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
@@ -466,15 +470,18 @@ impl SnapshotView for ProtectedSlabSnapshot {
 pub struct ProtectedSlabWriteTx<'a> {
     provider: &'a ProtectedSlabProvider,
     _writer_guard: MutexGuard<'a, ()>,
-    staged_blocks: Vec<(TreeHash, Arc<[u8]>, Vec<TreeHash>)>,
+    staged_blocks: Vec<(TreeHash, Bytes, Vec<TreeHash>)>,
     staged_manifests: BTreeMap<String, Option<PublishedManifest>>,
     base_manifests: BTreeMap<String, PublishedManifest>,
 }
 
 impl WriteTransaction for ProtectedSlabWriteTx<'_> {
     fn put_block(&mut self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
-        self.staged_blocks
-            .push((block.hash, Arc::from(block.bytes), block.children.to_vec()));
+        self.staged_blocks.push((
+            block.hash,
+            Bytes::copy_from_slice(block.bytes),
+            block.children.to_vec(),
+        ));
         Ok(())
     }
 
@@ -641,7 +648,7 @@ impl WriteTransaction for ProtectedSlabWriteTx<'_> {
                         }
                     }
                     meta.commit_seq = next_seq;
-                    flush_and_persist_meta(&self.provider.shared, meta)?;
+                    flush_and_persist_meta(&self.provider.shared, meta, true)?;
                 } else {
                     let delta = PersistedMetaWalDelta {
                         commit_seq: next_seq,
@@ -686,7 +693,11 @@ impl WriteTransaction for ProtectedSlabWriteTx<'_> {
                     meta.wal_meta_frames += 1;
 
                     if meta.wal_meta_frames >= WAL_CHECKPOINT_THRESHOLD {
-                        flush_and_persist_meta(&self.provider.shared, meta)?;
+                        // Rotate `active.wal` into `manifests.bin` + sealed slab `<id>.idx`
+                        // without stalling on an O(total_blocks) full `PASG` `global.idx`
+                        // rewrite (`seal_inner` still enforces `DELTA_MERGE_THRESHOLD`, and
+                        // `sync()` / clean `Drop` / compaction keep `global.idx` current).
+                        flush_and_persist_meta(&self.provider.shared, meta, false)?;
                     }
                 }
             }
@@ -793,7 +804,7 @@ impl StorageProvider for ProtectedSlabProvider {
 
         let reachable = compute_reachable_closure(roots, &edges_map, |h| {
             if let Some(buf) = buffered_snapshot.get(h) {
-                return Ok(Some(Arc::clone(buf)));
+                return Ok(Some(buf.clone()));
             }
             if !reclaimed_snapshot.contains(h) {
                 return BlockStore::get(store.as_ref(), h);
@@ -846,7 +857,7 @@ impl StorageProvider for ProtectedSlabProvider {
         let blocks_retained = live_synced_remaining + meta.buffered_blocks.len();
 
         if options.sync.unwrap_or(SyncMode::Synced) == SyncMode::Synced {
-            flush_and_persist_meta(&self.shared, meta)?;
+            flush_and_persist_meta(&self.shared, meta, true)?;
         } else {
             meta.needs_full_checkpoint = true;
         }

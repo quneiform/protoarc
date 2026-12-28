@@ -1,13 +1,16 @@
 // Copyright 2026 Brian Retford (Quneiform)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! ProtoArc 0.7 benchmark comparing:
+//! ProtoArc 0.7+ benchmark comparing:
 //! 1. Single-page `FieldProof`, `MapFieldAbsenceProof`, and `FieldByteRangeProof` over
-//!    `Radix16V1` `map<uint64, bytes>` (`4 KiB` pages at 1k / 4k pages).
+//!    `Radix16V1` `map<uint64, bytes>` (4 KiB pages at 1k and 4k pages).
 //! 2. Masked fixed-layout byte-column transform over 4 KiB memory pages:
 //!    - One-by-one `ProtoArc::fork` baseline
 //!    - `masked_map_fixed_bytes` (`ScalarInPlace`, `ColumnarBatch`, `ParallelColumnar`)
 //! 3. `IncrementalMapFold` `O(|dirty|)` delta update vs full recompute.
+//!
+//! Run:
+//!   cargo run --release --example protoarc_07_bench
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

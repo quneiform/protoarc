@@ -10,8 +10,6 @@
 //! a bucket node whose field 1 is a message `{ 1: int32 7, 2: bytes "0123456789" }`, the
 //! 10-byte value making a two-level byte chunk tree.
 
-use std::sync::Arc;
-
 use protoarc_rule::{BlockKind, RuleError};
 use protoarc_tree::{
     ArcError, BlockStore, ChunkReader, ChunkTreeConfig, ColdView, DecodeOptions, MemStore,
@@ -66,7 +64,9 @@ fn hash(s: &str) -> TreeHash {
 fn v2_store() -> MemStore {
     let store = MemStore::new();
     for (_, _, h, block) in V2_BLOCKS {
-        store.put(hash(h), Arc::from(unhex(block))).unwrap();
+        store
+            .put(hash(h), bytes::Bytes::from(unhex(block)))
+            .unwrap();
     }
     store
 }

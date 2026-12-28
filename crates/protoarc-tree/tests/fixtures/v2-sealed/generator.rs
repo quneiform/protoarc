@@ -17,17 +17,17 @@ const OUT: &str = "/tmp/protoarc-v2-fixture";
 
 struct Both<'a> {
     sealed: &'a MmapProtectedSlab,
-    dump: Mutex<Vec<(TreeHash, Arc<[u8]>)>>,
+    dump: Mutex<Vec<(TreeHash, bytes::Bytes)>>,
 }
 
 impl BlockStore for Both<'_> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<bytes::Bytes>, StoreError> {
         self.sealed.get(hash)
     }
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: bytes::Bytes) -> Result<(), StoreError> {
         let mut d = self.dump.lock().unwrap();
         if !d.iter().any(|(h, _)| *h == hash) {
-            d.push((hash, Arc::clone(&bytes)));
+            d.push((hash, bytes.clone()));
         }
         self.sealed.put(hash, bytes)
     }

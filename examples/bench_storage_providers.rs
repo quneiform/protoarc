@@ -1,15 +1,15 @@
 // Copyright 2026 Brian Retford (Quneiform)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Matched single-variable storage provider benchmark across all 5 ProtoArc 0.5 engines:
-//! - `MemProvider` (in-memory baseline)
+//! Matched single-variable storage provider benchmark across all 5 ProtoArc storage providers:
+//! - `MemProvider` (in-memory HAMT baseline)
 //! - `ProtectedSlabProvider` (immutable `0444` mmap slabs + `active.wal` + `PASG`)
 //! - `RedbProvider` (shadow-paged COW B-tree)
 //! - `SqliteProvider` (bundled WAL B-tree)
 //! - `FjallProvider` (pure-Rust LSM-tree)
 //!
 //! Run:
-//!   cargo run --release --features mmap-protected-slab --example bench_storage_providers
+//!   cargo run --release --features conformance,mmap-protected-slab --example bench_storage_providers
 
 use std::fs;
 use std::ops::Bound;
@@ -17,19 +17,18 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use protoarc::conformance::build_sample_arc;
 use protoarc::provider::{
     DynBorrowedBlockReader, PublishedManifest, ReclaimOptions, StorageProvider, SyncMode,
     VerifyMode, WriteTransaction,
 };
 use protoarc::{
-    DecodeOptions, MemProvider, MortonBox, OrderedDelta, OrderedKey, OrderedMapView,
-    OrderedProtoMap, ProtectedSlabProvider, Sha256Alg, SnapshotOrderedView, SpatialIndexView,
-    dehydrate_into_tx,
+    IndexingProfile, MapScheme, MemProvider, MortonBox, OrderedDelta, OrderedKey, OrderedMapView,
+    ProtectedSlabProvider, Sha256Alg, SnapshotOrderedView, SpatialIndexView, dehydrate_into_tx,
 };
 use protoarc_store_fjall::FjallProvider;
 use protoarc_store_redb::RedbProvider;
 use protoarc_store_sqlite::SqliteProvider;
-use protoarc_tree::conformance::build_sample_arc;
 
 fn dir_bytes(dir: &Path) -> u64 {
     let mut total = 0u64;
@@ -74,7 +73,7 @@ fn bench_provider<P: StorageProvider>(
     disk_dir: Option<&Path>,
 ) -> BenchRow {
     let alg = Sha256Alg::default();
-    let opts = DecodeOptions::default();
+    let opts = IndexingProfile::protected_slab().decode_options(MapScheme::Inline);
 
     // -----------------------------------------------------------------------
     // 1. Synced single-cut commits (40 commits, 4 KiB payload each)
@@ -163,18 +162,13 @@ fn bench_provider<P: StorageProvider>(
     let (root_1d, root_morton) = {
         let snap0 = provider.snapshot().unwrap();
         let mut tx = provider.begin_write().unwrap();
-        let (_, r1d) = delta_1d
-            .commit_into_tx(&OrderedProtoMap::new(), "bench.1d", &alg, &snap0, &mut tx)
+        let (r1d, _) = delta_1d
+            .commit_cold_into_tx(None, "bench.1d", &alg, &snap0, &mut tx, &opts)
             .unwrap();
-        let (_, rm) = delta_morton
-            .commit_into_tx(
-                &OrderedProtoMap::new(),
-                "bench.morton",
-                &alg,
-                &snap0,
-                &mut tx,
-            )
+        let (rm, _) = delta_morton
+            .commit_cold_into_tx(None, "bench.morton", &alg, &snap0, &mut tx, &opts)
             .unwrap();
+        drop(snap0);
         tx.publish_manifest(
             "bench/indexes",
             &PublishedManifest::new(1, "idx/1", vec![r1d, rm], b"".as_slice()),
@@ -240,7 +234,7 @@ fn bench_provider<P: StorageProvider>(
 }
 
 fn main() {
-    let base = std::env::temp_dir().join(format!("protoarc-05-bench-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("protoarc-storage-bench-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
 
@@ -249,14 +243,14 @@ fn main() {
     let mem = MemProvider::new();
     rows.push(bench_provider("MemProvider", &mem, None));
 
-    let d_sealed = base.join("sealed");
-    let sealed = ProtectedSlabProvider::open(&d_sealed).unwrap();
+    let d_slab = base.join("slab");
+    let slab = ProtectedSlabProvider::open(&d_slab).unwrap();
     rows.push(bench_provider(
         "ProtectedSlabProvider",
-        &sealed,
-        Some(&d_sealed),
+        &slab,
+        Some(&d_slab),
     ));
-    drop(sealed);
+    drop(slab);
 
     let d_redb = base.join("redb");
     let redb = RedbProvider::open_with(&d_redb, VerifyMode::TrustedMetadata).unwrap();
@@ -274,7 +268,7 @@ fn main() {
     drop(fjall);
 
     println!(
-        "{:<15} {:>10} {:>10} {:>11} {:>10} {:>10} {:>11} {:>7} {:>9} {:>9} {:>10}",
+        "{:<22} {:>10} {:>10} {:>11} {:>10} {:>10} {:>11} {:>7} {:>9} {:>9} {:>10}",
         "Provider",
         "Sync p50",
         "Sync p95",
@@ -287,10 +281,10 @@ fn main() {
         "Reclaimed",
         "Disk KiB"
     );
-    println!("{}", "-".repeat(122));
+    println!("{}", "-".repeat(129));
     for r in &rows {
         println!(
-            "{:<15} {:>8.1}µs {:>8.1}µs {:>9.1}µs {:>8.0}ns {:>8.1}µs {:>9.1}µs {:>7} {:>7.1}µs {:>9} {:>9.1}",
+            "{:<22} {:>8.1}µs {:>8.1}µs {:>9.1}µs {:>8.0}ns {:>8.1}µs {:>9.1}µs {:>7} {:>7.1}µs {:>9} {:>9.1}",
             r.name,
             r.synced_p50_us,
             r.synced_p95_us,

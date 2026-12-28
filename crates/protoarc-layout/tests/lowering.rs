@@ -133,8 +133,6 @@ fn schemas_without_a_layout_are_errors() {
         ("BareBytes", "nothing states its width"),
         ("Huge", "does not fit in 64 bits"),
         ("BareString", "String field"),
-        ("BareInteger", "nothing states its width"),
-        ("BareFixed", "nothing states its width"),
         ("BareEnum", "enum"),
         ("Mapped", "map"),
         ("Empty", "without fields"),

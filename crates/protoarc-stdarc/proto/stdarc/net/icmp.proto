@@ -1,0 +1,33 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package stdarc.net;
+
+import "protoarc/arc.proto";
+
+// RFC 792 Internet Control Message Protocol header (8 bytes).
+message IcmpHeader {
+  option (arc.proto) = {
+    abbrev: "icmp"
+    name: "Internet Control Message Protocol"
+  };
+
+  uint32 icmp_type = 1 [(arc.bits) = 8,  (arc.ws) = { filter: "icmp.type", label: "Type", base: DEC }];
+  uint32 code      = 2 [(arc.bits) = 8,  (arc.ws) = { filter: "icmp.code", label: "Code", base: DEC }];
+  uint32 checksum  = 3 [(arc.bits) = 16, (arc.ws) = { filter: "icmp.checksum", label: "Checksum", base: HEX }];
+  uint32 rest      = 4 [                 (arc.ws) = { filter: "icmp.rest", label: "Rest of Header", base: HEX }];
+}
+
+// RFC 4443 Internet Control Message Protocol for IPv6 header (8 bytes).
+message Icmpv6Header {
+  option (arc.proto) = {
+    abbrev: "icmpv6"
+    name: "Internet Control Message Protocol v6"
+  };
+
+  uint32 icmp_type = 1 [(arc.bits) = 8,  (arc.ws) = { filter: "icmpv6.type", label: "Type", base: DEC }];
+  uint32 code      = 2 [(arc.bits) = 8,  (arc.ws) = { filter: "icmpv6.code", label: "Code", base: DEC }];
+  uint32 checksum  = 3 [(arc.bits) = 16, (arc.ws) = { filter: "icmpv6.checksum", label: "Checksum", base: HEX }];
+  uint32 rest      = 4 [                 (arc.ws) = { filter: "icmpv6.rest", label: "Rest of Header", base: HEX }];
+}

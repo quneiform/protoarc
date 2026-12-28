@@ -98,7 +98,9 @@ fn blocks_store() -> MemStore {
         let alg = AlgorithmId::from_u8(cur[0]).unwrap();
         let hash = TreeHash::with_algorithm_id(alg, cur[1..33].try_into().unwrap());
         let len = u64::from_le_bytes(cur[33..41].try_into().unwrap()) as usize;
-        store.put(hash, Arc::from(&cur[41..41 + len])).unwrap();
+        store
+            .put(hash, bytes::Bytes::copy_from_slice(&cur[41..41 + len]))
+            .unwrap();
         cur = &cur[41 + len..];
     }
     store
@@ -106,13 +108,13 @@ fn blocks_store() -> MemStore {
 
 /// A store that records every block put into it.
 #[derive(Default)]
-struct Recording(Mutex<HashMap<TreeHash, Arc<[u8]>>>);
+struct Recording(Mutex<HashMap<TreeHash, bytes::Bytes>>);
 
 impl BlockStore for Recording {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<bytes::Bytes>, StoreError> {
         Ok(self.0.lock().unwrap().get(hash).cloned())
     }
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: bytes::Bytes) -> Result<(), StoreError> {
         self.0.lock().unwrap().insert(hash, bytes);
         Ok(())
     }
@@ -295,7 +297,7 @@ fn a_corrupt_v2_block_is_refused_by_its_v2_digest() {
     let last = block.len() - 2;
     block[last] ^= 1;
     let bad = MemStore::new();
-    bad.put(spec_sub.v2, Arc::from(block)).unwrap();
+    bad.put(spec_sub.v2, bytes::Bytes::from(block)).unwrap();
     let err = migrate_v2_to_v3(
         &bad,
         &MemStore::new(),
@@ -497,14 +499,15 @@ fn store_with(replace: &[(TreeHash, Vec<u8>)]) -> MemStore {
         let len = u64::from_le_bytes(cur[33..41].try_into().unwrap()) as usize;
         cur = &cur[41 + len..];
         let bytes = match replace.iter().find(|(h, _)| *h == hash) {
-            Some((_, b)) => Arc::from(b.as_slice()),
+            Some((_, b)) => bytes::Bytes::copy_from_slice(b.as_slice()),
             None => src.get(&hash).unwrap().unwrap(),
         };
         out.put(hash, bytes).unwrap();
     }
     for (h, b) in replace {
         if !out.contains(h).unwrap() {
-            out.put(*h, Arc::from(b.as_slice())).unwrap();
+            out.put(*h, bytes::Bytes::copy_from_slice(b.as_slice()))
+                .unwrap();
         }
     }
     out
@@ -520,7 +523,7 @@ fn draft_with_payload(store: &MemStore, old: TreeHash, chunk_root: TreeHash) -> 
         .unwrap();
     message[at..at + 32].copy_from_slice(chunk_root.as_bytes());
     let hash = sha().hash_parts(&[TAG_V2_MESSAGE, &message[4..]]);
-    store.put(hash, Arc::from(message)).unwrap();
+    store.put(hash, bytes::Bytes::from(message)).unwrap();
     hash
 }
 
@@ -633,7 +636,7 @@ fn a_chunk_dag_repeating_one_child_is_refused_before_it_is_read_out() {
     // and the walk stops at the first node found where a leaf belongs: six blocks read, not
     // 4^40.
     let (big, big_block) = v2_root(4096 * 4usize.pow(5), child);
-    store.put(big, Arc::from(big_block)).unwrap();
+    store.put(big, bytes::Bytes::from(big_block)).unwrap();
     let message = draft_with_payload(&store, draft_chunks(&store).root, big);
     let err = migrate_draft(&store, message);
     assert!(

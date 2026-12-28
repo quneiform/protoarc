@@ -34,17 +34,19 @@ use thiserror::Error;
 #[cfg(any(feature = "mmap-protected-slab", test))]
 use protoarc_rule::RuleError;
 use protoarc_rule::{
-    AlgorithmId, BlockKind, DecodedValue, HasherAlg, RedactionMode, TreeHash,
-    decode_hidden_chunk_body, decode_list_chunk_body, decode_list_node_body, decode_list_root_body,
-    decode_map_root_body, decode_node_block_any_map_scheme, hash_list_chunk_body,
-    hash_map_radix16_root_dyn, hidden_chunk_key, varint, verify_stored_block,
+    AlgorithmId, BlockKind, DEFAULT_MAX_DECODE_DEPTH, DecodedValue, HasherAlg, LeafKind,
+    RedactionMode, TreeHash, decode_hidden_chunk_body, decode_list_chunk_body,
+    decode_list_node_body, decode_list_root_body, decode_map_root_body,
+    decode_node_block_any_map_scheme, hash_list_chunk_body, hash_map_radix16_root_dyn,
+    hidden_chunk_key, varint, verify_stored_block,
 };
 
 use crate::cache::CachedBlockStore;
 use crate::node::{ArcError, ProtoArc};
 use crate::profile::builtin_hasher;
 use crate::store::{
-    BlockStore, CountingBlockStore, MemStore, ShardedBlockStore, StoreError, dehydrate_node_with,
+    BlockStore, CountingBlockStore, DEFAULT_SHARD_COUNT, MemBlockEntry, MemStore,
+    ShardedBlockStore, StoreError, dehydrate_node_with,
 };
 
 // ---------------------------------------------------------------------------
@@ -52,9 +54,12 @@ use crate::store::{
 // ---------------------------------------------------------------------------
 
 /// Core immutable read interface (object-safe; zero mutation surface).
+///
+/// Returns [`bytes::Bytes`] for O(1) ref-counted cloning and zero-copy ownership of mmap slabs
+/// (`FrozenLeaf`), LSM slices (`fjall::UserValue`), and network buffers.
 pub trait BlockReader: Send + Sync {
     /// Retrieve the encoded block bytes for `hash`, or `Ok(None)` if absent.
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError>;
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError>;
 
     /// Return `Ok(true)` if `hash` is present in this reader's logical view.
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
@@ -62,7 +67,7 @@ pub trait BlockReader: Send + Sync {
     }
 
     /// Retrieve multiple blocks in one batch.
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         hashes.iter().map(|h| self.get(h)).collect()
     }
 
@@ -217,14 +222,14 @@ pub struct CommitReceipt {
 
 /// Atomic, provider-opaque root manifest published inside a [`WriteTransaction`].
 ///
-/// ProtoArc stays agnostic to consumer schemas (such as Qune checkpoints or Achron state),
+/// ProtoArc stays agnostic to consumer schemas (such as database checkpoints or simulation state),
 /// while [`Self::pinned_roots`] and [`Self::delivery_roots`] tell the storage provider which
 /// top-level DAG roots must remain reachable across crashes and reclamation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishedManifest {
     /// Caller-managed monotonic generation for optimistic CAS updates.
     pub generation: u64,
-    /// Opaque schema/format tag owned by the caller (e.g. `"qune-achron-checkpoint/1"`).
+    /// Opaque schema/format tag owned by the caller (e.g. `"app-state-checkpoint/1"`).
     pub format_tag: String,
     /// Top-level ProtoArc roots anchored by this manifest (durable hold).
     pub pinned_roots: Vec<TreeHash>,
@@ -449,6 +454,8 @@ pub enum ProviderError {
     Poisoned,
     #[error("immutable snapshot view does not permit writes")]
     ReadOnlySnapshot,
+    #[error("missing block {0} in closure")]
+    MissingBlock(TreeHash),
     #[error("corrupt stored block {hash}: {reason}")]
     CorruptBlock { hash: TreeHash, reason: String },
     #[error("corrupt manifest store: {0}")]
@@ -564,7 +571,7 @@ pub trait StorageProvider: Send + Sync {
 // ---------------------------------------------------------------------------
 
 impl<T: BlockReader + ?Sized> BlockReader for &T {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         (**self).get(hash)
     }
 
@@ -572,7 +579,7 @@ impl<T: BlockReader + ?Sized> BlockReader for &T {
         (**self).contains(hash)
     }
 
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         (**self).get_many(hashes)
     }
 
@@ -588,7 +595,7 @@ impl<T: DynBorrowedBlockReader + ?Sized> DynBorrowedBlockReader for &T {
 }
 
 impl<T: BlockReader + ?Sized> BlockReader for Arc<T> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         (**self).get(hash)
     }
 
@@ -596,7 +603,7 @@ impl<T: BlockReader + ?Sized> BlockReader for Arc<T> {
         (**self).contains(hash)
     }
 
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         (**self).get_many(hashes)
     }
 
@@ -612,7 +619,7 @@ impl<T: DynBorrowedBlockReader + ?Sized> DynBorrowedBlockReader for Arc<T> {
 }
 
 impl<T: BlockReader + ?Sized> BlockReader for Box<T> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         (**self).get(hash)
     }
 
@@ -620,7 +627,7 @@ impl<T: BlockReader + ?Sized> BlockReader for Box<T> {
         (**self).contains(hash)
     }
 
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         (**self).get_many(hashes)
     }
 
@@ -669,7 +676,7 @@ impl<T: BlockWriter + ?Sized> BlockWriter for Arc<T> {
 pub struct BlockStoreBridge<S>(pub S);
 
 impl<S: BlockStore + Send + Sync> BlockReader for BlockStoreBridge<S> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         self.0.get(hash)
     }
 
@@ -677,7 +684,7 @@ impl<S: BlockStore + Send + Sync> BlockReader for BlockStoreBridge<S> {
         self.0.contains(hash)
     }
 
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         self.0.get_many(hashes)
     }
 
@@ -688,13 +695,13 @@ impl<S: BlockStore + Send + Sync> BlockReader for BlockStoreBridge<S> {
 
 impl<S: BlockStore + Send + Sync> BlockWriter for BlockStoreBridge<S> {
     fn put_borrowed(&self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
-        self.0.put(block.hash, Arc::from(block.bytes))
+        self.0.put(block.hash, Bytes::copy_from_slice(block.bytes))
     }
 
     fn put_many_borrowed(&self, blocks: &[BorrowedBlock<'_>]) -> Result<(), StoreError> {
-        let owned: Vec<(TreeHash, Arc<[u8]>)> = blocks
+        let owned: Vec<(TreeHash, Bytes)> = blocks
             .iter()
-            .map(|b| (b.hash, Arc::from(b.bytes)))
+            .map(|b| (b.hash, Bytes::copy_from_slice(b.bytes)))
             .collect();
         self.0.put_many(&owned)
     }
@@ -706,11 +713,11 @@ impl<S: BlockStore + Send + Sync> BlockWriter for BlockStoreBridge<S> {
 pub struct ReaderAsBlockStore<'a, R: BlockReader + ?Sized>(pub &'a R);
 
 impl<R: BlockReader + ?Sized> BlockStore for ReaderAsBlockStore<'_, R> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         self.0.get(hash)
     }
 
-    fn put(&self, _hash: TreeHash, _bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, _hash: TreeHash, _bytes: Bytes) -> Result<(), StoreError> {
         Err(Box::new(ProviderError::ReadOnlySnapshot))
     }
 
@@ -718,7 +725,7 @@ impl<R: BlockReader + ?Sized> BlockStore for ReaderAsBlockStore<'_, R> {
         self.0.contains(hash)
     }
 
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         self.0.get_many(hashes)
     }
 
@@ -741,16 +748,16 @@ where
 {
     struct StagedCapture<'r, R: BlockReader + ?Sized> {
         reader: &'r R,
-        staged: Mutex<Vec<(TreeHash, Arc<[u8]>)>>,
+        staged: Mutex<Vec<(TreeHash, Bytes)>>,
         staged_set: Mutex<HashSet<TreeHash>>,
     }
 
     impl<R: BlockReader + ?Sized> BlockStore for StagedCapture<'_, R> {
-        fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+        fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
             self.reader.get(hash)
         }
 
-        fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+        fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
             let mut set = self
                 .staged_set
                 .lock()
@@ -794,13 +801,13 @@ where
 
 // Built-in v0.4 stores implement split BlockReader + BlockWriter (fail-closed try_retain).
 impl BlockReader for MemStore {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         BlockStore::get(self, hash)
     }
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
         BlockStore::contains(self, hash)
     }
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         BlockStore::get_many(self, hashes)
     }
     fn contains_many(&self, hashes: &[TreeHash]) -> Result<Vec<bool>, StoreError> {
@@ -820,28 +827,40 @@ impl DynBorrowedBlockReader for MemStore {
     }
 }
 
+impl BorrowedBlockReader for MemStore {
+    type Guard<'a> = MemBlockGuard;
+
+    fn get_borrowed<'a>(&'a self, hash: &TreeHash) -> Result<Option<Self::Guard<'a>>, StoreError> {
+        Ok(BlockStore::get(self, hash)?.map(MemBlockGuard))
+    }
+}
+
 impl BlockWriter for MemStore {
     fn put_borrowed(&self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
-        BlockStore::put(self, block.hash, Arc::from(block.bytes))
+        let _ = self.intern_block(
+            block.hash,
+            Bytes::copy_from_slice(block.bytes),
+            block.children,
+        )?;
+        Ok(())
     }
 
     fn put_many_borrowed(&self, blocks: &[BorrowedBlock<'_>]) -> Result<(), StoreError> {
-        let owned: Vec<(TreeHash, Arc<[u8]>)> = blocks
-            .iter()
-            .map(|b| (b.hash, Arc::from(b.bytes)))
-            .collect();
-        BlockStore::put_many(self, &owned)
+        for b in blocks {
+            self.put_borrowed(*b)?;
+        }
+        Ok(())
     }
 }
 
 impl<S: BlockStore + Send + Sync> BlockReader for ShardedBlockStore<S> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         BlockStore::get(self, hash)
     }
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
         BlockStore::contains(self, hash)
     }
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         BlockStore::get_many(self, hashes)
     }
     fn contains_many(&self, hashes: &[TreeHash]) -> Result<Vec<bool>, StoreError> {
@@ -849,20 +868,41 @@ impl<S: BlockStore + Send + Sync> BlockReader for ShardedBlockStore<S> {
     }
 }
 
+impl<S: BlockStore + DynBorrowedBlockReader + Send + Sync> DynBorrowedBlockReader
+    for ShardedBlockStore<S>
+{
+    fn get_with(&self, hash: &TreeHash, f: &mut dyn FnMut(&[u8])) -> Result<bool, StoreError> {
+        self.shard_for(hash).get_with(hash, f)
+    }
+}
+
+impl<S: BlockStore + BorrowedBlockReader + Send + Sync> BorrowedBlockReader
+    for ShardedBlockStore<S>
+{
+    type Guard<'a>
+        = S::Guard<'a>
+    where
+        Self: 'a;
+
+    fn get_borrowed<'a>(&'a self, hash: &TreeHash) -> Result<Option<Self::Guard<'a>>, StoreError> {
+        self.shard_for(hash).get_borrowed(hash)
+    }
+}
+
 impl<S: BlockStore + Send + Sync> BlockWriter for ShardedBlockStore<S> {
     fn put_borrowed(&self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
-        BlockStore::put(self, block.hash, Arc::from(block.bytes))
+        BlockStore::put(self, block.hash, Bytes::copy_from_slice(block.bytes))
     }
 }
 
 impl<S: BlockStore + Send + Sync> BlockReader for CountingBlockStore<S> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         BlockStore::get(self, hash)
     }
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
         BlockStore::contains(self, hash)
     }
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         BlockStore::get_many(self, hashes)
     }
     fn contains_many(&self, hashes: &[TreeHash]) -> Result<Vec<bool>, StoreError> {
@@ -872,18 +912,18 @@ impl<S: BlockStore + Send + Sync> BlockReader for CountingBlockStore<S> {
 
 impl<S: BlockStore + Send + Sync> BlockWriter for CountingBlockStore<S> {
     fn put_borrowed(&self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
-        BlockStore::put(self, block.hash, Arc::from(block.bytes))
+        BlockStore::put(self, block.hash, Bytes::copy_from_slice(block.bytes))
     }
 }
 
 impl<S: BlockStore + Send + Sync> BlockReader for CachedBlockStore<S> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         BlockStore::get(self, hash)
     }
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
         BlockStore::contains(self, hash)
     }
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         BlockStore::get_many(self, hashes)
     }
     fn contains_many(&self, hashes: &[TreeHash]) -> Result<Vec<bool>, StoreError> {
@@ -893,7 +933,7 @@ impl<S: BlockStore + Send + Sync> BlockReader for CachedBlockStore<S> {
 
 impl<S: BlockStore + Send + Sync> BlockWriter for CachedBlockStore<S> {
     fn put_borrowed(&self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
-        BlockStore::put(self, block.hash, Arc::from(block.bytes))
+        BlockStore::put(self, block.hash, Bytes::copy_from_slice(block.bytes))
     }
 }
 
@@ -1134,6 +1174,750 @@ fn collect_decoded_value_children(
     }
 }
 
+/// Structural block expectation enforced by [`verify_protoarc_block`] and [`verify_closure_with`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExpectedBlockKind {
+    /// Any recognized ProtoArc v3/v3.1 block (`PA3*` or `PH3*`).
+    /// Rejects format v2 blocks (`PAB*`) and opaque non-ProtoArc bytes.
+    Any,
+    /// A protobuf message node (`PA3M` / `PH3M`).
+    Message,
+    /// An internal Merkle bucket node (`PA3B` / `PH3B`).
+    Bucket,
+    /// Either a message or bucket node (`PA3M`, `PA3B`, `PH3M`, `PH3B`).
+    Node,
+    /// A chunked `bytes` (`is_string: false`) or `string` (`is_string: true`) root (`PA3R`).
+    ByteChunkRoot { is_string: bool },
+    /// An interior node (`PA3I`) or leaf (`PA3L`) inside a `bytes`/`string` chunk tree.
+    ByteChunkSubtree { is_string: bool },
+    /// A promoted list collection root (`PA3C` / `PH3C`).
+    CollectionRoot,
+    /// An interior node (`PA3N` / `PH3N`) or leaf (`PA3M`/`PH3M` for `LeafKind::Message`,
+    /// `PA3S`/`PH3S` for `LeafKind::Values`) inside a list collection.
+    CollectionSubtree { leaf_kind: Option<LeafKind> },
+    /// A promoted `MapScheme::Radix16V1` map root (`PA3X`).
+    MapRoot,
+    /// A `PLAIN_HASH` hidden chunk marker (`PH3H`) stored under `hidden_chunk_key(alg, &chunk)`.
+    PlainHashHiddenChunk,
+}
+
+/// Checked structural classification and typed child references produced by
+/// [`verify_protoarc_block`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedBlock {
+    /// Exact recognized ProtoArc stored-block kind (`PA3*` / `PH3*`).
+    pub kind: BlockKind,
+    /// Redaction mode carried by the block magic (`None` for mode-agnostic `PA3R`/`PA3I`/`PA3L`
+    /// byte chunk blocks).
+    pub mode: Option<RedactionMode>,
+    /// For `ByteChunkRoot`/`ByteChunkNode`/`ByteChunkLeaf`, distinguishes `string` (`Some(true)`)
+    /// from `bytes` (`Some(false)`). `None` for all other block kinds.
+    pub is_string: Option<bool>,
+    /// For `CollectionRoot`/`PlainHashCollectionRoot`, the declared [`LeafKind`].
+    pub leaf_kind: Option<LeafKind>,
+    /// For `CollectionRoot`, `PlainHashCollectionRoot`, `MapRoot`, or `ByteChunkRoot`, the
+    /// committed logical element or byte length.
+    pub collection_len: Option<usize>,
+    /// Typed direct child references required to complete this block's DAG closure.
+    ///
+    /// For `PlainHashCollectionNode`, each entry is `(child_digest, CollectionSubtree { .. })`;
+    /// closure walkers such as [`verify_closure_with`] additionally accept a
+    /// `PlainHashHiddenChunk` marker stored under `hidden_chunk_key(alg, &child_digest)` when
+    /// `leaf_kind != Some(LeafKind::Message)`.
+    pub children: Vec<(TreeHash, ExpectedBlockKind)>,
+}
+
+impl VerifiedBlock {
+    /// Returns `true` if this verified block's classification satisfies `expected`.
+    pub fn satisfies(&self, expected: ExpectedBlockKind) -> bool {
+        block_satisfies(self.kind, self.is_string, expected)
+    }
+}
+
+fn block_satisfies(kind: BlockKind, is_string: Option<bool>, expected: ExpectedBlockKind) -> bool {
+    match expected {
+        ExpectedBlockKind::Any => true,
+        ExpectedBlockKind::Message => {
+            matches!(kind, BlockKind::Message | BlockKind::PlainHashMessage)
+        }
+        ExpectedBlockKind::Bucket => {
+            matches!(kind, BlockKind::Bucket | BlockKind::PlainHashBucket)
+        }
+        ExpectedBlockKind::Node => matches!(
+            kind,
+            BlockKind::Message
+                | BlockKind::Bucket
+                | BlockKind::PlainHashMessage
+                | BlockKind::PlainHashBucket
+        ),
+        ExpectedBlockKind::ByteChunkRoot { is_string: exp } => {
+            kind == BlockKind::ByteChunkRoot && is_string == Some(exp)
+        }
+        ExpectedBlockKind::ByteChunkSubtree { is_string: exp } => {
+            matches!(kind, BlockKind::ByteChunkNode | BlockKind::ByteChunkLeaf)
+                && is_string == Some(exp)
+        }
+        ExpectedBlockKind::CollectionRoot => matches!(
+            kind,
+            BlockKind::CollectionRoot | BlockKind::PlainHashCollectionRoot
+        ),
+        ExpectedBlockKind::CollectionSubtree { leaf_kind } => match kind {
+            BlockKind::CollectionNode | BlockKind::PlainHashCollectionNode => true,
+            BlockKind::Message | BlockKind::PlainHashMessage => {
+                matches!(leaf_kind, None | Some(LeafKind::Message))
+            }
+            BlockKind::CollectionChunk | BlockKind::PlainHashCollectionChunk => {
+                matches!(leaf_kind, None | Some(LeafKind::Values))
+            }
+            _ => false,
+        },
+        ExpectedBlockKind::MapRoot => kind == BlockKind::MapRoot,
+        ExpectedBlockKind::PlainHashHiddenChunk => kind == BlockKind::PlainHashHiddenChunk,
+    }
+}
+
+fn collect_typed_value_children(
+    val: &DecodedValue,
+    alg_id: AlgorithmId,
+    in_bucket_top_level: bool,
+    out: &mut Vec<(TreeHash, ExpectedBlockKind)>,
+) {
+    match val {
+        DecodedValue::Message(arr) => {
+            let child_kind = if in_bucket_top_level {
+                ExpectedBlockKind::Node
+            } else {
+                ExpectedBlockKind::Message
+            };
+            out.push((TreeHash::with_algorithm_id(alg_id, *arr), child_kind));
+        }
+        DecodedValue::BytesTree(arr) => {
+            out.push((
+                TreeHash::with_algorithm_id(alg_id, *arr),
+                ExpectedBlockKind::ByteChunkRoot { is_string: false },
+            ));
+        }
+        DecodedValue::StringTree(arr) => {
+            out.push((
+                TreeHash::with_algorithm_id(alg_id, *arr),
+                ExpectedBlockKind::ByteChunkRoot { is_string: true },
+            ));
+        }
+        DecodedValue::Collection { digest, .. } => {
+            out.push((
+                TreeHash::with_algorithm_id(alg_id, *digest),
+                ExpectedBlockKind::CollectionRoot,
+            ));
+        }
+        DecodedValue::MapCollection { digest, .. } => {
+            out.push((
+                TreeHash::with_algorithm_id(alg_id, *digest),
+                ExpectedBlockKind::MapRoot,
+            ));
+        }
+        DecodedValue::Repeated(items) => {
+            for item in items {
+                collect_typed_value_children(item, alg_id, false, out);
+            }
+        }
+        DecodedValue::Map(entries) => {
+            for v in entries.values() {
+                collect_typed_value_children(v, alg_id, false, out);
+            }
+        }
+        DecodedValue::Scalar(_)
+        | DecodedValue::BytesInline(_)
+        | DecodedValue::StringInline(_)
+        | DecodedValue::Stub { .. }
+        | _ => {}
+    }
+}
+
+/// Strictly verify a stored ProtoArc v3/v3.1 block in one operation: validate its 4-byte magic,
+/// enforce `allowed_mode` and `expected` structural kind, parse and validate the block body
+/// fail-closed, verify the cryptographic content digest under `hash.algorithm_id()`, and return
+/// its checked classification and typed child references.
+///
+/// Unlike [`verify_block_digest`], this function fails closed on opaque non-ProtoArc blobs,
+/// legacy format v2 blocks (`PAB*`), malformed bodies, mode mismatches, and structural kind
+/// confusion (such as `Bytes` vs `String` chunk trees or `MapRoot` vs `CollectionRoot`).
+pub fn verify_protoarc_block(
+    hash: TreeHash,
+    bytes: &[u8],
+    expected: ExpectedBlockKind,
+    allowed_mode: Option<RedactionMode>,
+) -> Result<VerifiedBlock, ProviderError> {
+    let alg = builtin_hasher(hash.algorithm_id())
+        .map_err(|_| ProviderError::UnsupportedAlgorithm(hash.algorithm_id()))?;
+    let alg_id = alg.algorithm_id();
+    let corrupt = |reason: String| ProviderError::CorruptBlock { hash, reason };
+
+    let (kind, body) = BlockKind::split(bytes).map_err(|e| {
+        corrupt(format!(
+            "unrecognized or unsupported ProtoArc block magic: {e}"
+        ))
+    })?;
+    let mode = kind.mode();
+
+    if let (Some(allowed), Some(found)) = (allowed_mode, mode)
+        && allowed != found
+    {
+        return Err(corrupt(format!(
+            "redaction mode mismatch: expected {allowed}, found {found} ({kind:?})"
+        )));
+    }
+
+    match kind {
+        BlockKind::Message
+        | BlockKind::Bucket
+        | BlockKind::PlainHashMessage
+        | BlockKind::PlainHashBucket => {
+            if !block_satisfies(kind, None, expected) {
+                return Err(corrupt(format!(
+                    "unexpected block kind {kind:?}: expected {expected:?}"
+                )));
+            }
+            let block_mode = mode.expect("node blocks always carry a redaction mode");
+            verify_stored_block(hash, bytes, alg, block_mode)
+                .map_err(|e| corrupt(format!("node block digest verification failed: {e}")))?;
+            let decoded = decode_node_block_any_map_scheme(bytes, Some(DEFAULT_MAX_DECODE_DEPTH))
+                .map_err(|e| corrupt(format!("malformed {kind:?} body: {e}")))?;
+            let in_bucket = matches!(kind, BlockKind::Bucket | BlockKind::PlainHashBucket);
+            let mut children = Vec::new();
+            for val in decoded.fields.values() {
+                collect_typed_value_children(val, alg_id, in_bucket, &mut children);
+            }
+            Ok(VerifiedBlock {
+                kind,
+                mode,
+                is_string: None,
+                leaf_kind: None,
+                collection_len: None,
+                children,
+            })
+        }
+        BlockKind::CollectionRoot | BlockKind::PlainHashCollectionRoot => {
+            if !block_satisfies(kind, None, expected) {
+                return Err(corrupt(format!(
+                    "unexpected block kind {kind:?}: expected {expected:?}"
+                )));
+            }
+            let block_mode = mode.expect("collection root carries a redaction mode");
+            let (leaf_kind, len, inner) = decode_list_root_body(body)
+                .map_err(|e| corrupt(format!("malformed {kind:?} body: {e}")))?;
+            let inner_hash = TreeHash::with_algorithm_id(alg_id, inner);
+            let actual = alg
+                .hash_list_root(block_mode, leaf_kind, len, inner_hash)
+                .map_err(|e| corrupt(format!("collection root hash error: {e}")))?;
+            if actual != hash {
+                return Err(corrupt(format!(
+                    "block digest mismatch for {kind:?}: actual {actual}"
+                )));
+            }
+            Ok(VerifiedBlock {
+                kind,
+                mode,
+                is_string: None,
+                leaf_kind: Some(leaf_kind),
+                collection_len: Some(len),
+                children: vec![(
+                    inner_hash,
+                    ExpectedBlockKind::CollectionSubtree {
+                        leaf_kind: Some(leaf_kind),
+                    },
+                )],
+            })
+        }
+        BlockKind::CollectionNode | BlockKind::PlainHashCollectionNode => {
+            if !block_satisfies(kind, None, expected) {
+                return Err(corrupt(format!(
+                    "unexpected block kind {kind:?}: expected {expected:?}"
+                )));
+            }
+            let block_mode = mode.expect("collection node carries a redaction mode");
+            let raw_children = decode_list_node_body(body)
+                .map_err(|e| corrupt(format!("malformed {kind:?} body: {e}")))?;
+            let hashes: Vec<TreeHash> = raw_children
+                .into_iter()
+                .map(|c| TreeHash::with_algorithm_id(alg_id, c))
+                .collect();
+            let actual = alg.hash_list_node(block_mode, &hashes);
+            if actual != hash {
+                return Err(corrupt(format!(
+                    "block digest mismatch for {kind:?}: actual {actual}"
+                )));
+            }
+            let propagated_leaf_kind = match expected {
+                ExpectedBlockKind::CollectionSubtree { leaf_kind } => leaf_kind,
+                _ => None,
+            };
+            let child_expected = ExpectedBlockKind::CollectionSubtree {
+                leaf_kind: propagated_leaf_kind,
+            };
+            let children = hashes.into_iter().map(|h| (h, child_expected)).collect();
+            Ok(VerifiedBlock {
+                kind,
+                mode,
+                is_string: None,
+                leaf_kind: propagated_leaf_kind,
+                collection_len: None,
+                children,
+            })
+        }
+        BlockKind::CollectionChunk | BlockKind::PlainHashCollectionChunk => {
+            if !block_satisfies(kind, None, expected) {
+                return Err(corrupt(format!(
+                    "unexpected block kind {kind:?}: expected {expected:?}"
+                )));
+            }
+            let block_mode = mode.expect("collection chunk carries a redaction mode");
+            let values = decode_list_chunk_body(body, Some(DEFAULT_MAX_DECODE_DEPTH), block_mode)
+                .map_err(|e| corrupt(format!("malformed {kind:?} body: {e}")))?;
+            let actual = hash_list_chunk_body(alg, block_mode, body)
+                .map_err(|e| corrupt(format!("collection chunk hash error: {e}")))?;
+            if actual != hash {
+                return Err(corrupt(format!(
+                    "block digest mismatch for {kind:?}: actual {actual}"
+                )));
+            }
+            let mut children = Vec::new();
+            for v in &values {
+                collect_typed_value_children(v, alg_id, false, &mut children);
+            }
+            Ok(VerifiedBlock {
+                kind,
+                mode,
+                is_string: None,
+                leaf_kind: Some(LeafKind::Values),
+                collection_len: None,
+                children,
+            })
+        }
+        BlockKind::PlainHashHiddenChunk => {
+            if !block_satisfies(kind, None, expected) {
+                return Err(corrupt(format!(
+                    "unexpected block kind {kind:?}: expected {expected:?}"
+                )));
+            }
+            let leaf = decode_hidden_chunk_body(body)
+                .map_err(|e| corrupt(format!("malformed {kind:?} body: {e}")))?;
+            let leaf_hash = TreeHash::with_algorithm_id(alg_id, leaf);
+            let actual = hidden_chunk_key(alg, &leaf_hash);
+            if actual != hash {
+                return Err(corrupt(format!(
+                    "hidden chunk marker digest mismatch: actual {actual}"
+                )));
+            }
+            Ok(VerifiedBlock {
+                kind,
+                mode,
+                is_string: None,
+                leaf_kind: None,
+                collection_len: None,
+                children: Vec::new(),
+            })
+        }
+        BlockKind::ByteChunkRoot => {
+            let expected_is_string = match expected {
+                ExpectedBlockKind::Any => None,
+                ExpectedBlockKind::ByteChunkRoot { is_string } => Some(is_string),
+                _ => {
+                    return Err(corrupt(format!(
+                        "unexpected block kind {kind:?}: expected {expected:?}"
+                    )));
+                }
+            };
+            let mut cur = body;
+            let total_len = varint::read_varint_usize(&mut cur)
+                .map_err(|e| corrupt(format!("malformed ByteChunkRoot length: {e}")))?;
+            if cur.len() != 32 {
+                return Err(corrupt(format!(
+                    "malformed ByteChunkRoot body: expected 32-byte inner root, got {} bytes",
+                    cur.len()
+                )));
+            }
+            let mut inner = [0u8; 32];
+            inner.copy_from_slice(cur);
+            let inner_hash = TreeHash::with_algorithm_id(alg_id, inner);
+            let is_string = match expected_is_string {
+                Some(s) => {
+                    let actual = alg.hash_chunk_root(s, total_len, inner_hash);
+                    if actual != hash {
+                        return Err(corrupt(format!(
+                            "ByteChunkRoot(is_string={s}) digest mismatch: actual {actual}"
+                        )));
+                    }
+                    s
+                }
+                None => {
+                    if alg.hash_chunk_root(false, total_len, inner_hash) == hash {
+                        false
+                    } else if alg.hash_chunk_root(true, total_len, inner_hash) == hash {
+                        true
+                    } else {
+                        return Err(corrupt(
+                            "ByteChunkRoot digest matched neither bytes nor string domain tag"
+                                .into(),
+                        ));
+                    }
+                }
+            };
+            Ok(VerifiedBlock {
+                kind,
+                mode: None,
+                is_string: Some(is_string),
+                leaf_kind: None,
+                collection_len: Some(total_len),
+                children: vec![(
+                    inner_hash,
+                    ExpectedBlockKind::ByteChunkSubtree { is_string },
+                )],
+            })
+        }
+        BlockKind::ByteChunkNode => {
+            let expected_is_string = match expected {
+                ExpectedBlockKind::Any => None,
+                ExpectedBlockKind::ByteChunkSubtree { is_string } => Some(is_string),
+                _ => {
+                    return Err(corrupt(format!(
+                        "unexpected block kind {kind:?}: expected {expected:?}"
+                    )));
+                }
+            };
+            let mut cur = body;
+            let count = varint::read_varint_usize(&mut cur)
+                .map_err(|e| corrupt(format!("malformed ByteChunkNode count: {e}")))?;
+            if count == 0 || cur.len() != count.saturating_mul(32) {
+                return Err(corrupt(format!(
+                    "malformed ByteChunkNode body: count={count}, trailing_bytes={}",
+                    cur.len()
+                )));
+            }
+            let hashes: Vec<TreeHash> = cur
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .map(|&arr| TreeHash::with_algorithm_id(alg_id, arr))
+                .collect();
+            let is_string = match expected_is_string {
+                Some(s) => {
+                    let actual = alg.hash_chunk_node(s, &hashes);
+                    if actual != hash {
+                        return Err(corrupt(format!(
+                            "ByteChunkNode(is_string={s}) digest mismatch: actual {actual}"
+                        )));
+                    }
+                    s
+                }
+                None => {
+                    if alg.hash_chunk_node(false, &hashes) == hash {
+                        false
+                    } else if alg.hash_chunk_node(true, &hashes) == hash {
+                        true
+                    } else {
+                        return Err(corrupt(
+                            "ByteChunkNode digest matched neither bytes nor string domain tag"
+                                .into(),
+                        ));
+                    }
+                }
+            };
+            let child_expected = ExpectedBlockKind::ByteChunkSubtree { is_string };
+            let children = hashes.into_iter().map(|h| (h, child_expected)).collect();
+            Ok(VerifiedBlock {
+                kind,
+                mode: None,
+                is_string: Some(is_string),
+                leaf_kind: None,
+                collection_len: None,
+                children,
+            })
+        }
+        BlockKind::ByteChunkLeaf => {
+            let expected_is_string = match expected {
+                ExpectedBlockKind::Any => None,
+                ExpectedBlockKind::ByteChunkSubtree { is_string } => Some(is_string),
+                _ => {
+                    return Err(corrupt(format!(
+                        "unexpected block kind {kind:?}: expected {expected:?}"
+                    )));
+                }
+            };
+            let mut cur = body;
+            let len = varint::read_varint_usize(&mut cur)
+                .map_err(|e| corrupt(format!("malformed ByteChunkLeaf length: {e}")))?;
+            if cur.len() != len {
+                return Err(corrupt(format!(
+                    "malformed ByteChunkLeaf body: declared len={len}, actual={}",
+                    cur.len()
+                )));
+            }
+            let is_string = match expected_is_string {
+                Some(s) => {
+                    let actual = alg.hash_chunk_leaf(s, cur);
+                    if actual != hash {
+                        return Err(corrupt(format!(
+                            "ByteChunkLeaf(is_string={s}) digest mismatch: actual {actual}"
+                        )));
+                    }
+                    s
+                }
+                None => {
+                    if alg.hash_chunk_leaf(false, cur) == hash {
+                        false
+                    } else if alg.hash_chunk_leaf(true, cur) == hash {
+                        true
+                    } else {
+                        return Err(corrupt(
+                            "ByteChunkLeaf digest matched neither bytes nor string domain tag"
+                                .into(),
+                        ));
+                    }
+                }
+            };
+            Ok(VerifiedBlock {
+                kind,
+                mode: None,
+                is_string: Some(is_string),
+                leaf_kind: None,
+                collection_len: None,
+                children: Vec::new(),
+            })
+        }
+        BlockKind::MapRoot => {
+            if !block_satisfies(kind, None, expected) {
+                return Err(corrupt(format!(
+                    "unexpected block kind {kind:?}: expected {expected:?}"
+                )));
+            }
+            let (len, inner) = decode_map_root_body(body)
+                .map_err(|e| corrupt(format!("malformed MapRoot body: {e}")))?;
+            let inner_hash = TreeHash::with_algorithm_id(alg_id, inner);
+            let actual = hash_map_radix16_root_dyn(alg, len, Some(inner_hash))
+                .map_err(|e| corrupt(format!("MapRoot hash error: {e}")))?;
+            if actual != hash {
+                return Err(corrupt(format!("MapRoot digest mismatch: actual {actual}")));
+            }
+            Ok(VerifiedBlock {
+                kind,
+                mode,
+                is_string: None,
+                leaf_kind: None,
+                collection_len: Some(len),
+                children: vec![(inner_hash, ExpectedBlockKind::Bucket)],
+            })
+        }
+        _ => Err(corrupt(format!("unsupported ProtoArc block kind {kind:?}"))),
+    }
+}
+
+/// Fail-closed streaming structural DAG closure verifier.
+///
+/// Walks every block reachable from `roots`, verifying each block's magic, digest, redaction mode
+/// consistency, structural body encoding, and typed parent→child edge expectations via
+/// [`verify_protoarc_block`], and invokes `on_verified(hash, raw_bytes, &verified)` once per
+/// unique verified block.
+///
+/// Handles `PlainHashCollectionNode` hidden chunk markers (`PH3H` stored under
+/// `hidden_chunk_key(alg, &chunk_digest)`) automatically, re-checks shared DAG nodes whenever
+/// reached through multiple parent edge expectations, and fails closed with
+/// [`ProviderError::MissingBlock`] or [`ProviderError::CorruptBlock`] on any absent, tampered,
+/// mis-typed, or malformed block.
+pub fn verify_closure_with<L, V>(
+    roots: impl IntoIterator<Item = (TreeHash, ExpectedBlockKind)>,
+    allowed_mode: Option<RedactionMode>,
+    load_bytes: L,
+    on_verified: V,
+) -> Result<(), StoreError>
+where
+    L: FnMut(&TreeHash) -> Result<Option<Bytes>, StoreError>,
+    V: FnMut(TreeHash, &[u8], &VerifiedBlock) -> Result<(), StoreError>,
+{
+    verify_closure_allowing_missing(
+        roots,
+        allowed_mode,
+        load_bytes,
+        on_verified,
+        |missing_hash, _expected| Err(Box::new(ProviderError::MissingBlock(missing_hash))),
+    )
+}
+
+/// Streaming structural DAG closure verifier with explicit handling for absent/cold subtrees
+/// (such as projected or partially hydrated guest stores).
+///
+/// Behaves identically to [`verify_closure_with`] for every present block, and invokes
+/// `on_missing(hash, expected)` whenever `load_bytes` returns `Ok(None)` (after checking for a
+/// `PH3H` hidden chunk marker when applicable). Returning `Ok(())` from `on_missing` ends that
+/// cold branch; returning `Err(e)` aborts the walk immediately.
+pub fn verify_closure_allowing_missing<L, V, M>(
+    roots: impl IntoIterator<Item = (TreeHash, ExpectedBlockKind)>,
+    allowed_mode: Option<RedactionMode>,
+    mut load_bytes: L,
+    mut on_verified: V,
+    mut on_missing: M,
+) -> Result<(), StoreError>
+where
+    L: FnMut(&TreeHash) -> Result<Option<Bytes>, StoreError>,
+    V: FnMut(TreeHash, &[u8], &VerifiedBlock) -> Result<(), StoreError>,
+    M: FnMut(TreeHash, ExpectedBlockKind) -> Result<(), StoreError>,
+{
+    #[derive(Clone, Copy)]
+    struct SeenBlock {
+        kind: BlockKind,
+        mode: Option<RedactionMode>,
+        is_string: Option<bool>,
+        narrowed_leaf_kind: Option<LeafKind>,
+    }
+
+    struct WorkItem {
+        hash: TreeHash,
+        expected: ExpectedBlockKind,
+        effective_mode: Option<RedactionMode>,
+        allow_hidden_chunk_marker: bool,
+    }
+
+    let mut seen: HashMap<TreeHash, SeenBlock> = HashMap::new();
+    let mut queue: VecDeque<WorkItem> = VecDeque::new();
+    for (hash, expected) in roots {
+        queue.push_back(WorkItem {
+            hash,
+            expected,
+            effective_mode: allowed_mode,
+            allow_hidden_chunk_marker: false,
+        });
+    }
+
+    while let Some(item) = queue.pop_front() {
+        let mut need_rewalk_narrowing = false;
+        if let Some(&prev) = seen.get(&item.hash) {
+            if let (Some(req), Some(found)) = (item.effective_mode, prev.mode)
+                && req != found
+            {
+                return Err(Box::new(ProviderError::CorruptBlock {
+                    hash: item.hash,
+                    reason: format!(
+                        "shared block redaction mode mismatch: expected {req}, previously verified {found}"
+                    ),
+                }));
+            }
+            if !block_satisfies(prev.kind, prev.is_string, item.expected) {
+                return Err(Box::new(ProviderError::CorruptBlock {
+                    hash: item.hash,
+                    reason: format!(
+                        "shared block previously verified as {:?} does not satisfy {:?}",
+                        prev.kind, item.expected
+                    ),
+                }));
+            }
+            if matches!(
+                prev.kind,
+                BlockKind::CollectionNode | BlockKind::PlainHashCollectionNode
+            ) && prev.narrowed_leaf_kind.is_none()
+                && matches!(
+                    item.expected,
+                    ExpectedBlockKind::CollectionSubtree { leaf_kind: Some(_) }
+                )
+            {
+                need_rewalk_narrowing = true;
+            } else {
+                continue;
+            }
+        }
+
+        let Some(bytes) = load_bytes(&item.hash)? else {
+            if item.allow_hidden_chunk_marker {
+                let alg = builtin_hasher(item.hash.algorithm_id())
+                    .map_err(|_| ProviderError::UnsupportedAlgorithm(item.hash.algorithm_id()))?;
+                let marker_key = hidden_chunk_key(alg, &item.hash);
+                if let Some(marker_bytes) = load_bytes(&marker_key)? {
+                    let verified_marker = verify_protoarc_block(
+                        marker_key,
+                        &marker_bytes,
+                        ExpectedBlockKind::PlainHashHiddenChunk,
+                        item.effective_mode,
+                    )?;
+                    let marker_leaf =
+                        decode_hidden_chunk_body(&marker_bytes[4..]).map_err(|e| {
+                            ProviderError::CorruptBlock {
+                                hash: marker_key,
+                                reason: format!("malformed hidden chunk marker: {e}"),
+                            }
+                        })?;
+                    if marker_leaf != *item.hash.as_bytes() {
+                        return Err(Box::new(ProviderError::CorruptBlock {
+                            hash: marker_key,
+                            reason: "hidden chunk marker payload does not match child digest"
+                                .into(),
+                        }));
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(marker_key) {
+                        e.insert(SeenBlock {
+                            kind: verified_marker.kind,
+                            mode: verified_marker.mode,
+                            is_string: None,
+                            narrowed_leaf_kind: None,
+                        });
+                        on_verified(marker_key, &marker_bytes, &verified_marker)?;
+                    }
+                    continue;
+                }
+            }
+            on_missing(item.hash, item.expected)?;
+            continue;
+        };
+
+        let verified =
+            verify_protoarc_block(item.hash, &bytes, item.expected, item.effective_mode)?;
+        let child_mode = item.effective_mode.or(verified.mode);
+        let child_allow_hidden = verified.kind == BlockKind::PlainHashCollectionNode
+            && verified.leaf_kind != Some(LeafKind::Message);
+
+        let is_new = !need_rewalk_narrowing;
+        seen.insert(
+            item.hash,
+            SeenBlock {
+                kind: verified.kind,
+                mode: verified.mode,
+                is_string: verified.is_string,
+                narrowed_leaf_kind: verified.leaf_kind,
+            },
+        );
+        if is_new {
+            on_verified(item.hash, &bytes, &verified)?;
+        }
+
+        for (child_hash, child_expected) in verified.children {
+            queue.push_back(WorkItem {
+                hash: child_hash,
+                expected: child_expected,
+                effective_mode: child_mode,
+                allow_hidden_chunk_marker: child_allow_hidden,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Convenience wrapper around [`verify_closure_with`] returning the complete map of verified
+/// blocks in the transitive DAG closure.
+pub fn verify_closure<L>(
+    roots: impl IntoIterator<Item = (TreeHash, ExpectedBlockKind)>,
+    allowed_mode: Option<RedactionMode>,
+    load_bytes: L,
+) -> Result<HashMap<TreeHash, VerifiedBlock>, StoreError>
+where
+    L: FnMut(&TreeHash) -> Result<Option<Bytes>, StoreError>,
+{
+    let mut out = HashMap::new();
+    verify_closure_with(roots, allowed_mode, load_bytes, |hash, _bytes, verified| {
+        out.insert(hash, verified.clone());
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 /// Trace the downward-closed reachable set from `roots` across `blocks` + optional explicit
 /// `edges`.
 pub fn compute_reachable_closure<F>(
@@ -1142,7 +1926,7 @@ pub fn compute_reachable_closure<F>(
     load_bytes: F,
 ) -> Result<HashSet<TreeHash>, StoreError>
 where
-    F: FnMut(&TreeHash) -> Result<Option<Arc<[u8]>>, StoreError>,
+    F: FnMut(&TreeHash) -> Result<Option<Bytes>, StoreError>,
 {
     reachable_with_edges(roots, |hash| explicit_edges.get(hash), load_bytes)
 }
@@ -1150,7 +1934,7 @@ where
 fn reachable_with_edges<'a>(
     roots: impl IntoIterator<Item = TreeHash>,
     edges_for: impl Fn(&TreeHash) -> Option<&'a Vec<TreeHash>>,
-    mut load_bytes: impl FnMut(&TreeHash) -> Result<Option<Arc<[u8]>>, StoreError>,
+    mut load_bytes: impl FnMut(&TreeHash) -> Result<Option<Bytes>, StoreError>,
 ) -> Result<HashSet<TreeHash>, StoreError> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
@@ -1300,15 +2084,15 @@ impl PersistedProviderMeta {
     }
 }
 
-#[cfg(any(feature = "mmap-protected-slab", test))]
+#[cfg(feature = "mmap-protected-slab")]
 const META_WAL_DELTA_MAGIC: &[u8; 4] = b"PMWD";
-#[cfg(any(feature = "mmap-protected-slab", test))]
+#[cfg(feature = "mmap-protected-slab")]
 const META_WAL_DELTA_VERSION: u32 = 1;
 
 /// Incremental metadata commit delta appended inside `active.wal` so `SyncMode::Synced` commits
 /// persist both block payloads and manifest updates in a single `sync_all` barrier without
 /// rewriting `manifests.bin`.
-#[cfg(any(feature = "mmap-protected-slab", test))]
+#[cfg(feature = "mmap-protected-slab")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PersistedMetaWalDelta {
     pub commit_seq: u64,
@@ -1317,7 +2101,7 @@ pub(crate) struct PersistedMetaWalDelta {
     pub added_edges: Vec<(TreeHash, Vec<TreeHash>)>,
 }
 
-#[cfg(any(feature = "mmap-protected-slab", test))]
+#[cfg(feature = "mmap-protected-slab")]
 impl PersistedMetaWalDelta {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(64);
@@ -1510,14 +2294,6 @@ fn read_hash_vec(cur: &mut &[u8]) -> Result<Vec<TreeHash>, ProviderError> {
 // SharedBlockPool & MemProvider — Reference In-Memory StorageProvider (#![forbid(unsafe_code)])
 // ---------------------------------------------------------------------------
 
-const SHARED_POOL_SHARDS: usize = 64;
-
-#[derive(Clone, Debug)]
-struct SharedPoolEntry {
-    bytes: Arc<[u8]>,
-    edges: Vec<TreeHash>,
-}
-
 /// Snapshot metrics of a cross-worker [`SharedBlockPool`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SharedPoolStats {
@@ -1529,22 +2305,24 @@ pub struct SharedPoolStats {
     pub dedup_hits: u64,
 }
 
-/// Concurrent 64-shard content-addressed block pool (`#![forbid(unsafe_code)]`) shared across
-/// sibling [`MemProvider`] workers (`MemProvider::new_pooled`, `MemProvider::branch_head`).
+/// Configurable sharded content-addressed block pool (`#![forbid(unsafe_code)]`) backed by
+/// [`ShardedBlockStore<MemStore>`] and shared across sibling [`MemProvider`] workers
+/// (`MemProvider::new_pooled`, `MemProvider::branch_head`).
 ///
 /// Newly computed subtrees committed or dehydrated on any attached worker are deduplicated into a
-/// single `Arc<[u8]>` allocation in `SharedBlockPool` and can be linked into sibling workers via
+/// single [`Bytes`] buffer in `SharedBlockPool` and can be linked into sibling workers via
 /// [`MemProvider::import_pooled_closure`] or [`MemProvider::dehydrate_pooled`] with zero block
 /// re-encoding or byte copying, while keeping each worker's manifests, snapshot holds, and
 /// [`StorageProvider::reclaim_unreachable`] strictly isolated.
 pub struct SharedBlockPool {
-    shards: Box<[RwLock<HashMap<TreeHash, SharedPoolEntry>>; SHARED_POOL_SHARDS]>,
+    store: ShardedBlockStore<MemStore>,
     dedup_hits: AtomicU64,
 }
 
 impl std::fmt::Debug for SharedBlockPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedBlockPool")
+            .field("shard_count", &self.store.shard_count())
             .field("stats", &self.stats())
             .finish()
     }
@@ -1557,94 +2335,62 @@ impl Default for SharedBlockPool {
 }
 
 impl SharedBlockPool {
-    /// Construct an empty 64-shard `SharedBlockPool`.
+    /// Construct an empty `SharedBlockPool` with [`DEFAULT_SHARD_COUNT`] (64) shards.
     pub fn new() -> Self {
-        let shards: Vec<RwLock<HashMap<TreeHash, SharedPoolEntry>>> = (0..SHARED_POOL_SHARDS)
-            .map(|_| RwLock::new(HashMap::new()))
-            .collect();
-        let boxed: Box<[RwLock<HashMap<TreeHash, SharedPoolEntry>>; SHARED_POOL_SHARDS]> = shards
-            .into_boxed_slice()
-            .try_into()
-            .expect("64 pool shards");
+        Self::with_shards(DEFAULT_SHARD_COUNT)
+    }
+
+    /// Construct an empty `SharedBlockPool` with a configurable number of shards (clamped to at
+    /// least 1).
+    pub fn with_shards(shard_count: usize) -> Self {
+        Self::from_sharded(ShardedBlockStore::in_memory(shard_count.max(1)))
+    }
+
+    /// Wrap an existing [`ShardedBlockStore<MemStore>`] as a `SharedBlockPool`.
+    pub fn from_sharded(store: ShardedBlockStore<MemStore>) -> Self {
         Self {
-            shards: boxed,
+            store,
             dedup_hits: AtomicU64::new(0),
         }
     }
 
-    #[inline]
-    fn shard_for(&self, hash: &TreeHash) -> &RwLock<HashMap<TreeHash, SharedPoolEntry>> {
-        let b = hash.as_bytes();
-        let idx = (usize::from(b[0]) ^ (usize::from(b[17]) << 1)) & (SHARED_POOL_SHARDS - 1);
-        &self.shards[idx]
+    /// Number of backing shards in this pool.
+    pub fn shard_count(&self) -> usize {
+        self.store.shard_count()
     }
 
-    /// Insert `(hash, bytes, edges)` if absent, or return the existing pooled `Arc<[u8]>` (and
+    /// Borrow the underlying [`ShardedBlockStore<MemStore>`].
+    pub fn as_sharded(&self) -> &ShardedBlockStore<MemStore> {
+        &self.store
+    }
+
+    /// Insert `(hash, bytes, edges)` if absent, or return the existing pooled [`Bytes`] (and
     /// merge any explicit `edges`) while incrementing `dedup_hits`.
     pub fn intern_block(
         &self,
         hash: TreeHash,
-        bytes: Arc<[u8]>,
+        bytes: Bytes,
         edges: &[TreeHash],
-    ) -> Result<Arc<[u8]>, StoreError> {
-        let shard = self.shard_for(&hash);
-        if let Some(existing) = shard
-            .read()
-            .map_err(|_| ProviderError::Poisoned)?
-            .get(&hash)
-            .map(|e| Arc::clone(&e.bytes))
-            && edges.is_empty()
-        {
+    ) -> Result<Bytes, StoreError> {
+        let (interned, hit) = self
+            .store
+            .shard_for(&hash)
+            .intern_block(hash, bytes, edges)?;
+        if hit {
             self.dedup_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(existing);
         }
-        let mut guard = shard.write().map_err(|_| ProviderError::Poisoned)?;
-        match guard.entry(hash) {
-            std::collections::hash_map::Entry::Occupied(mut occ) => {
-                self.dedup_hits.fetch_add(1, Ordering::Relaxed);
-                if !edges.is_empty() {
-                    for &c in edges {
-                        if !occ.get().edges.contains(&c) {
-                            occ.get_mut().edges.push(c);
-                        }
-                    }
-                }
-                Ok(Arc::clone(&occ.get().bytes))
-            }
-            std::collections::hash_map::Entry::Vacant(vac) => {
-                let out = Arc::clone(&bytes);
-                vac.insert(SharedPoolEntry {
-                    bytes,
-                    edges: edges.to_vec(),
-                });
-                Ok(out)
-            }
-        }
+        Ok(interned)
     }
 
-    fn get_entry(&self, hash: &TreeHash) -> Result<Option<SharedPoolEntry>, StoreError> {
-        let guard = self
-            .shard_for(hash)
-            .read()
-            .map_err(|_| ProviderError::Poisoned)?;
-        Ok(guard.get(hash).cloned())
+    fn get_entry(&self, hash: &TreeHash) -> Result<Option<MemBlockEntry>, StoreError> {
+        self.store.shard_for(hash).get_entry(hash)
     }
 
     /// Snapshot current pool block count, unique payload bytes, and deduplication hits.
     pub fn stats(&self) -> SharedPoolStats {
-        let mut unique_blocks = 0usize;
-        let mut unique_bytes = 0u64;
-        for s in self.shards.iter() {
-            if let Ok(g) = s.read() {
-                unique_blocks += g.len();
-                for e in g.values() {
-                    unique_bytes += e.bytes.len() as u64;
-                }
-            }
-        }
         SharedPoolStats {
-            unique_blocks,
-            unique_bytes,
+            unique_blocks: self.store.total_blocks(),
+            unique_bytes: self.store.total_bytes(),
             dedup_hits: self.dedup_hits.load(Ordering::Relaxed),
         }
     }
@@ -1680,7 +2426,7 @@ impl SharedBlockPool {
                 .map_err(|_| ProviderError::Poisoned)?;
             let mut hold_roots = Vec::new();
             for m_map in holds.values() {
-                for m in m_map.values() {
+                for (_, m) in m_map.iter() {
                     hold_roots.extend(m.all_held_roots());
                 }
             }
@@ -1698,18 +2444,11 @@ impl SharedBlockPool {
         let mut blocks_retained = 0usize;
         let mut blocks_reclaimed = 0usize;
         let mut bytes_reclaimed = 0u64;
-        for shard in self.shards.iter() {
-            let mut guard = shard.write().map_err(|_| ProviderError::Poisoned)?;
-            guard.retain(|h, e| {
-                if keep.contains(h) {
-                    blocks_retained += 1;
-                    true
-                } else {
-                    blocks_reclaimed += 1;
-                    bytes_reclaimed += e.bytes.len() as u64;
-                    false
-                }
-            });
+        for shard in self.store.shards() {
+            let (ret, rec, bytes) = shard.retain_blocks(|h| keep.contains(h))?;
+            blocks_retained += ret;
+            blocks_reclaimed += rec;
+            bytes_reclaimed += bytes;
         }
         Ok(ReclaimReport {
             blocks_retained,
@@ -1749,52 +2488,74 @@ impl SharedBlockPool {
 }
 
 impl BlockStore for SharedBlockPool {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
-        Ok(self.get_entry(hash)?.map(|e| e.bytes))
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
+        BlockStore::get(&self.store, hash)
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
         let _ = self.intern_block(hash, bytes, &[])?;
         Ok(())
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
-        Ok(self
-            .shard_for(hash)
-            .read()
-            .map_err(|_| ProviderError::Poisoned)?
-            .contains_key(hash))
+        BlockStore::contains(&self.store, hash)
+    }
+
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
+        BlockStore::get_many(&self.store, hashes)
+    }
+
+    fn put_many(&self, blocks: &[(TreeHash, Bytes)]) -> Result<(), StoreError> {
+        for (h, b) in blocks {
+            let _ = self.intern_block(*h, b.clone(), &[])?;
+        }
+        Ok(())
+    }
+
+    fn contains_many(&self, hashes: &[TreeHash]) -> Result<Vec<bool>, StoreError> {
+        BlockStore::contains_many(&self.store, hashes)
     }
 }
 
 impl BlockReader for SharedBlockPool {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         BlockStore::get(self, hash)
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
         BlockStore::contains(self, hash)
     }
+
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
+        BlockStore::get_many(self, hashes)
+    }
+
+    fn contains_many(&self, hashes: &[TreeHash]) -> Result<Vec<bool>, StoreError> {
+        BlockStore::contains_many(self, hashes)
+    }
 }
 
 impl DynBorrowedBlockReader for SharedBlockPool {
     fn get_with(&self, hash: &TreeHash, f: &mut dyn FnMut(&[u8])) -> Result<bool, StoreError> {
-        let guard = self
-            .shard_for(hash)
-            .read()
-            .map_err(|_| ProviderError::Poisoned)?;
-        if let Some(entry) = guard.get(hash) {
-            f(entry.bytes.as_ref());
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        self.store.get_with(hash, f)
+    }
+}
+
+impl BorrowedBlockReader for SharedBlockPool {
+    type Guard<'a> = MemBlockGuard;
+
+    fn get_borrowed<'a>(&'a self, hash: &TreeHash) -> Result<Option<Self::Guard<'a>>, StoreError> {
+        self.store.get_borrowed(hash)
     }
 }
 
 impl BlockWriter for SharedBlockPool {
     fn put_borrowed(&self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
-        let _ = self.intern_block(block.hash, Arc::from(block.bytes), block.children)?;
+        let _ = self.intern_block(
+            block.hash,
+            Bytes::copy_from_slice(block.bytes),
+            block.children,
+        )?;
         Ok(())
     }
 }
@@ -1802,12 +2563,12 @@ impl BlockWriter for SharedBlockPool {
 #[derive(Clone, Debug, Default)]
 struct MemState {
     commit_seq: u64,
-    blocks: crate::persistent::PersistentMap<TreeHash, Arc<[u8]>>,
+    blocks: crate::persistent::PersistentMap<TreeHash, Bytes>,
     edges: crate::persistent::PersistentMap<TreeHash, Vec<TreeHash>>,
     manifests: MemManifests,
 }
 
-type MemManifests = Arc<BTreeMap<String, PublishedManifest>>;
+type MemManifests = crate::persistent::PersistentMap<String, Arc<PublishedManifest>>;
 
 struct MemShared {
     verify_mode: VerifyMode,
@@ -1846,9 +2607,16 @@ impl MemProvider {
         Self::with_verify_mode(VerifyMode::TrustedMetadata)
     }
 
-    /// Construct a fresh `MemProvider` attached to a new cross-worker [`SharedBlockPool`].
+    /// Construct a fresh `MemProvider` attached to a new cross-worker [`SharedBlockPool`] using
+    /// [`DEFAULT_SHARD_COUNT`] shards.
     pub fn new_pooled() -> (Self, Arc<SharedBlockPool>) {
-        let pool = Arc::new(SharedBlockPool::new());
+        Self::new_pooled_with_shards(crate::store::DEFAULT_SHARD_COUNT)
+    }
+
+    /// Construct a fresh `MemProvider` attached to a new cross-worker [`SharedBlockPool`] with
+    /// `shard_count` shards (clamped to at least 1).
+    pub fn new_pooled_with_shards(shard_count: usize) -> (Self, Arc<SharedBlockPool>) {
+        let pool = Arc::new(SharedBlockPool::with_shards(shard_count));
         let provider = Self::with_shared_pool(Arc::clone(&pool), VerifyMode::TrustedMetadata);
         (provider, pool)
     }
@@ -1946,7 +2714,7 @@ impl MemProvider {
                 queue.push_back(r);
             }
         }
-        let mut imported: Vec<(TreeHash, Arc<[u8]>, Vec<TreeHash>)> = Vec::new();
+        let mut imported: Vec<(TreeHash, Bytes, Vec<TreeHash>)> = Vec::new();
         let mut children_buf = Vec::new();
         while let Some(hash) = queue.pop_front() {
             let Some(entry) = pool.get_entry(&hash)? else {
@@ -2008,13 +2776,13 @@ impl MemProvider {
         struct PooledCapture<'a> {
             snap: &'a MemSnapshot,
             pool: Option<&'a SharedBlockPool>,
-            staged: Mutex<Vec<(TreeHash, Arc<[u8]>)>>,
+            staged: Mutex<Vec<(TreeHash, Bytes)>>,
             staged_set: Mutex<HashSet<TreeHash>>,
             pool_import_roots: Mutex<Vec<TreeHash>>,
         }
 
         impl BlockStore for PooledCapture<'_> {
-            fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+            fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
                 if let Some(b) = self.snap.get(hash)? {
                     return Ok(Some(b));
                 }
@@ -2024,7 +2792,7 @@ impl MemProvider {
                 Ok(None)
             }
 
-            fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+            fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
                 let mut set = self
                     .staged_set
                     .lock()
@@ -2136,11 +2904,11 @@ impl MemProvider {
     /// Test helper: overwrite a stored block's bytes in both live and synced state to simulate
     /// on-disk bitrot.
     #[doc(hidden)]
-    pub fn corrupt_block_for_test(&self, hash: TreeHash, bad_bytes: Arc<[u8]>) {
+    pub fn corrupt_block_for_test(&self, hash: TreeHash, bad_bytes: Bytes) {
         if let Ok(mut st) = self.shared.state.write()
             && st.blocks.contains_key(&hash)
         {
-            st.blocks.insert(hash, Arc::clone(&bad_bytes));
+            st.blocks.insert(hash, bad_bytes.clone());
         }
         if let Ok(mut st) = self.shared.synced.write()
             && st.blocks.contains_key(&hash)
@@ -2152,7 +2920,7 @@ impl MemProvider {
 
 /// Borrowed guard returned by [`MemSnapshot`] / [`MemProvider`].
 #[derive(Clone, Debug)]
-pub struct MemBlockGuard(Arc<[u8]>);
+pub struct MemBlockGuard(Bytes);
 
 impl AsRef<[u8]> for MemBlockGuard {
     fn as_ref(&self) -> &[u8] {
@@ -2169,7 +2937,7 @@ pub struct MemSnapshot {
     manifests: MemManifests,
     /// Persistent roots. Capturing a snapshot never walks the block index.
     edges: crate::persistent::PersistentMap<TreeHash, Vec<TreeHash>>,
-    blocks: crate::persistent::PersistentMap<TreeHash, Arc<[u8]>>,
+    blocks: crate::persistent::PersistentMap<TreeHash, Bytes>,
 }
 
 impl std::fmt::Debug for MemSnapshot {
@@ -2216,14 +2984,14 @@ impl Drop for MemSnapshot {
 }
 
 impl BlockReader for MemSnapshot {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         let Some(bytes) = self.blocks.get(hash) else {
             return Ok(None);
         };
         if self.shared.verify_mode == VerifyMode::OnRead {
             verify_block_digest(*hash, bytes)?;
         }
-        Ok(Some(Arc::clone(bytes)))
+        Ok(Some(bytes.clone()))
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
@@ -2258,16 +3026,18 @@ impl SnapshotView for MemSnapshot {
     }
 
     fn get_manifest(&self, name: &str) -> Result<Option<PublishedManifest>, StoreError> {
-        Ok(self.manifests.get(name).cloned())
+        Ok(self.manifests.get(name).map(|m| (**m).clone()))
     }
 
     fn list_manifests(&self, prefix: &str) -> Result<Vec<(String, PublishedManifest)>, StoreError> {
-        Ok(self
+        let mut out: Vec<(String, PublishedManifest)> = self
             .manifests
             .iter()
             .filter(|(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect())
+            .map(|(k, v)| (k.clone(), (**v).clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
     }
 }
 
@@ -2275,15 +3045,18 @@ impl SnapshotView for MemSnapshot {
 pub struct MemWriteTx<'a> {
     provider: &'a MemProvider,
     _writer_guard: std::sync::MutexGuard<'a, ()>,
-    staged_blocks: Vec<(TreeHash, Arc<[u8]>, Vec<TreeHash>)>,
+    staged_blocks: Vec<(TreeHash, Bytes, Vec<TreeHash>)>,
     staged_manifests: BTreeMap<String, Option<PublishedManifest>>,
     base_manifests: MemManifests,
 }
 
 impl WriteTransaction for MemWriteTx<'_> {
     fn put_block(&mut self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
-        self.staged_blocks
-            .push((block.hash, Arc::from(block.bytes), block.children.to_vec()));
+        self.staged_blocks.push((
+            block.hash,
+            Bytes::copy_from_slice(block.bytes),
+            block.children.to_vec(),
+        ));
         Ok(())
     }
 
@@ -2347,10 +3120,10 @@ impl WriteTransaction for MemWriteTx<'_> {
         for (name, opt) in self.staged_manifests {
             match opt {
                 Some(m) => {
-                    Arc::make_mut(&mut state.manifests).insert(name, m);
+                    state.manifests.insert(name, Arc::new(m));
                 }
                 None => {
-                    Arc::make_mut(&mut state.manifests).remove(&name);
+                    state.manifests.remove(name.as_str());
                 }
             }
         }
@@ -2466,11 +3239,11 @@ impl StorageProvider for MemProvider {
             .map_err(|_| ProviderError::Poisoned)?;
 
         let mut roots = Vec::new();
-        for m in state.manifests.values() {
+        for (_, m) in state.manifests.iter() {
             roots.extend(m.all_held_roots());
         }
         for snap_manifests in holds.values() {
-            for m in snap_manifests.values() {
+            for (_, m) in snap_manifests.iter() {
                 roots.extend(m.all_held_roots());
             }
         }
@@ -2575,7 +3348,7 @@ impl<S: SnapshotView> CachedSnapshot<S> {
 }
 
 impl<S: SnapshotView> BlockReader for CachedSnapshot<S> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         self.inner.get(hash)
     }
 

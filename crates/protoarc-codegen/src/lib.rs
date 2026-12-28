@@ -1,20 +1,27 @@
 // Copyright 2026 Brian Retford (Quneiform)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `protoarc-codegen` — Descriptor-driven ProtoArc v0.4 compiler.
+//! `protoarc-codegen` — Descriptor-driven ProtoArc compiler and build helper.
 //!
 //! Takes a Protobuf `FileDescriptorSet` (proto2, proto3, or Edition 2023) and generates
-//! specialized Rust implementations of `protoarc_tree::ProtoArcValue` (and in E5,
-//! `Persistent` and `CommittedProtoArc`) alongside `buffa-build` generated structs.
+//! specialized Flat (`PFD1`), Persistent (copy-on-write), and structurally shared Radix-16
+//! Merkle wrappers alongside `buffa-build` generated structs. Enable the `build` feature for
+//! [`Build`], a one-call `build.rs` helper bundling vendored `protoc`, `buffa-build`, built-in
+//! `protoarc/*.proto` includes, and optional `source_code_info` descriptor sets.
 //!
 //! Zero proc-macros, zero `prost`, and zero runtime reflection in generated code.
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "build")]
+pub mod build_helper;
 pub mod flat;
 pub mod ir;
 pub mod merkle;
 pub mod persistent;
+
+#[cfg(feature = "build")]
+pub use build_helper::{Build, BuildOutput};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,6 +59,8 @@ pub enum CodegenError {
     },
     #[error("OUT_DIR environment variable is not set and no out_file specified")]
     MissingOutDir,
+    #[error("build pipeline failed: {detail}")]
+    Build { detail: String },
 }
 
 /// Codegen configuration for `protoarc-codegen`.

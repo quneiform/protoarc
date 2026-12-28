@@ -110,7 +110,7 @@ fn assert_dyn_reader_and_snapshot(
             .is_some()
     );
     let ro = ReaderAsBlockStore(reader);
-    assert!(ro.put(*hash, Arc::clone(&owned)).is_err());
+    assert!(ro.put(*hash, owned.clone()).is_err());
 }
 
 /// Verify `dyn`-compatibility, zero mutation on `SnapshotView`, and borrowed-read parity.

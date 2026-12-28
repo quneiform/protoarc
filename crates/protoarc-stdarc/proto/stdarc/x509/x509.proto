@@ -1,0 +1,45 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package stdarc.x509;
+
+import "protoarc/arc.proto";
+
+// Simplified RFC 5280 ASN.1 DER building blocks for X.509 certificates.
+message AlgorithmIdentifier {
+  bytes oid = 1 [(arc.kind) = OBJECT_ID];
+}
+
+message Name {
+  string country = 1;
+  string org     = 2;
+  string cn      = 3;
+}
+
+message Validity {
+  bytes not_before = 1 [(arc.kind) = TIME_UTC];
+  bytes not_after  = 2 [(arc.kind) = TIME_UTC];
+}
+
+message Extension {
+  bytes  ext_oid  = 1 [(arc.kind) = OBJECT_ID];
+  bool   critical = 2;
+  string value    = 3;
+}
+
+message TbsCertificate {
+  bytes               serial   = 1;
+  AlgorithmIdentifier sig_alg  = 2;
+  Name                issuer   = 3;
+  Validity            validity = 4;
+  Name                subject  = 5;
+  bytes               pubkey   = 6 [(arc.kind) = BIT_STRING];
+  Extension           policy   = 7;
+}
+
+message Certificate {
+  TbsCertificate      tbs       = 1;
+  AlgorithmIdentifier sig_alg   = 2;
+  bytes               signature = 3 [(arc.kind) = BIT_STRING];
+}

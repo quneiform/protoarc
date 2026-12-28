@@ -1,0 +1,159 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "r7_chunked_4k_opaque_varlen_16k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "opaque_merkle_kv",
+        "edit_mode": "varlen_shift",
+        "records": 1024,
+        "payload_bytes": 16384,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_chunked_4k_flat_samelen_16k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "chunked_4k_flat_merkle",
+        "edit_mode": "same_len",
+        "records": 1024,
+        "payload_bytes": 16384,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_chunked_4k_flat_varlen_16k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "chunked_4k_flat_merkle",
+        "edit_mode": "varlen_shift",
+        "records": 1024,
+        "payload_bytes": 16384,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_chunked_4k_protoarc_samelen_16k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "protoarc_eager_hash",
+        "edit_mode": "same_len",
+        "records": 1024,
+        "payload_bytes": 16384,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_chunked_4k_protoarc_varlen_16k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "protoarc_eager_hash",
+        "edit_mode": "varlen_shift",
+        "records": 1024,
+        "payload_bytes": 16384,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_chunked_4k_opaque_varlen_64k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "opaque_merkle_kv",
+        "edit_mode": "varlen_shift",
+        "records": 1024,
+        "payload_bytes": 65536,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_chunked_4k_flat_samelen_64k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "chunked_4k_flat_merkle",
+        "edit_mode": "same_len",
+        "records": 1024,
+        "payload_bytes": 65536,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_chunked_4k_flat_varlen_64k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "chunked_4k_flat_merkle",
+        "edit_mode": "varlen_shift",
+        "records": 1024,
+        "payload_bytes": 65536,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_chunked_4k_protoarc_samelen_64k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "protoarc_eager_hash",
+        "edit_mode": "same_len",
+        "records": 1024,
+        "payload_bytes": 65536,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_chunked_4k_protoarc_varlen_64k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "protoarc_eager_hash",
+        "edit_mode": "varlen_shift",
+        "records": 1024,
+        "payload_bytes": 65536,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_prolly_cdc_4k_samelen_16k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "prolly_cdc_4k_flat_merkle",
+        "edit_mode": "same_len",
+        "records": 1024,
+        "payload_bytes": 16384,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_prolly_cdc_4k_varlen_16k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "prolly_cdc_4k_flat_merkle",
+        "edit_mode": "varlen_shift",
+        "records": 1024,
+        "payload_bytes": 16384,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_prolly_cdc_4k_samelen_64k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "prolly_cdc_4k_flat_merkle",
+        "edit_mode": "same_len",
+        "records": 1024,
+        "payload_bytes": 65536,
+        "edits": 64
+      }
+    },
+    {
+      "id": "r7_prolly_cdc_4k_varlen_64k",
+      "parameters": {
+        "workload": "r7_chunked_flat_crossover",
+        "arm": "prolly_cdc_4k_flat_merkle",
+        "edit_mode": "varlen_shift",
+        "records": 1024,
+        "payload_bytes": 65536,
+        "edits": 64
+      }
+    }
+  ]
+}

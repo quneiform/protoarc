@@ -21,10 +21,11 @@ use bytes::Bytes;
 use protoarc_rule::{
     ByteRange, CONCEPT_ENTRY_COUNT_FIELD, CONCEPT_ENTRY_INTERVALS_FIELD,
     CONCEPT_ENTRY_MAX_ORDINAL_FIELD, CONCEPT_ENTRY_MIN_ORDINAL_FIELD, ChunkTreeConfig,
-    CutCommitment, CutWindowedWashoutProof, DERIVED_INDEX_DIR_FIELD, DERIVED_INDEX_ENTRIES_FIELD,
-    FieldProof, HasherAlg, MapFieldAbsenceProof, MapKey, MapScheme, NodeKind, RedactionMode,
-    Scalar, Sha256Alg, Subscript, TreeHash, WitnessNode, compute_cut_commitment,
-    derived_index_count_path, derived_index_entries_map_path, derived_index_intervals_path,
+    CutCommitment, CutTransitionWitness, CutWindowedWashoutProof, DERIVED_INDEX_DIR_FIELD,
+    DERIVED_INDEX_ENTRIES_FIELD, FieldProof, HasherAlg, MapFieldAbsenceProof, MapKey, MapScheme,
+    NodeKind, RedactionMode, Scalar, Sha256Alg, Subscript, TreeHash, WitnessNode,
+    compute_cut_commitment, derived_index_count_path, derived_index_entries_map_path,
+    derived_index_intervals_path,
 };
 
 use crate::digest::provisional_chunk_config;
@@ -499,20 +500,42 @@ impl CommittedDerivedIndex {
     }
 
     /// Incrementally advance from `(prev_state, self)` to `next_state` at `self.cut_sequence + 1`
-    /// in $O(|\Delta| \log_{16} C)$ time, returning `(next_index, state_witness, derived_index_witness)`
-    /// verifiable in `#![no_std]` via [`protoarc_rule::verify_cut_derived_index_transition_sha256`].
+    /// in $O(|\Delta| \log_{16} C)$ time under SHA-256, returning
+    /// `(next_index, state_witness, derived_index_witness)` verifiable in `#![no_std]` via
+    /// [`protoarc_rule::verify_cut_derived_index_transition_sha256`].
     pub fn apply_state_transition(
         &self,
         prev_state: &ProtoArc,
         next_state: &ProtoArc,
     ) -> Result<(Self, WitnessNode<TreeHash>, WitnessNode<TreeHash>), ArcError> {
-        let sha = Sha256Alg::new();
-        let prev_hash = prev_state.root_hash(&sha)?;
+        self.apply_state_transition_with(prev_state, next_state, &Sha256Alg::new())
+    }
+
+    /// Incrementally advance from `(prev_state, self)` to `next_state` at `self.cut_sequence + 1`
+    /// in $O(|\Delta| \log_{16} C)$ time under `alg` (matching `self.state_root.algorithm_id()`),
+    /// returning `(next_index, state_witness, derived_index_witness)`.
+    pub fn apply_state_transition_with(
+        &self,
+        prev_state: &ProtoArc,
+        next_state: &ProtoArc,
+        alg: &dyn HasherAlg,
+    ) -> Result<(Self, WitnessNode<TreeHash>, WitnessNode<TreeHash>), ArcError> {
+        let prev_hash = prev_state.root_hash(alg)?;
         if prev_hash != self.state_root {
             return Err(ArcError::DecodeBlock(
                 "prev_state root_hash does not match CommittedDerivedIndex.state_root".into(),
             ));
         }
+        next_state.require_hot_for_index()?;
+        if prev_state.root().chunk_config() != next_state.root().chunk_config() {
+            return Err(ArcError::DecodeBlock(
+                "transition witness requires matching ChunkTreeConfig on prev_state and next_state"
+                    .into(),
+            ));
+        }
+        let next_seq = self.cut_sequence.checked_add(1).ok_or_else(|| {
+            ArcError::DecodeBlock("CommittedDerivedIndex cut_sequence overflow".into())
+        })?;
         let mut next_buckets = BTreeMap::new();
         for (name, bucket) in &self.buckets {
             next_buckets.insert(
@@ -521,11 +544,11 @@ impl CommittedDerivedIndex {
             );
         }
         let next_index_arc = assemble_directory_arc(&next_buckets, self.chunk_config)?;
-        let state_witness = diff_nodes_to_witness(prev_state.root(), next_state.root(), &sha)?;
+        let state_witness = diff_nodes_to_witness(prev_state.root(), next_state.root(), alg)?;
         let derived_index_witness =
-            diff_nodes_to_witness(self.index_arc.root(), next_index_arc.root(), &sha)?;
-        let next_state_root = next_state.root_hash(&sha)?;
-        let next_derived_root = next_index_arc.root_hash(&sha)?;
+            diff_nodes_to_witness(self.index_arc.root(), next_index_arc.root(), alg)?;
+        let next_state_root = next_state.root_hash(alg)?;
+        let next_derived_root = next_index_arc.root_hash(alg)?;
         let next = Self {
             specs: self.specs.clone(),
             buckets: next_buckets,
@@ -533,10 +556,29 @@ impl CommittedDerivedIndex {
             state_root: next_state_root,
             derived_index_root: next_derived_root,
             schema_digest: self.schema_digest,
-            cut_sequence: self.cut_sequence.saturating_add(1),
+            cut_sequence: next_seq,
             chunk_config: self.chunk_config,
         };
         Ok((next, state_witness, derived_index_witness))
+    }
+
+    /// Incrementally advance from `(prev_state, self)` to `next_state` under `alg` and package a
+    /// self-contained [`CutTransitionWitness`] ready for canonical zero-serde wire encoding
+    /// (`.to_wire_bytes()`) and `#![no_std]` / zkVM / WASM verification.
+    pub fn build_transition_witness(
+        &self,
+        prev_state: &ProtoArc,
+        next_state: &ProtoArc,
+        alg: &dyn HasherAlg,
+    ) -> Result<(Self, CutTransitionWitness<TreeHash>), ArcError> {
+        let prev_cut = self.cut_commitment();
+        let (next, state_witness, derived_index_witness) =
+            self.apply_state_transition_with(prev_state, next_state, alg)?;
+        let next_cut = next.cut_commitment();
+        Ok((
+            next,
+            CutTransitionWitness::new(prev_cut, next_cut, state_witness, derived_index_witness),
+        ))
     }
 
     /// Underlying canonical `PARC3` v2 [`ProtoArc`] representing the Cut's derived index directory.

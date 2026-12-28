@@ -46,10 +46,15 @@ pub fn from_layout(
             why: format!("{} bytes run past the last address", root.bytes),
         }));
     }
-    let (big, high_first, whole) = match &scheme.rules {
+    let (big, high_first, whole, ignore_padding) = match &scheme.rules {
         // An order that is not stated here is one that `lay_out` found no use for.
-        Rules::Abi(abi) => (abi.big == Some(true), abi.high_first == Some(true), true),
-        Rules::Placed(_) => (false, false, false),
+        Rules::Abi(abi) => (
+            abi.big == Some(true),
+            abi.high_first == Some(true),
+            true,
+            abi.ignore_padding,
+        ),
+        Rules::Placed(_) => (false, false, false, false),
     };
     let mut decoder = Decoder {
         src,
@@ -58,6 +63,7 @@ pub fn from_layout(
         big,
         high_first,
         whole,
+        ignore_padding,
         mode,
         path: Vec::new(),
         spans: Vec::new(),
@@ -78,6 +84,8 @@ struct Decoder<'a, S: ByteSource + ?Sized> {
     high_first: bool,
     /// Under an ABI: the layout accounts for every bit, so what is outside the fields is padding.
     whole: bool,
+    /// Skip zero-padding validation on alignment holes and unused bit-field bits.
+    ignore_padding: bool,
     mode: RedactionMode,
     path: Vec<Step>,
     spans: Vec<Span>,
@@ -100,7 +108,7 @@ impl Window<'_> {
 
 impl<'a, S: ByteSource + ?Sized> Decoder<'a, S> {
     fn root(&mut self) -> Result<ProtoNode, Refusal> {
-        let window = match self.whole {
+        let window = match self.whole && !self.ignore_padding {
             true => Some(self.load(0, self.root.bytes)?),
             false => None,
         };
@@ -198,7 +206,9 @@ impl<'a, S: ByteSource + ?Sized> Decoder<'a, S> {
         bits: std::ops::Range<u64>,
         window: Option<&Window>,
     ) -> Result<(), Refusal> {
-        let (true, Some(window), false) = (self.whole, window, bits.is_empty()) else {
+        let (true, false, Some(window), false) =
+            (self.whole, self.ignore_padding, window, bits.is_empty())
+        else {
             return Ok(());
         };
         let unit = message.unit.then_some(base);
@@ -272,10 +282,12 @@ impl<'a, S: ByteSource + ?Sized> Decoder<'a, S> {
                 let bytes = window.slice(place.start, place.len);
                 match leaf {
                     Leaf::Raw => Ok(FieldValue::bytes(bytes)),
-                    Leaf::Int { bits, signed } => {
-                        integer(&place.stored(bytes), *bits, *storage, *signed)
-                            .map_err(|(i, why)| self.refuse(place.start + i as u64, why))
-                    }
+                    Leaf::Int {
+                        bits,
+                        signed,
+                        narrow32,
+                    } => integer(&place.stored(bytes), *bits, *storage, *signed, *narrow32)
+                        .map_err(|(i, why)| self.refuse(place.start + i as u64, why)),
                 }
             }
         }
@@ -350,6 +362,7 @@ fn integer(
     bits: u64,
     storage: u64,
     signed: bool,
+    narrow32: bool,
 ) -> Result<FieldValue, (usize, String)> {
     let fill = signed && stored.bit(bits - 1);
     let wrong = (bits..storage).filter(|k| stored.bit(*k) != fill);
@@ -372,9 +385,11 @@ fn integer(
     let value = (0..bits)
         .rev()
         .fold(start, |value, k| value << 1 | u64::from(stored.bit(k)));
-    Ok(FieldValue::Scalar(match signed {
-        true => Scalar::Int64(value.cast_signed()),
-        false => Scalar::Uint64(value),
+    Ok(FieldValue::Scalar(match (signed, narrow32) {
+        (true, true) => Scalar::Int32(value.cast_signed() as i32),
+        (false, true) => Scalar::Uint32(value as u32),
+        (true, false) => Scalar::Int64(value.cast_signed()),
+        (false, false) => Scalar::Uint64(value),
     }))
 }
 

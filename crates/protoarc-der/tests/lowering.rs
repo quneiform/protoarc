@@ -255,7 +255,6 @@ fn the_form_fits_the_field() {
         ("Nested", plain(SEQUENCE_OF), "SEQUENCE_OF"),
         ("Nested", KIND, "UNSPECIFIED"),
         ("NestedList", plain(SEQUENCE), "SEQUENCE"),
-        ("NoWidth", plain(INTEGER), "width"),
         ("Unspecified", KIND, "BYTES_KIND_UNSPECIFIED"),
         ("Unspecified", plain(OCTET_STRING), "BYTES_KIND_UNSPECIFIED"),
         ("Text", plain(OCTET_STRING), "string field"),

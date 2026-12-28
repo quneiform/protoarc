@@ -278,7 +278,9 @@ fn b_a_stored_plain_hash_tree_fails_verification_as_none() {
     // Loading the relabelled tree as NONE fails verification with an error.
     let store2 = MemStore::new();
     arc.dehydrate(&store2).unwrap();
-    store2.put(root, Arc::from(relabelled.as_slice())).unwrap();
+    store2
+        .put(root, bytes::Bytes::copy_from_slice(relabelled.as_slice()))
+        .unwrap();
     assert!(matches!(
         ProtoArc::from_cold(root, &store2, RedactionMode::None),
         Err(ArcError::CorruptBlock { expected, .. }) if expected == root

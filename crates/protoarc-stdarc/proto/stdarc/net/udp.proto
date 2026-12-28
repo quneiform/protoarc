@@ -1,0 +1,26 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package stdarc.net;
+
+import "protoarc/arc.proto";
+
+// RFC 768 User Datagram Protocol header (8 bytes).
+message UdpHeader {
+  option (arc.proto) = {
+    abbrev: "udp"
+    name: "User Datagram Protocol"
+    next: {
+      field_path: [2]
+      cases: [
+        { key: 53, target: "stdarc.net.DnsHeader" }
+      ]
+    }
+  };
+
+  uint32 src_port = 1 [(arc.bits) = 16, (arc.ws) = { filter: "udp.srcport", label: "Source Port", base: DEC }];
+  uint32 dst_port = 2 [(arc.bits) = 16, (arc.ws) = { filter: "udp.dstport", label: "Destination Port", base: DEC }];
+  uint32 length   = 3 [(arc.bits) = 16, (arc.ws) = { filter: "udp.length", label: "Length", base: DEC }];
+  uint32 checksum = 4 [(arc.bits) = 16, (arc.ws) = { filter: "udp.checksum", label: "Checksum", base: HEX }];
+}

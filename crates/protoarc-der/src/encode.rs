@@ -374,12 +374,26 @@ fn proto_default(value: &Value) -> Option<FieldValue> {
         Value::Sequence(_) | Value::Choice(_) | Value::Held(_) => None,
         Value::List { .. } => Some(FieldValue::repeated(Vec::new())),
         Value::Leaf(Leaf::Boolean) => Some(FieldValue::Scalar(Scalar::Bool(false))),
-        Value::Leaf(Leaf::Integer { signed: true, .. }) => {
-            Some(FieldValue::Scalar(Scalar::Int64(0)))
-        }
-        Value::Leaf(Leaf::Integer { signed: false, .. }) => {
-            Some(FieldValue::Scalar(Scalar::Uint64(0)))
-        }
+        Value::Leaf(Leaf::Integer {
+            signed: true,
+            narrow32: true,
+            ..
+        }) => Some(FieldValue::Scalar(Scalar::Int32(0))),
+        Value::Leaf(Leaf::Integer {
+            signed: false,
+            narrow32: true,
+            ..
+        }) => Some(FieldValue::Scalar(Scalar::Uint32(0))),
+        Value::Leaf(Leaf::Integer {
+            signed: true,
+            narrow32: false,
+            ..
+        }) => Some(FieldValue::Scalar(Scalar::Int64(0))),
+        Value::Leaf(Leaf::Integer {
+            signed: false,
+            narrow32: false,
+            ..
+        }) => Some(FieldValue::Scalar(Scalar::Uint64(0))),
         Value::Leaf(leaf) if leaf.is_text() => Some(FieldValue::string("")),
         Value::Leaf(_) | Value::Any | Value::Raw => Some(FieldValue::bytes([])),
     }

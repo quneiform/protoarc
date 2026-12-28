@@ -19,8 +19,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use protoarc_rule::{
-    AlgorithmId, FieldPath, HasherAlg, MAP_COLLECTION_THRESHOLD, MapScheme, Sha256Alg, TreeHash,
+    AlgorithmId, ChunkTreeConfig, FieldPath, HasherAlg, MAP_COLLECTION_THRESHOLD, MapScheme,
+    Sha256Alg, TreeHash,
 };
 
 use crate::mask_tree::{MaskTree, RegionMask, ZSet};
@@ -86,6 +88,30 @@ impl HydrationDemand {
         self.demand.retract_region(region, &1);
         let next_active = self.active_region();
         prev_active.difference(&next_active)
+    }
+
+    /// Apply a batch of signed `(path, delta)` demand updates in-place in `O(|deltas| · depth)`
+    /// time without recomputing [`Self::active_region`] on each path.
+    ///
+    /// Positive `delta` increments demand on `path`, negative `delta` decrements it, and `0` is a
+    /// no-op. Call [`Self::active_region`] once after the batch to obtain the resulting active set.
+    pub fn apply_path_deltas<'a>(
+        &mut self,
+        deltas: impl IntoIterator<Item = (&'a FieldPath, i64)>,
+    ) {
+        for (path, delta) in deltas {
+            if delta != 0 {
+                self.demand.insert(path, delta);
+            }
+        }
+    }
+
+    /// Apply a signed weighted [`RegionMask`] demand update in-place (`demand += weight · region`)
+    /// without recomputing intermediate [`Self::active_region`] snapshots.
+    pub fn apply_region_delta(&mut self, region: &RegionMask, weight: i64) {
+        if weight != 0 && !region.is_empty() {
+            self.demand.add_region(region, &weight);
+        }
     }
 }
 
@@ -413,12 +439,15 @@ fn evict_node_alg_region(
         return Arc::clone(node);
     }
 
-    let rebuilt = ProtoNode::new_with_map_scheme(
+    let rebuilt = ProtoNode::with_config_and_scheme(
+        node.kind(),
         node.mode(),
         node.map_scheme(),
         new_fields,
         node.unknown().to_vec(),
-    );
+        *node.chunk_config(),
+    )
+    .expect("existing node already holds valid chunk_config");
     Arc::new(rebuilt)
 }
 
@@ -453,6 +482,7 @@ fn decode_cold_child(
     store: &(impl BlockStore + ?Sized),
     mode: protoarc_rule::RedactionMode,
     preferred_scheme: MapScheme,
+    chunk_config: ChunkTreeConfig,
 ) -> Result<Arc<ProtoNode>, ArcError> {
     let hash = cref
         .get(alg.algorithm_id())
@@ -463,7 +493,7 @@ fn decode_cold_child(
         .ok_or(ArcError::MissingBlock(hash))?;
     let single = SingleBlockStore {
         hash,
-        raw: Arc::clone(&raw),
+        raw: raw.clone(),
     };
     let candidate_schemes = [
         preferred_scheme,
@@ -474,13 +504,20 @@ fn decode_cold_child(
     ];
     for scheme in candidate_schemes {
         let opts = DecodeOptions::default().with_map_scheme(scheme);
-        if let Ok(arc) = ProtoArc::from_cold_with_alg(hash, alg, &single, &opts, mode) {
+        if let Ok(arc) =
+            ProtoArc::from_cold_with_alg_and_config(hash, alg, &single, &opts, chunk_config, mode)
+        {
             return Ok(Arc::clone(arc.root()));
         }
     }
-    Ok(Arc::new(decode_node_block(&raw)?))
+    Ok(Arc::new(crate::store::decode_node_block_with_config(
+        &raw,
+        &DecodeOptions::default(),
+        chunk_config,
+    )?))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hydrate_leaf_or_message(
     fv: &FieldValue,
     sub: &RegionMask,
@@ -488,6 +525,7 @@ fn hydrate_leaf_or_message(
     alg: &dyn HasherAlg,
     mode: protoarc_rule::RedactionMode,
     parent_scheme: MapScheme,
+    chunk_config: ChunkTreeConfig,
     opts: &DecodeOptions,
 ) -> Result<Option<FieldValue>, ArcError> {
     if sub.is_empty() {
@@ -499,7 +537,7 @@ fn hydrate_leaf_or_message(
             let (hot_child, decoded_cold) = match nr {
                 NodeRef::Hot(c) => (Arc::clone(c), false),
                 NodeRef::Cold(cref) => (
-                    decode_cold_child(cref, alg, store, mode, parent_scheme)?,
+                    decode_cold_child(cref, alg, store, mode, parent_scheme, chunk_config)?,
                     true,
                 ),
             };
@@ -538,6 +576,7 @@ fn hydrate_node_region(
         return Ok(Arc::clone(node));
     }
     let parent_scheme = node.map_scheme();
+    let chunk_config = *node.chunk_config();
     let effective_scheme = match parent_scheme {
         MapScheme::Inline => MapScheme::Radix16V1 {
             threshold: MAP_COLLECTION_THRESHOLD,
@@ -562,6 +601,7 @@ fn hydrate_node_region(
                     alg,
                     node.mode(),
                     parent_scheme,
+                    chunk_config,
                     &opts,
                 )?
                 else {
@@ -585,6 +625,7 @@ fn hydrate_node_region(
                             alg,
                             node.mode(),
                             parent_scheme,
+                            chunk_config,
                             &opts,
                         )? {
                             let buf = next_list.get_or_insert_with(|| list.to_vec());
@@ -608,6 +649,7 @@ fn hydrate_node_region(
                             alg,
                             node.mode(),
                             parent_scheme,
+                            chunk_config,
                             &opts,
                         )? {
                             list_changed = true;
@@ -640,6 +682,7 @@ fn hydrate_node_region(
                             alg,
                             node.mode(),
                             parent_scheme,
+                            chunk_config,
                             &opts,
                         )? {
                             let m = next_map.get_or_insert_with(|| (**map).clone());
@@ -663,6 +706,7 @@ fn hydrate_node_region(
                             alg,
                             node.mode(),
                             parent_scheme,
+                            chunk_config,
                             &opts,
                         )? {
                             map_changed = true;
@@ -700,6 +744,7 @@ fn hydrate_node_region(
                                 alg,
                                 node.mode(),
                                 parent_scheme,
+                                chunk_config,
                                 &opts,
                             )?
                         {
@@ -721,6 +766,7 @@ fn hydrate_node_region(
                             alg,
                             node.mode(),
                             parent_scheme,
+                            chunk_config,
                             &opts,
                         )? {
                             cur_mm = cur_mm.insert(k, next_val)?;
@@ -741,12 +787,14 @@ fn hydrate_node_region(
     if !changed {
         return Ok(Arc::clone(node));
     }
-    let next = ProtoNode::new_with_map_scheme(
+    let next = ProtoNode::with_config_and_scheme(
+        node.kind(),
         node.mode(),
         node.map_scheme(),
         new_fields,
         node.unknown().to_vec(),
-    );
+        *node.chunk_config(),
+    )?;
     Ok(Arc::new(next))
 }
 
@@ -870,12 +918,14 @@ fn dehydrate_node_region(
     if !changed {
         return Ok(Arc::clone(node));
     }
-    let next = ProtoNode::new_with_map_scheme(
+    let next = ProtoNode::with_config_and_scheme(
+        node.kind(),
         node.mode(),
         node.map_scheme(),
         new_fields,
         node.unknown().to_vec(),
-    );
+        *node.chunk_config(),
+    )?;
     Ok(Arc::new(next))
 }
 
@@ -959,7 +1009,7 @@ fn project_held_rec(
     };
     let single = SingleBlockStore {
         hash,
-        raw: Arc::clone(&raw),
+        raw: raw.clone(),
     };
     let mut decoded_node: Option<Arc<ProtoNode>> = None;
     'decode: for scheme in [
@@ -1114,11 +1164,11 @@ impl<'a, R: BlockReader + ?Sized> RecordingBlockReader<'a, R> {
 }
 
 impl<R: BlockReader + ?Sized> BlockStore for RecordingBlockReader<'_, R> {
-    fn put(&self, _hash: TreeHash, _bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, _hash: TreeHash, _bytes: Bytes) -> Result<(), StoreError> {
         Ok(())
     }
 
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         if let Ok(mut g) = self.seen.lock() {
             g.insert(*hash);
         }
@@ -1132,16 +1182,16 @@ impl<R: BlockReader + ?Sized> BlockStore for RecordingBlockReader<'_, R> {
 
 struct SingleBlockStore {
     hash: TreeHash,
-    raw: Arc<[u8]>,
+    raw: Bytes,
 }
 
 impl BlockStore for SingleBlockStore {
-    fn put(&self, _hash: TreeHash, _bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, _hash: TreeHash, _bytes: Bytes) -> Result<(), StoreError> {
         Ok(())
     }
 
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
-        Ok((*hash == self.hash).then(|| Arc::clone(&self.raw)))
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
+        Ok((*hash == self.hash).then(|| self.raw.clone()))
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {

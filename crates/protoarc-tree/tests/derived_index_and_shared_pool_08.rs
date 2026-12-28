@@ -572,14 +572,15 @@ fn shared_block_pool_branch_head_cross_worker_sharing_and_isolated_gc() {
         "expected cross-worker pool deduplication hits, got {stats_before:?}"
     );
 
-    // Pointer-identity check: Worker 0 and Worker 1 snapshots share the exact `Arc<[u8]>` block buffer!
+    // Pointer-identity check: Worker 0 and Worker 1 snapshots share the exact `Bytes` block buffer!
     let snap0 = workers[0].snapshot().unwrap();
     let snap1 = workers[1].snapshot().unwrap();
     let b0 = snap0.get(&shared_subtree_hash).unwrap().unwrap();
     let b1 = snap1.get(&shared_subtree_hash).unwrap().unwrap();
-    assert!(
-        Arc::ptr_eq(&b0, &b1),
-        "sibling workers must share underlying Arc<[u8]> block memory"
+    assert_eq!(
+        b0.as_ptr(),
+        b1.as_ptr(),
+        "sibling workers must share underlying Bytes block memory"
     );
     drop(snap0);
     drop(snap1);
@@ -615,4 +616,65 @@ fn shared_block_pool_branch_head_cross_worker_sharing_and_isolated_gc() {
     let sweep = pool.sweep_retained(&[&workers[0]], &[]).unwrap();
     assert_eq!(sweep.blocks_retained, 0);
     assert_eq!(sweep.blocks_reclaimed, stats_before.unique_blocks);
+}
+
+#[test]
+fn shared_block_pool_configurable_shards_and_unified_sharded_store_api() {
+    use bytes::Bytes;
+    use protoarc_tree::{
+        BlockStore, BorrowedBlockReader, DEFAULT_SHARD_COUNT, HasherAlg, MemStore,
+        ShardedBlockStore, SharedBlockPool,
+    };
+
+    assert_eq!(SharedBlockPool::new().shard_count(), DEFAULT_SHARD_COUNT);
+    assert_eq!(SharedBlockPool::with_shards(0).shard_count(), 1);
+    assert_eq!(SharedBlockPool::with_shards(1).shard_count(), 1);
+    assert_eq!(SharedBlockPool::with_shards(12).shard_count(), 12);
+
+    let (p_custom, pool_custom) = MemProvider::new_pooled_with_shards(16);
+    assert_eq!(pool_custom.shard_count(), 16);
+    drop(p_custom);
+
+    let sharded = ShardedBlockStore::with_shards(8, |_| MemStore::new());
+    let pool = Arc::new(SharedBlockPool::from_sharded(sharded));
+    assert_eq!(pool.shard_count(), 8);
+    assert_eq!(pool.as_sharded().shard_count(), 8);
+
+    let h1 = Sha256Alg::new().hash_parts(&[b"block-one"]);
+    let h2 = Sha256Alg::new().hash_parts(&[b"block-two"]);
+    let b1 = Bytes::from_static(b"block-one");
+    let b2 = Bytes::from_static(b"block-two");
+
+    // Batch put_many + get_many directly on the unified ShardedBlockStore / SharedBlockPool.
+    pool.put_many(&[(h1, b1.clone()), (h2, b2.clone())])
+        .unwrap();
+    let got = pool.get_many(&[h1, h2]).unwrap();
+    assert_eq!(got[0].as_deref(), Some(b"block-one".as_slice()));
+    assert_eq!(got[1].as_deref(), Some(b"block-two".as_slice()));
+
+    // Zero-copy pointer identity across BlockStore::get, ShardedBlockStore::get, and BorrowedBlockReader.
+    let via_sharded = BlockStore::get(pool.as_sharded(), &h1).unwrap().unwrap();
+    let via_borrowed = pool.get_borrowed(&h1).unwrap().unwrap();
+    assert_eq!(via_sharded.as_ptr(), got[0].as_ref().unwrap().as_ptr());
+    assert_eq!(via_borrowed.as_ref().as_ptr(), via_sharded.as_ptr());
+    assert_eq!(pool.stats().unique_blocks, 2);
+    assert_eq!(pool.as_sharded().total_bytes(), 18);
+
+    // Works with MemProvider::with_shared_pool and sweep_retained on custom shard counts.
+    let worker = MemProvider::with_shared_pool(Arc::clone(&pool), VerifyMode::TrustedMetadata);
+    let mut tx = worker.begin_write().unwrap();
+    tx.put_block(protoarc_tree::BorrowedBlock::new(h1, b"block-one"))
+        .unwrap();
+    tx.publish_manifest(
+        "head",
+        &PublishedManifest::new(1, "test/1", vec![h1], Bytes::new()),
+    )
+    .unwrap();
+    tx.commit(SyncMode::Synced).unwrap();
+
+    let sweep = pool.sweep_retained(&[&worker], &[]).unwrap();
+    assert_eq!(sweep.blocks_retained, 1);
+    assert_eq!(sweep.blocks_reclaimed, 1);
+    assert!(BlockStore::contains(pool.as_ref(), &h1).unwrap());
+    assert!(!BlockStore::contains(pool.as_ref(), &h2).unwrap());
 }
