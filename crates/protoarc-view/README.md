@@ -4,7 +4,7 @@ Composable, provenance-traced views and lenses over opaque byte fields inside a 
 
 - [protoarc-view Specification](../../docs/protoarc-view-spec.md)
 - [Mask & Disclosure Algebra Spec (Laws D1–D9)](../../docs/protoarc-07-algebra-spec.md)
-- [ProtoArc 0.8 Developer Guide](../../docs/protoarc-08-guide.md)
+- [ProtoArc 0.9 Developer Guide](../../docs/protoarc-09-guide.md)
 
 ---
 
@@ -48,7 +48,7 @@ $$\mathrm{carrier}(f) \subseteq \mathrm{read}(f) \subseteq \mathrm{opened}_{\tex
 | Module | Format / domain | Key entry points | Composes via Derived |
 |---|---|---|---|
 | [http](src/http.rs) | Strict HTTP/1.1 requests and chunked bodies | `request`, `body`, `header` | Yes (`body`) |
-| [form](src/form.rs) | URL-encoded form bodies | `fields` | Yes |
+| [form](src/form.rs) | URL-encoded form bodies | `pairs`, `decode` | Yes |
 | [base64](src/base64.rs) | Strict RFC 4648 Base64 | `decode` | Yes |
 | [rlp](src/rlp.rs) | Canonical Ethereum RLP and EIP-1559 transactions | `decode`, `eip1559_tx`, `list_item_bytes` | Yes (`list_item_bytes`) |
 | [ssz](src/ssz.rs) | Ethereum Beacon SSZ containers | `read_fixed_field`, `decode`, `variable_field_bytes` | Yes (`variable_field_bytes`) |
@@ -65,18 +65,18 @@ Enable via protoarc-view directly or via the root crate feature:
 
 ```toml
 [dependencies]
-protoarc = { version = "0.8", features = ["view"] }
+protoarc = { version = "0.9", features = ["view"] }
 ```
 
 ### 1. Nested view, byte-range proof, and disclosure audit (HTTP to JSON-RPC)
 
 ```rust
-use protoarc_tree::{ExposureTracker, FieldPath, ProtoArc, Sha256Alg};
-use protoarc_view::{InTree, http, json};
+use protoarc::view::{InTree, http, json};
+use protoarc::{ExposureTracker, FieldPath, RegionMask, Sha256Alg};
 
 // Decode an HTTP/1.1 JSON-RPC request stored in field 1 (or across Pages):
 let src = InTree::new(&arc, &FieldPath::fields(&[1]))?.expect("bytes leaf");
-let body = http::body(&src).outcome?;
+let body = http::body(&src)?;
 let rpc = json::parse(&body).outcome?;
 
 let method_path = json::object_string_path(&["method"]);
@@ -87,11 +87,14 @@ let sha = Sha256Alg::new();
 let proofs = part.read.prove_in(&arc, &sha)?;
 
 // 2. Audit exact carrier, read, and opened-chunk exposure:
-let mut tracker = ExposureTracker::new();
+let tracker = ExposureTracker::new();
 let audit = tracker.audit_byte_range_proofs(
+    "verifier",
     &part.carrier.to_region_mask(),
     &part.read.to_region_mask(),
     &proofs,
+    &sensitive_region,
+    None,
 );
 ```
 
@@ -100,8 +103,8 @@ let audit = tracker.audit_byte_range_proofs(
 Use `put_patch` for in-memory trees or `put_patch_hydrating` when mutating a cold chunked blob backed by a BlockStore:
 
 ```rust
-use protoarc_tree::FieldPath;
-use protoarc_view::{put_patch, ssz};
+use protoarc::FieldPath;
+use protoarc::view::{put_patch, ssz};
 
 let spec = ssz::beacon_block_header_spec();
 let (arc1, patch) = put_patch(

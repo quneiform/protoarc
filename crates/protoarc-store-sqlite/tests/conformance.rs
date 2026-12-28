@@ -147,3 +147,112 @@ fn sqlite_native_ordered_morton_and_layered_overlay_parity() {
             .unwrap()
     );
 }
+
+#[test]
+fn sqlite_cold_spine_functor_demand_and_native_ordered_acceleration() {
+    use protoarc_tree::{
+        AlgorithmId, FieldPath, OrderedIndexCatalog, OrderedIndexSpec, RegionMask,
+        prove_cold_morton_box, verify_morton_box_proof,
+    };
+
+    let mut h = SqliteHarness::new("cold-functor");
+    let provider = h.open(VerifyMode::OnRead).expect("open");
+    let alg = Sha256Alg::default();
+    let opts = DecodeOptions::default();
+
+    let indexed_mask = RegionMask::from_path(&FieldPath::fields(&[3]));
+    let unindexed_mask = RegionMask::from_path(&FieldPath::fields(&[9]));
+
+    let mut catalog = OrderedIndexCatalog::new();
+    let (idx_id, _) = catalog.register(OrderedIndexSpec::new(
+        "sq_morton",
+        indexed_mask.clone(),
+        AlgorithmId::SHA256,
+    ));
+
+    let mut oracle = OrderedProtoMap::new();
+    let mut init = OrderedDelta::new();
+    for x in 0u64..12 {
+        for y in 0u64..12 {
+            let k = OrderedKey::from_morton([x, y]);
+            let v = Bytes::from(format!("sq:{x}:{y}"));
+            oracle = oracle.insert(k.as_bytes(), v.clone());
+            init.insert(k.into_bytes(), v);
+        }
+    }
+
+    // Initial cold commit (zero hot OrderedProtoMap!)
+    {
+        let snap = provider.snapshot().unwrap();
+        let mut tx = provider.begin_write().unwrap();
+        let staged = catalog
+            .stage_delta_into_tx(idx_id, &indexed_mask, &init, &alg, &snap, &mut tx, &opts)
+            .unwrap()
+            .unwrap();
+        tx.publish_manifest(
+            "sq_morton",
+            &PublishedManifest::new(1, "sq/2", vec![staged.new_root], b"".as_slice()),
+        )
+        .unwrap();
+        drop(snap);
+        tx.commit(SyncMode::Synced).unwrap();
+        catalog.apply_committed(staged);
+    }
+
+    // Disjoint write produces 0 PA3B/SQLite mutations; incremental cold edit updates O(log N) blocks.
+    let mut edit = OrderedDelta::new();
+    let k_del = OrderedKey::from_morton([3, 3]);
+    let k_ins = OrderedKey::from_morton([20, 20]);
+    edit.remove(k_del.as_bytes().to_vec());
+    edit.insert(k_ins.as_bytes().to_vec(), Bytes::from_static(b"sq:new"));
+    oracle = oracle
+        .remove(k_del.as_bytes())
+        .insert(k_ins.as_bytes(), Bytes::from_static(b"sq:new"));
+
+    {
+        let snap = provider.snapshot().unwrap();
+        let mut tx = provider.begin_write().unwrap();
+        assert!(
+            catalog
+                .stage_delta_into_tx(idx_id, &unindexed_mask, &edit, &alg, &snap, &mut tx, &opts)
+                .unwrap()
+                .is_none()
+        );
+        let staged = catalog
+            .stage_delta_into_tx(idx_id, &indexed_mask, &edit, &alg, &snap, &mut tx, &opts)
+            .unwrap()
+            .unwrap();
+        assert!(staged.stats.blocks_read <= 16);
+        assert!(staged.stats.blocks_written <= 16);
+        tx.publish_manifest(
+            "sq_morton",
+            &PublishedManifest::new(2, "sq/2", vec![staged.new_root], b"".as_slice()),
+        )
+        .unwrap();
+        drop(snap);
+        tx.commit(SyncMode::Synced).unwrap();
+        catalog.apply_committed(staged);
+    }
+
+    let root = catalog.root(idx_id).unwrap();
+    assert_eq!(root, oracle.root_hash(&alg).unwrap());
+
+    let snap = provider.snapshot().unwrap();
+    let view = catalog
+        .open_view(&snap, idx_id, &alg, opts)
+        .unwrap()
+        .unwrap();
+    assert!(view.is_native());
+
+    let qbox = MortonBox::new([2, 2], [20, 20]).unwrap();
+    assert_eq!(
+        view.query_box(&qbox, 12).unwrap().entries,
+        oracle.query_box(&qbox, 12).unwrap().entries
+    );
+    let proof = prove_cold_morton_box(root, &qbox, 12, &snap, &alg, &opts).unwrap();
+    let verified = verify_morton_box_proof(root, &qbox, &proof, &alg).unwrap();
+    assert_eq!(
+        verified.entries,
+        oracle.query_box(&qbox, 12).unwrap().entries
+    );
+}

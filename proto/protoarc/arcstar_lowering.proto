@@ -98,6 +98,13 @@ message Abi {
   uint32 int64_align = 4;
   uint32 wide_unit = 5;
   BitOrder bit_field_order = 6;
+  // When true, every member uses 1-byte alignment with zero padding (like
+  // `__attribute__((packed))` and wire-protocol headers such as Ethernet, IPv4, and TCP).
+  bool packed = 7;
+  // When true, alignment padding bytes, explicit pad_before/pad_after bytes, and unused
+  // bit-field bits are ignored during decoding (for live C / `#[repr(C)]` memory where padding
+  // may contain uninitialized bytes). `to_layout` still writes zero for all padding.
+  bool ignore_padding = 8;
 }
 
 enum ByteOrder {

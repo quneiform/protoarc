@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use buffa::{EnumValue, ExtensionSet};
 use protoarc_arcstar::{
-    Abi, BitOrder, ByteOrder, How, Lowering, Placement, Refusal, Source, StarError,
+    Abi, BitOrder, ByteOrder, How, Layout, Lowering, Placement, Refusal, Source, StarError,
+    StarPath,
 };
 
 /// Why a layout could not be computed or bytes could not be decoded.
@@ -17,6 +18,13 @@ pub enum LayoutError {
     /// The bytes do not fit the layout. `at` is an address in the source.
     #[error(transparent)]
     Refused(Refusal),
+    /// The node cannot be encoded into this layout.
+    #[error("no layout bytes for node (path {}): {why}", .path)]
+    Node {
+        /// Path of the missing or invalid field.
+        path: StarPath,
+        why: String,
+    },
     /// The schema and the lowering do not state a layout.
     #[error("no layout: {0}")]
     Lowering(String),
@@ -52,6 +60,8 @@ pub(crate) struct AbiRules {
     pub long_bytes: u32,
     pub int64_align: u32,
     pub wide_unit: u32,
+    pub packed: bool,
+    pub ignore_padding: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -68,6 +78,93 @@ impl LayoutScheme {
     /// field needs the value. The lowering's `schema` digest is not compared with anything here.
     pub fn new(lowering: Lowering) -> Result<Self, LayoutError> {
         Self::checked(&lowering).map_err(LayoutError::Lowering)
+    }
+
+    /// Standard x86_64 SysV / LP64 little-endian ABI (8-byte pointers, longs, and int64 alignment).
+    pub fn x86_64() -> Self {
+        Self::from_abi(Abi {
+            byte_order: ByteOrder::LITTLE.into(),
+            pointer_bytes: 8,
+            long_bytes: 8,
+            int64_align: 8,
+            wide_unit: 8,
+            bit_field_order: BitOrder::LOW_FIRST.into(),
+            packed: false,
+            ..Default::default()
+        })
+    }
+
+    /// Standard 32-bit big-endian ABI (4-byte pointers, longs, and int64 alignment, high-first bit-fields).
+    pub fn be32() -> Self {
+        Self::from_abi(Abi {
+            byte_order: ByteOrder::BIG.into(),
+            pointer_bytes: 4,
+            long_bytes: 4,
+            int64_align: 4,
+            wide_unit: 4,
+            bit_field_order: BitOrder::HIGH_FIRST.into(),
+            packed: false,
+            ..Default::default()
+        })
+    }
+
+    /// Packed network byte order (big-endian, high-first bit-fields, 1-byte alignment / zero padding).
+    ///
+    /// Matches standard IETF / IEEE wire headers such as Ethernet II, IPv4, IPv6, TCP, and UDP.
+    pub fn network_be() -> Self {
+        Self::from_abi(Abi {
+            byte_order: ByteOrder::BIG.into(),
+            pointer_bytes: 8,
+            long_bytes: 8,
+            int64_align: 1,
+            wide_unit: 1,
+            bit_field_order: BitOrder::HIGH_FIRST.into(),
+            packed: true,
+            ..Default::default()
+        })
+    }
+
+    /// Packed little-endian wire layout (low-first bit-fields, 1-byte alignment / zero padding).
+    pub fn packed_le() -> Self {
+        Self::from_abi(Abi {
+            byte_order: ByteOrder::LITTLE.into(),
+            pointer_bytes: 8,
+            long_bytes: 8,
+            int64_align: 1,
+            wide_unit: 1,
+            bit_field_order: BitOrder::LOW_FIRST.into(),
+            packed: true,
+            ..Default::default()
+        })
+    }
+
+    /// Allow nonzero alignment padding, explicit `pad_before`/`pad_after` bytes, and unused
+    /// bit-field bits when decoding live C / `#[repr(C)]` memory. `to_layout` still writes zero
+    /// for all padding.
+    pub fn ignore_padding(mut self) -> Self {
+        if let Rules::Abi(ref mut abi) = self.rules {
+            abi.ignore_padding = true;
+        }
+        self
+    }
+
+    /// Explicitly set whether alignment padding and unused bit-field bits are ignored on decode.
+    pub fn with_ignore_padding(mut self, ignore: bool) -> Self {
+        if let Rules::Abi(ref mut abi) = self.rules {
+            abi.ignore_padding = ignore;
+        }
+        self
+    }
+
+    fn from_abi(abi: Abi) -> Self {
+        Self::new(Lowering {
+            how: Some(How::Layout(Box::new(Layout {
+                source: Some(Source::Abi(Box::new(abi))),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        })
+        .expect("preset ABI is valid")
     }
 
     fn checked(lowering: &Lowering) -> Result<Self, String> {
@@ -124,6 +221,8 @@ fn abi_rules(abi: &Abi) -> Result<AbiRules, String> {
         long_bytes: abi.long_bytes,
         int64_align: abi.int64_align,
         wide_unit: abi.wide_unit,
+        packed: abi.packed,
+        ignore_padding: abi.ignore_padding,
     })
 }
 

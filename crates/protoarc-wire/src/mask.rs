@@ -6,11 +6,11 @@
 //! `protoarc.Mask`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use buffa_descriptor::{
     DescriptorPool, FieldKind as DescFieldKind, MessageDescriptor, ScalarType, SingularKind,
 };
+use bytes::Bytes;
 use protoarc_tree::{
     BlockStore, DecodeOptions, FieldKind, FieldKindTable, Mask, MessageId, ProtoArc, RedactionMode,
     ScalarKind, Selection, StoreError, TreeHash, ValueKind,
@@ -205,11 +205,13 @@ impl ProjectedBundle {
     pub fn from_selection(selection: &Selection) -> Result<Self, PathError> {
         struct Collector(std::sync::Mutex<BTreeMap<TreeHash, Vec<u8>>>);
         impl BlockStore for Collector {
-            fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+            fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
                 let guard = self.0.lock().unwrap();
-                Ok(guard.get(hash).map(|b| Arc::from(b.as_slice())))
+                Ok(guard
+                    .get(hash)
+                    .map(|b| Bytes::copy_from_slice(b.as_slice())))
             }
-            fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+            fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
                 let mut guard = self.0.lock().unwrap();
                 guard.entry(hash).or_insert_with(|| bytes.to_vec());
                 Ok(())
@@ -244,11 +246,14 @@ impl ProjectedBundle {
 }
 
 impl BlockStore for ProjectedBundle {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
-        Ok(self.blocks.get(hash).map(|b| Arc::from(b.as_slice())))
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
+        Ok(self
+            .blocks
+            .get(hash)
+            .map(|b| Bytes::copy_from_slice(b.as_slice())))
     }
 
-    fn put(&self, _hash: TreeHash, _bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, _hash: TreeHash, _bytes: Bytes) -> Result<(), StoreError> {
         Err(Box::new(std::io::Error::new(
             std::io::ErrorKind::ReadOnlyFilesystem,
             "ProjectedBundle is read-only",

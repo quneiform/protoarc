@@ -17,7 +17,7 @@
 //! | Chunk configuration | a `string` or `bytes` value of up to 256 bytes is hashed whole, and a longer one in chunks of 4096 bytes under a tree of arity 4 |
 //! | Redaction mode | [`RedactionMode::None`] |
 //! | Decode mode | protoarc's `Exact`, over the encoding of the parsed message in the normal form below |
-//! | Descriptors | the `google/protobuf/descriptor.proto`, `protoarc/arcstar.proto` and `protoarc/arcstar_lowering.proto` this crate is built with |
+//! | Descriptors | `google/protobuf/descriptor.proto` plus the built-in `protoarc/{arcstar,arcstar_lowering,arcstar_dissect,arc,path,mask_algebra,derived_index}.proto` schemas compiled into this crate |
 //!
 //! The options [`Facts`](crate::Facts) (50871) and `bit_unit` (50872) are extensions, which
 //! protoarc would hash as bytes in whatever order they were written. In the descriptors used here
@@ -102,7 +102,7 @@ const CHUNKS: ChunkTreeConfig = ChunkTreeConfig {
 /// Levels of messages in messages: protoarc's limit on the depth of what it decodes.
 const MAX_NESTING: usize = 100;
 
-/// `arcstar_lowering.proto`, `arcstar.proto` and `descriptor.proto`, written by build.rs.
+/// Built-in descriptors (`descriptor.proto` plus `protoarc/{arcstar,arcstar_lowering,arcstar_dissect,arc,path,mask_algebra,derived_index}.proto`) written by `build.rs`.
 const DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/arcstar.fds"));
 
 /// The descriptors everything here is hashed under: [`DESCRIPTORS`] with the ArcStar options

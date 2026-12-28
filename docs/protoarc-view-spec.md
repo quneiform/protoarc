@@ -1,7 +1,7 @@
-# `protoarc-view` — Formal Traced-View Specification & ArcStar Unification Plan
+# Traced-View Specification (protoarc-view)
 
-**Status:** Normative formal specification for `protoarc-view` (`crates/protoarc-view`; see [`crates/protoarc-view/README.md`](../crates/protoarc-view/README.md)) and architectural record of unifying `internal/arcstar/*` as first-class features of `protoarc`.
-**Executable Law Suites:** `crates/protoarc-view/tests/laws.rs`, `form.rs`, `abci_evm_decoders.rs`, `put_patch_and_disclosure_audit.rs`, and `universal_decoder_laws.rs`.
+Status: Normative formal specification for protoarc-view ([crates/protoarc-view/README.md](../crates/protoarc-view/README.md)) and its unification with the ArcStar DER and C-layout crates.
+Executable law suites: `crates/protoarc-view/tests/laws.rs`, `form.rs`, `abci_evm_decoders.rs`, `cold_patch_08.rs`, `put_patch_and_disclosure_audit.rs`, and `universal_decoder_laws.rs`.
 
 ---
 
@@ -21,7 +21,7 @@ Because `ByteRegion` maps directly into ProtoArc 0.7's `RegionMask` (`to_region_
 
 ---
 
-## 2. Abstract Semantics of `Bytes` Sources
+## 2. Abstract Semantics of Byte Sources
 
 Let $\Sigma = \{0, 1\}$ and let a `ProtoArc` tree state $T$ map each concrete `bytes` leaf path $p$ to a finite bit sequence $T(p) \in \Sigma^*$ of byte length $|T(p)|_B$.
 
@@ -33,11 +33,12 @@ For any two tree states $T, T'$ and region $R$, write $T \equiv_R T'$ when for e
 
 ### 2.1 Source Semantics
 
-| Source | Carrier Mapping | Read-Region Mapping |
+| Source | Carrier mapping | Read-region mapping |
 |---|---|---|
-| **`InTree(T, p)`** | Identity on bits of leaf $p$ | Identity on bits of leaf $p$; calling `len()` or failing `has(n)` records the end-sentinel bit `8 * len .. 8 * len + 1` |
-| **`Pages(T, f, P, L)`** | Cuts `[a, b)` across `f[page_id]` at stride $8P$ | Same cut, **plus** the 2-bit page-length sentinel `[8P - 1, 8P + 1)` on every touched page (because `Pages::read` refuses a page whose byte length differs from $P$) |
-| **`Derived(over, bytes, pieces, end)`** | Pulls bits backward through contiguous `Piece` mappings `(bytes, from, unit)` to `over.carrier(...)` | Pulls bits backward through `Piece`s, unioning `piece.because` and `over.read_region(...)`, plus `end` whenever `bits.end > 8 * len` |
+| `InTree(T, p)` | Identity on bits of leaf $p$ | Identity on bits of leaf $p$; calling `len()` or failing `has(n)` records the end-sentinel bit `8 * len .. 8 * len + 1` |
+| `ColdInTree(T, p, store)` | Same as `InTree` over cold chunked leaves | Reads only overlapping 4 KiB chunks from storage without hydrating untouched chunks; records identical bit ranges and end sentinels |
+| `Pages(T, f, P, L)` | Cuts $[a, b)$ across `f[page_id]` at stride $8P$ | Same cut, plus the 2-bit page-length sentinel $[8P - 1, 8P + 1)$ on every touched page (because `Pages::read` refuses a page whose byte length differs from $P$) |
+| `Derived(over, bytes, pieces, end)` | Pulls bits backward through contiguous `Piece` mappings `(bytes, from, unit)` to `over.carrier(...)` | Pulls bits backward through pieces, unioning `piece.because` and `over.read_region(...)`, plus `end` whenever `bits.end > 8 * len` |
 
 ---
 
@@ -62,7 +63,7 @@ $$D(T|_{\text{read}}).\text{outcome} = D(T).\text{outcome}$$
 
 *Consequence:* Hydrating *only* `D(T).read.to_region_mask()` is strictly sufficient to replay `D` identically on a light client, validator, or sandboxed worker.
 
-### Law 3 — Composition Law (`Derived`)
+### Law 3 — Composition Law (Derived)
 When an inner decoder $D_2$ runs over a `Derived` byte slice produced by outer decoder $D_1$:
 1. **Carrier pullback:** $\text{carrier}(D_2 \circ D_1) = D_1^{-1}(\text{carrier}(D_2)) \subseteq \text{read}(D_2 \circ D_1)$.
 2. **Framing preservation:** $\text{read}(D_2 \circ D_1) \supseteq \text{because}(D_1) \cup D_1^{-1}(\text{read}(D_2))$.
@@ -70,18 +71,18 @@ When an inner decoder $D_2$ runs over a `Derived` byte slice produced by outer d
 
 ### Law 4 — Canonical Strictness (Anti-Malleability)
 For formats whose security depends on unambiguous parsing (`http`, `rlp`, `json`, `celestia`/`TxRaw`, `der`), decoders MUST refuse non-canonical or ambiguous encodings rather than silently normalizing them:
-- **`http`:** refuses ambiguous framing (`Content-Length` + `Transfer-Encoding`, bare LF, duplicate critical headers).
-- **`rlp`:** refuses non-minimal length prefixes, single bytes `< 0x80` wrapped in `0x81`, leading zeros in integer lengths, and trailing bytes.
-- **`json`:** refuses duplicate object keys, trailing commas, leading zeros in numbers, unescaped control characters, and trailing tokens.
-- **`ssz`:** enforces strictly monotonic in-bounds variable offsets and exact container length when decoding the full container; `read_fixed_field` reads strictly `[offset..offset+width)`.
-- **`celestia`:** refuses unsupported share versions (`> 1`), truncated shares, and malformed `TxRaw` wire tags or non-minimal varints.
+- **http:** refuses ambiguous framing (`Content-Length` + `Transfer-Encoding`, bare LF, duplicate critical headers).
+- **rlp:** refuses non-minimal length prefixes, single bytes `< 0x80` wrapped in `0x81`, leading zeros in integer lengths, and trailing bytes.
+- **json:** refuses duplicate object keys, trailing commas, leading zeros in numbers, unescaped control characters, and trailing tokens.
+- **ssz:** enforces non-decreasing in-bounds variable offsets (permitting empty variable fields where `start == end`) and exact container length when decoding the full container; `read_fixed_field` reads strictly `[offset..offset+width)`.
+- **celestia:** refuses unsupported share versions (`> 1`), truncated shares, and malformed `TxRaw` wire tags or non-minimal varints.
 
 *Consequence:* No parser-differential attack can produce two distinct views or smuggle bytes past a verifier.
 
-### Law 5 — Lens `put` Laws (For Mutable Views)
-Whenever a decoder supports in-place editing via `protoarc_view::put(tree, view, field, new_value)`:
-1. **Locality:** If `put` succeeds, the resulting `FieldDiff` modifies *only* bits inside `view.parts[field].carrier` (never altering framing or sibling fields); otherwise it fails closed with `PutError`.
-2. **PutGet:** Re-decoding the mutated tree yields `new_value` at `field` and leaves every other field with disjoint `read` region unchanged.
+### Law 5 — Lens Put Laws (For Mutable Views)
+Whenever a decoder supports in-place editing via `protoarc_view::put(tree, value, decode, field, new)` or `put_patch` / `put_patch_hydrating`:
+1. **Locality:** If `put` succeeds, the updated `ProtoArc` differs from `tree` only on bits inside `view.parts[field].carrier` (never altering framing or sibling fields), and `put_patch` / `put_patch_hydrating` emit the minimal `PatchTree` byte overwrite/splice for that carrier; otherwise they fail closed with `PutError`.
+2. **PutGet:** Re-decoding the mutated tree yields `new` at `field` and leaves every other field with disjoint `read` region unchanged.
 3. **GetPut:** Putting back the existing value yields a tree identical to the original.
 
 ### Law 6 — Three-Region Disclosure Honesty Law
@@ -98,34 +99,24 @@ where:
 
 ---
 
-## 4. `protoarc-view` Decoders Shipped in 0.7
+## 4. Built-In Decoders
 
-| Module | Domain | Entry Points | Composes via `Derived`? |
+| Module | Domain | Entry points | Composes via Derived? |
 |---|---|---|---|
-| `http` | HTTP/1.1 requests & chunked bodies | `request`, `body` | Yes (`body` → `Derived`) |
-| `form` | `application/x-www-form-urlencoded` | `fields` | Yes |
-| `base64` | Strict RFC 4648 Base64 | `decode` | Yes (returns `Derived`) |
-| `rlp` | Canonical Ethereum RLP & EIP-1559 txs | `decode`, `eip1559_tx`, `list_item_bytes` | Yes (`list_item_bytes` → `Derived`) |
-| `ssz` | Ethereum Beacon SSZ containers | `read_fixed_field`, `decode`, `variable_field_bytes` | Yes (`variable_field_bytes` → `Derived`) |
-| `json` | Strict RFC 8259 JSON / JSON-RPC | `parse`, `object_path`, `object_string_path` | Yes (runs over `http::body`) |
-| `celestia` | Celestia 512 B DA shares & Cosmos `TxRaw` | `read_share_namespace`, `decode_share`, `share_payload`, `decode_tx_raw`, `tx_raw_field_bytes` | Yes (`share_payload`, `tx_raw_field_bytes` → `Derived`) |
+| http | HTTP/1.1 requests, headers, and chunked bodies | `request`, `header`, `body` | Yes (`body` produces `Derived`) |
+| form | `application/x-www-form-urlencoded` | `pairs`, `decode` | Yes |
+| base64 | Strict RFC 4648 Base64 | `decode` | Yes (returns `Derived`) |
+| rlp | Canonical Ethereum RLP and EIP-1559 transactions | `decode`, `eip1559_tx`, `list_item_bytes` | Yes (`list_item_bytes` produces `Derived`) |
+| ssz | Ethereum Beacon SSZ containers | `read_fixed_field`, `decode`, `variable_field_bytes` | Yes (`variable_field_bytes` produces `Derived`) |
+| json | Strict RFC 8259 JSON and JSON-RPC | `parse`, `object_path`, `object_string_path` | Yes (runs over `http::body`) |
+| celestia | Celestia 512 B DA shares and Cosmos `TxRaw` | `read_share_namespace`, `decode_share`, `share_payload`, `decode_tx_raw`, `tx_raw_field_bytes` | Yes (`share_payload`, `tx_raw_field_bytes` produce `Derived`) |
 
 ---
 
-## 5. Architectural Decision: Unifying `internal/arcstar/` Into `protoarc`
+## 5. Unification with ArcStar Crates
 
-Historically, `internal/arcstar/` held four private crates (`protoarc-arcstar`, `protoarc-der`, `protoarc-layout`, `protoarc-view`). With ProtoArc 0.7 shipping `ByteRange`, `FieldByteRangeProof`, `Radix16V1` map proofs, and `MaskTree` byte-range algebra directly in core `protoarc-rule` and `protoarc-tree`, **"ArcStar" is no longer a separate tree or proof format — it is a feature of `protoarc`.**
+With `ByteRange`, `FieldByteRangeProof`, Radix-16 map proofs, cold byte-range patching (`ColdInTree` and `put_patch_hydrating`), and mask byte-range algebra built directly into protoarc-rule and protoarc-tree, traced views and schema-driven binary lowerings share one unified tree, path algebra, and proof format across the workspace:
 
-### Crate & Feature Structure (Executed in 0.7)
-
-The project stays unified under **`protoarc`**:
-
-1. **`crates/protoarc-view`** (promoted to a first-class workspace crate and `[build.protoarc-view]` `Qrate.toml` unit, optional `protoarc` feature `view`):
-   - Core traced-lens engine (`Bytes`, `InTree`, `Pages`, `Derived`, `Traced`, `ByteRegion`, `View`, `Part`, `put`, `put_patch`) plus `http`, `form`, `base64`, `rlp`, `ssz`, `json`, and `celestia`.
-   - All decoders satisfy the six universal laws in §3 and prove directly against the enclosing `ProtoArc` root via `ByteRegion::prove_in` (`protoarc_rule::FieldByteRangeProof`).
-2. **Unified `protoarc-der::view` and `protoarc-layout::view` over `protoarc-view::Bytes`:**
-   - Both DER/X.509 (`protoarc_der::view`) and C struct layouts (`protoarc_layout::view`) now compose directly over `Pages` / `InTree` / `Derived` and prove individual fields against the enclosing `ProtoArc` root via `ByteRegion::prove_in` (including single-page `Radix16V1` guest-RAM C-struct proofs), while preserving `DerScheme` (`EncodingScheme`) and `from_layout`.
-3. **Declarative schema lowerings (`internal/arcstar/crates/protoarc-arcstar`, `protoarc-der`, `protoarc-layout`):**
-   - Wired into `Qrate.toml` inside `# INTERNAL-ONLY-BEGIN ... # INTERNAL-ONLY-END` so `qm` builds them natively while Copybara keeps `internal/` private until extension numbers `50871`/`50872` and `roots.pem` test licensing are signed off for public export.
-   - `protoarc-arcstar::root::POOL` now accepts schemas that also carry `protoarc.sieve` (`50401`) and `protoarc.algebra` (`50402`) without changing existing `schema_root` hashes.
-   - Legacy `protoarc-arcstar::RangeProof` / `ChunkLevels` remain temporarily for backward compatibility with existing `qos`/`arcstar-memory` callers and bridge losslessly into `protoarc_rule::ByteRangeProof` / `protoarc_tree::BytesChunkLevels`.
+1. **protoarc-view (`crates/protoarc-view`, feature `view`):** Core traced-lens engine (`Bytes`, `InTree`, `ColdInTree`, `Pages`, `Derived`, `Traced`, `ByteRegion`, `View`, `Part`, `put`, `put_patch`, `put_patch_hydrating`) plus the built-in decoders in §4. All decoders satisfy the six universal laws in §3 and prove directly against the enclosing ProtoArc root via `ByteRegion::prove_in` (`FieldByteRangeProof`).
+2. **protoarc-der and protoarc-layout (`crates/protoarc-der`, `crates/protoarc-layout`, features `der` and `layout`):** Both ASN.1 DER (the `protoarc_der::view` function) and C structure layouts (the `protoarc_layout::view` function) compose directly over `InTree`, `ColdInTree`, `Pages`, and `Derived` and prove individual fields against the enclosing ProtoArc root via `ByteRegion::prove_in` (including single-page Radix-16 guest-RAM C-struct proofs), while also supporting full `DerScheme`, `to_layout`, `patch_layout`, and layered packet dissection.
+3. **protoarc-arcstar and protoarc-stdarc (`crates/protoarc-arcstar`, `crates/protoarc-stdarc`, features `arcstar` and `stdarc`):** Provide descriptor options (50871–50874 and short `arc.*` 50880–50891, 50894–50896), lowering and schema roots compatible with options 50401, 50402, and 50403, lossless conversion between `RangeProof` and `protoarc_rule::ByteRangeProof`, and the bundled standard descriptor library under `stdarc/`.

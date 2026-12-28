@@ -1,7 +1,7 @@
 // Copyright 2026 Brian Retford (Quneiform)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Strict RFC 8259 JSON views over [`Bytes`] (composable on top of `http::body` [`Derived`]).
+//! Strict RFC 8259 JSON views over [`Bytes`] (composable on top of `http::body` [`crate::Derived`]).
 //!
 //! Refuses duplicate object keys, trailing commas, leading zeros on numbers, unescaped
 //! control characters, invalid UTF-8, excessive nesting, and trailing tokens. Records exact

@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "r6_entropy_nested_scalar_typed_hamt",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "typed_hamt_arc_fields", "memo_mode": "nested_scalar_only", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_template_typed_hamt",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "typed_hamt_arc_fields", "memo_mode": "provider_template", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_edit_uniq_typed_hamt",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "typed_hamt_arc_fields", "memo_mode": "unique_per_edit", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_prio_snip_flat_4plane_manual_counter",
+      "parameters": { "workload": "r6_prio_snip_incremental", "arm": "flat_4plane_manual_counter", "patients": 16384, "branches": 16, "updates_per_branch": 64 }
+    },
+    {
+      "id": "r6_sdc_hostm_flat_clone",
+      "parameters": { "workload": "cohort_sdc_aggregation", "arm": "plain_buffa", "patients": 16384, "branches": 16, "updates_per_branch": 64 }
+    },
+    {
+      "id": "r6_sdc_hostm_flat_4plane_split",
+      "parameters": { "workload": "cohort_sdc_aggregation", "arm": "flat_4plane_split", "patients": 16384, "branches": 16, "updates_per_branch": 64 }
+    },
+    {
+      "id": "r6_sdc_hostm_flat_4plane_manual_counter",
+      "parameters": { "workload": "cohort_sdc_aggregation", "arm": "flat_4plane_manual_counter", "patients": 16384, "branches": 16, "updates_per_branch": 64 }
+    },
+    {
+      "id": "r6_sdc_hostm_flat_4plane_per_patient_counter",
+      "parameters": { "workload": "cohort_sdc_aggregation", "arm": "flat_4plane_per_patient_counter", "patients": 16384, "branches": 16, "updates_per_branch": 64 }
+    },
+    {
+      "id": "r6_sdc_hostm_protoarc_derived_index",
+      "parameters": { "workload": "cohort_sdc_aggregation", "arm": "cut_bound_derived_index", "patients": 16384, "branches": 16, "updates_per_branch": 64 }
+    }
+  ]
+}

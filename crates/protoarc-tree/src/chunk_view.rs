@@ -99,7 +99,7 @@ pub const TREE_DESC_MAX_LEN: usize = 4 + 1 + 1 + PROFILE_TAIL_MAX_LEN + 11;
 /// A view opened with a descriptor whose mode differs from the root block's is refused.
 ///
 /// The list collection threshold and chunk size are format v3 constants
-/// ([`COLLECTION_THRESHOLD`], [`COLLECTION_CHUNK_SIZE`]), so they are written but not carried
+/// ([`crate::COLLECTION_THRESHOLD`], [`crate::COLLECTION_CHUNK_SIZE`]), so they are written but not carried
 /// in the struct; decoding refuses any other value, and refuses version 1, which describes a
 /// format v2 tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +304,7 @@ pub fn borrow_contiguous<'r, R: ChunkReader + ?Sized>(
 
 /// A read-only [`BlockStore`] over a [`ChunkReader`].
 ///
-/// `get` copies the lent block into an `Arc<[u8]>`, as `BlockStore` requires; use it for node
+/// `get` copies the lent block into a `Bytes` buffer, as `BlockStore` requires; use it for node
 /// blocks, which are small, and [`borrow_contiguous`] for values. `put` is refused.
 #[derive(Debug)]
 pub struct ReaderStore<'r, R: ?Sized> {
@@ -326,11 +326,11 @@ impl<'r, R: ChunkReader + ?Sized> ReaderStore<'r, R> {
 }
 
 impl<R: ChunkReader + ?Sized> BlockStore for ReaderStore<'_, R> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
-        Ok(self.reader.read_chunk(hash).map(Arc::from))
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
+        Ok(self.reader.read_chunk(hash).map(Bytes::copy_from_slice))
     }
 
-    fn put(&self, _hash: TreeHash, _bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, _hash: TreeHash, _bytes: Bytes) -> Result<(), StoreError> {
         Err("ReaderStore is read-only".into())
     }
 

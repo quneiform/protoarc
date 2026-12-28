@@ -11,6 +11,7 @@ const PROTO_FILES: &[&str] = &[
     "protoarc/path.proto",
     "protoarc/mask_algebra.proto",
     "protoarc/derived_index.proto",
+    "protoarc/proof.proto",
 ];
 
 fn main() {

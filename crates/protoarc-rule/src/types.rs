@@ -109,7 +109,7 @@ pub struct AlgorithmId(u8);
 impl AlgorithmId {
     /// Identifier for SHA-256 (`1`).
     pub const SHA256: Self = Self(HashAlgorithm::Sha256 as u8);
-    /// Identifier for BLAKE3 (`2`, proposed on `quneiform/protoarc#3`).
+    /// Identifier for BLAKE3 (`2`).
     pub const BLAKE3: Self = Self(HashAlgorithm::Blake3 as u8);
     /// Identifier for Keccak-256 (`3`).
     pub const KECCAK256: Self = Self(HashAlgorithm::Keccak256 as u8);
@@ -502,7 +502,7 @@ impl Scalar {
     }
 }
 
-/// 1-byte field value kind tag `k` in the unified `body` layout (`0x01..=0x11`).
+/// 1-byte field value kind tag `k` in the unified `body` layout (`0x01..=0x12`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

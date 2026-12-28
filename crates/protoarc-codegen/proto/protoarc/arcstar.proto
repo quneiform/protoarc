@@ -1,0 +1,81 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// ArcStar: proto messages that describe values held in another byte encoding.
+//
+// Field options state facts a proto type lacks (exact integer width, pointers, values held
+// inside bytes). A schema that uses them imports this file, so this file is part of the schema and
+// of its root. How a schema appears as bytes is in arcstar_lowering.proto, which no schema imports.
+syntax = "proto3";
+
+package protoarc.arcstar.v0;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.FieldOptions {
+  Facts facts = 50871;
+}
+
+// The facts about one field.
+message Facts {
+  oneof kind {
+    // On uint64 or sint64 (bits <= 64), or on bytes (bits 65 to 256).
+    Int int = 1;
+    // On fixed64.
+    Pointer pointer = 2;
+    // On a message field whose bytes are another encoding.
+    Holds holds = 3;
+    // On bytes.
+    BytesKind bytes_kind = 4;
+  }
+  // On a repeated field: the list has exactly this many entries.
+  optional uint64 fixed_count = 8;
+  // On a repeated field: the sibling field number whose value counts the entries.
+  optional uint32 counted_by = 9;
+}
+
+message Int {
+  // An integer above 64 bits is ceil(bits / 8) bytes in the tree, most significant first, in two's
+  // complement if signed, from DER, from a C layout, and from proto wire that carries this form. The
+  // wire schemes do not check it.
+  uint32 bits = 1;
+  bool signed = 2;
+  // The width is the ABI's long_bytes.
+  bool c_long = 3;
+}
+
+message Pointer {
+  // Full name of the message the pointer points at.
+  string target = 1;
+  // Name of the address space the pointer is in.
+  string space = 2;
+  // Added to the pointer value to reach the start of the target.
+  sint64 adjust = 3;
+}
+
+message Holds {
+  // Sibling field number whose value selects the case.
+  uint32 selected_by = 1;
+  repeated Case cases = 2;
+}
+
+message Case {
+  // The selecting value, as the bytes it has in the tree.
+  bytes key = 1;
+  // Field number inside the held message's oneof.
+  uint32 arm = 2;
+}
+
+enum BytesKind {
+  BYTES_KIND_UNSPECIFIED = 0;
+  TIME_UTC = 1;
+  TIME_GENERALIZED = 2;
+  OBJECT_ID = 3;
+  BIT_STRING = 4;
+}
+
+extend google.protobuf.MessageOptions {
+  // The message is bit-fields in one unit of this many bits. Only 32 is known so far, and any other
+  // number is refused.
+  uint32 bit_unit = 50872;
+}

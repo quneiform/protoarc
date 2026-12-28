@@ -1,0 +1,125 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+edition = "2023";
+package mcp.notes.v1;
+
+// A versioned record stored inside the MCP server's ProtoArc state tree.
+message NoteRecord {
+  // Unique record identifier.
+  string id = 1;
+  // Public record title visible on all disclosure planes.
+  string title = 2;
+  // Public body content visible on all disclosure planes.
+  string body = 3;
+  // Free-form tags attached to this record.
+  repeated string tags = 4;
+  // Confidential memo restricted to callers authorized for the "confidential" disclosure plane.
+  string confidential_memo = 5;
+}
+
+// Root workspace state managed by the MCP server as copy-on-write ProtoArc Cuts.
+message WorkspaceState {
+  // Monotonic workspace revision number.
+  uint64 revision = 1;
+  // All records indexed by record ID.
+  map<string, NoteRecord> records = 2;
+}
+
+// Create or update a record and commit a new verifiable ProtoArc Cut.
+message PutRecordInput {
+  // Record identifier to create or replace.
+  string id = 1;
+  // Public title of the record.
+  string title = 2;
+  // Public body content of the record.
+  string body = 3;
+  // Optional list of tags.
+  repeated string tags = 4;
+  // Optional confidential memo (hidden from public-plane readers).
+  string confidential_memo = 5;
+}
+
+// Result of committing a new ProtoArc Cut via `put_record`.
+message PutRecordOutput {
+  // Committed Cut number (monotonic generation).
+  uint64 cut = 1;
+  // Hex SHA-256 canonical TreeHash of the new workspace state.
+  string root_hash = 2;
+  // Number of active WatchSet subscribers notified by this edit.
+  uint32 notified_watchers = 3;
+}
+
+// Run a speculative copy-on-write dry-run edit on a record without mutating committed state.
+message PreviewPatchInput {
+  // Target record identifier.
+  string id = 1;
+  // Proposed new title (optional).
+  string title = 2;
+  // Proposed new body (optional).
+  string body = 3;
+}
+
+// Result of a speculative copy-on-write dry-run edit.
+message PreviewPatchOutput {
+  // Committed root hash (unchanged).
+  string base_root_hash = 1;
+  // Hypothetical root hash after applying the speculative fork.
+  string preview_root_hash = 2;
+  // Number of untouched nested subtrees reused verbatim by MultiRep JSON splicing.
+  uint32 subtrees_reused = 3;
+}
+
+// Read a single record under a chosen disclosure plane with an optional verifiable Merkle proof.
+message ReadRecordInput {
+  // Record identifier to read.
+  string id = 1;
+  // Disclosure plane: "public" (redacts confidential_memo) or "confidential" (full view).
+  string plane = 2;
+  // When true, attach a base64-encoded ProtoArc ProofEnvelope proving the title field at the Cut.
+  bool include_proof = 3;
+}
+
+// Record view returned by `read_record`.
+message ReadRecordOutput {
+  // Current Cut number.
+  uint64 cut = 1;
+  // Hex SHA-256 canonical root hash of the committed workspace Cut.
+  string root_hash = 2;
+  // Projected record view (confidential_memo omitted on the public plane).
+  NoteRecord record = 3;
+  // Optional base64-encoded canonical ProofEnvelope verifying `records[id].title` against `root_hash`.
+  string proof_envelope_base64 = 4;
+}
+
+// Roll the workspace head back to a previously published Cut number.
+message RollbackCutInput {
+  // Target historical Cut number to restore.
+  uint64 target_cut = 1;
+}
+
+// Result of rolling back to a prior Cut.
+message RollbackCutOutput {
+  // Newly published Cut number.
+  uint64 cut = 1;
+  // Restored canonical root hash.
+  string root_hash = 2;
+}
+
+// Offline verification of a base64-encoded ProtoArc ProofEnvelope against a hex root hash.
+message VerifyProofInput {
+  // Expected 64-character hex SHA-256 root hash.
+  string root_hash = 1;
+  // Base64-encoded ProofEnvelope produced by `read_record`.
+  string proof_envelope_base64 = 2;
+}
+
+// Offline verification verdict returned by `verify_proof`.
+message VerifyProofOutput {
+  // True iff the proof envelope verified cryptographically against `root_hash`.
+  bool valid = 1;
+  // Proven UTF-8 string value extracted from the verified FieldProof, if valid.
+  string proven_value = 2;
+  // Canonical field path proven by the verified FieldProof (e.g. `records["doc-1"].title`), if valid.
+  string proven_path = 3;
+}

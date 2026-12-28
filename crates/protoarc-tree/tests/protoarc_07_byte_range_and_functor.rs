@@ -118,7 +118,7 @@ fn byte_range_field_path_overlap_and_region_mask_mobius_algebra() {
 
     // CommittedMaskTree ProtoArc roundtrip preserves byte ranges and exact TreeHash.
     let meta = CommittedMaskTreeMeta {
-        target_schema: "qos.MachineMemory".to_string(),
+        target_schema: "vmm.MachineMemory".to_string(),
         annotation_schema: "protoarc.RegionWeight".to_string(),
         algebra_descriptor_digest: vec![0x07; 32],
     };
@@ -772,4 +772,71 @@ fn functor_demand_sublinear_affected_matches_linear_scan_and_derived_cache_reten
     assert!(cache.peek(r3, d_global).is_some());
     assert_eq!(cache.reclaim_unpinned(), 1);
     assert!(cache.is_empty());
+}
+
+#[test]
+fn prove_map_absence_hydrating_avoids_full_merkle_map_hydration() {
+    use protoarc_rule::verify_map_field_absence;
+    use protoarc_tree::{
+        BlockStore, DecodeOptions, MapScheme, MemStore, ProtoArc, RedactionMode, StoreError,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingStore {
+        inner: MemStore,
+        gets: AtomicUsize,
+    }
+    impl BlockStore for CountingStore {
+        fn get(&self, hash: &protoarc_tree::TreeHash) -> Result<Option<Bytes>, StoreError> {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(hash)
+        }
+        fn put(&self, hash: protoarc_tree::TreeHash, bytes: Bytes) -> Result<(), StoreError> {
+            self.inner.put(hash, bytes)
+        }
+        fn contains(&self, hash: &protoarc_tree::TreeHash) -> Result<bool, StoreError> {
+            self.inner.contains(hash)
+        }
+    }
+
+    let arc = build_page_arc(256, 4096);
+    let alg = Sha256Alg::new();
+    let root_hash = arc.root_hash(&alg).unwrap();
+
+    let store = CountingStore {
+        inner: MemStore::new(),
+        gets: AtomicUsize::new(0),
+    };
+    let stored_root = arc.dehydrate(&store).unwrap();
+    assert_eq!(stored_root, root_hash);
+
+    let opts = DecodeOptions::untrusted().with_map_scheme(MapScheme::Radix16V1 { threshold: 16 });
+    let cold = ProtoArc::from_cold_with(stored_root, &store, &opts, RedactionMode::None).unwrap();
+    store.gets.store(0, Ordering::Relaxed);
+
+    let map_path = FieldPath::new(vec![PathStep::field(1)]);
+    let missing_key = MapKey::Uint(99_999);
+    let proof = cold
+        .prove_map_absence_hydrating(&map_path, &missing_key, &store)
+        .expect("hydrating map absence proof");
+    let reads = store.gets.load(Ordering::Relaxed);
+    assert!(
+        reads <= 8,
+        "hydrating map absence should read only O(log_16 N) blocks, read {reads}"
+    );
+
+    assert!(
+        verify_map_field_absence(
+            root_hash,
+            &proof,
+            &protoarc_tree::provisional_chunk_config()
+        ),
+        "verify hydrating map absence proof"
+    );
+
+    // Confirm bit-for-bit parity with hot absence proof.
+    let hot_proof = arc
+        .prove_map_absence(&map_path, &missing_key, &alg)
+        .unwrap();
+    assert_eq!(proof, hot_proof);
 }

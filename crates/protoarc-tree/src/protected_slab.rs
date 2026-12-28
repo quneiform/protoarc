@@ -24,7 +24,7 @@
 //!
 //! With [`SlabBacking::File`] a slab is filled through a shared mapping of `slabs/<slab_id>.bin`.
 //! Sealing unmaps it, truncates the file to whole pages, makes it 0444, syncs it, and maps it again
-//! from an `O_RDONLY` descriptor. With [`SlabBacking::Memfd`] (Linux) a slab is filled in a
+//! from an `O_RDONLY` descriptor. With `SlabBacking::Memfd` (Linux) a slab is filled in a
 //! `memfd` and persisted to `slabs/<slab_id>.bin`. The `memfd` is then sealed with
 //! `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` and mapped through an `O_RDONLY`
 //! reopen of `/proc/self/fd/<fd>`, so no process can change the bytes behind the mapping. Mapping
@@ -560,8 +560,9 @@ impl Writer {
 
 /// A content-addressed [`BlockStore`] of chunks in `PROT_READ` slabs, read without copying.
 ///
-/// [`MmapProtectedSlab::chunk`] returns a [`FrozenLeaf`] borrowing the sealed mapping. The
-/// [`BlockStore::get`] signature returns an owned `Arc<[u8]>`, so that path copies.
+/// [`MmapProtectedSlab::chunk`] returns a [`FrozenLeaf`] borrowing the sealed mapping, and
+/// [`BlockStore::get`] returns a zero-copy [`bytes::Bytes`] backed directly by that [`FrozenLeaf`]
+/// via `Bytes::from_owner`.
 ///
 /// Writes are serialised on one writer lock. A read of a sealed chunk takes only the index read
 /// lock. It never waits for a write in progress, only for the short index write lock a seal takes
@@ -1261,28 +1262,29 @@ impl MmapProtectedSlab {
         Ok(None)
     }
 
-    /// Copy the chunk under `hash`, sealed or still in the active slab. Never seals a slab.
-    fn copy_chunk(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, ProtectedSlabError> {
-        let copy = |found: Located| -> Result<Arc<[u8]>, ProtectedSlabError> {
-            Ok(Arc::from(found.leaf(*hash)?.as_bytes()))
+    /// Return the chunk under `hash` as [`bytes::Bytes`]: zero-copy via `Bytes::from_owner` from a
+    /// sealed mmap slab (`FrozenLeaf`), or copied from the unsealed active slab while still pending.
+    fn get_chunk_bytes(&self, hash: &TreeHash) -> Result<Option<bytes::Bytes>, ProtectedSlabError> {
+        let from_sealed = |found: Located| -> Result<bytes::Bytes, ProtectedSlabError> {
+            Ok(bytes::Bytes::from_owner(found.leaf(*hash)?))
         };
         if let Some(found) = self.index_read()?.get(hash) {
-            return copy(found).map(Some);
+            return from_sealed(found).map(Some);
         }
         let w = self
             .writer
             .lock()
             .map_err(|_| ProtectedSlabError::Poisoned)?;
         if let Some(found) = self.index_read()?.get(hash) {
-            return copy(found).map(Some);
+            return from_sealed(found).map(Some);
         }
         w.refuse_lost(hash)?;
         // The active slab's pages are written only under the writer lock held here, and are
         // published to no reader, so reading them now races nothing.
         Ok(w.active.as_ref().and_then(|a| {
-            a.pending
-                .get(hash)
-                .map(|&(offset, len, _)| Arc::from(&a.map[offset..offset + len]))
+            a.pending.get(hash).map(|&(offset, len, _)| {
+                bytes::Bytes::copy_from_slice(&a.map[offset..offset + len])
+            })
         }))
     }
 
@@ -1529,13 +1531,13 @@ impl Drop for MmapProtectedSlab {
 }
 
 impl BlockStore for MmapProtectedSlab {
-    /// Copies the chunk into an owned `Arc<[u8]>`, from its sealed slab or, while it is still
-    /// pending, from the active slab. [`MmapProtectedSlab::chunk`] does not copy.
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
-        Ok(self.copy_chunk(hash)?)
+    /// Returns a zero-copy [`bytes::Bytes`] backed directly by the sealed mmap slab (`FrozenLeaf`
+    /// via `Bytes::from_owner`), or copies from the unsealed active slab while still pending.
+    fn get(&self, hash: &TreeHash) -> Result<Option<bytes::Bytes>, StoreError> {
+        Ok(self.get_chunk_bytes(hash)?)
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: bytes::Bytes) -> Result<(), StoreError> {
         Ok(self.commit(hash, &bytes)?)
     }
 
@@ -1558,11 +1560,21 @@ impl BlockStore for MmapProtectedSlab {
 }
 
 /// Borrowed block guard over a [`MmapProtectedSlab`]: zero-copy [`FrozenLeaf`] for sealed slabs,
-/// owned fallback for chunks still in the unsealed active slab.
+/// [`bytes::Bytes`] fallback for chunks still in the unsealed active slab.
 #[derive(Clone, Debug)]
 pub enum ProtectedSlabGuard {
     Protected(FrozenLeaf),
-    Buffered(Arc<[u8]>),
+    Buffered(bytes::Bytes),
+}
+
+impl ProtectedSlabGuard {
+    /// Convert into [`bytes::Bytes`] with zero copy (borrowing sealed mmap pages via `Bytes::from_owner`).
+    pub fn into_bytes(self) -> bytes::Bytes {
+        match self {
+            Self::Protected(leaf) => bytes::Bytes::from_owner(leaf),
+            Self::Buffered(buf) => buf,
+        }
+    }
 }
 
 impl AsRef<[u8]> for ProtectedSlabGuard {
@@ -1575,7 +1587,7 @@ impl AsRef<[u8]> for ProtectedSlabGuard {
 }
 
 impl crate::provider::BlockReader for MmapProtectedSlab {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<bytes::Bytes>, StoreError> {
         BlockStore::get(self, hash)
     }
 
@@ -1591,9 +1603,9 @@ impl crate::provider::BorrowedBlockReader for MmapProtectedSlab {
         match self.chunk(hash) {
             Ok(Some(leaf)) => Ok(Some(ProtectedSlabGuard::Protected(leaf))),
             Ok(None) => Ok(None),
-            Err(ProtectedSlabError::Pending(_)) => {
-                Ok(self.copy_chunk(hash)?.map(ProtectedSlabGuard::Buffered))
-            }
+            Err(ProtectedSlabError::Pending(_)) => Ok(self
+                .get_chunk_bytes(hash)?
+                .map(ProtectedSlabGuard::Buffered)),
             Err(e) => Err(Box::new(e)),
         }
     }
@@ -1762,9 +1774,31 @@ fn load(dir: &Path, slabs: &Path) -> Result<Loaded, ProtectedSlabError> {
     }
 
     // Fast path: zero-heap `PROT_READ` mmap of `PASG` (`global.idx`) if its monotonic slab-ID
-    // stamp matches disk (transparently upgrading legacy v1 `PASG` to v2).
-    if let Some((pasg, slabs_meta)) = try_load_pasg(dir, slabs, &committed_ids)? {
-        return Ok((IndexState::from_pasg(pasg), slabs_meta, next_id, true));
+    // stamp matches a prefix of disk (transparently upgrading legacy v1 `PASG` to v2). Any
+    // trailing slabs sealed after the last `global.idx` checkpoint load into `delta`.
+    if let Some((pasg, mut slabs_meta, covered)) = try_load_pasg(dir, slabs, &committed_ids)? {
+        let mut state = IndexState::from_pasg(pasg);
+        if covered < committed_ids.len() {
+            let mut trailing = HashMap::new();
+            for &id in &committed_ids[covered..] {
+                let bin = slabs.join(format!("{id:016x}.bin"));
+                load_slab(slabs, id, &bin, &mut trailing, &mut slabs_meta)?;
+            }
+            for (hash, loc) in trailing {
+                if let Some(existing) = state.get(&hash) {
+                    if existing.len != loc.len {
+                        return Err(ProtectedSlabError::LengthConflict {
+                            hash,
+                            first: existing.len,
+                            second: loc.len,
+                        });
+                    }
+                    continue;
+                }
+                state.insert(hash, loc, 0, false);
+            }
+        }
+        return Ok((state, slabs_meta, next_id, true));
     }
 
     let mut delta = HashMap::new();
@@ -2136,7 +2170,7 @@ fn try_load_pasg(
     dir: &Path,
     slabs: &Path,
     committed_ids: &[u64],
-) -> Result<Option<(Arc<PasgIndex>, BTreeMap<u64, SlabMeta>)>, ProtectedSlabError> {
+) -> Result<Option<(Arc<PasgIndex>, BTreeMap<u64, SlabMeta>, usize)>, ProtectedSlabError> {
     let path = dir.join(GLOBAL_IDX_FILE);
     let Ok(file) = File::open(&path) else {
         return Ok(None);
@@ -2158,7 +2192,8 @@ fn try_load_pasg(
     let version = u32::from_le_bytes(mmap[4..8].try_into().expect("4B"));
     match version {
         PASG_VERSION_V2 => try_load_pasg_v2(mmap, slabs, committed_ids),
-        PASG_VERSION_V1 => try_upgrade_pasg_v1(dir, slabs, committed_ids, mmap),
+        PASG_VERSION_V1 => try_upgrade_pasg_v1(dir, slabs, committed_ids, mmap)
+            .map(|opt| opt.map(|(pasg, meta)| (pasg, meta, committed_ids.len()))),
         _ => Ok(None),
     }
 }
@@ -2168,12 +2203,12 @@ fn try_load_pasg_v2(
     mmap: Mmap,
     slabs: &Path,
     committed_ids: &[u64],
-) -> Result<Option<(Arc<PasgIndex>, BTreeMap<u64, SlabMeta>)>, ProtectedSlabError> {
+) -> Result<Option<(Arc<PasgIndex>, BTreeMap<u64, SlabMeta>, usize)>, ProtectedSlabError> {
     if mmap.len() < PASG_V2_HEADER_LEN {
         return Ok(None);
     }
     let slab_count = u32::from_le_bytes(mmap[8..12].try_into().expect("4B")) as usize;
-    if slab_count != committed_ids.len() {
+    if slab_count > committed_ids.len() || (slab_count == 0 && !committed_ids.is_empty()) {
         return Ok(None);
     }
     let prefix_bits = mmap[12];
@@ -2215,10 +2250,10 @@ fn try_load_pasg_v2(
         return Ok(None);
     }
 
-    // Validate monotonic slab stamps and map every committed `.bin` PROT_READ.
+    // Validate monotonic slab stamps on the PASG prefix and map every covered `.bin` PROT_READ.
     let mut slabs_meta: BTreeMap<u64, SlabMeta> = BTreeMap::new();
     let mut pasg_slabs: Vec<(u64, Arc<SlabPin>)> = Vec::with_capacity(slab_count);
-    for (i, &expected_sid) in committed_ids.iter().enumerate() {
+    for (i, &expected_sid) in committed_ids[..slab_count].iter().enumerate() {
         let at = PASG_V2_HEADER_LEN + i * PASG_V2_SLAB_ENTRY_LEN;
         let sid = u64::from_le_bytes(mmap[at..at + 8].try_into().expect("8B"));
         let data_len = usize::try_from(u64::from_le_bytes(
@@ -2261,6 +2296,7 @@ fn try_load_pasg_v2(
             entry_count,
         }),
         slabs_meta,
+        slab_count,
     )))
 }
 

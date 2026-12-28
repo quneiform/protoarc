@@ -139,7 +139,7 @@ fn canonical_ordered_proto_map_and_native_redb_ordered_reader_exact_parity() {
     let provider = RedbProvider::open(&dir.0).expect("open");
     let sha = Sha256Alg::new();
 
-    // Ingest 500 Achron-style temporal `(timestamp_bucket, seq)` observations atomically into
+    // Ingest 500 time-series `(timestamp_bucket, seq)` observations atomically into
     // BOTH canonical OrderedProtoMap (PA3B blocks) AND native `ORDERED_IDX` (Layout 3)!
     let mut canon = OrderedProtoMap::new();
     let snap0 = provider.snapshot().expect("snap0");
@@ -157,7 +157,7 @@ fn canonical_ordered_proto_map_and_native_redb_ordered_reader_exact_parity() {
         .expect("dehydrate v1");
     drop(snap0);
     tx.publish_manifest(
-        "achron/obs",
+        "telemetry/obs",
         &PublishedManifest::new(1, "ord/1", vec![root_v1], b"v1".as_slice()),
     )
     .expect("publish v1");
@@ -183,7 +183,7 @@ fn canonical_ordered_proto_map_and_native_redb_ordered_reader_exact_parity() {
         .dehydrate_into_tx(&sha, &snap_v1, &mut tx)
         .expect("dehydrate v2");
     tx.publish_manifest(
-        "achron/obs",
+        "telemetry/obs",
         &PublishedManifest::new(2, "ord/1", vec![root_v2], b"v2".as_slice()),
     )
     .expect("publish v2");
@@ -204,7 +204,7 @@ fn canonical_ordered_proto_map_and_native_redb_ordered_reader_exact_parity() {
     let reopened = RedbProvider::open_with(&dir.0, VerifyMode::FullScan).expect("reopen FullScan");
     let snap_rec = reopened.snapshot().expect("snap rec");
     let m = snap_rec
-        .get_manifest("achron/obs")
+        .get_manifest("telemetry/obs")
         .expect("manifest")
         .expect("present");
     assert_eq!(m.generation, 1);

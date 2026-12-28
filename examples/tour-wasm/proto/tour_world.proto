@@ -1,0 +1,65 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+edition = "2023";
+package tour.sim.v1;
+
+import "protoarc/path.proto";
+
+// Unifying domain schema carried through every interactive step of the ProtoArc tour.
+// Models a deterministic simulation world with public map coordinates and environment clock,
+// a 64 KiB chunked terrain heightmap, team-private fog-of-war intel, and domain-encrypted referee state.
+message WorldState {
+  // Unique simulation world identifier.
+  uint64 world_id = 1 [(protoarc.sieve) = { use_classes: ["public"] }];
+  // 2D map sector X coordinate (0..=15 in the tour grid, 64-bit Morton Z-order in production).
+  uint64 sector_x = 2 [(protoarc.sieve) = { use_classes: ["public"] }];
+  // 2D map sector Y coordinate.
+  uint64 sector_y = 3 [(protoarc.sieve) = { use_classes: ["public"] }];
+  // Map biome name (indexed incrementally via CommittedDerivedIndex).
+  string biome = 4 [(protoarc.sieve) = { use_classes: ["public"] }];
+  // Low-entropy weather flag (requires epoch salting when withheld from spectators).
+  bool storm_active = 5 [(protoarc.sieve) = { use_classes: ["public"] }];
+
+  // Public world clock and environment conditions — updated frequently while sibling subtrees stay shared.
+  Environment env = 6 [(protoarc.sieve) = { use_classes: ["public"] }];
+
+  // Large 64 KiB terrain heightmap (> 256 B threshold -> 4-ary 4 KiB PA3R/PA3I/PA3L tile tree).
+  bytes terrain_map = 7 [(protoarc.sieve) = { use_classes: ["public"] }];
+
+  // Hard disclosure plane: team-private fog-of-war squad orders with epoch-salted boundary commitment.
+  TeamIntel team_intel = 8 [
+    (protoarc.sieve) = {
+      use_classes: ["team_intel"]
+      require_epoch_salt: true
+    }
+  ];
+
+  // Hard disclosure plane: domain-encrypted referee RNG seed and hidden objectives (independently shreddable).
+  RefereeVault referee_vault = 9 [
+    (protoarc.sieve) = {
+      use_classes: ["referee_enclave"]
+      require_epoch_salt: true
+    }
+  ];
+}
+
+// Public simulation clock and weather phase.
+message Environment {
+  uint64 tick = 1;
+  string weather = 2;
+  string phase = 3;
+}
+
+// Team-private squad intel hidden behind fog-of-war disclosure boundaries.
+message TeamIntel {
+  string commander = 1;
+  string squad_id = 2;
+  string formation = 3;
+}
+
+// Hidden referee RNG seed and scenario objective encrypted inside a scoped disclosure domain.
+message RefereeVault {
+  string objective = 1;
+  string rng_seed = 2;
+}

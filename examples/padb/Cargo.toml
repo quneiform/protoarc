@@ -1,0 +1,25 @@
+[package]
+name = "protoarc-padb-example"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Spanner-inspired ProtoArc example database with hard locality over disclosure planes and soft locality over 2D Morton Z-order splits"
+build = "build.rs"
+
+[dependencies]
+buffa.workspace = true
+buffa-descriptor.workspace = true
+bytes.workspace = true
+protoarc = { path = "../..", features = ["multihash"] }
+protoarc-store-fjall = { path = "../../crates/protoarc-store-fjall" }
+protoarc-store-sqlite = { path = "../../crates/protoarc-store-sqlite" }
+thiserror.workspace = true
+
+[build-dependencies]
+protoarc-codegen = { workspace = true, features = ["build"] }
+
+[dev-dependencies]
+protoarc-store-redb = { path = "../../crates/protoarc-store-redb" }
+rusqlite.workspace = true

@@ -5,11 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Immutable copy-on-write protobuf trees, BlockStore, MerkleCollection, MerkleMap, and mmap slabs"
+description = "Immutable copy-on-write protobuf trees, StorageProvider traits, Radix-16 Merkle maps, MaskTree algebra, MultiRep, and mmap slabs"
 
 [features]
 default = []
-conformance = []
+blake3 = ["protoarc-rule/blake3"]
+keccak256 = ["protoarc-rule/keccak256"]
+multihash = ["blake3", "keccak256", "protoarc-rule/multihash"]
+conformance = ["multihash"]
 mmap = ["dep:memmap2"]
 mmap-protected-slab = ["mmap", "dep:libc"]
 # Deprecated compatibility alias; prefer `mmap-protected-slab`.

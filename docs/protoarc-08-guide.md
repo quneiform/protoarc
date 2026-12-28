@@ -42,7 +42,7 @@ let expected_new_root =
 
 // 3. Apply the matching PatchTree over cold storage and confirm root parity.
 let mut patch = PatchTree::new();
-patch.overwrite_bytes(&val_path, 4096, Bytes::from_static(&[0xEE; 32]))?;
+patch.insert_byte_overwrite(val_path, 4096, Bytes::from_static(&[0xEE; 32]))?;
 let forked = cold.fork_patch_hydrating(&patch, &store)?;
 assert_eq!(forked.tree_hash(), expected_new_root);
 ```
@@ -108,8 +108,8 @@ message PatientRecord {
 ```
 
 - **Schema extraction.** Call `extract_derived_index_specs` in protoarc-wire to collect deterministic specs for cumulative counts, windowed interval sets, and concept-group rollups.
-- **Incremental cut maintenance.** `CommittedDerivedIndex` builds and updates a canonical Radix-16 index directory across cuts via `apply_state_transition`. It diffs only touched collection branches in O(|delta| log_16 N) time using `MerkleMap::try_diff_entries`, prunes zero-count concept keys so absence stays O(log_16 C), accurately un-coalesces overlapping intervals when entries are deleted, and returns sparse state and index update witnesses.
-- **no-std verification.** `CutCommitment` binds the cut sequence, primary state root, derived index root, and schema digest under domain tag `protoarc.cut.v1`. The no-std rule crate verifies threshold count inclusion (`verify_cut_indexed_inclusion`), matched absence (`verify_cut_indexed_absence`), windowed washout (`verify_cut_windowed_washout`, opening only a 16- or 32-byte bracketing slice when interval histories are chunked), and cut-to-cut transitions (`verify_cut_derived_index_transition_sha256`).
+- **Incremental cut maintenance.** `CommittedDerivedIndex` builds and updates a canonical Radix-16 index directory across cuts via `apply_state_transition` (or multi-algorithm `apply_state_transition_with` in 0.9.2). It diffs only touched collection branches in O(|delta| log_16 N) time using `MerkleMap::try_diff_entries`, prunes zero-count concept keys so absence stays O(log_16 C), accurately un-coalesces overlapping intervals when entries are deleted, and returns sparse state and index update witnesses.
+- **no-std verification and zero-serde Cut transitions.** `CutCommitment` binds the cut sequence, primary state root, derived index root, and schema digest under domain tag `protoarc.cut.v1`. The no-std rule crate verifies threshold count inclusion (`verify_cut_indexed_inclusion`), matched absence (`verify_cut_indexed_absence`), windowed washout (`verify_cut_windowed_washout`, opening only a 16- or 32-byte bracketing slice when interval histories are chunked), and cut-to-cut transitions (`verify_cut_derived_index_transition_sha256`). In 0.9.2, `ProtoArc::build_transition_witness`, `CommittedDerivedIndex::build_transition_witness`, `CutTransitionWitness`, `CutTransitionJournal`, and `verify_cut_transition_wire_with_rule` generalize cut transitions across SHA-256, BLAKE3, and Keccak-256 with zero serde in zkVM guests and WebAssembly (see [examples/zk-transition](../examples/zk-transition/README.md)).
 - **Authorized delivery bridge.** Call `into_cut_bound_index` to wrap the derived index directory into a plane-authorized `CutBoundDerivedIndex` for use-class delivery checks and PCD1 cold serialization.
 
 ---

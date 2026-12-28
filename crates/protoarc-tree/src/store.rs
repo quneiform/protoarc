@@ -27,13 +27,19 @@ pub use protoarc_rule::DEFAULT_MAX_DECODE_DEPTH;
 /// Boxed error returned by fallible [`BlockStore`] implementations.
 pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Default shard count for [`ShardedBlockStore::in_memory_default`] and [`crate::SharedBlockPool::new`].
+pub const DEFAULT_SHARD_COUNT: usize = 64;
+
 /// Fallible, object-safe content-addressed block storage for dehydrated `ProtoNode`s and chunk trees.
+///
+/// Uses [`bytes::Bytes`] for O(1) ref-counted cloning and zero-copy ownership of mmap slabs,
+/// LSM guards (`FjallBlockGuard`), and network buffers via `Bytes::from_owner`.
 pub trait BlockStore {
     /// Retrieve the encoded block bytes for `hash`, or `Ok(None)` if absent.
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError>;
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError>;
 
     /// Persist encoded block bytes under `hash`.
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError>;
+    fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError>;
 
     /// Return `Ok(true)` if `hash` is already present in this store.
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
@@ -41,14 +47,14 @@ pub trait BlockStore {
     }
 
     /// Retrieve multiple blocks in one batch (overridable for KV/Spanner/RPC scatter-gather).
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         hashes.iter().map(|h| self.get(h)).collect()
     }
 
     /// Persist multiple blocks in one batch (overridable for atomic KV/Spanner mutations).
-    fn put_many(&self, blocks: &[(TreeHash, Arc<[u8]>)]) -> Result<(), StoreError> {
+    fn put_many(&self, blocks: &[(TreeHash, Bytes)]) -> Result<(), StoreError> {
         for (h, b) in blocks {
-            self.put(*h, Arc::clone(b))?;
+            self.put(*h, b.clone())?;
         }
         Ok(())
     }
@@ -59,10 +65,17 @@ pub trait BlockStore {
     }
 }
 
-/// Thread-safe in-memory `BlockStore` backed by `RwLock<HashMap<TreeHash, Arc<[u8]>>>`.
+#[derive(Clone, Debug)]
+pub(crate) struct MemBlockEntry {
+    pub(crate) bytes: Bytes,
+    pub(crate) edges: Vec<TreeHash>,
+}
+
+/// Thread-safe in-memory `BlockStore` backed by `RwLock<HashMap<TreeHash, Bytes>>` with optional
+/// explicit child edge tracking, buffer interning, and retention sweeps.
 #[derive(Debug, Default)]
 pub struct MemStore {
-    blocks: RwLock<HashMap<TreeHash, Arc<[u8]>>>,
+    blocks: RwLock<HashMap<TreeHash, MemBlockEntry>>,
 }
 
 impl MemStore {
@@ -84,17 +97,106 @@ impl MemStore {
             .expect("MemStore lock poisoned")
             .contains_key(hash)
     }
-}
 
-impl BlockStore for MemStore {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    /// Total payload bytes stored across all unique entries in this shard.
+    pub fn total_bytes(&self) -> u64 {
+        self.blocks
+            .read()
+            .expect("MemStore lock poisoned")
+            .values()
+            .map(|e| e.bytes.len() as u64)
+            .sum()
+    }
+
+    /// Insert `(hash, bytes, edges)` if absent, or return the existing interned `Bytes` (merging
+    /// any new explicit `edges`). Returns `(interned_bytes, was_dedup_hit)`.
+    pub fn intern_block(
+        &self,
+        hash: TreeHash,
+        bytes: Bytes,
+        edges: &[TreeHash],
+    ) -> Result<(Bytes, bool), StoreError> {
+        if edges.is_empty()
+            && let Some(existing) = self
+                .blocks
+                .read()
+                .map_err(|_| "MemStore lock poisoned")?
+                .get(&hash)
+                .map(|e| e.bytes.clone())
+        {
+            return Ok((existing, true));
+        }
+        let mut guard = self.blocks.write().map_err(|_| "MemStore lock poisoned")?;
+        match guard.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                if !edges.is_empty() {
+                    for &c in edges {
+                        if !occ.get().edges.contains(&c) {
+                            occ.get_mut().edges.push(c);
+                        }
+                    }
+                }
+                Ok((occ.get().bytes.clone(), true))
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                let out = bytes.clone();
+                vac.insert(MemBlockEntry {
+                    bytes,
+                    edges: edges.to_vec(),
+                });
+                Ok((out, false))
+            }
+        }
+    }
+
+    pub(crate) fn get_entry(&self, hash: &TreeHash) -> Result<Option<MemBlockEntry>, StoreError> {
         let guard = self.blocks.read().map_err(|_| "MemStore lock poisoned")?;
         Ok(guard.get(hash).cloned())
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    /// Retain only entries for which `keep(hash)` returns `true`, returning
+    /// `(retained_blocks, reclaimed_blocks, reclaimed_bytes)`.
+    pub fn retain_blocks(
+        &self,
+        mut keep: impl FnMut(&TreeHash) -> bool,
+    ) -> Result<(usize, usize, u64), StoreError> {
+        let mut retained = 0usize;
+        let mut reclaimed = 0usize;
+        let mut reclaimed_bytes = 0u64;
         let mut guard = self.blocks.write().map_err(|_| "MemStore lock poisoned")?;
-        guard.insert(hash, bytes);
+        guard.retain(|h, e| {
+            if keep(h) {
+                retained += 1;
+                true
+            } else {
+                reclaimed += 1;
+                reclaimed_bytes += e.bytes.len() as u64;
+                false
+            }
+        });
+        Ok((retained, reclaimed, reclaimed_bytes))
+    }
+}
+
+impl BlockStore for MemStore {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
+        let guard = self.blocks.read().map_err(|_| "MemStore lock poisoned")?;
+        Ok(guard.get(hash).map(|e| e.bytes.clone()))
+    }
+
+    fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
+        let mut guard = self.blocks.write().map_err(|_| "MemStore lock poisoned")?;
+        match guard.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                occ.get_mut().bytes = bytes;
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                vac.insert(MemBlockEntry {
+                    bytes,
+                    edges: Vec::new(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -103,15 +205,28 @@ impl BlockStore for MemStore {
         Ok(guard.contains_key(hash))
     }
 
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         let guard = self.blocks.read().map_err(|_| "MemStore lock poisoned")?;
-        Ok(hashes.iter().map(|h| guard.get(h).cloned()).collect())
+        Ok(hashes
+            .iter()
+            .map(|h| guard.get(h).map(|e| e.bytes.clone()))
+            .collect())
     }
 
-    fn put_many(&self, blocks: &[(TreeHash, Arc<[u8]>)]) -> Result<(), StoreError> {
+    fn put_many(&self, blocks: &[(TreeHash, Bytes)]) -> Result<(), StoreError> {
         let mut guard = self.blocks.write().map_err(|_| "MemStore lock poisoned")?;
         for (h, b) in blocks {
-            guard.insert(*h, Arc::clone(b));
+            match guard.entry(*h) {
+                std::collections::hash_map::Entry::Occupied(mut occ) => {
+                    occ.get_mut().bytes = b.clone();
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    vac.insert(MemBlockEntry {
+                        bytes: b.clone(),
+                        edges: Vec::new(),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -124,14 +239,16 @@ impl BlockStore for MemStore {
 
 /// Content-addressed [`BlockStore`] sharded across `N` independent backing stores by digest prefix.
 ///
-/// Groups batched [`BlockStore::get_many`], [`BlockStore::put_many`], and
-/// [`BlockStore::contains_many`] calls per shard so remote KV/Spanner partitions receive
-/// one batch per touched shard. Shard routing (`prefix % shards.len()`) is store-local
-/// configuration outside [`TreeHash`]: readers sharing one sharded backing store must agree
-/// on the shard count/layout, while switching shard layouts preserves all content hashes.
+/// Works with any storage adapter `S` (in-memory [`MemStore`] shards, mmap slabs, disk KV
+/// partitions, or remote HTTP/object-store partitions). Groups batched [`BlockStore::get_many`],
+/// [`BlockStore::put_many`], and [`BlockStore::contains_many`] calls per shard so partitions
+/// receive one batch per touched shard. Shard routing is store-local configuration outside
+/// [`TreeHash`]: readers sharing one sharded backing store must agree on the shard count/layout,
+/// while switching shard layouts preserves all content hashes.
 #[derive(Debug)]
 pub struct ShardedBlockStore<S> {
     shards: Vec<S>,
+    power_of_two_mask: Option<usize>,
 }
 
 impl<S> ShardedBlockStore<S> {
@@ -141,43 +258,74 @@ impl<S> ShardedBlockStore<S> {
             !shards.is_empty(),
             "ShardedBlockStore requires at least one shard"
         );
-        Self { shards }
+        let power_of_two_mask = shards.len().is_power_of_two().then_some(shards.len() - 1);
+        Self {
+            shards,
+            power_of_two_mask,
+        }
+    }
+
+    /// Construct a sharded store of `shard_count` shards built by `make(shard_index)`.
+    pub fn with_shards(shard_count: usize, make: impl FnMut(usize) -> S) -> Self {
+        assert!(shard_count > 0, "shard_count must be > 0");
+        Self::new((0..shard_count).map(make).collect())
     }
 
     pub fn shard_count(&self) -> usize {
         self.shards.len()
     }
 
+    #[inline]
     pub fn shard_index(&self, hash: &TreeHash) -> usize {
         let b = hash.as_bytes();
         let prefix = u16::from_be_bytes([b[0], b[1]]) as usize;
-        prefix % self.shards.len()
+        match self.power_of_two_mask {
+            Some(mask) => prefix & mask,
+            None => prefix % self.shards.len(),
+        }
     }
 
     pub fn shard(&self, index: usize) -> &S {
         &self.shards[index]
+    }
+
+    pub fn shard_for(&self, hash: &TreeHash) -> &S {
+        &self.shards[self.shard_index(hash)]
+    }
+
+    pub fn shards(&self) -> &[S] {
+        &self.shards
     }
 }
 
 impl ShardedBlockStore<MemStore> {
     /// Convenience constructor creating `shard_count` independent in-memory shards.
     pub fn in_memory(shard_count: usize) -> Self {
-        assert!(shard_count > 0, "shard_count must be > 0");
-        Self::new((0..shard_count).map(|_| MemStore::new()).collect())
+        Self::with_shards(shard_count, |_| MemStore::new())
+    }
+
+    /// Convenience constructor creating [`DEFAULT_SHARD_COUNT`] (64) independent in-memory shards.
+    pub fn in_memory_default() -> Self {
+        Self::in_memory(DEFAULT_SHARD_COUNT)
     }
 
     /// Total stored blocks across all shards.
     pub fn total_blocks(&self) -> usize {
         self.shards.iter().map(MemStore::len).sum()
     }
+
+    /// Total payload bytes across all shards.
+    pub fn total_bytes(&self) -> u64 {
+        self.shards.iter().map(MemStore::total_bytes).sum()
+    }
 }
 
 impl<S: BlockStore> BlockStore for ShardedBlockStore<S> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         self.shards[self.shard_index(hash)].get(hash)
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
         self.shards[self.shard_index(&hash)].put(hash, bytes)
     }
 
@@ -185,7 +333,7 @@ impl<S: BlockStore> BlockStore for ShardedBlockStore<S> {
         self.shards[self.shard_index(hash)].contains(hash)
     }
 
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         let mut by_shard: Vec<Vec<(usize, TreeHash)>> = vec![Vec::new(); self.shards.len()];
         for (pos, &h) in hashes.iter().enumerate() {
             by_shard[self.shard_index(&h)].push((pos, h));
@@ -204,10 +352,10 @@ impl<S: BlockStore> BlockStore for ShardedBlockStore<S> {
         Ok(out)
     }
 
-    fn put_many(&self, blocks: &[(TreeHash, Arc<[u8]>)]) -> Result<(), StoreError> {
-        let mut by_shard: Vec<Vec<(TreeHash, Arc<[u8]>)>> = vec![Vec::new(); self.shards.len()];
+    fn put_many(&self, blocks: &[(TreeHash, Bytes)]) -> Result<(), StoreError> {
+        let mut by_shard: Vec<Vec<(TreeHash, Bytes)>> = vec![Vec::new(); self.shards.len()];
         for (h, b) in blocks {
-            by_shard[self.shard_index(h)].push((*h, Arc::clone(b)));
+            by_shard[self.shard_index(h)].push((*h, b.clone()));
         }
         for (shard_idx, batch) in by_shard.into_iter().enumerate() {
             if !batch.is_empty() {
@@ -294,7 +442,7 @@ impl<S> CountingBlockStore<S> {
 }
 
 impl<S: BlockStore> BlockStore for CountingBlockStore<S> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         self.gets.fetch_add(1, Ordering::Relaxed);
         let res = self.inner.get(hash)?;
         if let Some(ref b) = res {
@@ -303,7 +451,7 @@ impl<S: BlockStore> BlockStore for CountingBlockStore<S> {
         Ok(res)
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: Bytes) -> Result<(), StoreError> {
         self.puts.fetch_add(1, Ordering::Relaxed);
         self.bytes_written
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -315,7 +463,7 @@ impl<S: BlockStore> BlockStore for CountingBlockStore<S> {
         self.inner.contains(hash)
     }
 
-    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Arc<[u8]>>>, StoreError> {
+    fn get_many(&self, hashes: &[TreeHash]) -> Result<Vec<Option<Bytes>>, StoreError> {
         self.gets.fetch_add(hashes.len() as u64, Ordering::Relaxed);
         let res = self.inner.get_many(hashes)?;
         let total: u64 = res
@@ -326,7 +474,7 @@ impl<S: BlockStore> BlockStore for CountingBlockStore<S> {
         Ok(res)
     }
 
-    fn put_many(&self, blocks: &[(TreeHash, Arc<[u8]>)]) -> Result<(), StoreError> {
+    fn put_many(&self, blocks: &[(TreeHash, Bytes)]) -> Result<(), StoreError> {
         self.puts.fetch_add(blocks.len() as u64, Ordering::Relaxed);
         let total: u64 = blocks.iter().map(|(_, b)| b.len() as u64).sum();
         self.bytes_written.fetch_add(total, Ordering::Relaxed);
@@ -504,7 +652,7 @@ pub(crate) struct DehydrateBatch<'a, S: BlockStore + ?Sized> {
     session_persisted: Option<&'a HashSet<TreeHash>>,
     queued: HashSet<TreeHash>,
     confirmed_present: Vec<TreeHash>,
-    blocks: Vec<(TreeHash, Arc<[u8]>)>,
+    blocks: Vec<(TreeHash, Bytes)>,
 }
 
 impl<'a, S: BlockStore + ?Sized> DehydrateBatch<'a, S> {
@@ -557,7 +705,7 @@ impl<'a, S: BlockStore + ?Sized> DehydrateBatch<'a, S> {
     /// Queue a block whose absence in `self.store` was already verified by the caller.
     pub(crate) fn push_new(&mut self, hash: TreeHash, block: Vec<u8>) {
         if self.queued.insert(hash) {
-            self.blocks.push((hash, Arc::from(block)));
+            self.blocks.push((hash, Bytes::from(block)));
         }
     }
 
@@ -1469,7 +1617,7 @@ pub(crate) fn hydrate_list_from_store(
     let target = cold
         .get(alg_id)
         .ok_or(ArcError::MissingAlgorithmHash { algorithm: alg_id })?;
-    let get = |hash: TreeHash| -> Result<Arc<[u8]>, ArcError> {
+    let get = |hash: TreeHash| -> Result<Bytes, ArcError> {
         store
             .get(&hash)
             .map_err(|e| ArcError::Store(e.to_string()))?

@@ -1,0 +1,59 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// protoarc 0.8: declarative Cut-bound derived secondary indexes (`derived_index = 50403`)
+// and Cut commitment headers (`protoarc.cut.v1`).
+//
+// Extends `google.protobuf.FieldOptions` at 50403 alongside `FieldSieveOptions sieve = 50401`
+// (`protoarc/path.proto`) and `FieldAlgebraOptions algebra = 50402` (`protoarc/mask_algebra.proto`).
+
+edition = "2023";
+package protoarc;
+
+import "google/protobuf/descriptor.proto";
+
+// Built-in Cut-bound secondary index families maintained incrementally across Cuts.
+enum DerivedIndexKind {
+  DERIVED_INDEX_KIND_UNSPECIFIED = 0;
+  // Exact entry count per concept key (e.g. drug or diagnosis code -> active entry count);
+  // zero-count keys are pruned so absence is proven in O(log_16 C) via MapFieldAbsenceProof.
+  CUMULATIVE_COUNT = 1;
+  // Canonical sorted, coalesced ordinal/date-interval set `[start_ordinal, end_ordinal]` per
+  // concept key, supporting O(log_16 C + log I) windowed washout and lookback proofs.
+  WINDOWED_INTERVAL_SET = 2;
+  // Concept-group rollup tracking both total count and bounding `[min_ordinal, max_ordinal]` span.
+  CONCEPT_GROUP_ROLLUP = 3;
+}
+
+// Declarative secondary-index annotation attached to a `map<K, Message>` or `repeated Message`
+// collection field.
+message FieldDerivedIndexOptions {
+  // Logical index identifier unique within the enclosing root message (e.g. "meds_by_dmd").
+  string index_name = 1;
+  // Derived index family to maintain across Cuts.
+  DerivedIndexKind kind = 2;
+  // Field number inside the collection element message supplying the indexed concept key
+  // (`string`, `int64`, or `uint64` scalar).
+  uint32 key_field_number = 3;
+  // Optional field number inside the element message supplying the inclusive start ordinal
+  // (e.g. epoch day or turn ordinal) for `WINDOWED_INTERVAL_SET` and `CONCEPT_GROUP_ROLLUP`.
+  uint32 start_ordinal_field_number = 4;
+  // Optional field number inside the element message supplying the inclusive end ordinal
+  // (defaults to `start_ordinal_field_number` for point events when 0 or unset).
+  uint32 end_ordinal_field_number = 5;
+  // Optional required `protoarc.sieve` use-class plane name for authorized delivery checks.
+  string source_plane = 6;
+}
+
+extend google.protobuf.FieldOptions {
+  FieldDerivedIndexOptions derived_index = 50403;
+}
+
+// Canonical Cut header binding a Cut's primary `ProtoArc` state root to its Cut-bound derived
+// index `ProtoArc` root and schema digest under domain tag `"protoarc.cut.v1"`.
+message CutIndexHeader {
+  uint64 cut_sequence = 1 [features.field_presence = IMPLICIT];
+  bytes state_root = 2;
+  bytes derived_index_root = 3;
+  bytes schema_digest = 4;
+}

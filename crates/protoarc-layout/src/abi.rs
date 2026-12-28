@@ -11,7 +11,7 @@ use buffa_descriptor::{
     DescriptorPool, FieldDescriptor, FieldKind, MessageDescriptor, MessageIndex, ScalarType,
     SingularKind,
 };
-use protoarc_arcstar::{Facts, Kind, field_facts, is_bit_unit};
+use protoarc_arcstar::{Facts, Kind, field_facts, field_padding, is_bit_unit, message_align};
 use protoarc_tree::store::DEFAULT_MAX_DECODE_DEPTH;
 
 use crate::scheme::{AbiRules, LayoutError, LayoutScheme, PlacedMessage, Rules};
@@ -77,8 +77,14 @@ pub(crate) enum Shape {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Leaf {
-    /// At most as wide as its storage. Up to 64 bits a scalar, above that bytes.
-    Int { bits: u64, signed: bool },
+    /// At most as wide as its storage.
+    /// `narrow32`: true for 32-bit proto scalars (`uint32`/`fixed32`/`sint32`/`int32`/`sfixed32`),
+    /// which decode to `Scalar::Uint32` / `Scalar::Int32`.
+    Int {
+        bits: u64,
+        signed: bool,
+        narrow32: bool,
+    },
     /// Uninterpreted whole bytes.
     Raw,
 }
@@ -99,14 +105,18 @@ enum Want {
     Int {
         bits: u64,
         signed: bool,
+        narrow32: bool,
     },
     Long {
         signed: bool,
+        narrow32: bool,
     },
     Pointer,
-    /// An integer whose width the schema does not state.
+    /// A native Protobuf integer without an explicit `bits` fact: defaults to 32 or 64 bits under
+    /// an ABI, or takes the stated `bit_size` under a `Placement`.
     AnyInt {
         signed: bool,
+        narrow32: bool,
     },
     /// Bytes whose number the schema does not state.
     Raw,
@@ -199,28 +209,40 @@ impl Builder<'_> {
         abi: &AbiRules,
     ) -> Result<Struct, LayoutError> {
         let too_large = || message_error(desc, "its size in bits does not fit in 64 bits");
-        let (mut end, mut align) = (0u64, 1u64);
+        let msg_align = u64::from(message_align(desc)?);
+        let (mut end, mut align) = (0u64, msg_align.max(1));
         let mut fields = Vec::with_capacity(desc.fields().len());
         for field in desc.fields() {
             let (want, count) = parts(desc, field)?;
-            let (shape, field_align) = match want {
+            let pad = field_padding(field)?;
+            let (shape, natural_align) = match want {
                 Want::Message(index) => {
                     let message = self.message(index)?;
-                    let align = message.align;
+                    let align = if abi.packed { 1 } else { message.align };
                     (Shape::Message(message), align)
                 }
                 want => {
                     let (leaf, bytes, align) =
                         abi_leaf(&want, abi).map_err(|why| field_error(desc, field, &why))?;
                     let storage = bytes * 8;
-                    (Shape::Leaf { leaf, storage }, align)
+                    (
+                        Shape::Leaf { leaf, storage },
+                        if abi.packed { 1 } else { align },
+                    )
                 }
             };
             let shape = repeat(shape, count).ok_or_else(too_large)?;
+            let field_align = natural_align.max(u64::from(pad.align)).max(1);
+            end = end
+                .checked_add(u64::from(pad.pad_before))
+                .ok_or_else(too_large)?;
             let at = end
                 .checked_next_multiple_of(field_align)
                 .ok_or_else(too_large)?;
-            end = at.checked_add(shape.bits() / 8).ok_or_else(too_large)?;
+            end = at
+                .checked_add(shape.bits() / 8)
+                .and_then(|v| v.checked_add(u64::from(pad.pad_after)))
+                .ok_or_else(too_large)?;
             align = align.max(field_align);
             fields.push(Slot {
                 number: field.number(),
@@ -351,7 +373,15 @@ fn abi_unit(desc: &MessageDescriptor, abi: &AbiRules) -> Result<Struct, LayoutEr
     let mut used = 0;
     let mut fields = Vec::with_capacity(desc.fields().len());
     for field in desc.fields() {
-        let (Want::Int { bits, signed }, None) = parts(desc, field)? else {
+        let (
+            Want::Int {
+                bits,
+                signed,
+                narrow32,
+            },
+            None,
+        ) = parts(desc, field)?
+        else {
             let why = "a bit-field is one integer of stated width";
             return Err(field_error(desc, field, why));
         };
@@ -359,7 +389,11 @@ fn abi_unit(desc: &MessageDescriptor, abi: &AbiRules) -> Result<Struct, LayoutEr
         if used + bits > UNIT_BITS {
             return Err(field_error(desc, field, "past the end of the 32-bit unit"));
         }
-        let leaf = Leaf::Int { bits, signed };
+        let leaf = Leaf::Int {
+            bits,
+            signed,
+            narrow32,
+        };
         fields.push(Slot {
             number: field.number(),
             implicit: field.presence() == FieldPresence::Implicit,
@@ -373,7 +407,7 @@ fn abi_unit(desc: &MessageDescriptor, abi: &AbiRules) -> Result<Struct, LayoutEr
     }
     Ok(Struct {
         bytes: UNIT_BITS / 8,
-        align: UNIT_BITS / 8,
+        align: if abi.packed { 1 } else { UNIT_BITS / 8 },
         unit: true,
         height: 0,
         fields,
@@ -417,7 +451,9 @@ fn entry_count(facts: &Facts) -> Result<u32, String> {
 }
 
 fn want(kind: SingularKind, facts: Option<&Kind>) -> Result<Want, String> {
-    use ScalarType::{Bytes, Fixed64, Sint64, Uint64};
+    use ScalarType::{
+        Bytes, Fixed32, Fixed64, Int32, Int64, Sfixed32, Sfixed64, Sint32, Sint64, Uint32, Uint64,
+    };
     let scalar = match kind {
         SingularKind::Message(index) if facts.is_none() => return Ok(Want::Message(index)),
         SingularKind::Message(_) => {
@@ -426,25 +462,59 @@ fn want(kind: SingularKind, facts: Option<&Kind>) -> Result<Want, String> {
         SingularKind::Enum(_) => return Err("an enum has no layout".into()),
         SingularKind::Scalar(scalar) => scalar,
     };
+    let int_meta = |s: ScalarType| -> Option<(bool, bool)> {
+        match s {
+            Uint32 | Fixed32 => Some((false, true)),
+            Sint32 | Int32 | Sfixed32 => Some((true, true)),
+            Uint64 | Fixed64 => Some((false, false)),
+            Sint64 | Int64 | Sfixed64 => Some((true, false)),
+            _ => None,
+        }
+    };
     match (scalar, facts) {
-        (Uint64 | Sint64 | Bytes, Some(Kind::Int(int))) => {
-            let (bits, signed) = (int.bits, int.signed);
-            if scalar != Bytes && signed != (scalar == Sint64) {
-                return Err("a signed integer is a sint64 and an unsigned one a uint64".into());
+        (Bytes, Some(Kind::Int(int))) => {
+            if int.c_long {
+                return Err("c_long is for an integer scalar without bits".into());
             }
-            match (scalar, int.c_long, bits) {
-                (Uint64 | Sint64, true, 0) => Ok(Want::Long { signed }),
-                (_, true, _) => Err("c_long is for a uint64 or sint64 without bits".into()),
-                (Uint64 | Sint64, false, 1..=64) | (Bytes, false, 65..=256) => Ok(Want::Int {
-                    bits: u64::from(bits),
+            if (65..=256).contains(&int.bits) {
+                Ok(Want::Int {
+                    bits: u64::from(int.bits),
+                    signed: int.signed,
+                    narrow32: false,
+                })
+            } else {
+                Err(format!("an integer of {} bits on a Bytes field", int.bits))
+            }
+        }
+        (s, Some(Kind::Int(int))) if int_meta(s).is_some() => {
+            let (is_signed, narrow32) = int_meta(s).unwrap();
+            let (bits, signed) = (int.bits, int.signed);
+            if signed != is_signed {
+                return Err(
+                    "a signed integer is a sint32/sint64/int32/int64 and an unsigned one a uint32/uint64"
+                        .into(),
+                );
+            }
+            let max_bits = if narrow32 { 32 } else { 64 };
+            match (int.c_long, bits) {
+                (true, 0) if !narrow32 => Ok(Want::Long {
                     signed,
+                    narrow32: false,
+                }),
+                (true, _) => Err("c_long is for a uint64 or sint64 without bits".into()),
+                (false, b) if (1..=max_bits).contains(&b) => Ok(Want::Int {
+                    bits: u64::from(b),
+                    signed,
+                    narrow32,
                 }),
                 _ => Err(format!("an integer of {bits} bits on a {scalar:?} field")),
             }
         }
         (Fixed64, Some(Kind::Pointer(_))) => Ok(Want::Pointer),
-        (Uint64 | Fixed64, None) => Ok(Want::AnyInt { signed: false }),
-        (Sint64, None) => Ok(Want::AnyInt { signed: true }),
+        (s, None) if int_meta(s).is_some() => {
+            let (signed, narrow32) = int_meta(s).unwrap();
+            Ok(Want::AnyInt { signed, narrow32 })
+        }
         (Bytes, None) => Ok(Want::Raw),
         (_, None) => Err(format!("a {scalar:?} field has no layout")),
         (_, Some(_)) => Err(format!("these facts give a {scalar:?} field no layout")),
@@ -461,27 +531,91 @@ fn abi_leaf(want: &Want, abi: &AbiRules) -> Result<(Leaf, u64, u64), String> {
         0 => Err(not_stated(name)),
         value => Ok(u64::from(value)),
     };
-    let word = |bytes: u64, signed| {
+    let word = |bytes: u64, signed, narrow32| {
         let bits = bytes * 8;
-        (Leaf::Int { bits, signed }, bytes, bytes)
+        (
+            Leaf::Int {
+                bits,
+                signed,
+                narrow32,
+            },
+            bytes,
+            bytes,
+        )
     };
     let (leaf, bytes, align) = match *want {
-        Want::Int { bits, signed } => {
+        Want::Int {
+            bits,
+            signed,
+            narrow32,
+        } => {
             let (bytes, align) = match bits {
                 0..=8 => (1, 1),
                 9..=16 => (2, 2),
                 17..=32 => (4, 4),
-                33..=64 => (8, stated("int64_align", abi.int64_align)?),
+                33..=64 => (
+                    8,
+                    if abi.packed {
+                        1
+                    } else {
+                        stated("int64_align", abi.int64_align)?
+                    },
+                ),
                 _ => {
-                    let unit = stated("wide_unit", abi.wide_unit)?;
-                    (bits.div_ceil(8).next_multiple_of(unit), unit)
+                    if abi.packed && abi.wide_unit == 0 {
+                        (bits.div_ceil(8), 1)
+                    } else {
+                        let unit = stated("wide_unit", abi.wide_unit)?;
+                        (
+                            bits.div_ceil(8).next_multiple_of(unit),
+                            if abi.packed { 1 } else { unit },
+                        )
+                    }
                 }
             };
-            (Leaf::Int { bits, signed }, bytes, align)
+            (
+                Leaf::Int {
+                    bits,
+                    signed,
+                    narrow32,
+                },
+                bytes,
+                align,
+            )
         }
-        Want::Long { signed } => word(stated("long_bytes", abi.long_bytes)?, signed),
-        Want::Pointer => word(stated("pointer_bytes", abi.pointer_bytes)?, false),
-        Want::AnyInt { .. } | Want::Raw | Want::Message(_) => {
+        Want::AnyInt { signed, narrow32 } => {
+            if narrow32 {
+                (
+                    Leaf::Int {
+                        bits: 32,
+                        signed,
+                        narrow32: true,
+                    },
+                    4,
+                    4,
+                )
+            } else {
+                let align = if abi.packed {
+                    1
+                } else {
+                    stated("int64_align", abi.int64_align)?
+                };
+                (
+                    Leaf::Int {
+                        bits: 64,
+                        signed,
+                        narrow32: false,
+                    },
+                    8,
+                    align,
+                )
+            }
+        }
+        Want::Long { signed, narrow32 } => {
+            word(stated("long_bytes", abi.long_bytes)?, signed, narrow32)
+        }
+        Want::Pointer => word(stated("pointer_bytes", abi.pointer_bytes)?, false, false),
+        Want::Raw | Want::Message(_) => {
             return Err("nothing states its width".into());
         }
     };
@@ -493,15 +627,32 @@ fn abi_leaf(want: &Want, abi: &AbiRules) -> Result<(Leaf, u64, u64), String> {
 
 fn placed_leaf(want: &Want, at: u64, storage: u64) -> Result<Leaf, String> {
     match *want {
-        Want::Int { bits, signed } if bits <= storage => Ok(Leaf::Int { bits, signed }),
-        Want::Int { bits, .. } => Err(format!("{bits} bits placed in {storage}")),
-        Want::Long { signed } | Want::AnyInt { signed } if storage <= 64 => Ok(Leaf::Int {
-            bits: storage,
+        Want::Int {
+            bits,
             signed,
+            narrow32,
+        } if bits <= storage => Ok(Leaf::Int {
+            bits,
+            signed,
+            narrow32,
         }),
+        Want::Int { bits, .. } => Err(format!("{bits} bits placed in {storage}")),
+        Want::Long { signed, narrow32 } | Want::AnyInt { signed, narrow32 } => {
+            let max = if narrow32 { 32 } else { 64 };
+            if storage <= max {
+                Ok(Leaf::Int {
+                    bits: storage,
+                    signed,
+                    narrow32,
+                })
+            } else {
+                Err(format!("{storage} bits do not fit a {max}-bit value"))
+            }
+        }
         Want::Pointer if storage <= 64 => Ok(Leaf::Int {
             bits: storage,
             signed: false,
+            narrow32: false,
         }),
         Want::Raw if at.is_multiple_of(8) && storage.is_multiple_of(8) => Ok(Leaf::Raw),
         Want::Raw => Err("bytes placed off a byte".into()),

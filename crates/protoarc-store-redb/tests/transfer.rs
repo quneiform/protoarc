@@ -72,9 +72,9 @@ fn redb_to_sealed_to_redb_streaming_transfer_preserves_delivery_roots_and_skips_
     let r_deliv = dehydrate_into_tx(&delivery_v1, &keccak, &snap0, &mut tx).expect("dehydrate del");
     drop(snap0);
 
-    let m1 = PublishedManifest::new(1, "achron-ckpt/1", vec![r_state], b"ckpt-v1".as_slice())
+    let m1 = PublishedManifest::new(1, "ledger-ckpt/1", vec![r_state], b"ckpt-v1".as_slice())
         .with_delivery_roots(vec![r_deliv]);
-    tx.publish_manifest("achron/main", &m1).expect("publish");
+    tx.publish_manifest("ledger/main", &m1).expect("publish");
     tx.commit(SyncMode::Synced).expect("commit src");
 
     // 1. Bounded-memory streaming export: RedbProvider -> ProtectedSlabProvider (tiny batch budget!).
@@ -84,7 +84,7 @@ fn redb_to_sealed_to_redb_streaming_transfer_preserves_delivery_roots_and_skips_
         probe_chunk_size: 4,
         verify_blocks: true,
         sync: SyncMode::Synced,
-        manifest_prefix: "achron/".into(),
+        manifest_prefix: "ledger/".into(),
         extra_roots: Vec::new(),
     };
     let rep1 = export_manifests(&redb_src, &sealed_mid, &opts).expect("redb -> sealed");
@@ -99,7 +99,7 @@ fn redb_to_sealed_to_redb_streaming_transfer_preserves_delivery_roots_and_skips_
         .expect("sealed FullScan");
     let ssnap = sealed_mid.snapshot().expect("ssnap");
     let sm = ssnap
-        .get_manifest("achron/main")
+        .get_manifest("ledger/main")
         .expect("manifest")
         .expect("present");
     assert_eq!(sm, m1);
@@ -158,7 +158,7 @@ fn redb_to_sealed_to_redb_streaming_transfer_preserves_delivery_roots_and_skips_
         redb_dst
             .snapshot()
             .expect("snap")
-            .get_manifest("achron/main")
+            .get_manifest("ledger/main")
             .expect("get")
             .expect("present"),
         m1

@@ -1,0 +1,37 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package stdarc.net;
+
+import "protoarc/arc.proto";
+
+message Ipv6Word0 {
+  option (arc.unit) = 32;
+  uint32 version       = 1 [(arc.bits) = 4,  (arc.ws) = { filter: "ipv6.version", label: "Version", base: DEC }];
+  uint32 traffic_class = 2 [(arc.bits) = 8,  (arc.ws) = { filter: "ipv6.tclass", label: "Traffic Class", base: HEX }];
+  uint32 flow_label    = 3 [(arc.bits) = 20, (arc.ws) = { filter: "ipv6.flow", label: "Flow Label", base: HEX }];
+}
+
+// RFC 8200 Internet Protocol Version 6 fixed header (40 bytes).
+message Ipv6Header {
+  option (arc.proto) = {
+    abbrev: "ipv6"
+    name: "Internet Protocol Version 6"
+    next: {
+      field_path: [3]
+      cases: [
+        { key: 6,  target: "stdarc.net.TcpHeader" },
+        { key: 17, target: "stdarc.net.UdpHeader" },
+        { key: 58, target: "stdarc.net.Icmpv6Header" }
+      ]
+    }
+  };
+
+  Ipv6Word0 word0     = 1;
+  uint32 payload_len  = 2 [(arc.bits) = 16,                  (arc.ws) = { filter: "ipv6.plen", label: "Payload Length", base: DEC }];
+  uint32 next_header  = 3 [(arc.bits) = 8,                   (arc.ws) = { filter: "ipv6.nxt", label: "Next Header", base: DEC }];
+  uint32 hop_limit    = 4 [(arc.bits) = 8,                   (arc.ws) = { filter: "ipv6.hlim", label: "Hop Limit", base: DEC }];
+  repeated uint32 src = 5 [(arc.bits) = 8, (arc.count) = 16, (arc.ws) = { filter: "ipv6.src", label: "Source Address", base: IPV6 }];
+  repeated uint32 dst = 6 [(arc.bits) = 8, (arc.count) = 16, (arc.ws) = { filter: "ipv6.dst", label: "Destination Address", base: IPV6 }];
+}

@@ -15,6 +15,13 @@ members = [
     "crates/protoarc-arcstar",
     "crates/protoarc-der",
     "crates/protoarc-layout",
+    "crates/protoarc-stdarc",
+    "crates/protoarc-wasm",
+    "examples/arcstar",
+    "examples/mcp-server",
+    "examples/padb",
+    "examples/tour-wasm",
+    "examples/zk-transition",
 ]
 exclude = ["bench/protoarc-paper-bench", "bench/protoarc-05-suite"]
 default-members = [
@@ -31,10 +38,17 @@ default-members = [
     "crates/protoarc-arcstar",
     "crates/protoarc-der",
     "crates/protoarc-layout",
+    "crates/protoarc-stdarc",
+    "crates/protoarc-wasm",
+    "examples/arcstar",
+    "examples/mcp-server",
+    "examples/padb",
+    "examples/tour-wasm",
+    "examples/zk-transition",
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.2"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
@@ -42,17 +56,19 @@ repository = "https://github.com/quneiform/protoarc"
 
 [workspace.dependencies]
 blake3 = { version = "1.8", default-features = false }
-protoarc-rule = { version = "0.8.0", path = "crates/protoarc-rule" }
-protoarc-tree = { version = "0.8.0", path = "crates/protoarc-tree" }
-protoarc-view = { version = "0.8.0", path = "crates/protoarc-view" }
-protoarc-wire = { version = "0.8.0", path = "crates/protoarc-wire" }
-protoarc-arcstar = { version = "0.8.0", path = "crates/protoarc-arcstar" }
-protoarc-der = { version = "0.8.0", path = "crates/protoarc-der" }
-protoarc-layout = { version = "0.8.0", path = "crates/protoarc-layout" }
+protoarc-rule = { version = "0.9.2", path = "crates/protoarc-rule" }
+protoarc-tree = { version = "0.9.2", path = "crates/protoarc-tree" }
+protoarc-view = { version = "0.9.2", path = "crates/protoarc-view" }
+protoarc-wire = { version = "0.9.2", path = "crates/protoarc-wire" }
+protoarc-codegen = { version = "0.9.2", path = "crates/protoarc-codegen" }
+protoarc-arcstar = { version = "0.9.2", path = "crates/protoarc-arcstar" }
+protoarc-der = { version = "0.9.2", path = "crates/protoarc-der" }
+protoarc-layout = { version = "0.9.2", path = "crates/protoarc-layout" }
+protoarc-stdarc = { version = "0.9.2", path = "crates/protoarc-stdarc" }
 buffa = { version = "0.9.2", default-features = false }
 buffa-descriptor = { version = "0.9.2", features = ["reflect"] }
 buffa-types = "0.9.2"
-bytes = "1"
+bytes = "1.10"
 fjall = "3.1"
 libc = "0.2"
 memmap2 = "0.9"
@@ -78,6 +94,8 @@ include = [
     "/NOTICE",
     "/README.md",
     "/SPEC.md",
+    "/proto/**",
+    "/stdarc/**",
     "/src/**",
     "/tests/**",
     "/examples/**",
@@ -85,11 +103,15 @@ include = [
 
 [features]
 default = []
-conformance = ["protoarc-tree/conformance"]
+blake3 = ["protoarc-rule/blake3", "protoarc-tree/blake3"]
+keccak256 = ["protoarc-rule/keccak256", "protoarc-tree/keccak256"]
+multihash = ["blake3", "keccak256", "protoarc-rule/multihash", "protoarc-tree/multihash"]
+conformance = ["multihash", "protoarc-tree/conformance"]
 view = ["dep:protoarc-view"]
 arcstar = ["dep:protoarc-arcstar"]
 der = ["arcstar", "view", "dep:protoarc-der"]
 layout = ["arcstar", "view", "dep:protoarc-layout"]
+stdarc = ["der", "layout", "dep:protoarc-stdarc"]
 mmap = ["protoarc-tree/mmap", "protoarc-wire/mmap"]
 mmap-protected-slab = ["mmap", "protoarc-tree/mmap-protected-slab"]
 # Deprecated compatibility alias; prefer `mmap-protected-slab`.
@@ -102,17 +124,27 @@ protoarc-view = { workspace = true, optional = true }
 protoarc-arcstar = { workspace = true, optional = true }
 protoarc-der = { workspace = true, optional = true }
 protoarc-layout = { workspace = true, optional = true }
+protoarc-stdarc = { workspace = true, optional = true }
 protoarc-wire.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]
 buffa.workspace = true
 buffa-descriptor = { version = "0.9.2", features = ["reflect", "views"] }
-protoarc-store-fjall = { version = "0.8.0", path = "crates/protoarc-store-fjall" }
-protoarc-store-redb = { version = "0.8.0", path = "crates/protoarc-store-redb" }
-protoarc-store-sqlite = { version = "0.8.0", path = "crates/protoarc-store-sqlite" }
+protoarc = { path = ".", features = ["multihash"] }
+protoarc-store-fjall = { version = "0.9.2", path = "crates/protoarc-store-fjall" }
+protoarc-store-redb = { version = "0.9.2", path = "crates/protoarc-store-redb" }
+protoarc-store-sqlite = { version = "0.9.2", path = "crates/protoarc-store-sqlite" }
 sha2 = "0.11"
 
 [[example]]
 name = "bench_storage_providers"
 required-features = ["conformance", "mmap-protected-slab"]
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

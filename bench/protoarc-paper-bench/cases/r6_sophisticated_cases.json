@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "r6_entropy_nested_scalar_flat_clone",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "flat_clone", "memo_mode": "nested_scalar_only", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_nested_scalar_flat_4plane",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "flat_4plane_split", "memo_mode": "nested_scalar_only", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_nested_scalar_bare_hamt",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "bare_hamt_rpds", "memo_mode": "nested_scalar_only", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_nested_scalar_pa_cow",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "protoarc_unhashed_cow", "memo_mode": "nested_scalar_only", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_nested_scalar_pa_slab",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "protoarc_sealed_slab", "memo_mode": "nested_scalar_only", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_repeated_pa_cow",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "protoarc_unhashed_cow", "memo_mode": "repeated_padding", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_repeated_pa_slab",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "protoarc_sealed_slab", "memo_mode": "repeated_padding", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_branch_uniq_pa_cow",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "protoarc_unhashed_cow", "memo_mode": "unique_per_branch", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_branch_uniq_pa_slab",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "protoarc_sealed_slab", "memo_mode": "unique_per_branch", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_template_flat_4plane",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "flat_4plane_split", "memo_mode": "provider_template", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_template_bare_hamt",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "bare_hamt_rpds", "memo_mode": "provider_template", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_template_pa_cow",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "protoarc_unhashed_cow", "memo_mode": "provider_template", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_template_pa_slab",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "protoarc_sealed_slab", "memo_mode": "provider_template", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_edit_uniq_pa_cow",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "protoarc_unhashed_cow", "memo_mode": "unique_per_edit", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_entropy_edit_uniq_pa_slab",
+      "parameters": { "workload": "r6_memo_entropy_decomposition", "arm": "protoarc_sealed_slab", "memo_mode": "unique_per_edit", "chains": 16, "k": 16384, "value_pad_bytes": 6400, "edits_per_block": 8 }
+    },
+    {
+      "id": "r6_enc_slab_flat_clone",
+      "parameters": { "workload": "r6_encrypted_slab_hydration", "arm": "flat_clone", "shard_patients": 2048, "ops": 4096, "l2_bytes": 524288 }
+    },
+    {
+      "id": "r6_enc_slab_flat_4plane_split",
+      "parameters": { "workload": "r6_encrypted_slab_hydration", "arm": "flat_4plane_split", "shard_patients": 2048, "ops": 4096, "l2_bytes": 524288 }
+    },
+    {
+      "id": "r6_enc_slab_protoarc_sealed_slab",
+      "parameters": { "workload": "r6_encrypted_slab_hydration", "arm": "protoarc_sealed_slab", "shard_patients": 2048, "ops": 4096, "l2_bytes": 524288 }
+    },
+    {
+      "id": "r6_enc_slab_protoarc_region_memo",
+      "parameters": { "workload": "r6_encrypted_slab_hydration", "arm": "protoarc_region_memo", "shard_patients": 2048, "ops": 4096, "l2_bytes": 524288 }
+    },
+    {
+      "id": "r6_celestia_da_flat_clone",
+      "parameters": { "workload": "r6_celestia_da_view_proofs", "arm": "flat_clone", "clients": 2048, "queries": 64 }
+    },
+    {
+      "id": "r6_celestia_da_flat_4plane_split",
+      "parameters": { "workload": "r6_celestia_da_view_proofs", "arm": "flat_4plane_split", "clients": 2048, "queries": 64 }
+    },
+    {
+      "id": "r6_celestia_da_protoarc_view",
+      "parameters": { "workload": "r6_celestia_da_view_proofs", "arm": "protoarc_view_celestia", "clients": 2048, "queries": 64 }
+    },
+    {
+      "id": "r6_prio_snip_flat_clone",
+      "parameters": { "workload": "r6_prio_snip_incremental", "arm": "flat_clone", "patients": 16384, "branches": 16, "updates_per_branch": 64 }
+    },
+    {
+      "id": "r6_prio_snip_flat_4plane_split",
+      "parameters": { "workload": "r6_prio_snip_incremental", "arm": "flat_4plane_split", "patients": 16384, "branches": 16, "updates_per_branch": 64 }
+    },
+    {
+      "id": "r6_prio_snip_protoarc_eager_hash",
+      "parameters": { "workload": "r6_prio_snip_incremental", "arm": "protoarc_eager_hash", "patients": 16384, "branches": 16, "updates_per_branch": 64 }
+    },
+    {
+      "id": "r6_prio_snip_protoarc_derived_index",
+      "parameters": { "workload": "r6_prio_snip_incremental", "arm": "protoarc_derived_index", "patients": 16384, "branches": 16, "updates_per_branch": 64 }
+    },
+    {
+      "id": "r6_ct_ami_flat_clone",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "flat_clone", "meetings": 256, "turns_per_meeting": 128, "extractors": 64 }
+    },
+    {
+      "id": "r6_ct_ami_flat_4plane_split",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "flat_4plane_split", "meetings": 256, "turns_per_meeting": 128, "extractors": 64 }
+    },
+    {
+      "id": "r6_ct_ami_protoarc_functor_singleflight",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "creativetrace_ami_functor", "arm": "protoarc_functor_singleflight", "meetings": 256, "turns_per_meeting": 128, "extractors": 64 }
+    },
+    {
+      "id": "r6_hyp_h10000_flat_clone",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "hypotheses_h10000", "arm": "flat_clone", "patients": 16384, "hypotheses": 10000, "edits_per_hypothesis": 8 }
+    },
+    {
+      "id": "r6_hyp_h10000_flat_4plane_split",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "hypotheses_h10000", "arm": "flat_4plane_split", "patients": 16384, "hypotheses": 10000, "edits_per_hypothesis": 8 }
+    },
+    {
+      "id": "r6_hyp_h10000_bare_hamt_rpds",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "hypotheses_h10000", "arm": "bare_hamt_rpds", "patients": 16384, "hypotheses": 10000, "edits_per_hypothesis": 8 }
+    },
+    {
+      "id": "r6_hyp_h10000_protoarc_derived_index",
+      "parameters": { "workload": "r6_creativetrace_and_hypotheses", "submode": "hypotheses_h10000", "arm": "protoarc_derived_index", "patients": 16384, "hypotheses": 10000, "edits_per_hypothesis": 8 }
+    }
+  ]
+}

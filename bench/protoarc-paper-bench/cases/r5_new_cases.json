@@ -345,7 +345,7 @@
     {
       "id": "salting_pa3m_k256_a32",
       "parameters": {
-        "workload": "epoch_salting_and_tee_da",
+        "workload": "epoch_salting_and_encrypted_da",
         "submode": "salting_k256",
         "arm": "deterministic_pa3m",
         "k": 256,
@@ -355,7 +355,7 @@
     {
       "id": "salting_epoch_prf_k256_a32",
       "parameters": {
-        "workload": "epoch_salting_and_tee_da",
+        "workload": "epoch_salting_and_encrypted_da",
         "submode": "salting_k256",
         "arm": "epoch_salted_prf",
         "k": 256,
@@ -363,10 +363,10 @@
       }
     },
     {
-      "id": "tre_encrypted_tee_3tier_n4k",
+      "id": "tre_encrypted_slab_3tier_n4k",
       "parameters": {
-        "workload": "epoch_salting_and_tee_da",
-        "submode": "encrypted_tee_3tier",
+        "workload": "epoch_salting_and_encrypted_da",
+        "submode": "encrypted_slab_3tier",
         "shard_patients": 4096,
         "ops": 4096,
         "l2_bytes": 524288
@@ -381,7 +381,7 @@
     {
       "id": "celestia_da_epoch_cut_n1024",
       "parameters": {
-        "workload": "epoch_salting_and_tee_da",
+        "workload": "epoch_salting_and_encrypted_da",
         "submode": "celestia_da_epoch_cut",
         "clients": 1024
       }

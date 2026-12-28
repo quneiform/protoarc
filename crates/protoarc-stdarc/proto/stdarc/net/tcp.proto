@@ -1,0 +1,56 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package stdarc.net;
+
+import "protoarc/arc.proto";
+
+message TcpWord3 {
+  option (arc.unit) = 32;
+  uint32 data_offset = 1 [(arc.bits) = 4,  (arc.ws) = { filter: "tcp.hdr_len", label: "Header Length (words)", base: DEC }];
+  uint32 reserved    = 2 [(arc.bits) = 3,  (arc.ws) = { filter: "tcp.reserved", label: "Reserved", base: HEX }];
+  uint32 flags       = 3 [(arc.bits) = 9,  (arc.ws) = {
+    filter: "tcp.flags"
+    label: "Flags"
+    base: BITMASK
+    flags: [
+      { bit: 0, name: "FIN" },
+      { bit: 1, name: "SYN" },
+      { bit: 2, name: "RST" },
+      { bit: 3, name: "PSH" },
+      { bit: 4, name: "ACK" },
+      { bit: 5, name: "URG" },
+      { bit: 6, name: "ECE" },
+      { bit: 7, name: "CWR" },
+      { bit: 8, name: "AE" }
+    ]
+  }];
+  uint32 window      = 4 [(arc.bits) = 16, (arc.ws) = { filter: "tcp.window_size", label: "Window", base: DEC }];
+}
+
+// RFC 9293 Transmission Control Protocol header (20+ bytes; length = word3.data_offset * 4).
+message TcpHeader {
+  option (arc.proto) = {
+    abbrev: "tcp"
+    name: "Transmission Control Protocol"
+    header_length: { field_path: [5, 1], scale: 4 }
+    next: {
+      field_path: [2]
+      cases: [
+        { key: 80,   target: "view:http/1.1" },
+        { key: 443,  target: "stdarc.net.TlsRecordHeader" },
+        { key: 8080, target: "view:http/1.1" },
+        { key: 8443, target: "stdarc.net.TlsRecordHeader" }
+      ]
+    }
+  };
+
+  uint32 src_port   = 1 [(arc.bits) = 16, (arc.ws) = { filter: "tcp.srcport", label: "Source Port", base: DEC }];
+  uint32 dst_port   = 2 [(arc.bits) = 16, (arc.ws) = { filter: "tcp.dstport", label: "Destination Port", base: DEC }];
+  uint32 seq        = 3 [                 (arc.ws) = { filter: "tcp.seq", label: "Sequence Number", base: DEC }];
+  uint32 ack        = 4 [                 (arc.ws) = { filter: "tcp.ack", label: "Acknowledgment", base: DEC }];
+  TcpWord3 word3    = 5;
+  uint32 checksum   = 6 [(arc.bits) = 16, (arc.ws) = { filter: "tcp.checksum", label: "Checksum", base: HEX }];
+  uint32 urgent_ptr = 7 [(arc.bits) = 16, (arc.ws) = { filter: "tcp.urgent_pointer", label: "Urgent Pointer", base: DEC }];
+}

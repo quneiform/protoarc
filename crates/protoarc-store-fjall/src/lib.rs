@@ -21,7 +21,6 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use bytes::Bytes;
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
 use protoarc_rule::{AlgorithmId, TreeHash};
-use protoarc_tree::StoreError;
 use protoarc_tree::ordered::{OrderedReader, OrderedWriter, next_prefix_bound};
 use protoarc_tree::provider::{
     BlockReader, BorrowedBlock, BorrowedBlockReader, BulkIngestWriter, CommitReceipt,
@@ -30,6 +29,7 @@ use protoarc_tree::provider::{
     WriteTransaction, compute_reachable_closure, decode_hash_vec, encode_hash_vec,
     verify_block_digest,
 };
+use protoarc_tree::{PersistentMap, StoreError};
 use thiserror::Error;
 
 const FORMAT_KEY: &[u8] = b"format";
@@ -96,8 +96,8 @@ fn ordered_composite_key(index: &str, key: &[u8]) -> Vec<u8> {
 #[derive(Clone, Default)]
 struct BufferedState {
     commit_seq: u64,
-    blocks: HashMap<TreeHash, Arc<[u8]>>,
-    edges: HashMap<TreeHash, Vec<TreeHash>>,
+    blocks: PersistentMap<TreeHash, Bytes>,
+    edges: PersistentMap<TreeHash, Arc<[TreeHash]>>,
     manifests: BTreeMap<String, Option<PublishedManifest>>,
     cleared_ordered: BTreeSet<String>,
     ordered: BTreeMap<Vec<u8>, Option<Bytes>>,
@@ -312,10 +312,10 @@ fn read_all_edges(
 
 fn flush_state_to_fjall(shared: &FjallShared, buf: &BufferedState) -> Result<(), StoreError> {
     let mut batch = shared.db.batch().durability(Some(PersistMode::SyncAll));
-    for (hash, bytes) in &buf.blocks {
+    for (hash, bytes) in buf.blocks.iter() {
         batch.insert(&shared.ks_blocks, block_key(hash), bytes.as_ref());
     }
-    for (hash, children) in &buf.edges {
+    for (hash, children) in buf.edges.iter() {
         if !children.is_empty() {
             batch.insert(&shared.ks_edges, block_key(hash), encode_hash_vec(children));
         }
@@ -361,10 +361,21 @@ fn flush_state_to_fjall(shared: &FjallShared, buf: &BufferedState) -> Result<(),
 // Zero-Copy Guard & MVCC LSM SnapshotView
 // ---------------------------------------------------------------------------
 
-/// Guard holding either a zero-copy `fjall::UserValue` slice or a buffered `Arc<[u8]>`.
+/// Guard holding either a zero-copy `fjall::UserValue` slice or a buffered [`Bytes`].
 pub enum FjallBlockGuard {
     Disk(fjall::UserValue),
-    Buffered(Arc<[u8]>),
+    Buffered(Bytes),
+}
+
+impl FjallBlockGuard {
+    /// Convert this guard into a zero-copy [`Bytes`] buffer backed directly by the underlying
+    /// `fjall::UserValue` (via `Bytes::from_owner`) or buffered [`Bytes`].
+    pub fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Disk(v) => Bytes::from_owner(v),
+            Self::Buffered(b) => b,
+        }
+    }
 }
 
 impl AsRef<[u8]> for FjallBlockGuard {
@@ -403,8 +414,8 @@ impl Drop for FjallSnapshot {
 }
 
 impl BlockReader for FjallSnapshot {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
-        Ok(BorrowedBlockReader::get_borrowed(self, hash)?.map(|g| Arc::from(g.as_ref())))
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
+        Ok(BorrowedBlockReader::get_borrowed(self, hash)?.map(FjallBlockGuard::into_bytes))
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
@@ -426,7 +437,7 @@ impl BorrowedBlockReader for FjallSnapshot {
             if self.shared.verify_mode == VerifyMode::OnRead {
                 verify_block_digest(*hash, b)?;
             }
-            return Ok(Some(FjallBlockGuard::Buffered(Arc::clone(b))));
+            return Ok(Some(FjallBlockGuard::Buffered(b.clone())));
         }
         let Some(val) = self
             .snap
@@ -674,7 +685,7 @@ impl OrderedReader for FjallSnapshot {
 pub struct FjallWriteTx<'a> {
     provider: &'a FjallProvider,
     _writer_guard: MutexGuard<'a, ()>,
-    staged_blocks: Vec<(TreeHash, Arc<[u8]>, Vec<TreeHash>)>,
+    staged_blocks: Vec<(TreeHash, Bytes, Vec<TreeHash>)>,
     staged_manifests: BTreeMap<String, Option<PublishedManifest>>,
     cleared_ordered: BTreeSet<String>,
     staged_ordered: Vec<(Vec<u8>, Option<Bytes>)>,
@@ -719,8 +730,11 @@ impl OrderedWriter for FjallWriteTx<'_> {
 
 impl WriteTransaction for FjallWriteTx<'_> {
     fn put_block(&mut self, block: BorrowedBlock<'_>) -> Result<(), StoreError> {
-        self.staged_blocks
-            .push((block.hash, Arc::from(block.bytes), block.children.to_vec()));
+        self.staged_blocks.push((
+            block.hash,
+            Bytes::copy_from_slice(block.bytes),
+            block.children.to_vec(),
+        ));
         Ok(())
     }
 
@@ -777,9 +791,11 @@ impl WriteTransaction for FjallWriteTx<'_> {
         next.has_unsynced = true;
 
         for (h, b, ch) in self.staged_blocks {
-            next.blocks.entry(h).or_insert(b);
+            if !next.blocks.contains_key(&h) {
+                next.blocks.insert(h, b);
+            }
             if !ch.is_empty() {
-                next.edges.insert(h, ch);
+                next.edges.insert(h, Arc::from(ch));
             }
         }
         for (name, opt) in self.staged_manifests {
@@ -834,14 +850,14 @@ impl WriteTransaction for FjallWriteTx<'_> {
 pub struct FjallBulkIngest<'a> {
     provider: &'a FjallProvider,
     _writer_guard: MutexGuard<'a, ()>,
-    blocks: Vec<(TreeHash, Arc<[u8]>, Vec<TreeHash>)>,
+    blocks: Vec<(TreeHash, Bytes, Vec<TreeHash>)>,
 }
 
 impl BulkIngestWriter for FjallBulkIngest<'_> {
     fn ingest_batch(&mut self, blocks: &[BorrowedBlock<'_>]) -> Result<(), StoreError> {
         for b in blocks {
             self.blocks
-                .push((b.hash, Arc::from(b.bytes), b.children.to_vec()));
+                .push((b.hash, Bytes::copy_from_slice(b.bytes), b.children.to_vec()));
         }
         Ok(())
     }
@@ -864,9 +880,11 @@ impl BulkIngestWriter for FjallBulkIngest<'_> {
         let commit_seq = next.commit_seq;
         next.has_unsynced = true;
         for (h, b, ch) in self.blocks {
-            next.blocks.entry(h).or_insert(b);
+            if !next.blocks.contains_key(&h) {
+                next.blocks.insert(h, b);
+            }
             if !ch.is_empty() {
-                next.edges.insert(h, ch);
+                next.edges.insert(h, Arc::from(ch));
             }
         }
         for (name, m) in manifests {
@@ -1011,8 +1029,8 @@ impl StorageProvider for FjallProvider {
             }
         }
         let mut edges = read_all_edges(&snap, &self.shared.ks_edges)?;
-        for (h, ch) in &buf_arc.edges {
-            edges.insert(*h, ch.clone());
+        for (h, ch) in buf_arc.edges.iter() {
+            edges.insert(*h, ch.to_vec());
         }
 
         let holds = self
@@ -1034,12 +1052,12 @@ impl StorageProvider for FjallProvider {
 
         let reachable = compute_reachable_closure(roots, &edges, |h| {
             if let Some(b) = buf_arc.blocks.get(h) {
-                return Ok(Some(Arc::clone(b)));
+                return Ok(Some(b.clone()));
             }
             Ok(snap
                 .get(&self.shared.ks_blocks, block_key(h))
                 .map_err(db_err)?
-                .map(|v| Arc::from(v.as_ref())))
+                .map(Bytes::from_owner))
         })?;
 
         let mut dead_disk: Vec<([u8; 33], u64)> = Vec::new();
@@ -1059,7 +1077,7 @@ impl StorageProvider for FjallProvider {
 
         let mut next_buf = (*buf_arc).clone();
         let mut dead_buf = Vec::new();
-        for (h, b) in &next_buf.blocks {
+        for (h, b) in next_buf.blocks.iter() {
             if !reachable.contains(h) {
                 dead_buf.push((*h, b.len() as u64));
             } else {
@@ -1107,7 +1125,7 @@ impl StorageProvider for FjallProvider {
         let manifests_checked = snap.manifests.len();
         let mut blocks_checked = 0usize;
         if mode == VerifyMode::FullScan {
-            for (&h, b) in &snap.buffered.blocks {
+            for (&h, b) in snap.buffered.blocks.iter() {
                 verify_block_digest(h, b)?;
                 blocks_checked += 1;
             }

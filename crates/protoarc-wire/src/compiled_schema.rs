@@ -980,7 +980,7 @@ fn merge_compiled_bytes(
 ///
 /// Produces wire bytes whose structural decode and SHA-256 `TreeHash` match `ExactScheme`.
 /// Redacted `Stub` values (field stubs, list element/chunk stubs, and map entry stubs) are omitted
-/// on the wire identically to [`crate::scheme::to_wire_with_scheme`]. Cold nodes and cold
+/// on the wire identically to [`crate::to_wire_with_scheme`]. Cold nodes and cold
 /// collections return `Err(WireError::ColdNodeCannotEncode)`.
 pub fn to_wire_compiled(schema: &CompiledSchema, arc: &ProtoArc) -> Result<Vec<u8>, WireError> {
     let mut out = Vec::new();
@@ -991,7 +991,7 @@ pub fn to_wire_compiled(schema: &CompiledSchema, arc: &ProtoArc) -> Result<Vec<u
 /// Encode a [`ProtoArc`] using a [`CompiledSchema`], keeping unknown fields appended in order and
 /// following each repeated field's declared packing (`cf.is_packed`).
 ///
-/// Matches [`crate::scheme::DeclaredScheme::encode_node`] byte-for-byte.
+/// Matches [`crate::scheme::DeclaredScheme`] encoding byte-for-byte.
 pub fn to_wire_compiled_declared(
     schema: &CompiledSchema,
     arc: &ProtoArc,

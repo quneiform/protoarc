@@ -1,0 +1,17 @@
+[package]
+name = "protoarc-mcp-server-example"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Pure-ProtoArc stdio MCP server with auto-generated JSON Schemas, JSON MultiRep, COW cuts, WatchSet subscriptions, and ProofEnvelope verification"
+build = "build.rs"
+
+[dependencies]
+buffa-descriptor.workspace = true
+bytes.workspace = true
+protoarc = { path = "../..", features = ["stdarc"] }
+
+[build-dependencies]
+protoarc-codegen = { workspace = true, features = ["build"] }

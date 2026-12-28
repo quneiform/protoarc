@@ -586,8 +586,8 @@ impl ProtoNode {
         }
     }
 
-    /// Construct a `ProtoNode` with an explicit [`NodeKind`], redaction mode, [`MapScheme`],
-    /// and [`ChunkTreeConfig`].
+    /// Construct a `ProtoNode` with an explicit [`NodeKind`], redaction mode,
+    /// [`protoarc_rule::MapScheme`], and [`ChunkTreeConfig`].
     pub fn with_config_and_scheme(
         kind: NodeKind,
         mode: RedactionMode,
@@ -1200,6 +1200,24 @@ impl ProtoNode {
         self.fields.get(&field_number)
     }
 
+    /// Return the cached SHA-256 node hash without triggering new hashing.
+    pub fn cached_tree_hash(&self) -> Option<TreeHash> {
+        self.cache.sha256.get().map(|entry| entry.node_hash)
+    }
+
+    /// Return the cached node hash for `alg_id` without triggering new hashing.
+    pub fn cached_hash_for(&self, alg_id: AlgorithmId) -> Option<TreeHash> {
+        if alg_id == AlgorithmId::SHA256 {
+            return self.cached_tree_hash();
+        }
+        self.cache
+            .extra
+            .read()
+            .expect("NodeHashCache lock poisoned")
+            .get(&alg_id)
+            .map(|entry| entry.node_hash)
+    }
+
     /// Return all currently cached node hashes across algorithms (without triggering new hashing).
     pub fn cached_hashes(&self) -> BTreeMap<AlgorithmId, TreeHash> {
         let mut out = BTreeMap::new();
@@ -1766,6 +1784,16 @@ impl ProtoArc {
     /// The redaction mode this arc was created with.
     pub fn mode(&self) -> RedactionMode {
         self.root.mode
+    }
+
+    /// Return the cached SHA-256 root hash without triggering new hashing.
+    pub fn cached_tree_hash(&self) -> Option<TreeHash> {
+        self.root.cached_tree_hash()
+    }
+
+    /// Return the cached root hash for `alg_id` without triggering new hashing.
+    pub fn cached_hash_for(&self, alg_id: AlgorithmId) -> Option<TreeHash> {
+        self.root.cached_hash_for(alg_id)
     }
 
     /// Structural SHA-256 [`TreeHash`] of the root node (computed lazily on demand),
@@ -2617,6 +2645,60 @@ impl ProtoArc {
         prove_map_field_absence(&self.root, path_to_map, target_key, alg)
     }
 
+    /// Construct a SHA-256 key-absence proof for a protobuf `map<K, V>` field at `path_to_map`
+    /// over a cold or partially hydrated tree backed by `store`, reading only the ancestor spine
+    /// and the single `O(log_arity(N))` path to `target_key` in a `Radix16V1` `MerkleMap`.
+    pub fn prove_map_absence_hydrating(
+        &self,
+        path_to_map: &FieldPath,
+        target_key: &MapKey,
+        store: &(impl BlockStore + ?Sized),
+    ) -> Result<protoarc_rule::MapFieldAbsenceProof<TreeHash>, ArcError> {
+        let opts = DecodeOptions::untrusted().with_map_scheme(self.map_scheme());
+        self.prove_map_absence_hydrating_with(
+            path_to_map,
+            target_key,
+            &Sha256Alg::new(),
+            store,
+            &opts,
+        )
+    }
+
+    /// Construct a key-absence proof over a cold or partially hydrated tree under explicit `alg`
+    /// and `opts`, hydrating only the spine to `path_to_map` and the path to `target_key`.
+    pub fn prove_map_absence_hydrating_with(
+        &self,
+        path_to_map: &FieldPath,
+        target_key: &MapKey,
+        alg: &dyn HasherAlg,
+        store: &(impl BlockStore + ?Sized),
+        opts: &DecodeOptions,
+    ) -> Result<protoarc_rule::MapFieldAbsenceProof<TreeHash>, ArcError> {
+        self.require_none_mode("map absence proofs")?;
+        require_exact(path_to_map)?;
+        let Some((last, parent_steps)) = path_to_map.steps().split_last() else {
+            return Err(ArcError::EmptyPath);
+        };
+        if last.subscript.is_some() {
+            return Err(ArcError::NotAMap {
+                field_number: last.field_number,
+            });
+        }
+        let mut key_steps = Vec::with_capacity(parent_steps.len() + 1);
+        key_steps.extend_from_slice(parent_steps);
+        key_steps.push(PathStep::key(last.field_number, target_key.clone()));
+        let spine_root = hydrate_spine_to_target(
+            &self.root,
+            &key_steps,
+            false,
+            alg,
+            store,
+            opts,
+            self.root.chunk_config,
+        )?;
+        prove_map_field_absence(&spine_root, path_to_map, target_key, alg)
+    }
+
     /// Construct a single-path update witness for applying `(path, op)` to this tree.
     ///
     /// Mode `NONE` only ([`ArcError::UnsupportedInMode`] otherwise).
@@ -2641,6 +2723,26 @@ impl ProtoArc {
     ) -> Result<WitnessNode<TreeHash>, ArcError> {
         self.require_none_mode("update witnesses")?;
         let next = self.fork(diff)?;
+        diff_nodes_to_witness(&self.root, &next.root, alg)
+    }
+
+    /// Construct a sparse batched [`WitnessNode`] explaining the structural transition from
+    /// `self` to `next` under `alg` (including sparse `Radix16V1` `MerkleMap` updates).
+    ///
+    /// Mode `NONE` only ([`ArcError::UnsupportedInMode`] otherwise).
+    pub fn build_transition_witness(
+        &self,
+        next: &ProtoArc,
+        alg: &dyn HasherAlg,
+    ) -> Result<WitnessNode<TreeHash>, ArcError> {
+        self.require_none_mode("update witnesses")?;
+        next.require_none_mode("update witnesses")?;
+        if self.root.chunk_config() != next.root.chunk_config() {
+            return Err(ArcError::DecodeBlock(
+                "transition witness requires matching ChunkTreeConfig on prev and next trees"
+                    .into(),
+            ));
+        }
         diff_nodes_to_witness(&self.root, &next.root, alg)
     }
 

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Decodes C structure bytes into a protoarc tree under an ABI or stated offsets"
+description = "C structure and network packet layout decoder, encoder, patcher, and layered dissector for ProtoArc trees"
 build = "build.rs"
 
 [dependencies]
@@ -18,7 +18,9 @@ thiserror.workspace = true
 
 [dev-dependencies]
 protoarc-der.workspace = true
+protoarc-rule.workspace = true
 protoarc-wire.workspace = true
+protoc-bin-vendored = "3.3.0"
 object = "0.36"
 
 [build-dependencies]

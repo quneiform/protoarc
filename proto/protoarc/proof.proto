@@ -1,0 +1,479 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Canonical deterministic wire format for ProtoArc Merkle proofs and Cut commitments.
+//
+// Owned by protoarc. Standard Protobuf wire format (Edition 2023 with implicit scalar
+// presence) paired with a zero-dependency `#![no_std]` canonical encoder/decoder in
+// `protoarc-rule::proof_codec` so zkVMs, WASM verifiers (`protoarc-wasm`), and
+// polyglot Protobuf runtimes exchange identical proof bytes.
+//
+// Canonical encoding rules enforced by `protoarc-rule::proof_codec`:
+//   1. Fields within every message are emitted in strictly ascending field number order.
+//   2. Implicit-presence scalar fields equal to their zero/false default are omitted;
+//      `oneof` arms always encode explicitly (including `0`, `false`, and empty bytes/strings).
+//   3. All varints use minimal encoding; overlong varints are refused on decode.
+//   4. `FieldEntry` lists (`sibling_fields`, `sibling_slots`) are sorted in strictly
+//      ascending `field_number` order; `MapProofEntry` lists are sorted in strictly
+//      ascending canonical `MapKey` order (`Bool < Int < Uint < String`).
+//   5. Floating-point scalars (`float_bits`, `double_bits`) are carried as exact IEEE-754
+//      `fixed32`/`fixed64` bit patterns so `-0.0` and NaN payloads round-trip identically.
+//   6. Unknown fields, duplicate singular fields, and trailing bytes are refused on decode.
+
+edition = "2023";
+package protoarc;
+
+option features.field_presence = IMPLICIT;
+
+import "protoarc/path.proto";
+
+// Algorithm-tagged 32-byte structural digest (`protoarc_rule::TreeHash`).
+message TreeHash {
+  // Non-zero 1-byte algorithm id (`1` = SHA-256, `2` = BLAKE3, `3` = Keccak-256, or custom).
+  uint32 algorithm_id = 1;
+  // Exactly 32 digest bytes.
+  bytes digest = 2;
+}
+
+// Canonical protobuf map key (`protoarc_rule::MapKey`).
+message MapKey {
+  oneof key {
+    bool bool_key = 1;
+    sint64 int_key = 2;
+    uint64 uint_key = 3;
+    string string_key = 4;
+  }
+}
+
+// Exact protobuf scalar value (`protoarc_rule::Scalar`).
+message ScalarValue {
+  oneof value {
+    bool bool_val = 1;
+    sint32 int32_val = 2;
+    sint64 int64_val = 3;
+    uint32 uint32_val = 4;
+    uint64 uint64_val = 5;
+    fixed32 float_bits = 6;
+    fixed64 double_bits = 7;
+    sint32 enum_val = 8;
+  }
+}
+
+// Hidden value stub carrying its 1-byte `FieldKindTag` and digest.
+message StubValue {
+  uint32 field_kind_tag = 1;
+  TreeHash digest = 2;
+}
+
+message RepeatedProofValue {
+  repeated ProofValue elements = 1;
+}
+
+message MapProofEntry {
+  MapKey key = 1;
+  ProofValue value = 2;
+}
+
+message MapProofValue {
+  // Strictly ascending by canonical `MapKey` order.
+  repeated MapProofEntry entries = 1;
+}
+
+// Length + root digest of a promoted list collection or Radix-16 map collection.
+message CollectionRef {
+  uint64 len = 1;
+  TreeHash digest = 2;
+}
+
+// Compact value carried inside a `FieldProof` (`protoarc_rule::ProofValue`).
+message ProofValue {
+  oneof kind {
+    ScalarValue scalar = 1;
+    bytes bytes_inline = 2;
+    string string_inline = 3;
+    TreeHash message_digest = 4;
+    StubValue stub = 5;
+    RepeatedProofValue repeated = 6;
+    MapProofValue map = 7;
+    CollectionRef collection = 8;
+    CollectionRef map_collection = 9;
+  }
+}
+
+// Preserved unknown protobuf field carried on a proof step (`protoarc_rule::UnknownField`).
+message UnknownField {
+  uint32 field_number = 1;
+  // Protobuf wire type (`0` = Varint, `1` = Fixed64, `2` = LengthDelimited, `5` = Fixed32).
+  uint32 wire_type = 2;
+  bytes raw_bytes = 3;
+}
+
+// Sibling digests at one 4-ary level of a list collection path.
+message CollectionLevel {
+  repeated TreeHash left = 1;
+  repeated TreeHash right = 2;
+}
+
+// Inclusion path for one element of a list collection (`protoarc_rule::CollectionPath`).
+message CollectionPath {
+  // `1` = Message leaves, `2` = Values chunk leaves (`protoarc_rule::LeafKind`).
+  uint32 leaf_kind = 1;
+  uint64 len = 2;
+  repeated ProofValue chunk_before = 3;
+  repeated ProofValue chunk_after = 4;
+  repeated CollectionLevel levels = 5;
+}
+
+// Single `(field_number, value)` entry inside a message or radix-16 bucket node.
+message FieldEntry {
+  uint32 field_number = 1;
+  ProofValue value = 2;
+}
+
+// One nibble step in a promoted `PARC3` v2 `Radix16V1` map proof.
+message KeyedMapStep {
+  // Nibble slot index (`0..=15`).
+  uint32 nibble = 1;
+  // Strictly ascending by `field_number`.
+  repeated FieldEntry sibling_slots = 2;
+}
+
+// Inclusion path for one key inside a promoted `Radix16V1` map field (`protoarc_rule::KeyedMapPath`).
+message KeyedMapPath {
+  uint64 len = 1;
+  // Strictly ascending by canonical `MapKey` order.
+  repeated MapProofEntry sibling_entries = 2;
+  repeated KeyedMapStep steps = 3;
+}
+
+message RepeatedSiblings {
+  repeated ProofValue prefix = 1;
+  repeated ProofValue suffix = 2;
+}
+
+message MapEntryDigests {
+  repeated TreeHash before = 1;
+  repeated TreeHash after = 2;
+}
+
+// Sibling elements within a repeated or map field at one proof step.
+// An unset `kind` oneof represents `CollectionSiblings::None`.
+message CollectionSiblings {
+  oneof kind {
+    RepeatedSiblings repeated = 1;
+    MapProofValue map = 2;
+    CollectionPath collection = 3;
+    MapEntryDigests map_entries = 4;
+    KeyedMapPath map_collection = 5;
+  }
+}
+
+// One node level along a `FieldProof` (`protoarc_rule::ProofStep`).
+message ProofStep {
+  // `0` = Message, `1` = Bucket (`protoarc_rule::NodeKind`).
+  uint32 node_kind = 1;
+  FieldPathElement step = 2;
+  // Strictly ascending by `field_number`.
+  repeated FieldEntry sibling_fields = 3;
+  CollectionSiblings collection_siblings = 4;
+  repeated UnknownField unknown = 5;
+}
+
+// Self-contained Merkle inclusion proof for a field at `path` (`protoarc_rule::FieldProof`).
+message FieldProof {
+  FieldPath path = 1;
+  ProofValue value = 2;
+  repeated ProofStep steps = 3;
+}
+
+// Sibling digests at one level of a chunked bytes/string Merkle tree.
+message ChunkLevelSiblings {
+  repeated TreeHash left = 1;
+  repeated TreeHash right = 2;
+}
+
+// Self-contained Merkle proof for a contiguous `ByteRange` inside a `bytes` or `string` value.
+message ByteRangeProof {
+  bool is_string = 1;
+  uint64 total_len = 2;
+  ByteRange requested = 3;
+  ByteRange opened = 4;
+  bool inline_value = 5;
+  repeated bytes chunks = 6;
+  repeated ChunkLevelSiblings levels = 7;
+}
+
+// Composed inclusion proof from a top-level root down to a byte slice inside a field.
+message FieldByteRangeProof {
+  FieldProof field_proof = 1;
+  ByteRangeProof range_proof = 2;
+}
+
+// Self-contained Merkle inclusion proof inside a `MerkleCollection`.
+message CollectionProof {
+  uint64 len = 1;
+  TreeHash root_hash = 2;
+  FieldProof proof = 3;
+}
+
+// Inclusion proof for one key inside a standalone `MerkleMap`.
+message KeyedMapInclusionProof {
+  MapKey key = 1;
+  ProofValue value = 2;
+  repeated MapProofEntry sibling_entries = 3;
+  repeated KeyedMapStep steps = 4;
+  uint64 len = 5;
+  TreeHash inner_root = 6;
+}
+
+message EmptyMapAbsence {}
+
+message EmptySlotAbsence {
+  MapKey key = 1;
+  repeated KeyedMapStep steps = 2;
+  uint64 len = 3;
+  TreeHash inner_root = 4;
+}
+
+message LeafMismatchAbsence {
+  MapKey key = 1;
+  repeated MapProofEntry leaf_entries = 2;
+  repeated KeyedMapStep steps = 3;
+  uint64 len = 4;
+  TreeHash inner_root = 5;
+}
+
+// Absence proof for a key inside a standalone `MerkleMap`.
+message KeyedMapAbsenceProof {
+  oneof kind {
+    EmptyMapAbsence empty = 1;
+    EmptySlotAbsence empty_slot = 2;
+    LeafMismatchAbsence leaf_mismatch = 3;
+  }
+}
+
+message MapFieldAbsent {
+  FieldPath parent_path = 1;
+  uint32 field_number = 2;
+  repeated FieldEntry sibling_fields = 3;
+  repeated UnknownField unknown = 4;
+  repeated ProofStep parent_steps = 5;
+}
+
+message MapEntryAbsent {
+  FieldPath path_to_map = 1;
+  MapKey target_key = 2;
+  repeated MapProofEntry entries = 3;
+  repeated ProofStep steps = 4;
+}
+
+message MapCollectionAbsent {
+  FieldPath path_to_map = 1;
+  KeyedMapAbsenceProof proof = 2;
+  repeated ProofStep steps = 3;
+}
+
+// Absence proof for a key in a protobuf `map<K, V>` field.
+message MapFieldAbsenceProof {
+  oneof kind {
+    MapFieldAbsent field_absent = 1;
+    MapEntryAbsent entry_absent = 2;
+    MapCollectionAbsent map_collection_absent = 3;
+  }
+}
+
+// Domain-separated Cut commitment (`protoarc.cut.v1`).
+message CutCommitment {
+  uint64 cut_sequence = 1;
+  TreeHash state_root = 2;
+  TreeHash derived_index_root = 3;
+  // Exactly 32 bytes.
+  bytes schema_digest = 4;
+}
+
+// Witness proving a concept has zero occurrences intersecting an inclusive ordinal window.
+message CutWindowedWashoutProof {
+  oneof kind {
+    MapFieldAbsenceProof concept_absent = 1;
+    FieldProof disjoint_intervals = 2;
+    FieldByteRangeProof disjoint_interval_range = 3;
+  }
+}
+
+// Internal bucket slot digest used in `KeyedMapSiblingProof.internal_slots`.
+message KeyedMapSlotDigest {
+  // Slot field number (`2..=17`).
+  uint32 slot = 1;
+  TreeHash digest = 2;
+}
+
+message KeyedMapInternalSlots {
+  // Strictly ascending by `slot`.
+  repeated KeyedMapSlotDigest slots = 1;
+}
+
+// Authenticated opening of the sole remaining sibling bucket on map deletion collapse.
+message KeyedMapSiblingProof {
+  oneof kind {
+    MapProofValue single_leaf = 1;
+    KeyedMapInternalSlots internal_slots = 2;
+    MapProofValue multi_leaf = 3;
+  }
+}
+
+// Single-key update witness for a `MerkleMap` (`protoarc_rule::KeyedMapUpdateWitness`).
+message KeyedMapUpdateWitness {
+  MapKey key = 1;
+  ProofValue old_value = 2;
+  ProofValue new_value = 3;
+  // Strictly ascending by canonical `MapKey` order.
+  repeated MapProofEntry sibling_entries = 4;
+  repeated KeyedMapStep steps = 5;
+  uint64 old_len = 6;
+  TreeHash old_inner_root = 7;
+  KeyedMapSiblingProof sibling_proof = 8;
+}
+
+message WitnessElementReplace {
+  uint64 index = 1;
+  ProofValue old_value = 2;
+  ProofValue new_value = 3;
+}
+
+message WitnessElementDescend {
+  uint64 index = 1;
+  WitnessNode node = 2;
+}
+
+message WitnessElementRemove {
+  uint64 index = 1;
+  ProofValue old_value = 2;
+}
+
+message WitnessElementInsertAfter {
+  bool has_after_index = 1;
+  uint64 after_index = 2;
+  ProofValue new_value = 3;
+}
+
+message WitnessElementEdit {
+  oneof kind {
+    WitnessElementReplace replace = 1;
+    WitnessElementDescend descend = 2;
+    WitnessElementRemove remove = 3;
+    WitnessElementInsertAfter insert_after = 4;
+  }
+}
+
+message WitnessIndexedValue {
+  uint64 index = 1;
+  ProofValue value = 2;
+}
+
+message WitnessRepeatedEdit {
+  uint64 old_len = 1;
+  // Strictly ascending by `index`.
+  repeated WitnessIndexedValue untouched = 2;
+  repeated WitnessElementEdit edits = 3;
+}
+
+message WitnessMapReplace {
+  ProofValue old_value = 1;
+  ProofValue new_value = 2;
+}
+
+message WitnessMapEdit {
+  oneof kind {
+    ProofValue insert = 1;
+    WitnessMapReplace replace = 2;
+    WitnessNode descend = 3;
+    ProofValue remove = 4;
+  }
+}
+
+message WitnessMapEditEntry {
+  MapKey key = 1;
+  WitnessMapEdit edit = 2;
+}
+
+message WitnessMapFieldEdit {
+  // Strictly ascending by canonical `MapKey` order.
+  repeated MapProofEntry untouched = 1;
+  // Strictly ascending by canonical `MapKey` order.
+  repeated WitnessMapEditEntry edits = 2;
+}
+
+message WitnessMapCollectionEdit {
+  repeated KeyedMapUpdateWitness updates = 1;
+}
+
+message WitnessLeafEdit {
+  ProofValue old_value = 1;
+  ProofValue new_value = 2;
+}
+
+message WitnessFieldEdit {
+  oneof kind {
+    WitnessLeafEdit leaf = 1;
+    WitnessNode descend = 2;
+    WitnessRepeatedEdit repeated = 3;
+    WitnessMapFieldEdit map = 4;
+    WitnessMapCollectionEdit map_collection = 5;
+  }
+}
+
+message WitnessFieldEditEntry {
+  uint32 field_number = 1;
+  WitnessFieldEdit edit = 2;
+}
+
+// Sparse batched transition witness (`protoarc_rule::WitnessNode`).
+message WitnessNode {
+  // `0` = Message, `1` = Bucket (`protoarc_rule::NodeKind`).
+  uint32 node_kind = 1;
+  // Strictly ascending by `field_number`.
+  repeated FieldEntry untouched_fields = 2;
+  // Strictly ascending by `field_number`.
+  repeated WitnessFieldEditEntry edited_fields = 3;
+  repeated UnknownField unknown = 4;
+}
+
+// Self-contained Cut-to-Cut state and derived-index transition witness (`S0 -> S1`, `I0 -> I1`).
+message CutTransitionWitness {
+  CutCommitment prev_cut = 1;
+  CutCommitment next_cut = 2;
+  WitnessNode state_witness = 3;
+  WitnessNode derived_index_witness = 4;
+  repeated FieldProof pre_state_reads = 5;
+  repeated FieldProof post_state_reads = 6;
+  repeated FieldProof pre_index_reads = 7;
+  repeated FieldProof post_index_reads = 8;
+  repeated MapFieldAbsenceProof pre_index_absences = 9;
+}
+
+// Public journal emitted after verifying a `CutTransitionWitness` inside a zkVM or verifier.
+message CutTransitionJournal {
+  TreeHash prev_cut_digest = 1;
+  TreeHash next_cut_digest = 2;
+  uint64 prev_cut_sequence = 3;
+  uint64 next_cut_sequence = 4;
+  // Exactly 32 bytes.
+  bytes schema_digest = 5;
+}
+
+// Self-describing versioned proof envelope for wire transport and WASM verification.
+message ProofEnvelope {
+  // Canonical proof wire format version (`1`).
+  uint32 format_version = 1;
+  oneof proof {
+    FieldProof field_proof = 2;
+    ByteRangeProof byte_range_proof = 3;
+    FieldByteRangeProof field_byte_range_proof = 4;
+    CollectionProof collection_proof = 5;
+    KeyedMapInclusionProof keyed_map_inclusion_proof = 6;
+    KeyedMapAbsenceProof keyed_map_absence_proof = 7;
+    MapFieldAbsenceProof map_field_absence_proof = 8;
+    CutWindowedWashoutProof cut_windowed_washout_proof = 9;
+    CutTransitionWitness cut_transition_witness = 10;
+  }
+}

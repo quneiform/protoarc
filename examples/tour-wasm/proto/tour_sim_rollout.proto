@@ -1,0 +1,22 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+edition = "2023";
+package tour.sim.v1;
+
+// Mutable region state inside the Section 1 multi-step simulation rollout.
+// Stored inside a Radix-16 MerkleMap so edits copy only the O(log_16 W) changed path.
+message RegionState {
+  uint64 population = 1;
+  uint64 supply = 2;
+  string owner = 3;
+  string activity = 4;
+  string status_note = 5;
+}
+
+// Multi-region simulation world evolved across ticks and cohorts in Section 1.
+message SimWorld {
+  uint64 world_id = 1;
+  uint64 tick = 2;
+  map<string, RegionState> regions = 3;
+}

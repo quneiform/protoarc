@@ -6,14 +6,22 @@
 //! and incremental Cut-to-Cut transition verification.
 
 #[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+
+#[cfg(feature = "alloc")]
 use crate::chunk::ChunkTreeConfig;
 use crate::codec::validate_digest;
 use crate::error::RuleError;
-use crate::hasher::{Blake3Hasher, HasherSink, Keccak256Hasher, RuleHasher, Sha256Hasher};
+#[cfg(feature = "blake3")]
+use crate::hasher::Blake3Hasher;
+#[cfg(feature = "keccak256")]
+use crate::hasher::Keccak256Hasher;
+use crate::hasher::{HasherSink, RuleHasher, Sha256Hasher};
 #[cfg(feature = "alloc")]
 use crate::proof::{
     FieldByteRangeProof, FieldProof, MapFieldAbsenceProof, ProofValue, WitnessNode,
-    verify_and_update_batch_sha256, verify_field_byte_range_proof_with,
+    try_convert_field_proof_for, try_convert_map_field_absence_for, try_convert_witness_node_for,
+    verify_and_update_batch, verify_and_update_batch_sha256, verify_field_byte_range_proof_with,
     verify_map_field_absence_with, verify_proof_with,
 };
 use crate::types::{AlgorithmId, TreeHash};
@@ -83,14 +91,13 @@ pub fn compute_cut_commitment(cut: &CutCommitment<TreeHash>) -> Result<TreeHash,
         derived_index_root: *cut.derived_index_root.as_bytes(),
         schema_digest: cut.schema_digest,
     };
-    let digest = if alg == AlgorithmId::SHA256 {
-        compute_cut_commitment_with::<Sha256Hasher>(&raw)?
-    } else if alg == AlgorithmId::BLAKE3 {
-        compute_cut_commitment_with::<Blake3Hasher>(&raw)?
-    } else if alg == AlgorithmId::KECCAK256 {
-        compute_cut_commitment_with::<Keccak256Hasher>(&raw)?
-    } else {
-        return Err(RuleError::InvalidAlgorithmId(alg.as_u8()));
+    let digest = match alg {
+        AlgorithmId::SHA256 => compute_cut_commitment_with::<Sha256Hasher>(&raw)?,
+        #[cfg(feature = "blake3")]
+        AlgorithmId::BLAKE3 => compute_cut_commitment_with::<Blake3Hasher>(&raw)?,
+        #[cfg(feature = "keccak256")]
+        AlgorithmId::KECCAK256 => compute_cut_commitment_with::<Keccak256Hasher>(&raw)?,
+        _ => return Err(RuleError::InvalidAlgorithmId(alg.as_u8())),
     };
     Ok(TreeHash::with_algorithm_id(alg, digest))
 }
@@ -582,4 +589,318 @@ pub fn verify_cut_derived_index_transition_sha256(
         return Err(RuleError::WitnessMismatch);
     }
     compute_cut_commitment(next_cut)
+}
+
+/// Self-contained `#![no_std]` Cut-to-Cut state and derived-index transition witness
+/// (`S0 -> S1`, `I0 -> I1`, plus optional authenticated pre/post reads and absence preconditions).
+///
+/// Designed as the canonical zero-serde input to zkVM guest verifiers (Jolt Whiteout, Open
+/// Magnetar, RISC Zero) and [`protoarc-wasm`](https://docs.rs/protoarc-wasm).
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CutTransitionWitness<D = TreeHash> {
+    pub prev_cut: CutCommitment<D>,
+    pub next_cut: CutCommitment<D>,
+    pub state_witness: WitnessNode<D>,
+    pub derived_index_witness: WitnessNode<D>,
+    /// Optional read-set proofs authenticated against `prev_cut.state_root`.
+    pub pre_state_reads: Vec<FieldProof<D>>,
+    /// Optional post-state proofs authenticated against `next_cut.state_root`.
+    pub post_state_reads: Vec<FieldProof<D>>,
+    /// Optional derived-index proofs authenticated against `prev_cut.derived_index_root`.
+    pub pre_index_reads: Vec<FieldProof<D>>,
+    /// Optional derived-index proofs authenticated against `next_cut.derived_index_root`.
+    pub post_index_reads: Vec<FieldProof<D>>,
+    /// Optional negative preconditions authenticated against `prev_cut.derived_index_root`.
+    pub pre_index_absences: Vec<MapFieldAbsenceProof<D>>,
+}
+
+#[cfg(feature = "alloc")]
+impl<D> CutTransitionWitness<D> {
+    /// Construct a minimal transition witness with no extra read or absence preconditions.
+    pub fn new(
+        prev_cut: CutCommitment<D>,
+        next_cut: CutCommitment<D>,
+        state_witness: WitnessNode<D>,
+        derived_index_witness: WitnessNode<D>,
+    ) -> Self {
+        Self {
+            prev_cut,
+            next_cut,
+            state_witness,
+            derived_index_witness,
+            pre_state_reads: Vec::new(),
+            post_state_reads: Vec::new(),
+            pre_index_reads: Vec::new(),
+            post_index_reads: Vec::new(),
+            pre_index_absences: Vec::new(),
+        }
+    }
+
+    pub fn with_pre_state_read(mut self, proof: FieldProof<D>) -> Self {
+        self.pre_state_reads.push(proof);
+        self
+    }
+
+    pub fn with_post_state_read(mut self, proof: FieldProof<D>) -> Self {
+        self.post_state_reads.push(proof);
+        self
+    }
+
+    pub fn with_pre_index_read(mut self, proof: FieldProof<D>) -> Self {
+        self.pre_index_reads.push(proof);
+        self
+    }
+
+    pub fn with_post_index_read(mut self, proof: FieldProof<D>) -> Self {
+        self.post_index_reads.push(proof);
+        self
+    }
+
+    pub fn with_pre_index_absence(mut self, proof: MapFieldAbsenceProof<D>) -> Self {
+        self.pre_index_absences.push(proof);
+        self
+    }
+}
+
+/// Public commitment journal emitted after verifying a [`CutTransitionWitness`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CutTransitionJournal<D = TreeHash> {
+    pub prev_cut_digest: D,
+    pub next_cut_digest: D,
+    pub prev_cut_sequence: u64,
+    pub next_cut_sequence: u64,
+    pub schema_digest: [u8; 32],
+}
+
+impl CutTransitionJournal<[u8; 32]> {
+    /// Tag the raw `[u8; 32]` Cut digests with `alg` so the journal can be encoded via
+    /// [`CutTransitionJournal::to_wire_bytes`] or compared with host [`TreeHash`] digests.
+    pub const fn into_tree_hash(self, alg: AlgorithmId) -> CutTransitionJournal<TreeHash> {
+        CutTransitionJournal {
+            prev_cut_digest: TreeHash::with_algorithm_id(alg, self.prev_cut_digest),
+            next_cut_digest: TreeHash::with_algorithm_id(alg, self.next_cut_digest),
+            prev_cut_sequence: self.prev_cut_sequence,
+            next_cut_sequence: self.next_cut_sequence,
+            schema_digest: self.schema_digest,
+        }
+    }
+}
+
+/// Convert a [`TreeHash`]-tagged [`CutTransitionWitness`] into raw `[u8; 32]` digests verified
+/// against `alg` so any [`RuleHasher<Digest = [u8; 32]>`] zkVM guest can run directly on it.
+#[cfg(feature = "alloc")]
+pub fn convert_cut_transition_witness_for(
+    witness: &CutTransitionWitness<TreeHash>,
+    alg: AlgorithmId,
+) -> Result<CutTransitionWitness<[u8; 32]>, RuleError> {
+    let conv_hash = |h: TreeHash| -> Result<[u8; 32], RuleError> {
+        if h.algorithm_id() != alg {
+            return Err(RuleError::InvalidAlgorithmId(h.algorithm_id().as_u8()));
+        }
+        Ok(*h.as_bytes())
+    };
+    let prev_cut = CutCommitment {
+        cut_sequence: witness.prev_cut.cut_sequence,
+        state_root: conv_hash(witness.prev_cut.state_root)?,
+        derived_index_root: conv_hash(witness.prev_cut.derived_index_root)?,
+        schema_digest: witness.prev_cut.schema_digest,
+    };
+    let next_cut = CutCommitment {
+        cut_sequence: witness.next_cut.cut_sequence,
+        state_root: conv_hash(witness.next_cut.state_root)?,
+        derived_index_root: conv_hash(witness.next_cut.derived_index_root)?,
+        schema_digest: witness.next_cut.schema_digest,
+    };
+    Ok(CutTransitionWitness {
+        prev_cut,
+        next_cut,
+        state_witness: try_convert_witness_node_for(&witness.state_witness, alg)?,
+        derived_index_witness: try_convert_witness_node_for(&witness.derived_index_witness, alg)?,
+        pre_state_reads: witness
+            .pre_state_reads
+            .iter()
+            .map(|p| try_convert_field_proof_for(p, alg))
+            .collect::<Result<Vec<_>, _>>()?,
+        post_state_reads: witness
+            .post_state_reads
+            .iter()
+            .map(|p| try_convert_field_proof_for(p, alg))
+            .collect::<Result<Vec<_>, _>>()?,
+        pre_index_reads: witness
+            .pre_index_reads
+            .iter()
+            .map(|p| try_convert_field_proof_for(p, alg))
+            .collect::<Result<Vec<_>, _>>()?,
+        post_index_reads: witness
+            .post_index_reads
+            .iter()
+            .map(|p| try_convert_field_proof_for(p, alg))
+            .collect::<Result<Vec<_>, _>>()?,
+        pre_index_absences: witness
+            .pre_index_absences
+            .iter()
+            .map(|p| try_convert_map_field_absence_for(p, alg))
+            .collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+/// Verify a [`CutTransitionWitness`] under any [`RuleHasher`] `H` (including zkVM SHA-256
+/// precompile hashers) and return its authenticated [`CutTransitionJournal`].
+///
+/// Authenticates:
+/// 1. Monotonic `cut_sequence` (`prev + 1`, non-overflowing) and unchanged `schema_digest`.
+/// 2. State transition `prev_cut.state_root -> next_cut.state_root` via `state_witness`
+///    (including sparse `Radix16V1` `MerkleMap` updates).
+/// 3. Derived-index transition `prev_cut.derived_index_root -> next_cut.derived_index_root`
+///    via `derived_index_witness`.
+/// 4. Every attached `pre_state_reads`, `post_state_reads`, `pre_index_reads`,
+///    `post_index_reads`, and `pre_index_absences` witness against its committed root.
+#[cfg(feature = "alloc")]
+pub fn verify_cut_transition_with<H: RuleHasher>(
+    witness: &CutTransitionWitness<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> Result<CutTransitionJournal<H::Digest>, RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    verify_cut_transition_with_rule::<H, _>(witness, cfg, |_| true)
+}
+
+/// Verify a [`CutTransitionWitness`] under `H` AND enforce an application-specific transition
+/// predicate `rule` over the cryptographically authenticated witness before emitting the journal.
+#[cfg(feature = "alloc")]
+pub fn verify_cut_transition_with_rule<H: RuleHasher, F>(
+    witness: &CutTransitionWitness<H::Digest>,
+    cfg: &ChunkTreeConfig,
+    rule: F,
+) -> Result<CutTransitionJournal<H::Digest>, RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+    F: FnOnce(&CutTransitionWitness<H::Digest>) -> bool,
+{
+    let expected_next_seq = witness
+        .prev_cut
+        .cut_sequence
+        .checked_add(1)
+        .ok_or(RuleError::WitnessMismatch)?;
+    if witness.next_cut.cut_sequence != expected_next_seq
+        || witness.next_cut.schema_digest != witness.prev_cut.schema_digest
+    {
+        return Err(RuleError::WitnessMismatch);
+    }
+
+    let prev_cut_digest = compute_cut_commitment_with::<H>(&witness.prev_cut)?;
+
+    let computed_next_state =
+        verify_and_update_batch::<H>(witness.prev_cut.state_root, &witness.state_witness, cfg)?;
+    if computed_next_state != witness.next_cut.state_root {
+        return Err(RuleError::WitnessMismatch);
+    }
+
+    let computed_next_index = verify_and_update_batch::<H>(
+        witness.prev_cut.derived_index_root,
+        &witness.derived_index_witness,
+        cfg,
+    )?;
+    if computed_next_index != witness.next_cut.derived_index_root {
+        return Err(RuleError::WitnessMismatch);
+    }
+
+    for fp in &witness.pre_state_reads {
+        if !verify_proof_with::<H>(witness.prev_cut.state_root, fp, cfg, RedactionMode::None) {
+            return Err(RuleError::WitnessMismatch);
+        }
+    }
+    for fp in &witness.post_state_reads {
+        if !verify_proof_with::<H>(witness.next_cut.state_root, fp, cfg, RedactionMode::None) {
+            return Err(RuleError::WitnessMismatch);
+        }
+    }
+    for fp in &witness.pre_index_reads {
+        if !verify_proof_with::<H>(
+            witness.prev_cut.derived_index_root,
+            fp,
+            cfg,
+            RedactionMode::None,
+        ) {
+            return Err(RuleError::WitnessMismatch);
+        }
+    }
+    for fp in &witness.post_index_reads {
+        if !verify_proof_with::<H>(
+            witness.next_cut.derived_index_root,
+            fp,
+            cfg,
+            RedactionMode::None,
+        ) {
+            return Err(RuleError::WitnessMismatch);
+        }
+    }
+    for abs in &witness.pre_index_absences {
+        if !verify_map_field_absence_with::<H>(witness.prev_cut.derived_index_root, abs, cfg) {
+            return Err(RuleError::WitnessMismatch);
+        }
+    }
+
+    if !rule(witness) {
+        return Err(RuleError::WitnessMismatch);
+    }
+
+    let next_cut_digest = compute_cut_commitment_with::<H>(&witness.next_cut)?;
+    Ok(CutTransitionJournal {
+        prev_cut_digest,
+        next_cut_digest,
+        prev_cut_sequence: witness.prev_cut.cut_sequence,
+        next_cut_sequence: witness.next_cut.cut_sequence,
+        schema_digest: witness.prev_cut.schema_digest,
+    })
+}
+
+/// Multi-algorithm convenience verifier for [`CutTransitionWitness<TreeHash>`] (SHA-256, BLAKE3,
+/// or Keccak-256, selected by `witness.prev_cut.state_root.algorithm_id()`).
+#[cfg(feature = "alloc")]
+pub fn verify_cut_transition(
+    witness: &CutTransitionWitness<TreeHash>,
+    cfg: &ChunkTreeConfig,
+) -> Result<CutTransitionJournal<TreeHash>, RuleError> {
+    verify_cut_transition_with_rule_tree(witness, cfg, |_| true)
+}
+
+/// Multi-algorithm convenience verifier for [`CutTransitionWitness<TreeHash>`] with an
+/// application-specific predicate `rule`.
+#[cfg(feature = "alloc")]
+pub fn verify_cut_transition_with_rule_tree<F>(
+    witness: &CutTransitionWitness<TreeHash>,
+    cfg: &ChunkTreeConfig,
+    rule: F,
+) -> Result<CutTransitionJournal<TreeHash>, RuleError>
+where
+    F: FnOnce(&CutTransitionWitness<[u8; 32]>) -> bool,
+{
+    let alg = witness.prev_cut.state_root.algorithm_id();
+    let converted = convert_cut_transition_witness_for(witness, alg)?;
+    let j = match alg {
+        AlgorithmId::SHA256 => {
+            verify_cut_transition_with_rule::<Sha256Hasher, _>(&converted, cfg, rule)?
+        }
+        #[cfg(feature = "blake3")]
+        AlgorithmId::BLAKE3 => {
+            verify_cut_transition_with_rule::<Blake3Hasher, _>(&converted, cfg, rule)?
+        }
+        #[cfg(feature = "keccak256")]
+        AlgorithmId::KECCAK256 => {
+            verify_cut_transition_with_rule::<Keccak256Hasher, _>(&converted, cfg, rule)?
+        }
+        _ => return Err(RuleError::InvalidAlgorithmId(alg.as_u8())),
+    };
+    Ok(CutTransitionJournal {
+        prev_cut_digest: TreeHash::with_algorithm_id(alg, j.prev_cut_digest),
+        next_cut_digest: TreeHash::with_algorithm_id(alg, j.next_cut_digest),
+        prev_cut_sequence: j.prev_cut_sequence,
+        next_cut_sequence: j.next_cut_sequence,
+        schema_digest: j.schema_digest,
+    })
 }

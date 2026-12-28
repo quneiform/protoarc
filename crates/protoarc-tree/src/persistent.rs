@@ -10,6 +10,7 @@
 //!   bitmap-compressed nodes at `N = 4,096`) using a fast non-cryptographic hash for routing.
 //! - `push` / `set` on `PersistentVec` copies only the touched 16-element `Arc` chunk.
 
+use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
 use std::sync::{Arc, OnceLock};
@@ -19,7 +20,7 @@ const WIDTH: usize = 1 << BITS; // 16
 const MASK: u64 = (WIDTH as u64) - 1;
 
 #[inline]
-fn fast_hash<K: Hash>(k: &K) -> u64 {
+fn fast_hash<K: Hash + ?Sized>(k: &K) -> u64 {
     static STATE: OnceLock<RandomState> = OnceLock::new();
     STATE.get_or_init(RandomState::new).hash_one(k)
 }
@@ -37,13 +38,19 @@ enum Node<K, V> {
 }
 
 impl<K: Eq + Clone, V: Clone> Node<K, V> {
-    fn get(&self, hash: u64, shift: u32, key: &K) -> Option<&V> {
+    fn get<Q: Eq + ?Sized>(&self, hash: u64, shift: u32, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
         match self {
             Node::Leaf { hash: h, entries } => {
                 if *h != hash {
                     return None;
                 }
-                entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+                entries
+                    .iter()
+                    .find(|(k, _)| k.borrow() == key)
+                    .map(|(_, v)| v)
             }
             Node::Branch { bitmap, children } => {
                 let bit = 1u16 << ((hash >> shift) & MASK);
@@ -105,13 +112,16 @@ impl<K: Eq + Clone, V: Clone> Node<K, V> {
     }
 
     /// Returns `(removed_value, node_is_now_empty)`.
-    fn remove(&mut self, hash: u64, shift: u32, key: &K) -> (Option<V>, bool) {
+    fn remove<Q: Eq + ?Sized>(&mut self, hash: u64, shift: u32, key: &Q) -> (Option<V>, bool)
+    where
+        K: Borrow<Q>,
+    {
         match self {
             Node::Leaf { hash: h, entries } => {
                 if *h != hash {
                     return (None, false);
                 }
-                if let Some(pos) = entries.iter().position(|(k, _)| k == key) {
+                if let Some(pos) = entries.iter().position(|(k, _)| k.borrow() == key) {
                     let (_, v) = entries.swap_remove(pos);
                     (Some(v), entries.is_empty())
                 } else {
@@ -194,12 +204,18 @@ impl<K: Eq + Hash + Clone, V: Clone> PersistentMap<K, V> {
         self.len = 0;
     }
 
-    pub fn get(&self, key: &K) -> Option<&V> {
+    pub fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
         let root = self.root.as_ref()?;
         root.get(fast_hash(key), 0, key)
     }
 
-    pub fn contains_key(&self, key: &K) -> bool {
+    pub fn contains_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
         self.get(key).is_some()
     }
 
@@ -221,7 +237,10 @@ impl<K: Eq + Hash + Clone, V: Clone> PersistentMap<K, V> {
         }
     }
 
-    pub fn remove(&mut self, key: &K) -> Option<V> {
+    pub fn remove<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
         let root_arc = self.root.as_mut()?;
         let (removed, empty) = Arc::make_mut(root_arc).remove(fast_hash(key), 0, key);
         if removed.is_some() {

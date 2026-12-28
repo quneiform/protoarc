@@ -137,10 +137,10 @@ impl<S: BlockStore + ?Sized> HydrateCtx<'_, S> {
 struct AbsentStore;
 
 impl BlockStore for AbsentStore {
-    fn get(&self, _hash: &TreeHash) -> Result<Option<Arc<[u8]>>, crate::store::StoreError> {
+    fn get(&self, _hash: &TreeHash) -> Result<Option<bytes::Bytes>, crate::store::StoreError> {
         unreachable!("AbsentStore is never invoked when hydrate ctx is None")
     }
-    fn put(&self, _hash: TreeHash, _bytes: Arc<[u8]>) -> Result<(), crate::store::StoreError> {
+    fn put(&self, _hash: TreeHash, _bytes: bytes::Bytes) -> Result<(), crate::store::StoreError> {
         unreachable!("AbsentStore is never invoked when hydrate ctx is None")
     }
 }

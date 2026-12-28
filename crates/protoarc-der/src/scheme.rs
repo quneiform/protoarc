@@ -3,10 +3,13 @@
 
 //! A checked DER lowering.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use buffa::{EnumValue, ExtensionSet};
-use protoarc_arcstar::{DerField, DerForm, How, Lowering, Refusal, StarPath, Tagging};
+use buffa_descriptor::{DescriptorPool, FieldKind, MessageDescriptor, ScalarType, SingularKind};
+use protoarc_arcstar::{
+    Der, DerField, DerForm, How, Kind, Lowering, Refusal, StarPath, Tagging, field_facts,
+};
 
 /// Why bytes could not be decoded, or a node not encoded.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -57,6 +60,153 @@ impl DerScheme {
     /// compared with anything here.
     pub fn new(lowering: Lowering) -> Result<Self, DerError> {
         Self::checked(&lowering).map_err(DerError::Lowering)
+    }
+
+    /// Build a complete, explicit DER [`Lowering`] by inferring default ASN.1 forms for every
+    /// field reachable from `desc` in `pool` and applying any caller-provided `overrides`
+    /// (such as `PRINTABLE_STRING`, arbitrary-width `INTEGER` on `bytes`, `SET_OF`, `IMPLICIT` /
+    /// `EXPLICIT` context tags, or ASN.1 `DEFAULT`s).
+    ///
+    /// Default mapping when no override is supplied for `(message, field_number)`:
+    /// - `bool` -> `BOOLEAN`
+    /// - `uint64` / `sint64` (or `bytes` with `Int` fact) -> `INTEGER`
+    /// - `string` -> `UTF8_STRING`
+    /// - `bytes` with `BytesKind` -> `DER_FORM_UNSPECIFIED` (type taken from `BytesKind`)
+    /// - plain `bytes` -> `OCTET_STRING`
+    /// - `repeated` -> `SEQUENCE_OF`
+    /// - message with `Holds` -> `OCTET_STRING`
+    /// - message with a single real `oneof` -> `CHOICE`, otherwise `SEQUENCE`
+    pub fn lowering_with_defaults(
+        pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+        overrides: impl IntoIterator<Item = DerField>,
+    ) -> Result<Lowering, DerError> {
+        let mut by_key: BTreeMap<(String, u32), DerField> = BTreeMap::new();
+        for ov in overrides {
+            let key = (ov.message.clone(), ov.number);
+            if by_key.insert(key.clone(), ov).is_some() {
+                return Err(DerError::Lowering(format!(
+                    "{} field {} is stated twice in overrides",
+                    key.0, key.1
+                )));
+            }
+        }
+
+        let root_idx = pool
+            .message_index(desc.full_name())
+            .filter(|idx| std::ptr::eq(pool.message(*idx), desc))
+            .ok_or_else(|| {
+                DerError::Lowering(format!("{} is not from this pool", desc.full_name()))
+            })?;
+
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        seen.insert(root_idx);
+        queue.push_back(root_idx);
+
+        while let Some(idx) = queue.pop_front() {
+            let msg = pool.message(idx);
+            let msg_name = msg.full_name().to_string();
+            for field in msg.fields() {
+                // Enqueue child messages regardless of override so their fields get defaults too.
+                match field.kind() {
+                    FieldKind::Singular(SingularKind::Message(child))
+                    | FieldKind::List(SingularKind::Message(child))
+                        if seen.insert(child) =>
+                    {
+                        queue.push_back(child);
+                    }
+                    _ => {}
+                }
+
+                let key = (msg_name.clone(), field.number());
+                if by_key.contains_key(&key) {
+                    continue;
+                }
+                let facts = field_facts(field).map_err(|e| DerError::Lowering(e.to_string()))?;
+                let form = match field.kind() {
+                    FieldKind::List(_) => DerForm::SEQUENCE_OF,
+                    FieldKind::Singular(SingularKind::Message(child)) => {
+                        if matches!(
+                            facts.as_ref().and_then(|f| f.kind.as_ref()),
+                            Some(Kind::Holds(_))
+                        ) {
+                            DerForm::OCTET_STRING
+                        } else {
+                            let child_desc = pool.message(child);
+                            let real_oneofs = child_desc
+                                .oneofs()
+                                .iter()
+                                .filter(|o| !o.is_synthetic())
+                                .count();
+                            if real_oneofs == 1
+                                && child_desc.fields().iter().all(|f| {
+                                    f.oneof_index().is_some_and(|oi| {
+                                        !child_desc.oneofs()[usize::from(oi)].is_synthetic()
+                                    })
+                                })
+                            {
+                                DerForm::CHOICE
+                            } else {
+                                DerForm::SEQUENCE
+                            }
+                        }
+                    }
+                    FieldKind::Singular(SingularKind::Scalar(ScalarType::Bool)) => DerForm::BOOLEAN,
+                    FieldKind::Singular(SingularKind::Scalar(
+                        ScalarType::Uint32
+                        | ScalarType::Sint32
+                        | ScalarType::Int32
+                        | ScalarType::Fixed32
+                        | ScalarType::Sfixed32
+                        | ScalarType::Uint64
+                        | ScalarType::Sint64
+                        | ScalarType::Int64
+                        | ScalarType::Fixed64
+                        | ScalarType::Sfixed64,
+                    )) => DerForm::INTEGER,
+                    FieldKind::Singular(SingularKind::Scalar(ScalarType::String)) => {
+                        DerForm::UTF8_STRING
+                    }
+                    FieldKind::Singular(SingularKind::Scalar(ScalarType::Bytes)) => {
+                        match facts.as_ref().and_then(|f| f.kind.as_ref()) {
+                            Some(Kind::BytesKind(_)) => DerForm::DER_FORM_UNSPECIFIED,
+                            Some(Kind::Int(_)) => DerForm::INTEGER,
+                            _ => DerForm::OCTET_STRING,
+                        }
+                    }
+                    _ => DerForm::DER_FORM_UNSPECIFIED,
+                };
+                by_key.insert(
+                    key,
+                    DerField {
+                        message: msg_name.clone(),
+                        number: field.number(),
+                        form: form.into(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        Ok(Lowering {
+            how: Some(How::Der(Box::new(Der {
+                fields: by_key.into_values().collect(),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        })
+    }
+
+    /// Convenience constructor that infers default ASN.1 forms for every reachable field in `desc`
+    /// and merges any explicit `overrides` via [`Self::lowering_with_defaults`].
+    pub fn from_defaults(
+        pool: &DescriptorPool,
+        desc: &MessageDescriptor,
+        overrides: impl IntoIterator<Item = DerField>,
+    ) -> Result<Self, DerError> {
+        let lowering = Self::lowering_with_defaults(pool, desc, overrides)?;
+        Self::new(lowering)
     }
 
     fn checked(lowering: &Lowering) -> Result<Self, String> {

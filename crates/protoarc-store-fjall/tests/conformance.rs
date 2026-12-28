@@ -147,3 +147,145 @@ fn fjall_native_ordered_morton_and_layered_overlay_parity() {
             .unwrap()
     );
 }
+
+#[test]
+fn fjall_block_guard_into_bytes_is_zero_copy() {
+    use protoarc_tree::{BorrowedBlock, BorrowedBlockReader, HasherAlg};
+
+    let mut h = FjallHarness::new("zero-copy-bytes");
+    let provider = h.open(VerifyMode::TrustedMetadata).expect("open");
+    let payload = vec![0x5Au8; 4096];
+    let hash = Sha256Alg::default().hash_parts(&[&payload]);
+
+    {
+        let mut tx = provider.begin_write().unwrap();
+        tx.put_block(BorrowedBlock::new(hash, &payload)).unwrap();
+        tx.publish_manifest(
+            "head",
+            &PublishedManifest::new(1, "fj/1", vec![hash], Bytes::new()),
+        )
+        .unwrap();
+        tx.commit(SyncMode::Synced).unwrap();
+    }
+
+    let snap = provider.snapshot().unwrap();
+    let guard = snap.get_borrowed(&hash).unwrap().expect("guard present");
+    let guard_ptr = guard.as_ref().as_ptr();
+    let owned = guard.into_bytes();
+    assert_eq!(owned.as_ref(), payload.as_slice());
+    assert_eq!(
+        owned.as_ptr(),
+        guard_ptr,
+        "FjallBlockGuard::into_bytes must hand off fjall::UserValue via Bytes::from_owner with zero memcpy"
+    );
+
+    let via_get = snap.get(&hash).unwrap().expect("get present");
+    assert_eq!(via_get.as_ref(), payload.as_slice());
+}
+
+#[test]
+fn fjall_cold_spine_functor_demand_and_native_ordered_acceleration() {
+    use protoarc_tree::{
+        AlgorithmId, FieldPath, OrderedIndexCatalog, OrderedIndexSpec, RegionMask,
+        prove_cold_morton_box, verify_morton_box_proof,
+    };
+
+    let mut h = FjallHarness::new("cold-functor");
+    let provider = h.open(VerifyMode::OnRead).expect("open");
+    let alg = Sha256Alg::default();
+    let opts = DecodeOptions::default();
+
+    let indexed_mask = RegionMask::from_path(&FieldPath::fields(&[3]));
+    let unindexed_mask = RegionMask::from_path(&FieldPath::fields(&[9]));
+
+    let mut catalog = OrderedIndexCatalog::new();
+    let (idx_id, _) = catalog.register(OrderedIndexSpec::new(
+        "fj_morton",
+        indexed_mask.clone(),
+        AlgorithmId::SHA256,
+    ));
+
+    let mut oracle = OrderedProtoMap::new();
+    let mut init = OrderedDelta::new();
+    for x in 0u64..12 {
+        for y in 0u64..12 {
+            let k = OrderedKey::from_morton([x, y]);
+            let v = Bytes::from(format!("fj:{x}:{y}"));
+            oracle = oracle.insert(k.as_bytes(), v.clone());
+            init.insert(k.into_bytes(), v);
+        }
+    }
+
+    {
+        let snap = provider.snapshot().unwrap();
+        let mut tx = provider.begin_write().unwrap();
+        let staged = catalog
+            .stage_delta_into_tx(idx_id, &indexed_mask, &init, &alg, &snap, &mut tx, &opts)
+            .unwrap()
+            .unwrap();
+        tx.publish_manifest(
+            "fj_morton",
+            &PublishedManifest::new(1, "fj/2", vec![staged.new_root], b"".as_slice()),
+        )
+        .unwrap();
+        drop(snap);
+        tx.commit(SyncMode::Synced).unwrap();
+        catalog.apply_committed(staged);
+    }
+
+    let mut edit = OrderedDelta::new();
+    let k_del = OrderedKey::from_morton([4, 4]);
+    let k_ins = OrderedKey::from_morton([19, 17]);
+    edit.remove(k_del.as_bytes().to_vec());
+    edit.insert(k_ins.as_bytes().to_vec(), Bytes::from_static(b"fj:new"));
+    oracle = oracle
+        .remove(k_del.as_bytes())
+        .insert(k_ins.as_bytes(), Bytes::from_static(b"fj:new"));
+
+    {
+        let snap = provider.snapshot().unwrap();
+        let mut tx = provider.begin_write().unwrap();
+        assert!(
+            catalog
+                .stage_delta_into_tx(idx_id, &unindexed_mask, &edit, &alg, &snap, &mut tx, &opts)
+                .unwrap()
+                .is_none()
+        );
+        let staged = catalog
+            .stage_delta_into_tx(idx_id, &indexed_mask, &edit, &alg, &snap, &mut tx, &opts)
+            .unwrap()
+            .unwrap();
+        assert!(staged.stats.blocks_read <= 16);
+        assert!(staged.stats.blocks_written <= 16);
+        tx.publish_manifest(
+            "fj_morton",
+            &PublishedManifest::new(2, "fj/2", vec![staged.new_root], b"".as_slice()),
+        )
+        .unwrap();
+        drop(snap);
+        tx.commit(SyncMode::Synced).unwrap();
+        catalog.apply_committed(staged);
+    }
+
+    let root = catalog.root(idx_id).unwrap();
+    assert_eq!(root, oracle.root_hash(&alg).unwrap());
+
+    let snap = provider.snapshot().unwrap();
+    let view = catalog
+        .open_view(&snap, idx_id, &alg, opts)
+        .unwrap()
+        .unwrap();
+    assert!(view.is_native());
+
+    let qbox = MortonBox::new([2, 2], [20, 20]).unwrap();
+    assert_eq!(
+        view.query_box(&qbox, 12).unwrap().entries,
+        oracle.query_box(&qbox, 12).unwrap().entries
+    );
+    let proof = prove_cold_morton_box(root, &qbox, 12, &snap, &alg, &opts).unwrap();
+    let verified = verify_morton_box_proof(root, &qbox, &proof, &alg).unwrap();
+    assert_eq!(
+        verified.entries,
+        oracle.query_box(&qbox, 12).unwrap().entries
+    );
+}

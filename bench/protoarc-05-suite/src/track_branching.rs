@@ -32,7 +32,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use protoarc::provider::{PublishedManifest, StorageProvider, SyncMode, WriteTransaction};
 use protoarc::{
-    CasArena, CasArenaConfig, DecodeOptions, FieldDiff, FieldEdit, FieldPath, FieldValue,
+    CasArena, CasArenaConfig, FieldDiff, FieldEdit, FieldPath, FieldValue, IndexingProfile,
     MAP_COLLECTION_THRESHOLD, MapKey, MapScheme, MemProvider, MerkleMap, NodeRef, PathStep,
     ProtoArc, ProtoNode, ReaderAsBlockStore, RedactionMode, Scalar, Sha256Alg, dehydrate_into_tx,
 };
@@ -579,7 +579,7 @@ fn bench_protoarc_cas_epoch(
     let live_kib_per_branch = stats.live_bytes as f64 / (1024.0 * branches as f64);
 
     // Random historical reads through cold `ForkHandle` root + hydrated key path.
-    let opts = DecodeOptions::trusted().with_map_scheme(MapScheme::Radix16V1 {
+    let opts = IndexingProfile::beam_explorer().decode_options(MapScheme::Radix16V1 {
         threshold: MAP_COLLECTION_THRESHOLD,
     });
     let t_r = Instant::now();

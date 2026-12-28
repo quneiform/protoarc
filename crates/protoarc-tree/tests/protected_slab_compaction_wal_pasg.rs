@@ -640,3 +640,103 @@ fn pasg_v1_backward_compat_upgrades_transparently_to_v2() {
     assert_eq!(&hdr[..4], b"PASG");
     assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 2);
 }
+
+#[test]
+fn provider_wal_rotation_skips_full_pasg_rewrite_and_prefix_pasg_recovers() {
+    use protoarc_tree::SnapshotView;
+    use protoarc_tree::provider::BorrowedBlock;
+
+    let dir = TempDir::new("wal-rotate-no-pasg-stall");
+    let crash_dir = TempDir::new("wal-rotate-prefix-crash");
+    let sha = Sha256Alg::new();
+    let opts = MmapProtectedSlabOptions {
+        small_slab_capacity: 64 * 1024,
+        backing: SlabBacking::File,
+    };
+
+    let provider =
+        ProtectedSlabProvider::open_with(&dir.0, opts, VerifyMode::TrustedMetadata).expect("open");
+
+    // Seed an initial synced block and explicitly sync() to create a PASG v2 global.idx baseline.
+    let base_bytes = vec![0xABu8; 256];
+    let base_hash = sha.hash_parts(&[&base_bytes]);
+    {
+        let mut tx = provider.begin_write().expect("base tx");
+        tx.put_block(BorrowedBlock::new(base_hash, &base_bytes))
+            .expect("put base");
+        tx.publish_manifest(
+            "head",
+            &PublishedManifest::new(1, "v1", vec![base_hash], b"base".as_slice()),
+        )
+        .expect("pub base");
+        tx.commit(SyncMode::Synced).expect("commit base");
+    }
+    provider.sync().expect("baseline sync");
+    let pasg_before = fs::read(dir.0.join("global.idx")).expect("baseline global.idx");
+    assert_eq!(&pasg_before[..4], b"PASG");
+
+    // Cross WAL_CHECKPOINT_THRESHOLD (1024) synced commits.
+    let mut last_hash = base_hash;
+    for seq in 2..=1030u64 {
+        let mut payload = vec![0u8; 64];
+        payload[..8].copy_from_slice(&seq.to_le_bytes());
+        let h = sha.hash_parts(&[&payload]);
+        let mut tx = provider.begin_write().expect("tx");
+        tx.put_block(BorrowedBlock::new(h, &payload)).expect("put");
+        tx.publish_manifest(
+            "head",
+            &PublishedManifest::new(seq, "v1", vec![base_hash, h], seq.to_le_bytes().to_vec()),
+        )
+        .expect("pub");
+        tx.commit(SyncMode::Synced).expect("commit");
+        last_hash = h;
+    }
+
+    // Periodic WAL rotation must NOT have rewritten global.idx while below DELTA_MERGE_THRESHOLD.
+    let pasg_after_rotate = fs::read(dir.0.join("global.idx")).expect("global.idx after rotate");
+    assert_eq!(
+        pasg_after_rotate, pasg_before,
+        "periodic WAL rotation should not rewrite PASG global.idx"
+    );
+
+    // Simulate abrupt crash while provider is still open: global.idx covers only the base slab,
+    // while newer slabs were sealed by WAL rotation and newer commits live in active.wal.
+    copy_dir_recursive(&dir.0, &crash_dir.0);
+    {
+        let crashed =
+            ProtectedSlabProvider::open_with(&crash_dir.0, opts, VerifyMode::TrustedMetadata)
+                .expect("reopen crashed prefix-PASG");
+        assert!(
+            crashed.protected_slab().loaded_from_global_index(),
+            "prefix PASG base should still load zero-heap"
+        );
+        assert!(
+            crashed.protected_slab().delta_index_len() > 0,
+            "trailing sealed slabs after PASG prefix should load into delta overlay"
+        );
+        let snap = crashed.snapshot().expect("crash snap");
+        let m = snap
+            .get_manifest("head")
+            .expect("manifest")
+            .expect("present");
+        assert_eq!(m.generation, 1030);
+        assert!(snap.contains(&base_hash).expect("base live"));
+        assert!(snap.contains(&last_hash).expect("last live"));
+    }
+
+    // Clean Drop updates global.idx so the subsequent open has an empty delta overlay.
+    drop(provider);
+    let clean =
+        ProtectedSlabProvider::open_with(&dir.0, opts, VerifyMode::FullScan).expect("reopen clean");
+    assert!(clean.protected_slab().loaded_from_global_index());
+    assert_eq!(clean.protected_slab().delta_index_len(), 0);
+    let snap = clean.snapshot().expect("clean snap");
+    assert_eq!(
+        snap.get_manifest("head")
+            .expect("manifest")
+            .expect("present")
+            .generation,
+        1030
+    );
+    assert!(snap.contains(&last_hash).expect("last present"));
+}

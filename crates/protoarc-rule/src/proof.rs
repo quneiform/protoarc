@@ -15,7 +15,11 @@ use crate::codec::{
 };
 use crate::collection::{COLLECTION_ARITY, CollectionShape, LeafKind};
 use crate::error::RuleError;
-use crate::hasher::{Blake3Hasher, HasherSink, Keccak256Hasher, RuleHasher, Sha256Hasher};
+#[cfg(feature = "blake3")]
+use crate::hasher::Blake3Hasher;
+#[cfg(feature = "keccak256")]
+use crate::hasher::Keccak256Hasher;
+use crate::hasher::{HasherSink, RuleHasher, Sha256Hasher};
 use crate::types::{
     AlgorithmId, ByteRange, FieldKindTag, FieldPath, MapKey, NodeKind, PathStep, RedactionMode,
     Scalar, Subscript, TreeHash, UnknownField,
@@ -435,6 +439,10 @@ pub enum WitnessFieldEdit<D = TreeHash> {
         untouched: BTreeMap<MapKey, ProofValue<D>>,
         edits: BTreeMap<MapKey, WitnessMapEdit<D>>,
     },
+    /// Sparse O(k log_16 N) update chain inside a promoted `PARC3` v2 `Radix16V1` `MerkleMap`.
+    MapCollection {
+        updates: Vec<KeyedMapUpdateWitness<D>>,
+    },
 }
 
 /// Batched sparse update witness node (wire layout unsettled per `#3`).
@@ -490,6 +498,175 @@ struct ProofNodeView<'a, D> {
 
 struct ProofRepeatedView<'a, D>(&'a [ProofValue<D>]);
 struct ProofMapView<'a, D>(&'a BTreeMap<MapKey, ProofValue<D>>);
+
+struct ProofRepeatedMergedView<'a, D> {
+    prefix: &'a [ProofValue<D>],
+    item: &'a ProofValue<D>,
+    suffix: &'a [ProofValue<D>],
+}
+
+struct ProofMapMergedView<'a, D> {
+    entries: &'a BTreeMap<MapKey, ProofValue<D>>,
+    key: &'a MapKey,
+    item: &'a ProofValue<D>,
+}
+
+enum MergedExtra<'a, D> {
+    Borrowed(&'a ProofValue<D>),
+    Owned(ProofValue<D>),
+    Repeated(ProofRepeatedMergedView<'a, D>),
+    Map(ProofMapMergedView<'a, D>),
+}
+
+struct ProofNodeMergedView<'a, D> {
+    kind: NodeKind,
+    fields: &'a BTreeMap<u32, ProofValue<D>>,
+    extra_field_number: u32,
+    extra: MergedExtra<'a, D>,
+    unknown: &'a [UnknownField],
+}
+
+struct BucketMergedMapView<'a, D>(ProofMapMergedView<'a, D>);
+
+fn visit_node_field_value<D: AsRef<[u8]> + Copy, V: FieldVisitor<D>>(
+    field_number: u32,
+    value: &ProofValue<D>,
+    visitor: &mut V,
+) -> Result<(), V::Error> {
+    match value {
+        ProofValue::Scalar(s) => visitor.visit_scalar(field_number, *s),
+        ProofValue::BytesInline(b) => visitor.visit_bytes(field_number, b),
+        ProofValue::StringInline(s) => visitor.visit_string(field_number, s),
+        ProofValue::Stub { kind, digest } => visitor.visit_stub(field_number, *kind, *digest),
+        ProofValue::MessageDigest(d) => visitor.visit_message_digest(field_number, *d),
+        ProofValue::Repeated(items) => {
+            visitor.visit_repeated(field_number, &ProofRepeatedView(items))
+        }
+        ProofValue::Map(entries) => visitor.visit_map(field_number, &ProofMapView(entries)),
+        ProofValue::Collection { len, digest } => visitor.visit_repeated(
+            field_number,
+            &ProofCollectionView {
+                len: *len,
+                digest: *digest,
+            },
+        ),
+        ProofValue::MapCollection { len, digest } => {
+            visitor.visit_map_collection(field_number, *len, *digest)
+        }
+    }
+}
+
+fn visit_merged_extra<D: AsRef<[u8]> + Copy, V: FieldVisitor<D>>(
+    field_number: u32,
+    extra: &MergedExtra<'_, D>,
+    visitor: &mut V,
+) -> Result<(), V::Error> {
+    match extra {
+        MergedExtra::Borrowed(v) => visit_node_field_value(field_number, v, visitor),
+        MergedExtra::Owned(v) => visit_node_field_value(field_number, v, visitor),
+        MergedExtra::Repeated(rv) => visitor.visit_repeated(field_number, rv),
+        MergedExtra::Map(mv) => visitor.visit_map(field_number, mv),
+    }
+}
+
+impl<D: AsRef<[u8]> + Copy> RepeatedView<D> for ProofRepeatedMergedView<'_, D> {
+    fn len(&self) -> usize {
+        self.prefix.len() + 1 + self.suffix.len()
+    }
+
+    fn visit_items<V: ValueVisitor<D>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for v in self.prefix {
+            visit_proof_value(v, visitor)?;
+        }
+        visit_proof_value(self.item, visitor)?;
+        for v in self.suffix {
+            visit_proof_value(v, visitor)?;
+        }
+        Ok(())
+    }
+}
+
+impl<D: AsRef<[u8]> + Copy> MapView<D> for ProofMapMergedView<'_, D> {
+    fn len(&self) -> usize {
+        self.entries.len() + 1
+    }
+
+    fn visit_entries<V: MapEntryVisitor<D>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        let mut emitted = false;
+        for (k, v) in self.entries {
+            if !emitted && self.key < k {
+                visitor.begin_entry(self.key.as_ref())?;
+                visit_proof_value(self.item, visitor)?;
+                emitted = true;
+            }
+            visitor.begin_entry(k.as_ref())?;
+            visit_proof_value(v, visitor)?;
+        }
+        if !emitted {
+            visitor.begin_entry(self.key.as_ref())?;
+            visit_proof_value(self.item, visitor)?;
+        }
+        Ok(())
+    }
+}
+
+impl<D: AsRef<[u8]> + Copy> NodeView<D> for ProofNodeMergedView<'_, D> {
+    fn kind(&self) -> NodeKind {
+        self.kind
+    }
+
+    fn field_count(&self) -> usize {
+        self.fields.len() + 1
+    }
+
+    fn visit_fields<V: FieldVisitor<D>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        let mut emitted = false;
+        for (&field_number, value) in self.fields {
+            if !emitted && self.extra_field_number < field_number {
+                visit_merged_extra(self.extra_field_number, &self.extra, visitor)?;
+                emitted = true;
+            }
+            visit_node_field_value(field_number, value, visitor)?;
+        }
+        if !emitted {
+            visit_merged_extra(self.extra_field_number, &self.extra, visitor)?;
+        }
+        Ok(())
+    }
+
+    fn unknown_count(&self) -> usize {
+        self.unknown.len()
+    }
+
+    fn visit_unknown<V: UnknownVisitor>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        for u in self.unknown {
+            visitor.visit_unknown(u.field_number, u.wire_type, &u.raw_bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl<D: AsRef<[u8]> + Copy> NodeView<D> for BucketMergedMapView<'_, D> {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Bucket
+    }
+
+    fn field_count(&self) -> usize {
+        1
+    }
+
+    fn visit_fields<V: FieldVisitor<D>>(&self, visitor: &mut V) -> Result<(), V::Error> {
+        visitor.visit_map(1, &self.0)
+    }
+
+    fn unknown_count(&self) -> usize {
+        0
+    }
+
+    fn visit_unknown<V: UnknownVisitor>(&self, _visitor: &mut V) -> Result<(), V::Error> {
+        Ok(())
+    }
+}
 
 impl<D: AsRef<[u8]> + Copy> NodeView<D> for ProofNodeView<'_, D> {
     fn kind(&self) -> NodeKind {
@@ -746,10 +923,20 @@ fn has_uniform_map_keys<D>(entries: &BTreeMap<MapKey, ProofValue<D>>) -> bool {
     true
 }
 
+fn has_uniform_map_keys_with<D>(
+    entries: &BTreeMap<MapKey, ProofValue<D>>,
+    extra_key: &MapKey,
+) -> bool {
+    let expected = extra_key.as_ref().discriminant_rank();
+    entries
+        .keys()
+        .all(|k| k.as_ref().discriminant_rank() == expected)
+}
+
 // ── Inclusion Proof Verifiers ──────────────────────────────────────────────
 
 /// Verify a [`FieldProof`] against an expected structural root [`TreeHash`] of a tree of
-/// redaction `mode`. The root's algorithm picks the hasher (SHA-256 or BLAKE3); every digest
+/// redaction `mode`. The root's algorithm picks the enabled hasher; every digest
 /// in the proof must carry the same algorithm.
 pub fn verify_proof(
     root: TreeHash,
@@ -774,14 +961,15 @@ pub fn verify_proof(
         steps,
     };
     let root_bytes = *root.as_bytes();
-    if alg == AlgorithmId::SHA256 {
-        verify_proof_with::<Sha256Hasher>(root_bytes, &converted, cfg, mode)
-    } else if alg == AlgorithmId::BLAKE3 {
-        verify_proof_with::<Blake3Hasher>(root_bytes, &converted, cfg, mode)
-    } else if alg == AlgorithmId::KECCAK256 {
-        verify_proof_with::<Keccak256Hasher>(root_bytes, &converted, cfg, mode)
-    } else {
-        false
+    match alg {
+        AlgorithmId::SHA256 => verify_proof_with::<Sha256Hasher>(root_bytes, &converted, cfg, mode),
+        #[cfg(feature = "blake3")]
+        AlgorithmId::BLAKE3 => verify_proof_with::<Blake3Hasher>(root_bytes, &converted, cfg, mode),
+        #[cfg(feature = "keccak256")]
+        AlgorithmId::KECCAK256 => {
+            verify_proof_with::<Keccak256Hasher>(root_bytes, &converted, cfg, mode)
+        }
+        _ => false,
     }
 }
 
@@ -796,12 +984,12 @@ pub fn verify_proof_with<H: RuleHasher>(
 where
     H::Digest: AsRef<[u8]> + Copy,
 {
-    recompute_proof_root_with::<H>(proof.value.clone(), &proof.path, &proof.steps, cfg, mode)
+    recompute_proof_root_borrowed::<H>(&proof.value, proof.path.steps(), &proof.steps, cfg, mode)
         == Some(root)
 }
 
 fn recompute_proof_root_with<H: RuleHasher>(
-    mut current: ProofValue<H::Digest>,
+    current: ProofValue<H::Digest>,
     path: &FieldPath,
     steps: &[ProofStep<H::Digest>],
     cfg: &ChunkTreeConfig,
@@ -810,15 +998,30 @@ fn recompute_proof_root_with<H: RuleHasher>(
 where
     H::Digest: AsRef<[u8]> + Copy,
 {
-    if steps.is_empty() || path.steps().len() != steps.len() {
+    recompute_proof_root_borrowed::<H>(&current, path.steps(), steps, cfg, mode)
+}
+
+fn recompute_proof_root_borrowed<H: RuleHasher>(
+    initial: &ProofValue<H::Digest>,
+    path_steps: &[PathStep],
+    steps: &[ProofStep<H::Digest>],
+    cfg: &ChunkTreeConfig,
+    mode: RedactionMode,
+) -> Option<H::Digest>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    if steps.is_empty() || path_steps.len() != steps.len() {
         return None;
     }
 
-    for (path_step, proof_step) in path.steps().iter().zip(steps.iter()) {
+    for (path_step, proof_step) in path_steps.iter().zip(steps.iter()) {
         if path_step != &proof_step.step {
             return None;
         }
     }
+
+    let mut owned_current: Option<ProofValue<H::Digest>> = None;
 
     for pstep in steps.iter().rev() {
         if pstep.step.field_number == 0
@@ -827,77 +1030,85 @@ where
             return None;
         }
 
-        let reconstructed = match (&pstep.step.subscript, &pstep.collection_siblings) {
-            (None, CollectionSiblings::None) => current,
+        let cur_ref: &ProofValue<H::Digest> = owned_current.as_ref().unwrap_or(initial);
+
+        let extra = match (&pstep.step.subscript, &pstep.collection_siblings) {
+            (None, CollectionSiblings::None) => MergedExtra::Borrowed(cur_ref),
             (Some(Subscript::Index(idx)), CollectionSiblings::Repeated { prefix, suffix }) => {
                 if prefix.len() != *idx {
                     return None;
                 }
-                let mut vec = Vec::with_capacity(prefix.len() + 1 + suffix.len());
-                vec.extend(prefix.iter().cloned());
-                vec.push(current);
-                vec.extend(suffix.iter().cloned());
-                ProofValue::Repeated(vec)
+                MergedExtra::Repeated(ProofRepeatedMergedView {
+                    prefix,
+                    item: cur_ref,
+                    suffix,
+                })
             }
             (Some(Subscript::Key(k)), CollectionSiblings::Map { entries }) => {
-                if entries.contains_key(k) {
+                if entries.contains_key(k) || !has_uniform_map_keys_with(entries, k) {
                     return None;
                 }
-                let mut map = entries.clone();
-                map.insert(k.clone(), current);
-                if !has_uniform_map_keys(&map) {
-                    return None;
-                }
-                ProofValue::Map(map)
+                MergedExtra::Map(ProofMapMergedView {
+                    entries,
+                    key: k,
+                    item: cur_ref,
+                })
             }
             (Some(Subscript::Index(idx)), CollectionSiblings::Collection(path)) => {
-                let digest = list_root_from_path::<H>(*idx, current, path, cfg, mode).ok()?;
-                ProofValue::Collection {
+                let digest =
+                    list_root_from_path::<H>(*idx, cur_ref.clone(), path, cfg, mode).ok()?;
+                MergedExtra::Owned(ProofValue::Collection {
                     len: path.len,
                     digest,
-                }
+                })
             }
             (Some(Subscript::Key(k)), CollectionSiblings::MapEntries { before, after })
                 if mode == RedactionMode::PlainHash =>
             {
-                ph_map_from_entries::<H>(k, current, before, after, cfg).ok()?
+                MergedExtra::Owned(
+                    ph_map_from_entries::<H>(k, cur_ref.clone(), before, after, cfg).ok()?,
+                )
             }
             (Some(Subscript::Key(k)), CollectionSiblings::MapCollection(km_path)) => {
-                if km_path.len == 0 || km_path.sibling_entries.contains_key(k) {
+                if km_path.len == 0
+                    || km_path.sibling_entries.contains_key(k)
+                    || !has_uniform_map_keys_with(&km_path.sibling_entries, k)
+                {
                     return None;
                 }
                 let rk = keyed_map_radix_sha256(k);
                 if !validate_km_steps(&rk, &km_path.steps) {
                     return None;
                 }
-                let mut entries = km_path.sibling_entries.clone();
-                entries.insert(k.clone(), current);
-                if !has_uniform_map_keys(&entries) {
-                    return None;
-                }
-                let mut leaf_fields = BTreeMap::new();
-                leaf_fields.insert(1u32, ProofValue::Map(entries));
-                let leaf_hash =
-                    hash_proof_node::<H>(NodeKind::Bucket, &leaf_fields, &[], cfg).ok()?;
+                let bucket_view = BucketMergedMapView(ProofMapMergedView {
+                    entries: &km_path.sibling_entries,
+                    key: k,
+                    item: cur_ref,
+                });
+                let leaf_hash = hash_node::<H>(&bucket_view, cfg, RedactionMode::None).ok()?;
                 let inner_root = walk_km_steps_up::<H>(leaf_hash, &km_path.steps, cfg)?;
                 let digest = hash_map_radix16_root_with::<H>(km_path.len, Some(inner_root)).ok()?;
-                ProofValue::MapCollection {
+                MergedExtra::Owned(ProofValue::MapCollection {
                     len: km_path.len,
                     digest,
-                }
+                })
             }
             _ => return None,
         };
 
-        let mut fields = pstep.sibling_fields.clone();
-        fields.insert(pstep.step.field_number, reconstructed);
-        let node_hash =
-            hash_proof_node_in::<H>(pstep.kind, &fields, &pstep.unknown, cfg, mode).ok()?;
-        current = ProofValue::MessageDigest(node_hash);
+        let merged_view = ProofNodeMergedView {
+            kind: pstep.kind,
+            fields: &pstep.sibling_fields,
+            extra_field_number: pstep.step.field_number,
+            extra,
+            unknown: &pstep.unknown,
+        };
+        let node_hash = hash_node::<H>(&merged_view, cfg, mode).ok()?;
+        owned_current = Some(ProofValue::MessageDigest(node_hash));
     }
 
-    match current {
-        ProofValue::MessageDigest(h) => Some(h),
+    match owned_current {
+        Some(ProofValue::MessageDigest(h)) => Some(h),
         _ => None,
     }
 }
@@ -1049,14 +1260,19 @@ pub fn verify_map_field_absence(
         }
     };
     let root_bytes = *root.as_bytes();
-    if alg == AlgorithmId::SHA256 {
-        verify_map_field_absence_with::<Sha256Hasher>(root_bytes, &converted, cfg)
-    } else if alg == AlgorithmId::BLAKE3 {
-        verify_map_field_absence_with::<Blake3Hasher>(root_bytes, &converted, cfg)
-    } else if alg == AlgorithmId::KECCAK256 {
-        verify_map_field_absence_with::<Keccak256Hasher>(root_bytes, &converted, cfg)
-    } else {
-        false
+    match alg {
+        AlgorithmId::SHA256 => {
+            verify_map_field_absence_with::<Sha256Hasher>(root_bytes, &converted, cfg)
+        }
+        #[cfg(feature = "blake3")]
+        AlgorithmId::BLAKE3 => {
+            verify_map_field_absence_with::<Blake3Hasher>(root_bytes, &converted, cfg)
+        }
+        #[cfg(feature = "keccak256")]
+        AlgorithmId::KECCAK256 => {
+            verify_map_field_absence_with::<Keccak256Hasher>(root_bytes, &converted, cfg)
+        }
+        _ => false,
     }
 }
 
@@ -1088,12 +1304,13 @@ where
             if parent_path.is_empty() {
                 return parent_steps.is_empty() && parent_hash == root;
             }
-            let fp = FieldProof {
-                path: parent_path.clone(),
-                value: ProofValue::MessageDigest(parent_hash),
-                steps: parent_steps.clone(),
-            };
-            verify_proof_with::<H>(root, &fp, cfg, RedactionMode::None)
+            recompute_proof_root_borrowed::<H>(
+                &ProofValue::MessageDigest(parent_hash),
+                parent_path.steps(),
+                parent_steps,
+                cfg,
+                RedactionMode::None,
+            ) == Some(root)
         }
         MapFieldAbsenceProof::EntryAbsent {
             path_to_map,
@@ -1116,12 +1333,13 @@ where
             {
                 return false;
             }
-            let fp = FieldProof {
-                path: path_to_map.clone(),
-                value: ProofValue::Map(entries.clone()),
-                steps: steps.clone(),
-            };
-            verify_proof_with::<H>(root, &fp, cfg, RedactionMode::None)
+            recompute_proof_root_borrowed::<H>(
+                &ProofValue::Map(entries.clone()),
+                path_to_map.steps(),
+                steps,
+                cfg,
+                RedactionMode::None,
+            ) == Some(root)
         }
         MapFieldAbsenceProof::MapCollectionAbsent {
             path_to_map,
@@ -1148,15 +1366,16 @@ where
             if !verify_radix16_v1_absence_with::<H>(map_root, proof, cfg) {
                 return false;
             }
-            let fp = FieldProof {
-                path: path_to_map.clone(),
-                value: ProofValue::MapCollection {
+            recompute_proof_root_borrowed::<H>(
+                &ProofValue::MapCollection {
                     len,
                     digest: map_root,
                 },
-                steps: steps.clone(),
-            };
-            verify_proof_with::<H>(root, &fp, cfg, RedactionMode::None)
+                path_to_map.steps(),
+                steps,
+                cfg,
+                RedactionMode::None,
+            ) == Some(root)
         }
     }
 }
@@ -1164,7 +1383,7 @@ where
 // ── Byte-Range Inclusion Proof Verifiers ───────────────────────────────────
 
 /// Verify a standalone [`ByteRangeProof`] against the committed value digest (`protoarc:v3:bytes`
-/// or `protoarc:v3:string`). The digest's algorithm selects SHA-256, BLAKE3, or Keccak-256.
+/// or `protoarc:v3:string`). The digest's algorithm selects the enabled hasher.
 pub fn verify_byte_range_proof(
     value_digest: TreeHash,
     proof: &ByteRangeProof<TreeHash>,
@@ -1175,14 +1394,19 @@ pub fn verify_byte_range_proof(
         return false;
     };
     let digest_bytes = *value_digest.as_bytes();
-    if alg == AlgorithmId::SHA256 {
-        verify_byte_range_proof_with::<Sha256Hasher>(digest_bytes, &converted, cfg)
-    } else if alg == AlgorithmId::BLAKE3 {
-        verify_byte_range_proof_with::<Blake3Hasher>(digest_bytes, &converted, cfg)
-    } else if alg == AlgorithmId::KECCAK256 {
-        verify_byte_range_proof_with::<Keccak256Hasher>(digest_bytes, &converted, cfg)
-    } else {
-        false
+    match alg {
+        AlgorithmId::SHA256 => {
+            verify_byte_range_proof_with::<Sha256Hasher>(digest_bytes, &converted, cfg)
+        }
+        #[cfg(feature = "blake3")]
+        AlgorithmId::BLAKE3 => {
+            verify_byte_range_proof_with::<Blake3Hasher>(digest_bytes, &converted, cfg)
+        }
+        #[cfg(feature = "keccak256")]
+        AlgorithmId::KECCAK256 => {
+            verify_byte_range_proof_with::<Keccak256Hasher>(digest_bytes, &converted, cfg)
+        }
+        _ => false,
     }
 }
 
@@ -1338,14 +1562,19 @@ pub fn verify_field_byte_range_proof(
         range_proof,
     };
     let root_bytes = *root.as_bytes();
-    if alg == AlgorithmId::SHA256 {
-        verify_field_byte_range_proof_with::<Sha256Hasher>(root_bytes, &converted, cfg, mode)
-    } else if alg == AlgorithmId::BLAKE3 {
-        verify_field_byte_range_proof_with::<Blake3Hasher>(root_bytes, &converted, cfg, mode)
-    } else if alg == AlgorithmId::KECCAK256 {
-        verify_field_byte_range_proof_with::<Keccak256Hasher>(root_bytes, &converted, cfg, mode)
-    } else {
-        false
+    match alg {
+        AlgorithmId::SHA256 => {
+            verify_field_byte_range_proof_with::<Sha256Hasher>(root_bytes, &converted, cfg, mode)
+        }
+        #[cfg(feature = "blake3")]
+        AlgorithmId::BLAKE3 => {
+            verify_field_byte_range_proof_with::<Blake3Hasher>(root_bytes, &converted, cfg, mode)
+        }
+        #[cfg(feature = "keccak256")]
+        AlgorithmId::KECCAK256 => {
+            verify_field_byte_range_proof_with::<Keccak256Hasher>(root_bytes, &converted, cfg, mode)
+        }
+        _ => false,
     }
 }
 
@@ -1443,16 +1672,19 @@ pub fn verify_and_update_field_byte_range(
         new_bytes: witness.new_bytes.clone(),
     };
     let root_bytes = *old_root.as_bytes();
-    let next = if alg == AlgorithmId::SHA256 {
-        verify_and_update_field_byte_range_with::<Sha256Hasher>(root_bytes, &converted, cfg, mode)?
-    } else if alg == AlgorithmId::BLAKE3 {
-        verify_and_update_field_byte_range_with::<Blake3Hasher>(root_bytes, &converted, cfg, mode)?
-    } else if alg == AlgorithmId::KECCAK256 {
-        verify_and_update_field_byte_range_with::<Keccak256Hasher>(
+    let next = match alg {
+        AlgorithmId::SHA256 => verify_and_update_field_byte_range_with::<Sha256Hasher>(
             root_bytes, &converted, cfg, mode,
-        )?
-    } else {
-        return Err(RuleError::InvalidAlgorithmId(alg.as_u8()));
+        )?,
+        #[cfg(feature = "blake3")]
+        AlgorithmId::BLAKE3 => verify_and_update_field_byte_range_with::<Blake3Hasher>(
+            root_bytes, &converted, cfg, mode,
+        )?,
+        #[cfg(feature = "keccak256")]
+        AlgorithmId::KECCAK256 => verify_and_update_field_byte_range_with::<Keccak256Hasher>(
+            root_bytes, &converted, cfg, mode,
+        )?,
+        _ => return Err(RuleError::InvalidAlgorithmId(alg.as_u8())),
     };
     Ok(TreeHash::with_algorithm_id(alg, next))
 }
@@ -1619,6 +1851,21 @@ pub fn keyed_map_radix<H: RuleHasher>(key: &MapKey) -> H::Digest {
 /// the commitment hasher `H`).
 pub fn keyed_map_radix_sha256(key: &MapKey) -> [u8; 32] {
     keyed_map_radix::<Sha256Hasher>(key)
+}
+
+#[inline]
+fn radix16_v1_routing_digest<H: RuleHasher>(key: &MapKey) -> [u8; 32]
+where
+    H::Digest: AsRef<[u8]>,
+{
+    if H::ALGORITHM_ID == AlgorithmId::SHA256 {
+        let d = keyed_map_radix::<H>(key);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(d.as_ref());
+        out
+    } else {
+        keyed_map_radix_sha256(key)
+    }
 }
 
 #[inline]
@@ -1967,9 +2214,17 @@ where
 {
     for step in steps.iter().rev() {
         let slot = u32::from(step.nibble) + 2;
-        let mut fields = step.sibling_slots.clone();
-        fields.insert(slot, ProofValue::MessageDigest(cur));
-        cur = hash_proof_node::<H>(NodeKind::Bucket, &fields, &[], cfg).ok()?;
+        if step.sibling_slots.contains_key(&slot) {
+            return None;
+        }
+        let merged = ProofNodeMergedView {
+            kind: NodeKind::Bucket,
+            fields: &step.sibling_slots,
+            extra_field_number: slot,
+            extra: MergedExtra::Owned(ProofValue::MessageDigest(cur)),
+            unknown: &[],
+        };
+        cur = hash_node::<H>(&merged, cfg, RedactionMode::None).ok()?;
     }
     Some(cur)
 }
@@ -2186,10 +2441,39 @@ pub fn verify_and_update_batch_sha256(
     witness: &WitnessNode<TreeHash>,
     cfg: &ChunkTreeConfig,
 ) -> Result<TreeHash, RuleError> {
-    let old_root_bytes = sha256_bytes(old_root)?;
-    let converted = try_convert_witness_node(witness)?;
-    let next = verify_and_update_batch::<Sha256Hasher>(old_root_bytes, &converted, cfg)?;
-    Ok(TreeHash::sha256(next))
+    if old_root.algorithm_id() != AlgorithmId::SHA256 {
+        return Err(RuleError::InvalidAlgorithmId(
+            old_root.algorithm_id().as_u8(),
+        ));
+    }
+    verify_and_update_batch_tree(old_root, witness, cfg)
+}
+
+/// Verify a batched [`WitnessNode`] against `old_root` (SHA-256, BLAKE3, or Keccak-256, selected
+/// by `old_root.algorithm_id()`) and compute the new root.
+pub fn verify_and_update_batch_tree(
+    old_root: TreeHash,
+    witness: &WitnessNode<TreeHash>,
+    cfg: &ChunkTreeConfig,
+) -> Result<TreeHash, RuleError> {
+    let alg = old_root.algorithm_id();
+    let old_root_bytes = *old_root.as_bytes();
+    let converted = try_convert_witness_node_for(witness, alg)?;
+    let next = match alg {
+        AlgorithmId::SHA256 => {
+            verify_and_update_batch::<Sha256Hasher>(old_root_bytes, &converted, cfg)?
+        }
+        #[cfg(feature = "blake3")]
+        AlgorithmId::BLAKE3 => {
+            verify_and_update_batch::<Blake3Hasher>(old_root_bytes, &converted, cfg)?
+        }
+        #[cfg(feature = "keccak256")]
+        AlgorithmId::KECCAK256 => {
+            verify_and_update_batch::<Keccak256Hasher>(old_root_bytes, &converted, cfg)?
+        }
+        _ => return Err(RuleError::InvalidAlgorithmId(alg.as_u8())),
+    };
+    Ok(TreeHash::with_algorithm_id(alg, next))
 }
 
 /// Verify a batched [`WitnessNode`] against `old_root` under `H` and compute the new root.
@@ -2360,6 +2644,44 @@ where
                     new_fields.insert(field_number, ProofValue::Map(new_map));
                 }
             }
+            WitnessFieldEdit::MapCollection { updates } => {
+                if updates.is_empty() {
+                    return Err(RuleError::WitnessMismatch);
+                }
+                let first = &updates[0];
+                let mut cur_len = first.old_len;
+                let mut cur_inner = first.old_inner_root;
+                let mut cur_root =
+                    crate::chunk::hash_map_radix16_root_with::<H>(cur_len, cur_inner)?;
+                if cur_len > 0 {
+                    old_fields.insert(
+                        field_number,
+                        ProofValue::MapCollection {
+                            len: cur_len,
+                            digest: cur_root,
+                        },
+                    );
+                }
+                for u in updates {
+                    if u.old_len != cur_len || u.old_inner_root != cur_inner {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+                    let (next_root, next_inner, next_len) =
+                        verify_and_update_radix16_v1_with::<H>(cur_root, u, cfg)?;
+                    cur_root = next_root;
+                    cur_inner = next_inner;
+                    cur_len = next_len;
+                }
+                if cur_len > 0 {
+                    new_fields.insert(
+                        field_number,
+                        ProofValue::MapCollection {
+                            len: cur_len,
+                            digest: cur_root,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -2375,36 +2697,7 @@ pub fn verify_and_update_keyed_map_sha256(
     cfg: &ChunkTreeConfig,
 ) -> Result<TreeHash, RuleError> {
     let old_root_bytes = sha256_bytes(old_root)?;
-    let converted = KeyedMapUpdateWitness {
-        key: witness.key.clone(),
-        old_value: witness
-            .old_value
-            .as_ref()
-            .map(try_convert_proof_value)
-            .transpose()?,
-        new_value: witness
-            .new_value
-            .as_ref()
-            .map(try_convert_proof_value)
-            .transpose()?,
-        sibling_entries: witness
-            .sibling_entries
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
-            .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
-        steps: witness
-            .steps
-            .iter()
-            .map(try_convert_km_step)
-            .collect::<Result<Vec<_>, _>>()?,
-        old_len: witness.old_len,
-        old_inner_root: witness.old_inner_root.map(sha256_bytes).transpose()?,
-        sibling_proof: witness
-            .sibling_proof
-            .as_ref()
-            .map(try_convert_km_sibling_proof)
-            .transpose()?,
-    };
+    let converted = try_convert_km_update_for(witness, AlgorithmId::SHA256)?;
     let next = verify_and_update_keyed_map::<Sha256Hasher>(old_root_bytes, &converted, cfg)?;
     Ok(TreeHash::sha256(next))
 }
@@ -2418,18 +2711,89 @@ pub fn verify_and_update_keyed_map<H: RuleHasher>(
 where
     H::Digest: AsRef<[u8]> + Copy,
 {
+    let (new_root, _, _) = verify_and_update_keyed_map_inner::<H>(old_root, witness, cfg, false)?;
+    Ok(new_root)
+}
+
+/// Verify and apply a `PARC3` v2 `Radix16V1` single-key `MerkleMap` update witness under any
+/// [`RuleHasher`] `H`, returning `(new_promoted_root, new_inner_root, new_len)`.
+///
+/// Uses fixed SHA-256 routing (`MapScheme::Radix16V1`, accelerated via `H` when `H` is SHA-256)
+/// and binds the dedicated `protoarc:v3:map:radix16:v1` root domain.
+#[allow(clippy::type_complexity)]
+pub fn verify_and_update_radix16_v1_with<H: RuleHasher>(
+    old_root: H::Digest,
+    witness: &KeyedMapUpdateWitness<H::Digest>,
+    cfg: &ChunkTreeConfig,
+) -> Result<(H::Digest, Option<H::Digest>, usize), RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
+    verify_and_update_keyed_map_inner::<H>(old_root, witness, cfg, true)
+}
+
+/// Verify and apply a `PARC3` v2 `Radix16V1` single-key `MerkleMap` update witness (SHA-256,
+/// BLAKE3, or Keccak-256, selected by `old_root.algorithm_id()`).
+pub fn verify_and_update_radix16_v1(
+    old_root: TreeHash,
+    witness: &KeyedMapUpdateWitness<TreeHash>,
+    cfg: &ChunkTreeConfig,
+) -> Result<(TreeHash, Option<TreeHash>, usize), RuleError> {
+    let alg = old_root.algorithm_id();
+    let old_bytes = *old_root.as_bytes();
+    let converted = try_convert_km_update_for(witness, alg)?;
+    let (nr, ni, nl) = match alg {
+        AlgorithmId::SHA256 => {
+            verify_and_update_radix16_v1_with::<Sha256Hasher>(old_bytes, &converted, cfg)?
+        }
+        #[cfg(feature = "blake3")]
+        AlgorithmId::BLAKE3 => {
+            verify_and_update_radix16_v1_with::<Blake3Hasher>(old_bytes, &converted, cfg)?
+        }
+        #[cfg(feature = "keccak256")]
+        AlgorithmId::KECCAK256 => {
+            verify_and_update_radix16_v1_with::<Keccak256Hasher>(old_bytes, &converted, cfg)?
+        }
+        _ => return Err(RuleError::InvalidAlgorithmId(alg.as_u8())),
+    };
+    Ok((
+        TreeHash::with_algorithm_id(alg, nr),
+        ni.map(|d| TreeHash::with_algorithm_id(alg, d)),
+        nl,
+    ))
+}
+
+#[allow(clippy::type_complexity)]
+fn verify_and_update_keyed_map_inner<H: RuleHasher>(
+    old_root: H::Digest,
+    witness: &KeyedMapUpdateWitness<H::Digest>,
+    cfg: &ChunkTreeConfig,
+    radix16_v1_domain: bool,
+) -> Result<(H::Digest, Option<H::Digest>, usize), RuleError>
+where
+    H::Digest: AsRef<[u8]> + Copy,
+{
     if witness.sibling_entries.contains_key(&witness.key) {
         return Err(RuleError::WitnessMismatch);
     }
 
-    let expected_old_root =
-        hash_collection_root_with::<H>(witness.old_len, witness.old_inner_root)?;
+    let expected_old_root = if radix16_v1_domain {
+        crate::chunk::hash_map_radix16_root_with::<H>(witness.old_len, witness.old_inner_root)?
+    } else {
+        hash_collection_root_with::<H>(witness.old_len, witness.old_inner_root)?
+    };
     if expected_old_root != old_root {
         return Err(RuleError::WitnessMismatch);
     }
 
-    let rk = keyed_map_radix::<H>(&witness.key);
-    if !validate_km_steps(rk.as_ref(), &witness.steps) {
+    let valid_steps = if radix16_v1_domain {
+        let rk = radix16_v1_routing_digest::<H>(&witness.key);
+        validate_km_steps(&rk, &witness.steps)
+    } else {
+        let rk = keyed_map_radix::<H>(&witness.key);
+        validate_km_steps(rk.as_ref(), &witness.steps)
+    };
+    if !valid_steps {
         return Err(RuleError::WitnessMismatch);
     }
 
@@ -2478,18 +2842,30 @@ where
         (None, None) => witness.old_len,
     };
 
+    #[allow(clippy::type_complexity)]
+    let finish = |inner: Option<H::Digest>,
+                  len: usize|
+     -> Result<(H::Digest, Option<H::Digest>, usize), RuleError> {
+        let root = if radix16_v1_domain {
+            crate::chunk::hash_map_radix16_root_with::<H>(len, inner)?
+        } else {
+            hash_collection_root_with::<H>(len, inner)?
+        };
+        Ok((root, inner, len))
+    };
+
     if new_len == 0 {
         if witness.sibling_proof.is_some() {
             return Err(RuleError::WitnessMismatch);
         }
-        return hash_collection_root_with::<H>(0, None);
+        return finish(None, 0);
     }
 
     if witness.old_value.is_none() && witness.new_value.is_none() {
         if witness.sibling_proof.is_some() {
             return Err(RuleError::WitnessMismatch);
         }
-        return hash_collection_root_with::<H>(new_len, witness.old_inner_root);
+        return finish(witness.old_inner_root, new_len);
     }
 
     // Build the updated leaf / collapsed radix path for `new_entries`.
@@ -2519,8 +2895,9 @@ where
         witness.sibling_proof.as_ref(),
         new_len,
         cfg,
+        radix16_v1_domain,
     )?;
-    hash_collection_root_with::<H>(new_len, Some(new_inner))
+    finish(Some(new_inner), new_len)
 }
 
 fn build_km_subtree_from_entries<H: RuleHasher>(
@@ -2530,6 +2907,7 @@ fn build_km_subtree_from_entries<H: RuleHasher>(
     sibling_proof: Option<&KeyedMapSiblingProof<H::Digest>>,
     new_len: usize,
     cfg: &ChunkTreeConfig,
+    radix16_v1_domain: bool,
 ) -> Result<H::Digest, RuleError>
 where
     H::Digest: AsRef<[u8]> + Copy,
@@ -2558,6 +2936,31 @@ where
                 return Err(RuleError::WitnessMismatch);
             }
 
+            let check_sib_key_path = |sib_key: &MapKey| -> Result<(), RuleError> {
+                if radix16_v1_domain {
+                    let sib_rk = radix16_v1_routing_digest::<H>(sib_key);
+                    for (d, st) in parent_steps.iter().enumerate() {
+                        if nibble_at(&sib_rk, d) != Some(st.nibble) {
+                            return Err(RuleError::WitnessMismatch);
+                        }
+                    }
+                    if nibble_at(&sib_rk, parent_steps.len()) != Some(sib_nib) {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+                } else {
+                    let sib_rk = keyed_map_radix::<H>(sib_key);
+                    for (d, st) in parent_steps.iter().enumerate() {
+                        if nibble_at(sib_rk.as_ref(), d) != Some(st.nibble) {
+                            return Err(RuleError::WitnessMismatch);
+                        }
+                    }
+                    if nibble_at(sib_rk.as_ref(), parent_steps.len()) != Some(sib_nib) {
+                        return Err(RuleError::WitnessMismatch);
+                    }
+                }
+                Ok(())
+            };
+
             match proof {
                 KeyedMapSiblingProof::SingleLeaf(sib_entries) => {
                     if sib_entries.len() != 1
@@ -2570,15 +2973,7 @@ where
                         .keys()
                         .next()
                         .ok_or(RuleError::WitnessMismatch)?;
-                    let sib_rk = keyed_map_radix::<H>(sib_key);
-                    for (d, st) in parent_steps.iter().enumerate() {
-                        if nibble_at(sib_rk.as_ref(), d) != Some(st.nibble) {
-                            return Err(RuleError::WitnessMismatch);
-                        }
-                    }
-                    if nibble_at(sib_rk.as_ref(), parent_steps.len()) != Some(sib_nib) {
-                        return Err(RuleError::WitnessMismatch);
-                    }
+                    check_sib_key_path(sib_key)?;
 
                     let mut sib_leaf_fields = BTreeMap::new();
                     sib_leaf_fields.insert(1u32, ProofValue::Map(sib_entries.clone()));
@@ -2635,15 +3030,7 @@ where
                         return Err(RuleError::WitnessMismatch);
                     }
                     for sib_key in sib_entries.keys() {
-                        let sib_rk = keyed_map_radix::<H>(sib_key);
-                        for (d, st) in parent_steps.iter().enumerate() {
-                            if nibble_at(sib_rk.as_ref(), d) != Some(st.nibble) {
-                                return Err(RuleError::WitnessMismatch);
-                            }
-                        }
-                        if nibble_at(sib_rk.as_ref(), parent_steps.len()) != Some(sib_nib) {
-                            return Err(RuleError::WitnessMismatch);
-                        }
+                        check_sib_key_path(sib_key)?;
                     }
                     let mut sib_leaf_fields = BTreeMap::new();
                     sib_leaf_fields.insert(1u32, ProofValue::Map(sib_entries.clone()));
@@ -2667,7 +3054,7 @@ where
         return walk_km_steps_up::<H>(cur, parent_steps, cfg).ok_or(RuleError::WitnessMismatch);
     }
 
-    let sub_hash = hash_km_entries_at_depth::<H>(entries, steps.len(), cfg)?;
+    let sub_hash = hash_km_entries_at_depth::<H>(entries, steps.len(), cfg, radix16_v1_domain)?;
     if entries.len() == 1 {
         let collapse_end = steps
             .iter()
@@ -2683,6 +3070,7 @@ fn hash_km_entries_at_depth<H: RuleHasher>(
     entries: &BTreeMap<MapKey, ProofValue<H::Digest>>,
     depth: usize,
     cfg: &ChunkTreeConfig,
+    radix16_v1_domain: bool,
 ) -> Result<H::Digest, RuleError>
 where
     H::Digest: AsRef<[u8]> + Copy,
@@ -2694,13 +3082,18 @@ where
     }
     let mut buckets: BTreeMap<u8, BTreeMap<MapKey, ProofValue<H::Digest>>> = BTreeMap::new();
     for (k, v) in entries {
-        let rk = keyed_map_radix::<H>(k);
-        let nib = nibble_at(rk.as_ref(), depth).ok_or(RuleError::WitnessMismatch)?;
+        let nib = if radix16_v1_domain {
+            let rk = radix16_v1_routing_digest::<H>(k);
+            nibble_at(&rk, depth).ok_or(RuleError::WitnessMismatch)?
+        } else {
+            let rk = keyed_map_radix::<H>(k);
+            nibble_at(rk.as_ref(), depth).ok_or(RuleError::WitnessMismatch)?
+        };
         buckets.entry(nib).or_default().insert(k.clone(), v.clone());
     }
     let mut slots = BTreeMap::new();
     for (nib, sub) in buckets {
-        let child_hash = hash_km_entries_at_depth::<H>(&sub, depth + 1, cfg)?;
+        let child_hash = hash_km_entries_at_depth::<H>(&sub, depth + 1, cfg, radix16_v1_domain)?;
         slots.insert(u32::from(nib) + 2, ProofValue::MessageDigest(child_hash));
     }
     hash_proof_node::<H>(NodeKind::Bucket, &slots, &[], cfg)
@@ -2919,55 +3312,178 @@ fn try_convert_byte_range_proof_for(
     })
 }
 
-fn try_convert_km_sibling_proof(
+pub(crate) fn try_convert_field_proof_for(
+    p: &FieldProof<TreeHash>,
+    alg: AlgorithmId,
+) -> Result<FieldProof<[u8; 32]>, RuleError> {
+    Ok(FieldProof {
+        path: p.path.clone(),
+        value: try_convert_proof_value_for(&p.value, alg)?,
+        steps: p
+            .steps
+            .iter()
+            .map(|s| try_convert_proof_step_for(s, alg))
+            .collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+pub(crate) fn try_convert_map_field_absence_for(
+    p: &MapFieldAbsenceProof<TreeHash>,
+    alg: AlgorithmId,
+) -> Result<MapFieldAbsenceProof<[u8; 32]>, RuleError> {
+    match p {
+        MapFieldAbsenceProof::FieldAbsent {
+            parent_path,
+            field_number,
+            sibling_fields,
+            unknown,
+            parent_steps,
+        } => Ok(MapFieldAbsenceProof::FieldAbsent {
+            parent_path: parent_path.clone(),
+            field_number: *field_number,
+            sibling_fields: sibling_fields
+                .iter()
+                .map(|(k, v)| Ok((*k, try_convert_proof_value_for(v, alg)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+            unknown: unknown.clone(),
+            parent_steps: parent_steps
+                .iter()
+                .map(|s| try_convert_proof_step_for(s, alg))
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+        MapFieldAbsenceProof::EntryAbsent {
+            path_to_map,
+            target_key,
+            entries,
+            steps,
+        } => Ok(MapFieldAbsenceProof::EntryAbsent {
+            path_to_map: path_to_map.clone(),
+            target_key: target_key.clone(),
+            entries: entries
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value_for(v, alg)?)))
+                .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+            steps: steps
+                .iter()
+                .map(|s| try_convert_proof_step_for(s, alg))
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+        MapFieldAbsenceProof::MapCollectionAbsent {
+            path_to_map,
+            proof,
+            steps,
+        } => Ok(MapFieldAbsenceProof::MapCollectionAbsent {
+            path_to_map: path_to_map.clone(),
+            proof: try_convert_km_absence_for(proof, alg)?,
+            steps: steps
+                .iter()
+                .map(|s| try_convert_proof_step_for(s, alg))
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+    }
+}
+
+fn try_convert_km_sibling_proof_for(
     p: &KeyedMapSiblingProof<TreeHash>,
+    alg: AlgorithmId,
 ) -> Result<KeyedMapSiblingProof<[u8; 32]>, RuleError> {
     match p {
         KeyedMapSiblingProof::SingleLeaf(m) => Ok(KeyedMapSiblingProof::SingleLeaf(
             m.iter()
-                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value_for(v, alg)?)))
                 .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
         )),
         KeyedMapSiblingProof::InternalSlots(slots) => Ok(KeyedMapSiblingProof::InternalSlots(
             slots
                 .iter()
-                .map(|(&s, d)| Ok((s, sha256_bytes(*d)?)))
+                .map(|(&s, d)| Ok((s, tree_bytes(*d, alg)?)))
                 .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
         )),
         KeyedMapSiblingProof::MultiLeaf(m) => Ok(KeyedMapSiblingProof::MultiLeaf(
             m.iter()
-                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value_for(v, alg)?)))
                 .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
         )),
     }
 }
 
-fn try_convert_witness_node(n: &WitnessNode<TreeHash>) -> Result<WitnessNode<[u8; 32]>, RuleError> {
+pub(crate) fn try_convert_km_update_for(
+    witness: &KeyedMapUpdateWitness<TreeHash>,
+    alg: AlgorithmId,
+) -> Result<KeyedMapUpdateWitness<[u8; 32]>, RuleError> {
+    Ok(KeyedMapUpdateWitness {
+        key: witness.key.clone(),
+        old_value: witness
+            .old_value
+            .as_ref()
+            .map(|v| try_convert_proof_value_for(v, alg))
+            .transpose()?,
+        new_value: witness
+            .new_value
+            .as_ref()
+            .map(|v| try_convert_proof_value_for(v, alg))
+            .transpose()?,
+        sibling_entries: witness
+            .sibling_entries
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), try_convert_proof_value_for(v, alg)?)))
+            .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+        steps: witness
+            .steps
+            .iter()
+            .map(|s| try_convert_km_step_for(s, alg))
+            .collect::<Result<Vec<_>, _>>()?,
+        old_len: witness.old_len,
+        old_inner_root: witness
+            .old_inner_root
+            .map(|d| tree_bytes(d, alg))
+            .transpose()?,
+        sibling_proof: witness
+            .sibling_proof
+            .as_ref()
+            .map(|p| try_convert_km_sibling_proof_for(p, alg))
+            .transpose()?,
+    })
+}
+
+pub(crate) fn try_convert_witness_node_for(
+    n: &WitnessNode<TreeHash>,
+    alg: AlgorithmId,
+) -> Result<WitnessNode<[u8; 32]>, RuleError> {
     Ok(WitnessNode {
         kind: n.kind,
         untouched_fields: n
             .untouched_fields
             .iter()
-            .map(|(k, v)| Ok((*k, try_convert_proof_value(v)?)))
+            .map(|(k, v)| Ok((*k, try_convert_proof_value_for(v, alg)?)))
             .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
         edited_fields: n
             .edited_fields
             .iter()
-            .map(|(k, ed)| Ok((*k, try_convert_witness_field_edit(ed)?)))
+            .map(|(k, ed)| Ok((*k, try_convert_witness_field_edit_for(ed, alg)?)))
             .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
         unknown: n.unknown.clone(),
     })
 }
 
-fn try_convert_witness_field_edit(
+fn try_convert_witness_field_edit_for(
     ed: &WitnessFieldEdit<TreeHash>,
+    alg: AlgorithmId,
 ) -> Result<WitnessFieldEdit<[u8; 32]>, RuleError> {
     match ed {
         WitnessFieldEdit::Leaf { old, new } => Ok(WitnessFieldEdit::Leaf {
-            old: old.as_ref().map(try_convert_proof_value).transpose()?,
-            new: new.as_ref().map(try_convert_proof_value).transpose()?,
+            old: old
+                .as_ref()
+                .map(|v| try_convert_proof_value_for(v, alg))
+                .transpose()?,
+            new: new
+                .as_ref()
+                .map(|v| try_convert_proof_value_for(v, alg))
+                .transpose()?,
         }),
-        WitnessFieldEdit::Descend(n) => Ok(WitnessFieldEdit::Descend(try_convert_witness_node(n)?)),
+        WitnessFieldEdit::Descend(n) => Ok(WitnessFieldEdit::Descend(
+            try_convert_witness_node_for(n, alg)?,
+        )),
         WitnessFieldEdit::Repeated {
             old_len,
             untouched,
@@ -2976,66 +3492,76 @@ fn try_convert_witness_field_edit(
             old_len: *old_len,
             untouched: untouched
                 .iter()
-                .map(|(k, v)| Ok((*k, try_convert_proof_value(v)?)))
+                .map(|(k, v)| Ok((*k, try_convert_proof_value_for(v, alg)?)))
                 .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
             edits: edits
                 .iter()
-                .map(try_convert_witness_elem_edit)
+                .map(|e| try_convert_witness_elem_edit_for(e, alg))
                 .collect::<Result<Vec<_>, _>>()?,
         }),
         WitnessFieldEdit::Map { untouched, edits } => Ok(WitnessFieldEdit::Map {
             untouched: untouched
                 .iter()
-                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value(v)?)))
+                .map(|(k, v)| Ok((k.clone(), try_convert_proof_value_for(v, alg)?)))
                 .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
             edits: edits
                 .iter()
-                .map(|(k, v)| Ok((k.clone(), try_convert_witness_map_edit(v)?)))
+                .map(|(k, v)| Ok((k.clone(), try_convert_witness_map_edit_for(v, alg)?)))
                 .collect::<Result<BTreeMap<_, _>, RuleError>>()?,
+        }),
+        WitnessFieldEdit::MapCollection { updates } => Ok(WitnessFieldEdit::MapCollection {
+            updates: updates
+                .iter()
+                .map(|u| try_convert_km_update_for(u, alg))
+                .collect::<Result<Vec<_>, _>>()?,
         }),
     }
 }
 
-fn try_convert_witness_elem_edit(
+fn try_convert_witness_elem_edit_for(
     ed: &WitnessElementEdit<TreeHash>,
+    alg: AlgorithmId,
 ) -> Result<WitnessElementEdit<[u8; 32]>, RuleError> {
     match ed {
         WitnessElementEdit::Replace { index, old, new } => Ok(WitnessElementEdit::Replace {
             index: *index,
-            old: try_convert_proof_value(old)?,
-            new: try_convert_proof_value(new)?,
+            old: try_convert_proof_value_for(old, alg)?,
+            new: try_convert_proof_value_for(new, alg)?,
         }),
         WitnessElementEdit::Descend { index, node } => Ok(WitnessElementEdit::Descend {
             index: *index,
-            node: try_convert_witness_node(node)?,
+            node: try_convert_witness_node_for(node, alg)?,
         }),
         WitnessElementEdit::Remove { index, old } => Ok(WitnessElementEdit::Remove {
             index: *index,
-            old: try_convert_proof_value(old)?,
+            old: try_convert_proof_value_for(old, alg)?,
         }),
         WitnessElementEdit::InsertAfter { after_index, new } => {
             Ok(WitnessElementEdit::InsertAfter {
                 after_index: *after_index,
-                new: try_convert_proof_value(new)?,
+                new: try_convert_proof_value_for(new, alg)?,
             })
         }
     }
 }
 
-fn try_convert_witness_map_edit(
+fn try_convert_witness_map_edit_for(
     ed: &WitnessMapEdit<TreeHash>,
+    alg: AlgorithmId,
 ) -> Result<WitnessMapEdit<[u8; 32]>, RuleError> {
     match ed {
         WitnessMapEdit::Insert { new } => Ok(WitnessMapEdit::Insert {
-            new: try_convert_proof_value(new)?,
+            new: try_convert_proof_value_for(new, alg)?,
         }),
         WitnessMapEdit::Replace { old, new } => Ok(WitnessMapEdit::Replace {
-            old: try_convert_proof_value(old)?,
-            new: try_convert_proof_value(new)?,
+            old: try_convert_proof_value_for(old, alg)?,
+            new: try_convert_proof_value_for(new, alg)?,
         }),
-        WitnessMapEdit::Descend(n) => Ok(WitnessMapEdit::Descend(try_convert_witness_node(n)?)),
+        WitnessMapEdit::Descend(n) => Ok(WitnessMapEdit::Descend(try_convert_witness_node_for(
+            n, alg,
+        )?)),
         WitnessMapEdit::Remove { old } => Ok(WitnessMapEdit::Remove {
-            old: try_convert_proof_value(old)?,
+            old: try_convert_proof_value_for(old, alg)?,
         }),
     }
 }

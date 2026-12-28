@@ -1,0 +1,14 @@
+[package]
+name = "protoarc-zk-transition-example"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Minimal zero-serde no_std zkVM Cut transition guest verifier (S0 -> S1 + derived indexes) with Jolt, Magnetar, and RISC Zero adapters"
+
+[dependencies]
+protoarc-rule = { path = "../../crates/protoarc-rule", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+protoarc = { path = "../..", features = ["multihash"] }

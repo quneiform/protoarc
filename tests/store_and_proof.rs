@@ -392,7 +392,7 @@ fn decode_options_controls_max_depth_and_trusted_vs_untrusted_while_always_check
     let empty_bytes = protoarc::encode_node_block(&ProtoNode::empty(RedactionMode::None));
     let wrong_key = TreeHash::sha256([0xAB; 32]);
     store
-        .put(wrong_key, std::sync::Arc::from(empty_bytes))
+        .put(wrong_key, protoarc::Bytes::from(empty_bytes))
         .unwrap();
 
     assert!(matches!(

@@ -1,7 +1,9 @@
 // Copyright 2026 Brian Retford (Quneiform)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Decodes the bytes of a C structure into a protoarc tree node.
+//! Decodes, encodes, patches, and dissects C structures and network packet layouts as ProtoArc
+//! tree nodes (`from_layout`, `to_layout`, `patch_layout`, `patch_field`, `LayoutScheme`,
+//! `dissect_layers` / `PacketDissection`, and traced [`view`] lenses).
 //!
 //! The structure is described by a proto message whose fields carry ArcStar facts
 //! ([`protoarc_arcstar::Facts`]), and its layout by a [`protoarc_arcstar::Lowering`]: either the
@@ -13,14 +15,14 @@
 //!
 //! | Field | C member |
 //! |---|---|
-//! | `uint64` or `sint64` with `Int` | integer of 1 to 64 bits, or `long` with `c_long` |
-//! | `bytes` with `Int` | integer of 65 to 256 bits |
+//! | `uint64`, `sint64`, `uint32`, `sint32`, `int32`, `int64`, `fixed32`, `fixed64` | integer (explicit `Int` width of 1 to 64 bits, `c_long`, or native 32/64-bit Protobuf scalar default) |
+//! | `bytes` with `Int` | integer of 65 to 256 bits (or fixed-length byte array with `fixed_count`) |
 //! | `fixed64` with `Pointer` | pointer; decodes to its value and is not followed |
 //! | message | nested structure, or a 32-bit unit of bit-fields if it is a `bit_unit` |
 //! | repeated, with `fixed_count` | array |
 //!
-//! Everything else has no layout and is a [`LayoutError::Lowering`]: among others a list counted
-//! by a sibling, a oneof, a map, a recursive message, and a field whose width nothing states.
+//! Unsupported shapes return [`LayoutError::Lowering`]: among others a list counted by a sibling,
+//! a oneof, a map, and a recursive message.
 //!
 //! # The tree
 //!
@@ -42,7 +44,9 @@
 //! - Under an ABI, a value that the lowering does not state is an error of the lowering where the
 //!   structure needs it: the byte order for anything of more than one byte, the bit-field order for
 //!   a unit of bit-fields, and a size or an alignment for the types it is of. No value has a default.
-//! - Under an ABI, padding and the unused bits of a bit-field unit must be zero.
+//! - Under an ABI, padding and the unused bits of a bit-field unit must be zero unless
+//!   `Abi.ignore_padding` is enabled (in which case padding bytes are skipped and never read from
+//!   `ByteSource`).
 //! - A placement may leave members out, so bits outside the placed fields are neither read nor
 //!   checked, and the tree does not determine them.
 //! - A placement describes little-endian bytes, with bit offsets counted from the low bit of
@@ -55,10 +59,14 @@
 
 mod abi;
 mod decode;
+mod dissect;
+mod encode;
 mod scheme;
 mod view;
 
 pub use abi::{offset_of, size_of};
 pub use decode::from_layout;
+pub use dissect::{DissectedField, DissectedLayer, PacketDissection, dissect_layers};
+pub use encode::{patch_field, patch_layout, to_layout};
 pub use scheme::{LayoutError, LayoutScheme};
 pub use view::view;

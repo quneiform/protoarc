@@ -47,10 +47,7 @@ fn varint_bytes(v: u64) -> ([u8; 10], usize) {
     (buf, n + 1)
 }
 
-fn fetch(
-    src: &(impl BlockStore + ?Sized),
-    hash: TreeHash,
-) -> Result<std::sync::Arc<[u8]>, MigrateError> {
+fn fetch(src: &(impl BlockStore + ?Sized), hash: TreeHash) -> Result<bytes::Bytes, MigrateError> {
     src.get(&hash)
         .map_err(|e| MigrateError::Store(e.to_string()))?
         .ok_or(MigrateError::MissingBlock(hash))

@@ -30,8 +30,8 @@ use buffa_descriptor::generated::descriptor::{
 use bytes::Bytes;
 use protoarc::{
     AlgebraClass, BuiltinFieldAlgebra, CommittedMaskTreeMeta, CountingBlockStore,
-    CustomAlgebraRegistry, DecodeOptions, DerivedCache, ExposureTracker, FieldPath, FieldValue,
-    HydrationDemand, MAP_COLLECTION_THRESHOLD, MapKey, MapScheme, MaskIndexRange, MaskTree,
+    CustomAlgebraRegistry, DerivedCache, ExposureTracker, FieldPath, FieldValue, HydrationDemand,
+    IndexingProfile, MAP_COLLECTION_THRESHOLD, MapKey, MapScheme, MaskIndexRange, MaskTree,
     MmapProtectedSlab, MmapProtectedSlabOptions, NodeRef, PathStep, ProductAlgebraEngine,
     ProductAlgebraPlan, ProtoArc, ProtoNode, RedactionMode, RegionMask, RegisteredCustomAlgebra,
     Scalar, Sha256Alg, SlabBacking, Subscript, check_cross_cut_differencing, dehydrate_region,
@@ -668,7 +668,7 @@ fn bench_partial_hydration(
     slab.write_global_index().unwrap();
 
     let cold_thing = if use_merkle_map {
-        let v2_opts = DecodeOptions::default().with_map_scheme(scheme);
+        let v2_opts = IndexingProfile::protected_slab().decode_options(scheme);
         ProtoArc::from_cold_with(root_hash, &slab, &v2_opts, RedactionMode::None).unwrap()
     } else {
         dehydrate_region(&hot_thing, &RegionMask::all(), &sha).unwrap()
@@ -690,13 +690,13 @@ fn bench_partial_hydration(
 
     let mut rows = Vec::new();
     for &k in touched_list {
-        let mut reg = RegionMask::empty();
-        for i in 0..k {
-            let page_no = (i * (total_pages / k.max(1))) % total_pages;
-            reg = reg.union(&RegionMask::from_path(&FieldPath::new(vec![
-                PathStep::key(1, MapKey::Uint(page_no as u64)),
-            ])));
-        }
+        let touched_paths: Vec<FieldPath> = (0..k)
+            .map(|i| {
+                let page_no = (i * (total_pages / k.max(1))) % total_pages;
+                FieldPath::new(vec![PathStep::key(1, MapKey::Uint(page_no as u64))])
+            })
+            .collect();
+        let reg = RegionMask::from_paths(&touched_paths);
         let iters = if total_pages >= 2048 { 20 } else { 40 };
         let t_reg = Instant::now();
         let mut reg_reads_per_op = 0u64;
@@ -981,17 +981,13 @@ pub fn run(work_dir: &Path, cfg: &AlgebraConfig) -> AlgebraReport {
         let _ = stele.root_hash(&sha).unwrap();
 
         // Demand mask covering 2 reachable code pages + 2 mutable data pages.
-        let mut demand = RegionMask::empty();
-        for c in [0u64, 1] {
-            demand = demand.union(&RegionMask::from_path(&FieldPath::new(vec![
-                PathStep::key(1, MapKey::Uint(c)),
-            ])));
-        }
-        for d in [42u64, 1337] {
-            demand = demand.union(&RegionMask::from_path(&FieldPath::new(vec![
-                PathStep::key(2, MapKey::Uint(d)),
-            ])));
-        }
+        let demand_paths = [
+            FieldPath::new(vec![PathStep::key(1, MapKey::Uint(0))]),
+            FieldPath::new(vec![PathStep::key(1, MapKey::Uint(1))]),
+            FieldPath::new(vec![PathStep::key(2, MapKey::Uint(42))]),
+            FieldPath::new(vec![PathStep::key(2, MapKey::Uint(1337))]),
+        ];
+        let demand = RegionMask::from_paths(&demand_paths);
 
         // 1. Cold-boundary region_hash latency vs full Stele fresh root recomputation.
         let iters = 200usize;
@@ -1066,8 +1062,9 @@ pub fn run(work_dir: &Path, cfg: &AlgebraConfig) -> AlgebraReport {
         });
         let base_us = t_base.elapsed().as_secs_f64() * 1e6;
 
-        // ProtoArc 0.7.1: 16 concurrent forks call DerivedCache::memoize_for_mask -> 1 evaluation!
-        let cache: Arc<DerivedCache<Vec<u8>>> = Arc::new(DerivedCache::new());
+        // 16 concurrent forks call DerivedCache::memoize_for_mask under IndexingProfile::reactive_indexed -> 1 evaluation!
+        let indexing_profile = IndexingProfile::reactive_indexed();
+        let cache: Arc<DerivedCache<Vec<u8>>> = Arc::new(indexing_profile.weighted_derived_cache());
         let evals = Arc::new(AtomicUsize::new(0));
         let t_sf = Instant::now();
         std::thread::scope(|s| {
@@ -1103,6 +1100,82 @@ pub fn run(work_dir: &Path, cfg: &AlgebraConfig) -> AlgebraReport {
                 cache.region_hits(),
                 cache.region_coalesced()
             ),
+        });
+
+        // 3. Batch RegionMask::from_paths (O(K log K)) vs repeated binary RegionMask::union (O(K^2)) across 2,048 paths.
+        let batch_paths: Vec<FieldPath> = (0u64..2048)
+            .map(|i| {
+                FieldPath::new(vec![
+                    PathStep::key(2, MapKey::Uint(i)),
+                    PathStep::field(((i % 8) + 1) as u32),
+                ])
+            })
+            .collect();
+        let union_iters = 5usize;
+        let t_u2 = Instant::now();
+        let mut last_u = RegionMask::empty();
+        for _ in 0..union_iters {
+            let mut acc = RegionMask::empty();
+            for bp in &batch_paths {
+                acc = acc.union(&RegionMask::from_path(bp));
+            }
+            last_u = black_box(acc);
+        }
+        let quad_union_us = (t_u2.elapsed().as_secs_f64() * 1e6) / union_iters as f64;
+
+        let fp_iters = 40usize;
+        let t_fp = Instant::now();
+        let mut last_fp = RegionMask::empty();
+        for _ in 0..fp_iters {
+            last_fp = black_box(RegionMask::from_paths(&batch_paths));
+        }
+        let from_paths_us = (t_fp.elapsed().as_secs_f64() * 1e6) / fp_iters as f64;
+        assert_eq!(last_u, last_fp, "from_paths must equal repeated union");
+        rows.push(RegionMemoRow {
+            track: "algebra_region_memo_071",
+            scenario: "RegionMask::from_paths (2,048 paths) vs repeated binary union",
+            baseline_us: quad_union_us,
+            protoarc_071_us: from_paths_us,
+            speedup: quad_union_us / from_paths_us.max(0.001),
+            detail: "Single-pass MaskTree<Presence> O(K log K) vs O(K^2) BTreeMap rebuilds".into(),
+        });
+
+        // 4. Batch HydrationDemand::apply_path_deltas vs per-path HydrationDemand::register across 64 beam branches x 16 paths.
+        let hd_paths: Vec<FieldPath> = (0u64..1024)
+            .map(|i| FieldPath::new(vec![PathStep::key(2, MapKey::Uint(i))]))
+            .collect();
+        let hd_iters = 10usize;
+        let t_hd_old = Instant::now();
+        let mut active_old = RegionMask::empty();
+        for _ in 0..hd_iters {
+            let mut hd = HydrationDemand::new();
+            for p_hd in &hd_paths {
+                let _ = hd.register(&RegionMask::from_path(p_hd));
+            }
+            active_old = black_box(hd.active_region());
+        }
+        let hd_old_us = (t_hd_old.elapsed().as_secs_f64() * 1e6) / hd_iters as f64;
+
+        let t_hd_batch = Instant::now();
+        let mut active_new = RegionMask::empty();
+        for _ in 0..hd_iters {
+            let mut hd = HydrationDemand::new();
+            hd.apply_path_deltas(hd_paths.iter().map(|p_hd| (p_hd, 1i64)));
+            active_new = black_box(hd.active_region());
+        }
+        let hd_batch_us = (t_hd_batch.elapsed().as_secs_f64() * 1e6) / hd_iters as f64;
+        assert_eq!(
+            active_old, active_new,
+            "apply_path_deltas active_region parity"
+        );
+        rows.push(RegionMemoRow {
+            track: "algebra_region_memo_071",
+            scenario: "HydrationDemand::apply_path_deltas (1,024 paths) vs per-path register",
+            baseline_us: hd_old_us,
+            protoarc_071_us: hd_batch_us,
+            speedup: hd_old_us / hd_batch_us.max(0.001),
+            detail: "O(|deltas| * depth) batch insert + single active_region() materialization"
+                .into(),
         });
 
         rows

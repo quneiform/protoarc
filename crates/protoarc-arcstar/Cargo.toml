@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Proto field options and lowerings that describe values held in DER and C structure layouts"
+description = "Proto options (arcstar and arc.*), packet dissection metadata, and lowerings describing values held in DER and C layouts"
 build = "build.rs"
 
 [dependencies]

@@ -7,11 +7,12 @@
 //! # Strict Core Containment
 //!
 //! This crate owns **only** generic ProtoArc physical storage (`META`, `BLOCKS`, `MANIFESTS`,
-//! `EDGES`) with `#![forbid(unsafe_code)]`, zero consumer-specific tables, and zero raw-transaction
-//! escape hatches. Higher layers (such as Qune's resident Host) express their durable state as
-//! ProtoArc trees anchored in [`PublishedManifest`] (`pinned_roots` + `delivery_roots`) and stay
-//! completely interchangeable across `MemProvider`, `ProtectedSlabProvider`, `RedbProvider`, or any
-//! other conforming [`StorageProvider`].
+//! `EDGES`, `ORDERED_IDX`, `ORDERED_ROOTS`) with `#![forbid(unsafe_code)]`, native
+//! [`OrderedReader`] / [`OrderedWriter`] tables, zero consumer-specific tables, and zero
+//! raw-transaction escape hatches. Higher layers (such as Qune's resident Host) express their
+//! durable state as ProtoArc trees anchored in [`PublishedManifest`] (`pinned_roots` +
+//! `delivery_roots`) and stay completely interchangeable across `MemProvider`,
+//! `ProtectedSlabProvider`, `RedbProvider`, or any other conforming [`StorageProvider`].
 
 #![forbid(unsafe_code)]
 
@@ -567,8 +568,9 @@ pub struct RedbReadOnlySnapshot {
 }
 
 impl BlockReader for RedbReadOnlySnapshot {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
-        Ok(BorrowedBlockReader::get_borrowed(self, hash)?.map(|g| Arc::from(g.as_ref())))
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
+        Ok(BorrowedBlockReader::get_borrowed(self, hash)?
+            .map(|g| Bytes::copy_from_slice(g.as_ref())))
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
@@ -765,8 +767,9 @@ impl Drop for RedbSnapshot {
 }
 
 impl BlockReader for RedbSnapshot {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
-        Ok(BorrowedBlockReader::get_borrowed(self, hash)?.map(|g| Arc::from(g.as_ref())))
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
+        Ok(BorrowedBlockReader::get_borrowed(self, hash)?
+            .map(|g| Bytes::copy_from_slice(g.as_ref())))
     }
 
     fn contains(&self, hash: &TreeHash) -> Result<bool, StoreError> {
@@ -1441,7 +1444,7 @@ impl StorageProvider for RedbProvider {
             Ok(blocks_ro
                 .get(key.as_slice())
                 .map_err(db_err)?
-                .map(|g| Arc::from(g.value())))
+                .map(|g| Bytes::copy_from_slice(g.value())))
         })?;
 
         let mut dead_keys: Vec<([u8; 33], u64)> = Vec::new();

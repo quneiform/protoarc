@@ -3,7 +3,7 @@
 
 //! `CasArena`, `ForkHandle`, `PromotionPin`, and `EpochScope` (`0.5.3`–`0.5.4`).
 //!
-//! Direct Rust realization of the TLC-verified simplified [`ProtoArcCasArena`] state machine:
+//! Direct Rust realization of the TLC-verified simplified `ProtoArcCasArena` state machine:
 //! - Pluggable [`CasSlabBacking`] with default `#![forbid(unsafe_code)]` [`VecSlabBacking`].
 //! - Generation-qualified [`SlotId`] (`{ index, gen }`) preventing stale-handle ABA reuse.
 //! - Single unified `ref_count` (`fork holds + promotion holds + live parent-slot holds`) with
@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use bytes::Bytes;
 use protoarc_rule::{
     COLLECTION_THRESHOLD, ChunkTreeConfig, CollectionLevels, HasherAlg, LeafKind, TreeHash,
     encode_hidden_chunk_block, encode_list_chunk_dyn, encode_list_node_block,
@@ -687,13 +688,13 @@ impl<B: CasSlabBacking> CasArena<B> {
     }
 
     /// Read a slot by its generation-qualified [`SlotId`], rejecting stale handles.
-    pub fn read_slot(&self, id: SlotId) -> Result<Arc<[u8]>, CasError> {
+    pub fn read_slot(&self, id: SlotId) -> Result<Bytes, CasError> {
         let g = self.inner.read().map_err(|_| CasError::Poisoned)?;
         let slot = g.get_live_slot(id)?;
         let slice = self
             .backing
             .slice(&g.slabs[slot.slab_id].slab, slot.offset, slot.len);
-        Ok(Arc::from(slice))
+        Ok(Bytes::copy_from_slice(slice))
     }
 }
 
@@ -874,7 +875,7 @@ impl<S: SnapshotView, B: CasSlabBacking> ForkHandle<S, B> {
 }
 
 impl<S: SnapshotView, B: CasSlabBacking> BlockReader for ForkHandle<S, B> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<Bytes>, StoreError> {
         if let Some(&id) = self.owned.get(hash) {
             return Ok(Some(self.arena.read_slot(id)?));
         }
@@ -887,7 +888,7 @@ impl<S: SnapshotView, B: CasSlabBacking> BlockReader for ForkHandle<S, B> {
                     self.arena
                         .backing
                         .slice(&g.slabs[slot.slab_id].slab, slot.offset, slot.len);
-                return Ok(Some(Arc::from(slice)));
+                return Ok(Some(Bytes::copy_from_slice(slice)));
             }
         }
         self.base_hold.get(hash)

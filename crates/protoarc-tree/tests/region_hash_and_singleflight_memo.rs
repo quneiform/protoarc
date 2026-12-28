@@ -53,12 +53,12 @@ impl<'a, S: BlockStore> RecordingBlockStore<'a, S> {
 }
 
 impl<S: BlockStore> BlockStore for RecordingBlockStore<'_, S> {
-    fn get(&self, hash: &TreeHash) -> Result<Option<Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<bytes::Bytes>, StoreError> {
         self.fetched.lock().unwrap().push(*hash);
         self.inner.get(hash)
     }
 
-    fn put(&self, hash: TreeHash, bytes: Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: bytes::Bytes) -> Result<(), StoreError> {
         self.inner.put(hash, bytes)
     }
 

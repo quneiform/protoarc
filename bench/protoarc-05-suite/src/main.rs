@@ -12,10 +12,12 @@ mod clever_bare;
 mod config;
 mod paper_cohorts;
 mod track_algebra;
+mod track_beam;
 mod track_branching;
 mod track_compat;
 mod track_crossover;
 mod track_distance;
+mod track_vmm;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::{self, File};
@@ -229,6 +231,29 @@ fn main() {
             jsonl_lines.push(serde_json::to_string(r).unwrap());
         }
         for r in &report.region_memo {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+    }
+
+    if track == "all" || track == "beam" {
+        let report = track_beam::run();
+        for r in &report.depth_rows {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+        for r in &report.size_rows {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+        for r in &report.deadline_rows {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+        for r in &report.width_quality_rows {
+            jsonl_lines.push(serde_json::to_string(r).unwrap());
+        }
+    }
+
+    if track == "all" || track == "vmm" {
+        let report = track_vmm::run(&work_dir.join("vmm"));
+        for r in &report.rows {
             jsonl_lines.push(serde_json::to_string(r).unwrap());
         }
     }

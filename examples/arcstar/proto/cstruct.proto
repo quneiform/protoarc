@@ -1,0 +1,30 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+syntax = "proto3";
+package example.cstruct;
+
+import "protoarc/arc.proto";
+
+message Header {
+  uint32 magic   = 1;
+  uint32 version = 2 [(arc.bits) = 16];
+  uint32 flags   = 3 [(arc.bits) = 16];
+}
+
+message NetConfig {
+  uint32 mtu     = 1;
+  uint64 peer_id = 2;
+  repeated uint32 ipv6_words = 3 [(arc.count) = 4];
+}
+
+message Metrics {
+  uint64 rx_packets = 1;
+  uint64 tx_packets = 2;
+}
+
+message NodeState {
+  Header    header  = 1;
+  NetConfig net     = 2;
+  Metrics   metrics = 3;
+}

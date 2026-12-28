@@ -161,7 +161,7 @@ impl OpaqueNode {
         let (hash, block) = self.encode_and_hash(alg);
         let _ = self.hash_cache.set(hash);
         if !store.contains(&hash).unwrap() {
-            store.put(hash, Arc::from(block)).unwrap();
+            store.put(hash, Bytes::from(block)).unwrap();
         }
         hash
     }

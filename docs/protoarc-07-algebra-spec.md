@@ -34,10 +34,10 @@ ProtoArc fixes exactly four algebraic interfaces over annotation type $A$ so the
 
 | Class | Operations | Required Laws | Inverse / Exclusion |
 |---|---|---|---|
-| **`CommutativeMonoid`** (`MaskAnnotation`) | $0, \oplus$ | Associative, commutative, identity ($a \oplus 0 = a$) | None (monotone) |
-| **`JoinSemilattice`** | $\bot, \sqcup$ | Commutative monoid + idempotent ($a \sqcup a = a$); induces $a \le b \iff a \sqcup b = b$ | None (monotone) |
-| **`Lattice`** | $\bot, \top, \sqcup, \sqcap$ | Join- and meet-semilattice + absorption ($a \sqcup (a \sqcap b) = a$) | None (monotone) |
-| **`AbelianGroup`** (`MaskGroup`) | $0, +, -$ | Commutative monoid + inverse ($a + (-a) = 0$) | Exact retraction ($a - b = a + (-b)$) and schema-free Möbius $-1$ exclusions |
+| CommutativeMonoid (`MaskAnnotation`) | $0, \oplus$ | Associative, commutative, identity ($a \oplus 0 = a$) | None (monotone) |
+| JoinSemilattice | $\bot, \sqcup$ | Commutative monoid + idempotent ($a \sqcup a = a$); induces $a \le b \iff a \sqcup b = b$ | None (monotone) |
+| Lattice | $\bot, \top, \sqcup, \sqcap$ | Join- and meet-semilattice + absorption ($a \sqcup (a \sqcap b) = a$) | None (monotone) |
+| AbelianGroup (`MaskGroup`) | $0, +, -$ | Commutative monoid + inverse ($a + (-a) = 0$) | Exact retraction ($a - b = a + (-b)$) and schema-free Möbius -1 exclusions |
 
 ### 2.1 Open Two-Tier Extensibility
 
@@ -46,7 +46,7 @@ ProtoArc fixes exactly four algebraic interfaces over annotation type $A$ so the
 
 ---
 
-## 3. Möbius Representation (`MaskTree<A>`) and Effective Semantics
+## 3. Möbius Representation and Effective Semantics
 
 A `MaskTree<A>` stores sparse **local Möbius weights** $\delta_T(p) \in A$ on trie nodes `MaskNode<A>` (canonicalized so zero-weight leaves and zero-weight `byte_ranges` intervals are pruned, and adjacent equal-annotation byte intervals are coalesced).
 
@@ -61,7 +61,7 @@ Concretely, descending a path $p = (s_1, \dots, s_k)$ sums:
 2. At each step $s_j$: `slot.whole`, plus any matching `indices[i]` / `index_ranges` covering $i$ / `keys[k]`,
 3. At the terminal step (when evaluating byte offset $o$): any `byte_ranges` interval $[a, b)$ containing $o$ at that node or any covering ancestor (e.g. `#1[*][bytes 64..128]` propagates down into `#1[42u][bytes 64..128]`).
 
-### 3.2 Abelian Group Module Laws (`A: MaskGroup`)
+### 3.2 Abelian Group Module Laws
 
 For every $T, U \in \text{MaskTree}\langle A \rangle$ and every point $x \in \mathcal{U}$:
 
@@ -72,13 +72,13 @@ For every $T, U \in \text{MaskTree}\langle A \rangle$ and every point $x \in \ma
 
 ---
 
-## 4. Boolean Algebra of Regions (`RegionMask`)
+## 4. Boolean Algebra of Regions
 
-A `RegionMask` is a `MaskTree<i8>` whose effective value at every point $x \in \mathcal{U}$ is an indicator in $\{0, 1\}$:
+A `RegionMask` is backed by `MaskTree<i32>` (plus a dense 128-bit fast path for shallow fields) whose effective value at every point $x \in \mathcal{U}$ is an indicator in $\{0, 1\}$:
 
 $$x \in R \iff \mathrm{eff}_R(x) = 1$$
 
-Because `i8` is an abelian group, `RegionMask` represents arbitrary finite Boolean combinations — including exclusions like `#1[*] \ #1[7u]` or `#1[*][bytes 0..4096] \ #1[7u][bytes 64..128]` — without enumerating schemas or map keys:
+Because `i32` is an abelian group, `RegionMask` represents arbitrary finite Boolean combinations — including exclusions like `#1[*] \ #1[7u]` or `#1[*][bytes 0..4096] \ #1[7u][bytes 64..128]` — without enumerating schemas or map keys or overflowing past 127 overlapping regions:
 
 | Operation | Exact Pointwise Law ($\forall x \in \mathcal{U}$) | Algebraic Law |
 |---|---|---|
@@ -91,7 +91,7 @@ Because `i8` is an abelian group, `RegionMask` represents arbitrary finite Boole
 | `is_subset(R₁, R₂)` ($R_1 \subseteq R_2$) | $\forall x,\; x \in R_1 \implies x \in R_2$ | $(R_1 \setminus R_2).\text{is\_empty}()$ |
 | `is_disjoint(R₁, R₂)` | $\neg \exists x,\; x \in R_1 \land x \in R_2$ | $(R_1 \cap R_2).\text{is\_empty}()$ |
 
-### 4.1 Module Action of `RegionMask` on `MaskTree<A>` (`A: MaskGroup`)
+### 4.1 Module Action of RegionMask on MaskTree
 
 `MaskTree<A>` is a module over the Boolean ring `RegionMask`:
 
@@ -104,7 +104,7 @@ Because `i8` is an abelian group, `RegionMask` represents arbitrary finite Boole
    Every `+1` in $R$ emits $+w$ and every `-1` in $R$ emits $-w$ in a single $O(|R|)$ pass.
 4. **Support extraction (`T.support_region(pred)`):** returns the exact canonical `RegionMask` $\{x \in \mathcal{U} \mid \text{pred}(\mathrm{eff}_T(x))\}$.
 
-### 4.2 Safe Annotation Maps (`map_homomorphic` vs. `map_effective`)
+### 4.2 Safe Annotation Maps
 
 Because $\mathrm{eff}_T(x)$ sums local weights from all ancestors, mapping local weights independently is **unsound** for arbitrary $f: A \to B$:
 
@@ -136,7 +136,7 @@ For any `write_mask` $W \in \text{RegionMask}$, let $M = \mathrm{demand}.\text{i
    $$\mathrm{affected\_derivations}(W)[D_i] = R_i \cap W \quad \forall D_i \text{ with } R_i \cap W \neq \emptyset$$
    with zero false negatives, zero false positives, and runtime $O(|W| + |\text{affected}|)$ independent of total inactive consumers.
 
-### 5.2 Content-Addressed `DerivedCache<V>` Retention & Singleflight Memoization (0.7.1)
+### 5.2 Content-Addressed DerivedCache Retention and Singleflight Memoization
 
 `DerivedCache<V>` supports two complementary content-addressed surfaces outside `ProtoNode`:
 
@@ -150,13 +150,13 @@ For any `write_mask` $W \in \text{RegionMask}$, let $M = \mathrm{demand}.\text{i
      - **Frame Law (Non-Interference):**
        $$\forall T, \Delta, M:\quad \mathrm{write\_mask}(\Delta) \cap M = \emptyset \implies \mathrm{region\_hash}(T \oplus \Delta, M) = \mathrm{region\_hash}(T, M)$$
      - **Hot-vs-Cold Parity & $O(1)$ Boundary Short-Circuiting:** Any child `Message`, `ColdBytes`/`ColdString`, `ColdRepeated`, or `Radix16V1` `MerkleMap` wholly covered by $M$ (no exclusions beneath it) contributes its `TreeHash` directly without hydrating or descending; `region_hash` on a hot tree produces the exact same `TreeHash` as `region_hash_hydrating` on a dehydrated cold tree while reading **zero** disjoint sibling subtrees and **zero** fully-covered `Cold` boundary leaves. Partial `ByteRange` slices on `ColdBytes`/`ColdString` fetch only overlapping chunks plus their $O(\log_{\text{arity}} N)$ parent spine; without a `BlockStore`, descending into a `Cold` interior fails closed with `ArcError::{ColdNode, ColdBytes, ColdList}`.
-   - **Harvard Stele `ClosureDigest` & Unified Memo Key:** In a Harvard Stele (`code_root ⊥ data_root`), the closure digest of a pinned program is simply `ClosureDigest = region_hash(RX_reachable ∪ RO_reachable)`. Composing code, read-only constants, and input read demand $R_f$ yields a single canonical memoization key:
+   - **Code-and-Data Closure Digest and Unified Memo Key:** In a Harvard-architecture runtime (`code_root ⊥ data_root`), the closure digest of a pinned program is simply `ClosureDigest = region_hash(RX_reachable ∪ RO_reachable)`. Composing code, read-only constants, and input read demand $R_f$ yields a single canonical memoization key:
      $$K = \mathrm{region\_hash}\!\left(RX_{\text{reachable}} \cup RO_{\text{reachable}} \cup R_f\right)$$
      Mutating unreachable code pages, unreachable RO constants, or disjoint RW scratch leaves preserves $K$ bit-identically; mutating any reachable code, RO constant, or input leaf changes $K$ and invalidates cleanly.
    - **Confluent Fork Recombination:** Two divergent forks $T_A \neq T_B$ (with distinct full-tree `root_hash`es and distinct histories outside $M$) that agree on $M = RX \cup RO \cup R_f$ satisfy $\mathrm{region\_hash}(T_A, M) = \mathrm{region\_hash}(T_B, M)$ and automatically share the exact same memoized `Arc<V>` output.
    - **Concurrent Singleflight Coalescing (`get_or_compute_by_region`, `memoize_for_mask*`):** Because all region-hash methods take `&self`, $N$ parallel forks concurrently requesting the same `region_hash` synchronize through a per-key `(Mutex, Condvar)` in-flight table: **exactly one** leader thread executes `compute`, atomically publishes `Arc<V>` before waking waiters, and all $N$ threads receive `Arc::ptr_eq`-identical handles. A RAII guard cleans up the in-flight slot and wakes waiters on `Err` or panic so no caller can deadlock.
 
-### 5.3 Shape-Preserving Vectorized Masked Maps (`TreeHash` Commutativity)
+### 5.3 Shape-Preserving Vectorized Masked Maps
 
 Given a shape-preserving byte-column kernel $k: [u8; W] \to [u8; W]$ over region $R = \#f[*][\text{bytes } o..o+W]$ (or any subset $R \subseteq \#f[*][\text{bytes } o..o+W]$):
 
@@ -171,19 +171,19 @@ Given a shape-preserving byte-column kernel $k: [u8; W] \to [u8; W]$ over region
 
 ProtoArc's disclosure guarantees span three layers — **tree projections & Merkle proofs** (verified in Lean 4), **sub-value views & byte-range proofs** (`protoarc-view`), and **cumulative exposure accounting** (`ExposureTracker` / `MaskTree<A>`). All three share the same three-level product poset $\mathcal{P}$ and obey nine normative laws.
 
-### 6.1 Tree-Level Projection & Merkle Soundness (Lean 4 Verified)
+### 6.1 Tree-Level Projection and Merkle Soundness (Lean 4 Model and Rust Oracles)
 
-Executable formal proofs (0 `sorry`): [`proofs/ProtoArcDisclosure.lean`](../proofs/ProtoArcDisclosure.lean).
+Machine-checked Lean 4 proofs (0 `sorry`) live in [proofs/ProtoArcDisclosure.lean](../proofs/ProtoArcDisclosure.lean) over an abstract v0.4 record, edit, and Radix-16 walk model under hash injectivity; the broader Rust runtime surfaces (`RegionMask`, `PatchTree`, `MapFieldAbsenceProof`, and `FieldByteRangeProof`) are verified against these same laws by executable property and differential suites in protoarc-tree and protoarc-view.
 
-- **Law D1 — Projection Non-Interference (`med_mask_non_interference`):**
+- **Law D1 — Projection Non-Interference (modeled by `med_mask_non_interference`):**
   For any two states $T_1, T_2$ and region $M \in \mathrm{RegionMask}$ that agree on $M$ ($T_1 \equiv_M T_2$) while differing arbitrarily outside $M$:
   $$\mathrm{apply}(T_1, M) = \mathrm{apply}(T_2, M)$$
-  under `RedactionMode::None` (`PA3M`). Under `RedactionMode::SaltedHash` (`PHS3`), withheld leaves are replaced by per-leaf salted digests (`EpochSaltKey`) that preserve the canonical root while hiding low-entropy values.
-- **Law D2 — Incremental Disclosure Homomorphism (`disclosure_homomorphism`):**
+  under `RedactionMode::None` (PA3M). Under `RedactionMode::PlainHash` (PH3M), withheld leaves are replaced by typed digest stubs that preserve the canonical root. When low-entropy fields must also resist offline dictionary probing, the outer disclosure-plane salting layer (`UseClassSieve`, `EpochSaltKey`, and `SaltedRecordTree` with PFS1 proofs) commits leaves under deterministic per-plane, per-epoch PRF salts (`RedactionMode::SaltedHash` remains reserved in the core node format).
+- **Law D2 — Incremental Disclosure Homomorphism (modeled by `disclosure_homomorphism`):**
   Applying a diff $\Delta$ (`FieldDiff` / `PatchTree`) and projecting to $M$ commute:
   $$\mathrm{apply}(T \oplus \Delta, M) = \mathrm{apply}(T, M) \oplus (\Delta|_M)$$
   No hidden edit outside $M$ can perturb the projected view or leak through an incremental delta.
-- **Law D3 — Cryptographic Path Binding (`radix16_path_binding`, `qualified_radix16_disclosure_qed`):**
+- **Law D3 — Cryptographic Path Binding (modeled by `radix16_path_binding`, `qualified_radix16_disclosure_qed`):**
   Every `FieldProof`, `MapFieldAbsenceProof`, and `FieldByteRangeProof` verified against committed root $H = \mathrm{TreeHash}(T)$ cryptographically binds the exact `FieldPath` (including `Radix16V1` map-key nibbles and chunk coordinates) to the opened value or absence witness at $H$.
 
 ### 6.2 Sub-Value View & Byte-Range Proof Honesty
@@ -215,16 +215,16 @@ Design & `.proto` definitions: [`docs/protoarc-06-mask-algebra.md`](protoarc-06-
 
 ---
 
-## 7. Fail-Closed `ByteRange` Boundary
+## 7. Fail-Closed ByteRange Boundary
 
-To guarantee that sub-value byte ranges can never be silently dropped or widened into whole-value operations, ProtoArc 0.7 enforces an explicit fail-closed boundary:
+To guarantee that sub-value byte ranges can never be silently dropped or widened into whole-value operations, ProtoArc enforces an explicit fail-closed boundary:
 
-| Surface | Accepts `ByteRange`? | Behavior on `ByteRange` |
+| Surface | Accepts ByteRange? | Behavior on ByteRange |
 |---|---|---|
-| `FieldPath` / `proto/protoarc/path.proto` (field 13) | **Yes** | Canonical structural & wire representation |
-| `RegionMask`, `MaskTree<A>`, `CommittedMaskTree`, `FunctorDemand`, `ExposureTracker` | **Yes** | Exact interval algebra & Möbius inversion |
-| `PatchTree` (`PFD2`) | **Yes** | Exact `ByteOverwrite` / `ByteSplice` diffs |
-| `ProtoArc::prove_byte_range_path_with`, `verify_field_byte_range_proof`, `ByteRegion::prove_in` | **Yes** | Chunk-aligned `FieldByteRangeProof` (`opened ⊇ requested`) |
-| `ProtoArc::get`, `fork`, `hydrate_path`, `prove`, `prove_map_absence`, `witness_update` | **No (Fail-Closed)** | Returns `ArcError::ByteRangeNotSupported { field_number }` |
-| `FieldDiff::encode` (`PFD1` diff codec) | **No (Fail-Closed)** | Returns `DiffCodecError::ByteRangeNotSupported { field_number }` |
-| **Qune canonical path (`core/core/src/path.rs`)** | **Fail-Closed (`qune#399`)** | Explicitly refuses `FieldPathElement.byte_range` (field 13) until Qune adds native byte-range admission |
+| `FieldPath` / `proto/protoarc/path.proto` (field 13) | Yes | Canonical structural and wire representation |
+| `RegionMask`, `MaskTree<A>`, `CommittedMaskTree`, `FunctorDemand`, `ExposureTracker` | Yes | Exact interval algebra and Möbius inversion |
+| `PatchTree` (PFD2 / `PAFD` v2) | Yes | Exact `BytePatchOp::Overwrite` and `BytePatchOp::Splice` diffs |
+| `ProtoArc::prove_byte_range_path_with`, `verify_field_byte_range_proof`, `ByteRegion::prove_in` | Yes | Chunk-aligned `FieldByteRangeProof` (`opened >= requested`) |
+| `ProtoArc::get`, `fork`, `hydrate_path`, `prove`, `prove_map_absence`, `witness_update` | No (fail-closed) | Returns `ArcError::ByteRangeNotSupported { field_number }` |
+| `FieldDiff::encode` (PFD1 diff codec) | No (fail-closed) | Returns `DiffCodecError::ByteRangeNotSupported { field_number }` |
+| Downstream custom path codecs | Fail-closed | Must explicitly reject or preserve `FieldPathElement.byte_range` (field 13) rather than silently discarding it |

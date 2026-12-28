@@ -9,8 +9,8 @@
 //!   remaining 483 payload bytes or any neighboring share.
 //! - [`decode_share`] decodes a full 512-byte Celestia v0/v1 DA share with disjoint header
 //!   and payload `ByteRegion`s.
-//! - [`decode_tx_raw`] / [`tx_raw_body`] / [`tx_raw_auth_info`] inspect `cosmos.tx.v1beta1.TxRaw`
-//!   envelopes directly over signed wire bytes without re-serializing or breaking signatures.
+//! - [`decode_tx_raw`] inspects `cosmos.tx.v1beta1.TxRaw` envelopes (`body_bytes`, `auth_info_bytes`,
+//!   and `signatures`) directly over signed wire bytes without re-serializing or breaking signatures.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

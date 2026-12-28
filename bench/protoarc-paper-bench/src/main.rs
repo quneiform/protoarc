@@ -11,6 +11,7 @@
 //!   bytes written, and strict cross-profile comportance.
 
 mod r5_benches;
+mod r6_benches;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
@@ -28,8 +29,9 @@ use protoarc_codegen_conformance::protoarc_compiled_merkle::EhrPatientRecordMerk
 use protoarc_codegen_conformance::protoarc_compiled_persistent::EhrPatientRecordPersistent;
 use protoarc_tree::{
     BlockStore, CachedBlockStore, CommittedProtoArc, CountingBlockStore, DecodeOptions, Dehydrator,
-    FieldDeltaV1, FieldPath, MAP_COLLECTION_THRESHOLD, MapKey, MapScheme, MemStore, ProjectionMask,
-    ProtoArc, ProtoArcValue, RedactionMode, StoreError, TreeHash, verify_proof,
+    FieldDeltaV1, FieldPath, IndexingProfile, MAP_COLLECTION_THRESHOLD, MapKey, MapScheme,
+    MemStore, ProjectionMask, ProtoArc, ProtoArcValue, RedactionMode, StoreError, TreeHash,
+    verify_proof,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -216,12 +218,26 @@ pub(crate) fn provenance_for_workload(
             };
             ("direct_measurement", fixture)
         }
-        "cache_hierarchy_3tier" | "epoch_salting_and_tee_da" | "prio_snip_aggregation" => {
-            ("architectural_simulation", "synthetic_clinical_schema")
-        }
+        "cache_hierarchy_3tier"
+        | "epoch_salting_and_encrypted_da"
+        | "epoch_salting_and_tee_da"
+        | "prio_snip_aggregation" => ("architectural_simulation", "synthetic_clinical_schema"),
         "creativetrace_adversarial_lifecycle" => {
             ("protocol_conformance", "synthetic_protocol_conformance")
         }
+        "r6_memo_entropy_decomposition"
+        | "r6_encrypted_slab_hydration"
+        | "r6_encrypted_tee_hydration"
+        | "r6_prio_snip_incremental" => ("direct_measurement", "synthetic_clinical_schema"),
+        "r6_celestia_da_view_proofs" => ("direct_measurement", "synthetic_abci_state"),
+        "r6_creativetrace_and_hypotheses" => {
+            if params["submode"].as_str() == Some("hypotheses_h10000") {
+                ("direct_measurement", "synthetic_clinical_schema")
+            } else {
+                ("direct_measurement", "synthetic_protocol_conformance")
+            }
+        }
+        "r7_chunked_flat_crossover" => ("direct_measurement", "synthetic_abci_state"),
         other => panic!("unknown workload for provenance classification: {other}"),
     }
 }
@@ -1374,7 +1390,7 @@ impl Drop for DiskSlabBlockStore {
 }
 
 impl BlockStore for DiskSlabBlockStore {
-    fn get(&self, hash: &TreeHash) -> Result<Option<std::sync::Arc<[u8]>>, StoreError> {
+    fn get(&self, hash: &TreeHash) -> Result<Option<protoarc_tree::Bytes>, StoreError> {
         use std::os::unix::fs::FileExt as _;
         let loc = {
             let g = self.shards[Self::shard_idx(hash)].read().unwrap();
@@ -1385,10 +1401,10 @@ impl BlockStore for DiskSlabBlockStore {
         };
         let mut buf = vec![0u8; len as usize];
         self.file.read_exact_at(&mut buf, off)?;
-        Ok(Some(std::sync::Arc::from(buf)))
+        Ok(Some(buf.into()))
     }
 
-    fn put(&self, hash: TreeHash, bytes: std::sync::Arc<[u8]>) -> Result<(), StoreError> {
+    fn put(&self, hash: TreeHash, bytes: protoarc_tree::Bytes) -> Result<(), StoreError> {
         use std::os::unix::fs::FileExt as _;
         let idx = Self::shard_idx(&hash);
         {
@@ -1785,15 +1801,15 @@ fn run_cache_hierarchy_3tier(
                     } else if cfg.profile == Profile::PlainBuffa {
                         let w = rec.encode_to_vec();
                         let h = sha256_tree_hash(&w);
-                        l3_ref.put(h, Arc::from(w)).unwrap();
+                        l3_ref.put(h, w.into()).unwrap();
                         local.push((rec, h, h));
                     } else {
                         let w_full = rec.encode_to_vec();
                         let hf = sha256_tree_hash(&w_full);
-                        l3_ref.put(hf, Arc::from(w_full)).unwrap();
+                        l3_ref.put(hf, w_full.into()).unwrap();
                         let wp = rec.project(study_ref).unwrap().encode_to_vec();
                         let hp = sha256_tree_hash(&wp);
-                        l3_ref.put(hp, Arc::from(wp)).unwrap();
+                        l3_ref.put(hp, wp.into()).unwrap();
                         local.push((rec, hf, hp));
                     }
                 }
@@ -1839,7 +1855,7 @@ fn run_cache_hierarchy_3tier(
     let scheme = MapScheme::Radix16V1 {
         threshold: MAP_COLLECTION_THRESHOLD,
     };
-    let v2_opts = DecodeOptions::untrusted().with_map_scheme(scheme);
+    let v2_opts = IndexingProfile::protected_slab().decode_options(scheme);
 
     let mut all_ok = true;
     let mid_key = "m_0032";
@@ -2000,7 +2016,7 @@ fn run_cache_hierarchy_3tier(
         }
     } else {
         let mut l1 = ByteBoundedCache::<StudyQuerySlice>::new(l1_budget);
-        let mut l2 = ByteBoundedCache::<Arc<[u8]>>::new(l2_budget);
+        let mut l2 = ByteBoundedCache::<protoarc_tree::Bytes>::new(l2_budget);
 
         for step in 0..ops {
             let idx = if step % 3 != 0 {
@@ -2021,7 +2037,7 @@ fn run_cache_hierarchy_3tier(
                     if cfg.profile == Profile::PlainBuffa {
                         let w = shard_oracles[cid].encode_to_vec();
                         let h = sha256_tree_hash(&w);
-                        l3_store.put(h, Arc::from(w)).unwrap();
+                        l3_store.put(h, w.into()).unwrap();
                         auth_roots[cid] = h;
                         proj_roots[cid] = h;
                     } else if cfg.profile == Profile::VersionedCow {
@@ -2036,12 +2052,12 @@ fn run_cache_hierarchy_3tier(
                             .unwrap();
                         let wf = chronic_persistent[idx].to_flat().encode_to_vec();
                         let hf = sha256_tree_hash(&wf);
-                        l3_store.put(hf, Arc::from(wf)).unwrap();
+                        l3_store.put(hf, wf.into()).unwrap();
                         auth_roots[cid] = hf;
                     } else {
                         let wf = shard_oracles[cid].encode_to_vec();
                         let hf = sha256_tree_hash(&wf);
-                        l3_store.put(hf, Arc::from(wf)).unwrap();
+                        l3_store.put(hf, wf.into()).unwrap();
                         auth_roots[cid] = hf;
                     }
                 }
@@ -2061,7 +2077,7 @@ fn run_cache_hierarchy_3tier(
                     if cfg.profile == Profile::PlainBuffa {
                         let w = shard_oracles[cid].encode_to_vec();
                         let h = sha256_tree_hash(&w);
-                        l3_store.put(h, Arc::from(w)).unwrap();
+                        l3_store.put(h, w.into()).unwrap();
                         auth_roots[cid] = h;
                         proj_roots[cid] = h;
                     } else if cfg.profile == Profile::VersionedCow {
@@ -2071,23 +2087,23 @@ fn run_cache_hierarchy_3tier(
                         let flat_now = chronic_persistent[idx].to_flat();
                         let wf = flat_now.encode_to_vec();
                         let hf = sha256_tree_hash(&wf);
-                        l3_store.put(hf, Arc::from(wf)).unwrap();
+                        l3_store.put(hf, wf.into()).unwrap();
                         auth_roots[cid] = hf;
                         let wp = flat_now.project(&study_mask).unwrap().encode_to_vec();
                         let hp = sha256_tree_hash(&wp);
-                        l3_store.put(hp, Arc::from(wp)).unwrap();
+                        l3_store.put(hp, wp.into()).unwrap();
                         proj_roots[cid] = hp;
                     } else {
                         let wf = shard_oracles[cid].encode_to_vec();
                         let hf = sha256_tree_hash(&wf);
-                        l3_store.put(hf, Arc::from(wf)).unwrap();
+                        l3_store.put(hf, wf.into()).unwrap();
                         auth_roots[cid] = hf;
                         let wp = shard_oracles[cid]
                             .project(&study_mask)
                             .unwrap()
                             .encode_to_vec();
                         let hp = sha256_tree_hash(&wp);
-                        l3_store.put(hp, Arc::from(wp)).unwrap();
+                        l3_store.put(hp, wp.into()).unwrap();
                         proj_roots[cid] = hp;
                     }
                 }
@@ -2103,7 +2119,7 @@ fn run_cache_hierarchy_3tier(
                                 .get(&key_hash)
                                 .unwrap()
                                 .expect("L3 blob must exist");
-                            l2.insert(key_hash, Arc::clone(&loaded), loaded.len());
+                            l2.insert(key_hash, loaded.clone(), loaded.len());
                             loaded
                         };
                         let decoded = EhrPatientRecord::decode_from_slice(&wire).unwrap();
@@ -2186,8 +2202,8 @@ fn run_case(spec: &CaseSpec, cfg: &RunConfig) -> BenchRecord {
         "cohort_sdc_aggregation" => {
             r5_benches::run_cohort_sdc_aggregation(&spec.id, &spec.parameters, cfg)
         }
-        "epoch_salting_and_tee_da" => {
-            r5_benches::run_epoch_salting_and_tee_da(&spec.id, &spec.parameters, cfg)
+        "epoch_salting_and_encrypted_da" | "epoch_salting_and_tee_da" => {
+            r5_benches::run_epoch_salting_and_encrypted_da(&spec.id, &spec.parameters, cfg)
         }
         "prio_snip_aggregation" => {
             r5_benches::run_prio_snip_aggregation(&spec.id, &spec.parameters, cfg)
@@ -2200,6 +2216,24 @@ fn run_case(spec: &CaseSpec, cfg: &RunConfig) -> BenchRecord {
         }
         "creativetrace_adversarial_lifecycle" => {
             r5_benches::run_creativetrace_adversarial_lifecycle(&spec.id, &spec.parameters, cfg)
+        }
+        "r6_memo_entropy_decomposition" => {
+            r6_benches::run_r6_memo_entropy_decomposition(&spec.id, &spec.parameters, cfg)
+        }
+        "r6_encrypted_slab_hydration" | "r6_encrypted_tee_hydration" => {
+            r6_benches::run_r6_encrypted_slab_hydration(&spec.id, &spec.parameters, cfg)
+        }
+        "r6_celestia_da_view_proofs" => {
+            r6_benches::run_r6_celestia_da_view_proofs(&spec.id, &spec.parameters, cfg)
+        }
+        "r6_prio_snip_incremental" => {
+            r6_benches::run_r6_prio_snip_incremental(&spec.id, &spec.parameters, cfg)
+        }
+        "r6_creativetrace_and_hypotheses" => {
+            r6_benches::run_r6_creativetrace_and_hypotheses(&spec.id, &spec.parameters, cfg)
+        }
+        "r7_chunked_flat_crossover" => {
+            r6_benches::run_r7_chunked_flat_crossover(&spec.id, &spec.parameters, cfg)
         }
         other => panic!("unknown workload: {other}"),
     };
@@ -2564,7 +2598,7 @@ mod tests {
             ("multithread_branch_scaling", serde_json::json!({})),
             ("multimmit_cold_mmap", serde_json::json!({})),
             ("cohort_sdc_aggregation", serde_json::json!({})),
-            ("epoch_salting_and_tee_da", serde_json::json!({})),
+            ("epoch_salting_and_encrypted_da", serde_json::json!({})),
             ("prio_snip_aggregation", serde_json::json!({})),
             (
                 "cross_domain_planar_cuts",
@@ -2648,6 +2682,175 @@ mod tests {
                 assert_eq!(rec.evidence_kind, "direct_measurement");
                 assert_eq!(rec.fixture_kind, "synthetic_abci_state");
             }
+        }
+    }
+
+    #[test]
+    fn r6_sophisticated_workloads_all_arms_parity() {
+        let _guard = HEAP_TEST_LOCK.lock().unwrap();
+        let cfg = run_config_from_profile("versioned_cow").unwrap();
+
+        for arm in [
+            "flat_clone",
+            "flat_4plane_split",
+            "bare_hamt_rpds",
+            "typed_hamt_arc_fields",
+            "protoarc_unhashed_cow",
+            "protoarc_sealed_slab",
+        ] {
+            let rec = run_case(
+                &CaseSpec {
+                    id: format!("unit_r6_entropy_{arm}"),
+                    profiles: None,
+                    parameters: serde_json::json!({
+                        "workload": "r6_memo_entropy_decomposition",
+                        "arm": arm,
+                        "memo_mode": "provider_template",
+                        "chains": 4,
+                        "k": 64,
+                        "value_pad_bytes": 512,
+                        "edits_per_block": 2
+                    }),
+                },
+                &cfg,
+            );
+            assert!(rec.comportance_ok, "entropy arm {arm} failed");
+        }
+
+        for arm in [
+            "flat_clone",
+            "flat_4plane_split",
+            "protoarc_sealed_slab",
+            "protoarc_region_memo",
+        ] {
+            let rec = run_case(
+                &CaseSpec {
+                    id: format!("unit_r6_enc_slab_{arm}"),
+                    profiles: None,
+                    parameters: serde_json::json!({
+                        "workload": "r6_encrypted_slab_hydration",
+                        "arm": arm,
+                        "shard_patients": 32,
+                        "ops": 64,
+                        "l2_bytes": 65536
+                    }),
+                },
+                &cfg,
+            );
+            assert!(rec.comportance_ok, "encrypted slab arm {arm} failed");
+        }
+
+        for arm in ["flat_clone", "flat_4plane_split", "protoarc_view_celestia"] {
+            let rec = run_case(
+                &CaseSpec {
+                    id: format!("unit_r6_celestia_{arm}"),
+                    profiles: None,
+                    parameters: serde_json::json!({
+                        "workload": "r6_celestia_da_view_proofs",
+                        "arm": arm,
+                        "clients": 32,
+                        "queries": 8
+                    }),
+                },
+                &cfg,
+            );
+            assert!(rec.comportance_ok, "celestia arm {arm} failed");
+        }
+
+        for arm in [
+            "flat_clone",
+            "flat_4plane_split",
+            "flat_4plane_manual_counter",
+            "protoarc_eager_hash",
+            "protoarc_derived_index",
+        ] {
+            let rec = run_case(
+                &CaseSpec {
+                    id: format!("unit_r6_prio_{arm}"),
+                    profiles: None,
+                    parameters: serde_json::json!({
+                        "workload": "r6_prio_snip_incremental",
+                        "arm": arm,
+                        "patients": 128,
+                        "branches": 4,
+                        "updates_per_branch": 16
+                    }),
+                },
+                &cfg,
+            );
+            assert!(rec.comportance_ok, "prio arm {arm} failed");
+        }
+
+        for arm in [
+            "flat_clone",
+            "flat_4plane_split",
+            "flat_4plane_manual_router",
+            "protoarc_functor_singleflight",
+        ] {
+            let rec = run_case(
+                &CaseSpec {
+                    id: format!("unit_r6_ct_{arm}"),
+                    profiles: None,
+                    parameters: serde_json::json!({
+                        "workload": "r6_creativetrace_and_hypotheses",
+                        "submode": "creativetrace_ami_functor",
+                        "arm": arm,
+                        "meetings": 16,
+                        "turns_per_meeting": 32,
+                        "extractors": 16
+                    }),
+                },
+                &cfg,
+            );
+            assert!(rec.comportance_ok, "creativetrace arm {arm} failed");
+        }
+
+        for arm in [
+            "flat_clone",
+            "flat_4plane_split",
+            "bare_hamt_rpds",
+            "protoarc_derived_index",
+        ] {
+            let rec = run_case(
+                &CaseSpec {
+                    id: format!("unit_r6_hyp_{arm}"),
+                    profiles: None,
+                    parameters: serde_json::json!({
+                        "workload": "r6_creativetrace_and_hypotheses",
+                        "submode": "hypotheses_h10000",
+                        "arm": arm,
+                        "patients": 256,
+                        "hypotheses": 128,
+                        "edits_per_hypothesis": 4
+                    }),
+                },
+                &cfg,
+            );
+            assert!(rec.comportance_ok, "hypotheses arm {arm} failed");
+        }
+
+        for arm in [
+            "opaque_merkle_kv",
+            "chunked_4k_flat_merkle",
+            "prolly_cdc_4k_flat_merkle",
+            "protoarc_eager_hash",
+        ] {
+            let rec = run_case(
+                &CaseSpec {
+                    id: format!("unit_r7_cdc_{arm}"),
+                    profiles: None,
+                    parameters: serde_json::json!({
+                        "workload": "r7_chunked_flat_crossover",
+                        "arm": arm,
+                        "edit_mode": "varlen_shift",
+                        "records": 64,
+                        "payload_bytes": 8192,
+                        "edits": 8
+                    }),
+                },
+                &cfg,
+            );
+            assert!(rec.comportance_ok, "r7 chunked arm {arm} failed");
         }
     }
 }

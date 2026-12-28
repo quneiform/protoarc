@@ -7,8 +7,6 @@
 //! (such as `protoarc-store-redb` or custom Qune database backends) verify the exact same
 //! invariants.
 
-use std::sync::Arc;
-
 use protoarc_tree::conformance::{
     ConformanceHarness, build_sample_arc, run_storage_provider_conformance,
 };
@@ -45,7 +43,7 @@ impl ConformanceHarness for MemHarness {
         let mut bad = orig.to_vec();
         let last = bad.len() - 1;
         bad[last] ^= 0xFF;
-        provider.corrupt_block_for_test(hash, Arc::from(bad));
+        provider.corrupt_block_for_test(hash, bytes::Bytes::from(bad));
     }
 }
 
@@ -340,11 +338,23 @@ fn memory_branch_uses_the_snapshot_and_isolates_writes() {
     let first = put(&parent, b"first");
     let basis = parent.snapshot().unwrap();
     let payload = basis.get(&first).unwrap().unwrap();
-    let refs = Arc::strong_count(&payload);
     let sibling_view = parent.snapshot().unwrap();
     let child = basis.fork_blocks();
-    // Sharing the index root leaves even the payload reference count unchanged.
-    assert_eq!(Arc::strong_count(&payload), refs);
+    // Sharing the index root shares the exact underlying Bytes buffer across snapshots and forks.
+    assert_eq!(
+        sibling_view.get(&first).unwrap().unwrap().as_ptr(),
+        payload.as_ptr()
+    );
+    assert_eq!(
+        child
+            .snapshot()
+            .unwrap()
+            .get(&first)
+            .unwrap()
+            .unwrap()
+            .as_ptr(),
+        payload.as_ptr()
+    );
     drop(sibling_view);
     let later = put(&parent, b"later");
     let other = put(&child, b"other");

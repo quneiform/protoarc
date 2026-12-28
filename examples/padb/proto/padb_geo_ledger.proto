@@ -1,0 +1,48 @@
+// Copyright 2026 Brian Retford (Quneiform)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+edition = "2023";
+package padb.geo.v1;
+
+import "protoarc/path.proto";
+
+// Multi-plane geo-temporal record indexed in soft-locality 2D Morton Z-order
+// `(coord_x, coord_y, record_id)` while partitioned across three hard disclosure planes:
+// - `public`: globally readable metadata and spatial/cohort coordinates
+// - `eu_residency`: EU-resident personal identity (epoch-salted cross-domain boundary)
+// - `enclave_notes`: domain-encrypted clinical/sensitive notes (epoch-salted cross-domain boundary)
+message GeoRecord {
+  uint64 tenant_id = 1 [(protoarc.sieve) = { use_classes: ["public"] }];
+  uint64 record_id = 2 [(protoarc.sieve) = { use_classes: ["public"] }];
+  uint64 coord_x = 3 [(protoarc.sieve) = { use_classes: ["public"] }];
+  uint64 coord_y = 4 [(protoarc.sieve) = { use_classes: ["public"] }];
+  uint32 cohort_flags = 5 [(protoarc.sieve) = { use_classes: ["public"] }];
+  string category = 6 [(protoarc.sieve) = { use_classes: ["public"] }];
+
+  // Hard locality boundary: EU residency domain with epoch-salted commitment.
+  ResidentIdentity eu_identity = 7 [
+    (protoarc.sieve) = {
+      use_classes: ["eu_residency"]
+      require_epoch_salt: true
+    }
+  ];
+
+  // Hard locality boundary: domain-encrypted clinical notes domain with epoch-salted commitment.
+  EnclaveNotes enclave_notes = 8 [
+    (protoarc.sieve) = {
+      use_classes: ["enclave_notes"]
+      require_epoch_salt: true
+    }
+  ];
+}
+
+message ResidentIdentity {
+  string legal_name = 1;
+  string national_id = 2;
+  string region_code = 3;
+}
+
+message EnclaveNotes {
+  string clinical_summary = 1;
+  bytes attachment = 2;
+}

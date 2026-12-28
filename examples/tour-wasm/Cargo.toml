@@ -1,0 +1,20 @@
+[package]
+name = "protoarc-tour-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WebAssembly runtime powering the interactive ProtoArc 0.9.2 guided tour with real Rust ProtoArc crates"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+buffa.workspace = true
+buffa-descriptor.workspace = true
+bytes.workspace = true
+protoarc = { path = "../..", features = ["arcstar", "layout", "multihash", "view"] }
+
+[build-dependencies]
+protoarc-codegen = { workspace = true, features = ["build"] }
